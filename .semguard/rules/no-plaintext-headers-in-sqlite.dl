@@ -1,0 +1,5 @@
+% Never store plaintext upstream MCP headers in AccountDO SQLite.
+%
+% AccountDO.upsertServer must encrypt headers via encryptHeaders, never JSON.stringify directly.
+ts:expr(_, Scope, "call", "stringify", "src/account-do.ts", Line),
+matchesRegex(Scope, "^src/account-do\\.ts#AccountDO\\.upsertServer")

@@ -1,0 +1,6 @@
+% Every upstream MCP callTool invocation in src/ must apply Varlock runtime redaction.
+%
+% Both responses (redactToolCallResult) and errors (redactError) must be scrubbed before returning.
+ts:expr(_, Scope, "call", "callTool", File, Line),
+matchesRegex(File, "^src/"),
+!ts:expr(_, Scope, "call", "redactToolCallResult", File, _)

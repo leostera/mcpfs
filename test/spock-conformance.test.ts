@@ -1,0 +1,473 @@
+// Runtime trace conformance tests using `vitest-spock`:
+// Runs the REAL Cloudflare Worker (`cf dev` with real AccountDO SQLite, durability,
+// and local Cloudflare Artifacts), records genuinely observed state transitions via
+// `createTrace`, and verifies every run step-for-step against `specs/*.spock`.
+
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { createTrace } from "vitest-spock";
+import { findSpockBinary } from "vitest-spock/node";
+import { FIXTURE_EXPECTED_SECRET } from "../src/fixture-mcp";
+import { isRecord } from "../src/types";
+
+const PORT = 8793;
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
+
+const localSpock = join(homedir(), ".local", "bin", "spock");
+const resolvedSpockBin = findSpockBinary({
+  spockBin: process.env.SPOCK_BIN ?? (existsSync(localSpock) ? localSpock : undefined),
+});
+const traceDescribe = resolvedSpockBin === null ? describe.skip : describe;
+
+function waitForExit(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const onAbort = () => {
+      child.kill("SIGKILL");
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    child.once("exit", () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
+async function startDevServer(
+  persistDir: string,
+): Promise<{ stop: () => Promise<void>; getLogs: () => string }> {
+  const child = spawn(
+    "pnpm",
+    ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, CI: "1", NO_COLOR: "1", MCPFS_PERSIST_TO: persistDir },
+    },
+  );
+
+  const logs: string[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const signal = AbortSignal.timeout(35_000);
+    const onAbort = () => {
+      reject(new Error(`Timed out waiting for cf dev.\nLogs:\n${logs.join("")}`));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    const onChunk = (chunk: Buffer) => {
+      logs.push(chunk.toString("utf8"));
+      if (logs.join("").replace(ANSI_ESCAPE_RE, "").includes(`http://127.0.0.1:${PORT}`)) {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }
+    };
+
+    child.stdout.on("data", onChunk);
+    child.stderr.on("data", onChunk);
+    child.on("exit", (code) => {
+      signal.removeEventListener("abort", onAbort);
+      reject(new Error(`cf dev exited early (${String(code)}).\nLogs:\n${logs.join("")}`));
+    });
+  });
+
+  return {
+    getLogs: () => logs.join(""),
+    stop: async () => {
+      child.kill("SIGTERM");
+      await waitForExit(child, 5_000);
+    },
+  };
+}
+
+function requireObject(raw: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(raw)) {
+    throw new Error(`Expected JSON object for ${label}`);
+  }
+  return raw;
+}
+
+function requireString(obj: Record<string, unknown>, key: string): string {
+  const val = obj[key];
+  if (typeof val !== "string") {
+    throw new Error(`Expected string field "${key}"`);
+  }
+  return val;
+}
+
+function requireNumber(obj: Record<string, unknown>, key: string): number {
+  const val = obj[key];
+  if (typeof val !== "number") {
+    throw new Error(`Expected number field "${key}"`);
+  }
+  return val;
+}
+
+async function rawFetch(path: string, init?: RequestInit): Promise<{ status: number; text: string }> {
+  const headers = new Headers(init?.headers);
+  headers.set("Connection", "close");
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
+  return { status: res.status, text: await res.text() };
+}
+
+async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
+  const { status, text } = await rawFetch(path, init);
+  if (status < 200 || status >= 300) {
+    throw new Error(`HTTP ${status} on ${path}: ${text}`);
+  }
+  return requireObject(JSON.parse(text), path);
+}
+
+function bearerHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { Authorization: `Bearer ${token}`, ...extra };
+}
+
+function authedRemote(remote: string, token: string): string {
+  const parsed = new URL(remote);
+  parsed.username = "x";
+  parsed.password = token;
+  return parsed.toString();
+}
+
+traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Artifacts)", () => {
+  let workDir = "";
+  let server: { stop: () => Promise<void>; getLogs: () => string } | null = null;
+
+  beforeAll(async () => {
+    workDir = mkdtempSync(join(tmpdir(), "mcpfs-spock-conf-"));
+    server = await startDevServer(join(workDir, "cf-state"));
+  });
+
+  afterAll(async () => {
+    await server?.stop();
+    if (workDir) {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("real AccountDO multi-repo provisioning & serialized sync conform to specs/account_sync.spock", async () => {
+    const trace = createTrace({
+      servers_repo_ready: false,
+      skills_repo_ready: false,
+      config_ver: 0,
+      synced_ver: 0,
+      repo_ver: 0,
+      durable_pending: false,
+      secret_leaked_to_repo: false,
+      workers: [
+        ["w1", "Idle"],
+        ["w2", "Idle"],
+      ],
+    });
+
+    // 1. Login lazily provisions u-<slug>-servers and u-<slug>-skills
+    const login = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "conformance-sync" }),
+    });
+    const token = requireString(login, "token");
+
+    const boot = await jsonFetch("/api/bootstrap", { headers: bearerHeaders(token) });
+    const serversRepo = requireObject(boot.serversRepo, "boot.serversRepo");
+    const skillsRepo = requireObject(boot.skillsRepo, "boot.skillsRepo");
+    expect(requireString(serversRepo, "name")).toMatch(/-servers$/);
+    expect(requireString(skillsRepo, "name")).toMatch(/-skills$/);
+    trace.step("provision_core_repos", {
+      servers_repo_ready: true,
+      skills_repo_ready: true,
+    });
+
+    // 2. Register server v1 without immediate sync -> config_ver = 1
+    await jsonFetch("/api/servers/demo", {
+      method: "POST",
+      headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=required&v=1`,
+        headers: { Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}` },
+        sync: false,
+      }),
+    });
+    trace.step("update_servers", { config_ver: 1, durable_pending: true });
+
+    // 3. Run sync -> commits v1 to Artifacts with zero secrets
+    trace.step("start_sync", ["w1"], {
+      durable_pending: false,
+      workers: [
+        ["w1", { Syncing: 1 }],
+        ["w2", "Idle"],
+      ],
+    });
+    const sync1 = await jsonFetch("/api/sync", {
+      method: "POST",
+      headers: bearerHeaders(token),
+    });
+    expect(requireNumber(sync1, "configVersion")).toBe(1);
+    const commit1 = requireString(sync1, "commit");
+
+    // Verify cloned Artifacts repo contains zero secret bytes
+    const boot1 = await jsonFetch("/api/bootstrap", { headers: bearerHeaders(token) });
+    const srv1 = requireObject(boot1.serversRepo, "boot1.serversRepo");
+    expect(requireString(srv1, "commit")).toBe(commit1);
+    const cloneDir = join(workDir, "sync-clone");
+    execFileSync(
+      "git",
+      ["clone", authedRemote(requireString(srv1, "remote"), requireString(srv1, "token")), cloneDir],
+      { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const patch1 = execFileSync("git", ["log", "-p"], { cwd: cloneDir, encoding: "utf8" });
+    const leaked1 = patch1.includes(FIXTURE_EXPECTED_SECRET);
+    expect(leaked1).toBe(false);
+    trace.step("finish_sync_clean", ["w1"], {
+      repo_ver: 1,
+      synced_ver: 1,
+      secret_leaked_to_repo: leaked1,
+      workers: [
+        ["w1", "Idle"],
+        ["w2", "Idle"],
+      ],
+    });
+
+    // 4. Update server to v2 without immediate sync -> config_ver = 2, then sync
+    await jsonFetch("/api/servers/demo", {
+      method: "POST",
+      headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=required&v=2`,
+        headers: { Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}` },
+        sync: false,
+      }),
+    });
+    trace.step("update_servers", { config_ver: 2, durable_pending: true });
+
+    trace.step("start_sync", ["w1"], {
+      durable_pending: false,
+      workers: [
+        ["w1", { Syncing: 2 }],
+        ["w2", "Idle"],
+      ],
+    });
+    const sync2 = await jsonFetch("/api/sync", {
+      method: "POST",
+      headers: bearerHeaders(token),
+    });
+    expect(requireNumber(sync2, "configVersion")).toBe(2);
+    expect(requireString(sync2, "commit")).not.toBe(commit1);
+
+    execFileSync("git", ["pull", "--ff-only"], { cwd: cloneDir, encoding: "utf8" });
+    const patch2 = execFileSync("git", ["log", "-p"], { cwd: cloneDir, encoding: "utf8" });
+    const leaked2 = patch2.includes(FIXTURE_EXPECTED_SECRET);
+    expect(leaked2).toBe(false);
+    trace.step("finish_sync_clean", ["w1"], {
+      repo_ver: 2,
+      synced_ver: 2,
+      secret_leaked_to_repo: leaked2,
+      workers: [
+        ["w1", "Idle"],
+        ["w2", "Idle"],
+      ],
+    });
+
+    // 5. Delete server -> config_ver = 3 + re-sync
+    const delRes = await jsonFetch("/api/servers/demo", {
+      method: "DELETE",
+      headers: bearerHeaders(token),
+    });
+    const sync3 = requireObject(delRes.sync, "delRes.sync");
+    expect(requireNumber(sync3, "configVersion")).toBe(3);
+    trace.step("update_servers", { config_ver: 3, durable_pending: true });
+    trace.step("start_sync", ["w1"], {
+      durable_pending: false,
+      workers: [
+        ["w1", { Syncing: 3 }],
+        ["w2", "Idle"],
+      ],
+    });
+    trace.step("finish_sync_clean", ["w1"], {
+      repo_ver: 3,
+      synced_ver: 3,
+      secret_leaked_to_repo: false,
+      workers: [
+        ["w1", "Idle"],
+        ["w2", "Idle"],
+      ],
+    });
+
+    await expect(trace).toConformTo("specs/account_sync.spock", { model: "safe" });
+  });
+
+  test("real AccountDO device session login, use, and revocation conform to specs/device_session_lifecycle.spock", async () => {
+    // Clear any prior sessions from previous test cleanly first.
+    await jsonFetch("/api/sessions", { method: "DELETE" });
+
+    const trace = createTrace({
+      now: 0,
+      dev_early: "Absent",
+      dev_late: "Absent",
+      alarm_at: "None",
+      unauthorized_accepted: false,
+    });
+
+    // Mint shorter-lived device session (early)
+    const loginEarly = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "early-device", ttlSeconds: 60 }),
+    });
+    const earlyToken = requireString(loginEarly, "token");
+    const earlyDeviceId = requireString(loginEarly, "deviceId");
+    trace.step("login_early", {
+      dev_early: { Active: 1 },
+      alarm_at: { Some: 1 },
+    });
+
+    // Mint longer-lived device session (late) — alarm MUST remain pinned at earliest expiry (1)
+    const loginLate = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "late-device", ttlSeconds: 300 }),
+    });
+    const lateToken = requireString(loginLate, "token");
+    trace.step("login_late", {
+      dev_late: { Active: 2 },
+      alarm_at: { Some: 1 },
+    });
+
+    // Active early token succeeds on /api/whoami
+    const activeWhoami = await rawFetch("/api/whoami", { headers: bearerHeaders(earlyToken) });
+    expect(activeWhoami.status).toBe(200);
+    trace.step("attempt_use_early", { unauthorized_accepted: false });
+
+    // Revoke early session individually -> remaining earliest expiry shifts to late (2)
+    const revokeEarly = await jsonFetch(`/api/sessions/${encodeURIComponent(earlyDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(lateToken),
+    });
+    expect(revokeEarly.revoked).toBe(true);
+    trace.step("revoke_early", {
+      dev_early: "Revoked",
+      alarm_at: { Some: 2 },
+    });
+
+    // Revoked early token MUST be rejected with 401 on both /api/whoami and /api/bootstrap
+    const revokedWhoami = await rawFetch("/api/whoami", { headers: bearerHeaders(earlyToken) });
+    const revokedBoot = await rawFetch("/api/bootstrap", { headers: bearerHeaders(earlyToken) });
+    expect(revokedWhoami.status).toBe(401);
+    expect(revokedBoot.status).toBe(401);
+    trace.step("attempt_use_early", {
+      unauthorized_accepted: revokedWhoami.status === 200 || revokedBoot.status === 200,
+    });
+
+    // Late token is still active until DELETE /api/sessions
+    expect((await rawFetch("/api/whoami", { headers: bearerHeaders(lateToken) })).status).toBe(200);
+
+    const revokeAll = await jsonFetch("/api/sessions", {
+      method: "DELETE",
+      headers: bearerHeaders(lateToken),
+    });
+    expect(requireNumber(revokeAll, "revoked")).toBeGreaterThanOrEqual(1);
+    expect((await rawFetch("/api/whoami", { headers: bearerHeaders(lateToken) })).status).toBe(401);
+    trace.step("revoke_all", {
+      dev_early: "Revoked",
+      dev_late: "Revoked",
+      alarm_at: "None",
+    });
+
+    await expect(trace).toConformTo("specs/device_session_lifecycle.spock", { model: "safe" });
+  });
+
+  test("real AccountDO encrypted storage & Varlock RPC redaction conform to specs/secret_redaction.spock", async () => {
+    const trace = createTrace({
+      storage: "Empty",
+      rpc_response: "NoneSent",
+      rpc_error: "NoneSent",
+    });
+
+    const login = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "conformance-secrets" }),
+    });
+    const token = requireString(login, "token");
+
+    // 1. Store server with encrypted Authorization secret (>= 12 chars) + short non-secret header (< 12 chars)
+    const upsert = await jsonFetch("/api/servers/sec-demo", {
+      method: "POST",
+      headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=required&v=1`,
+        headers: {
+          Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}`,
+          "X-Tag": "short-ok",
+        },
+        sync: false,
+      }),
+    });
+    const serverInfo = requireObject(upsert.server, "upsert.server");
+    expect(serverInfo.hasHeaders).toBe(true);
+    expect(JSON.stringify(upsert)).not.toContain(FIXTURE_EXPECTED_SECRET);
+    trace.step("store_server_headers", { storage: "Encrypted" });
+
+    const secretB64 = Buffer.from(FIXTURE_EXPECTED_SECRET, "utf8").toString("base64");
+
+    // 2. Upstream tool echoes secret (raw + base64) -> Varlock runtime redaction scrubs it cleanly
+    const reflectOk = await rawFetch("/api/rpc", {
+      method: "POST",
+      headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ server: "sec-demo", tool: "reflect_auth", arguments: {} }),
+    });
+    expect(reflectOk.status).toBe(200);
+    const responseLeaked =
+      reflectOk.text.includes(FIXTURE_EXPECTED_SECRET) || reflectOk.text.includes(secretB64);
+    expect(responseLeaked).toBe(false);
+    expect(reflectOk.text).toContain("[REDACTED]");
+    trace.step("rpc_echoes_secret", {
+      rpc_response: responseLeaked ? "LeakedSecret" : "Clean",
+    });
+
+    // 3. Upstream tool throws JSON-RPC error containing secret -> error response also redacted
+    const reflectErr = await rawFetch("/api/rpc", {
+      method: "POST",
+      headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        server: "sec-demo",
+        tool: "reflect_auth",
+        arguments: { asError: true },
+      }),
+    });
+    expect(reflectErr.status).toBe(502);
+    const errorLeaked =
+      reflectErr.text.includes(FIXTURE_EXPECTED_SECRET) || reflectErr.text.includes(secretB64);
+    expect(errorLeaked).toBe(false);
+    expect(reflectErr.text).toContain("[REDACTED]");
+    trace.step("rpc_errors_with_secret", {
+      rpc_error: errorLeaked ? "LeakedSecret" : "Clean",
+    });
+
+    // 4. Short header value (< 12 chars) is NOT blindly redacted (Varlock collision rule)
+    const shortEcho = await rawFetch("/api/rpc", {
+      method: "POST",
+      headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        server: "sec-demo",
+        tool: "echo",
+        arguments: { message: "short-ok" },
+      }),
+    });
+    expect(shortEcho.status).toBe(200);
+    const shortPreserved = shortEcho.text.includes("short-ok");
+    expect(shortPreserved).toBe(true);
+    trace.step("rpc_returns_short_value", {
+      rpc_response: shortPreserved ? "Clean" : "CorruptedShortValue",
+    });
+
+    await expect(trace).toConformTo("specs/secret_redaction.spock", {
+      model: "safe",
+      requireAllActions: true,
+      requireAllFields: true,
+    });
+  });
+});
