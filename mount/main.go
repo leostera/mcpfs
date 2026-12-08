@@ -23,6 +23,33 @@ func (s *stringSliceFlag) Set(v string) error {
 	return nil
 }
 
+// reorderFlags moves flag tokens ahead of positional arguments so Go's stdlib
+// flag.FlagSet parses flags regardless of whether users pass them before or
+// after positional arguments (e.g. `mcpfs login <url> --token x`).
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags, positionals []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if valueFlags[name] && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	return append(flags, positionals...)
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -110,10 +137,10 @@ Volumes (native macOS NFSv3, no sudo / no macFUSE):
 }
 
 func cmdLogin(args []string) error {
-	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	useAccess := fs.Bool("access", false, "Authenticate via Cloudflare Access (cloudflared)")
 	bearerToken := fs.String("token", "", "Authenticate with a static bearer token")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"token": true})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -134,7 +161,6 @@ func cmdLogin(args []string) error {
 	case *bearerToken != "":
 		mode = AuthBearer
 	case !isLocal:
-		// Default remote HTTPS deployments to Cloudflare Access when cloudflared is present.
 		if _, lookErr := exec.LookPath("cloudflared"); lookErr == nil {
 			mode = AuthAccess
 		}
@@ -209,24 +235,28 @@ func parseHeaderFlags(headers []string) (map[string]string, error) {
 }
 
 func cmdAdd(args []string) error {
-	fs := flag.NewFlagSet("add", flag.ExitOnError)
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	var headers, staticRes, explicitRes stringSliceFlag
 	fs.Var(&headers, "header", "Upstream HTTP header Key=Value (repeatable)")
 	fs.Var(&staticRes, "static", "Resource URI to snapshot statically into Git (repeatable)")
 	fs.Var(&explicitRes, "resource", "Explicit concrete resource URI to register (repeatable)")
 	resourceMode := fs.String("resource-mode", "dynamic", "Default mode for listed resources: dynamic or static")
 	doSync := fs.Bool("sync", false, "Sync bundle to Artifacts immediately after adding")
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderFlags(args, map[string]bool{
+		"header":        true,
+		"static":        true,
+		"resource":      true,
+		"resource-mode": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() < 3 {
 		return fmt.Errorf("usage: mcpfs add <bundle> <server-name> <mcp-url> [--header K=V] [--static URI] [--resource URI] [--sync]")
 	}
 	bundle, serverName, serverURL := fs.Arg(0), fs.Arg(1), fs.Arg(2)
-	if fs.NArg() > 3 {
-		if err := fs.Parse(fs.Args()[3:]); err != nil {
-			return err
-		}
+	if err := validateBundleName(bundle); err != nil {
+		return err
 	}
 	headerMap, err := parseHeaderFlags(headers)
 	if err != nil {
@@ -237,7 +267,10 @@ func cmdAdd(args []string) error {
 		return err
 	}
 	client := NewApiClient(*cfg)
-	servers := existingServersWithout(client, bundle, serverName)
+	servers, existingURLs, err := existingServersWithout(client, bundle, serverName)
+	if err != nil {
+		return fmt.Errorf("inspect existing bundle %q: %w", bundle, err)
+	}
 
 	entry := ServerConfigInput{
 		Name:            serverName,
@@ -249,6 +282,9 @@ func cmdAdd(args []string) error {
 	if len(headerMap) > 0 {
 		entry.Headers = headerMap
 		saveLocalServerHeaders(bundle, serverName, headerMap)
+	} else if prevURL, existed := existingURLs[serverName]; existed && prevURL != serverURL {
+		// Never silently forward cached auth headers to a different server URL.
+		deleteLocalServerHeaders(bundle, serverName)
 	}
 	servers = append(servers, entry)
 	mergeSavedServerHeaders(bundle, servers)
@@ -264,13 +300,19 @@ func cmdAdd(args []string) error {
 	return nil
 }
 
-func existingServersWithout(client *ApiClient, bundle, omitName string) []ServerConfigInput {
+func existingServersWithout(client *ApiClient, bundle, omitName string) ([]ServerConfigInput, map[string]string, error) {
 	existing, err := client.GetBundle(bundle)
 	if err != nil {
-		return nil
+		var apiErr *ApiError
+		if errors.As(err, &apiErr) && apiErr.Status == 404 {
+			return nil, map[string]string{}, nil
+		}
+		return nil, nil, err
 	}
 	var servers []ServerConfigInput
+	urls := make(map[string]string, len(existing.Servers))
 	for _, s := range existing.Servers {
+		urls[s.Name] = s.URL
 		if s.Name == omitName {
 			continue
 		}
@@ -282,7 +324,7 @@ func existingServersWithout(client *ApiClient, bundle, omitName string) []Server
 			Resources:       s.Resources,
 		})
 	}
-	return servers
+	return servers, urls, nil
 }
 
 func printConfiguredServers(res *BundleInspectResponse) {
@@ -301,6 +343,9 @@ func cmdRemove(args []string) error {
 		return fmt.Errorf("usage: mcpfs rm <bundle> <server-name>")
 	}
 	bundle, serverName := args[0], args[1]
+	if err := validateBundleName(bundle); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -331,6 +376,7 @@ func cmdRemove(args []string) error {
 	if len(next) == 0 {
 		return fmt.Errorf("cannot remove the last server from bundle %q", bundle)
 	}
+	deleteLocalServerHeaders(bundle, serverName)
 	mergeSavedServerHeaders(bundle, next)
 	if _, err := client.SetBundle(bundle, next); err != nil {
 		return err
@@ -340,20 +386,18 @@ func cmdRemove(args []string) error {
 }
 
 func cmdApply(args []string) error {
-	fs := flag.NewFlagSet("apply", flag.ExitOnError)
+	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	filePath := fs.String("f", "", "Path to bundle JSON file")
 	doSync := fs.Bool("sync", false, "Sync bundle after applying")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"f": true})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
 		return fmt.Errorf("usage: mcpfs apply <bundle> -f <bundle.json> [--sync]")
 	}
 	bundle := fs.Arg(0)
-	if fs.NArg() > 1 {
-		if err := fs.Parse(fs.Args()[1:]); err != nil {
-			return err
-		}
+	if err := validateBundleName(bundle); err != nil {
+		return err
 	}
 	if *filePath == "" {
 		return fmt.Errorf("missing -f <bundle.json>")
@@ -390,6 +434,9 @@ func cmdShow(args []string) error {
 		return fmt.Errorf("usage: mcpfs show <bundle>")
 	}
 	bundle := args[0]
+	if err := validateBundleName(bundle); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -422,11 +469,15 @@ func cmdSync(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: mcpfs sync <bundle>")
 	}
+	bundle := args[0]
+	if err := validateBundleName(bundle); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
-	return doSyncBundle(NewApiClient(*cfg), args[0])
+	return doSyncBundle(NewApiClient(*cfg), bundle)
 }
 
 func doSyncBundle(client *ApiClient, bundle string) error {
@@ -446,8 +497,8 @@ func doSyncBundle(client *ApiClient, bundle string) error {
 		res.Summary.Servers, res.Summary.Tools, res.Summary.StaticResources,
 		res.Summary.DynamicResources, res.Summary.ResourceTemplates, res.Summary.Skills, res.Summary.Files)
 
-	// If this bundle is already mounted, nudge the mount daemon via SIGHUP!
-	if rec, err := loadMountRecord(bundle); err == nil && isProcessAlive(rec.PID) {
+	// If this bundle is already mounted, nudge the verified mount daemon via SIGHUP.
+	if rec, err := loadMountRecord(bundle); err == nil && isDaemonAlive(*rec) {
 		if err := syscall.Kill(rec.PID, syscall.SIGHUP); err == nil {
 			fmt.Printf("  refreshed mounted volume at %s\n", rec.MountPoint)
 		}
@@ -480,26 +531,29 @@ func resolveMountCredentials(client *ApiClient, bundle string, doSync bool) (str
 }
 
 func cmdMount(args []string) error {
-	fs := flag.NewFlagSet("mount", flag.ExitOnError)
+	fs := flag.NewFlagSet("mount", flag.ContinueOnError)
 	mountDir := fs.String("dir", "", "Mount directory (default: ~/mcpfs/<bundle>)")
 	ttl := fs.Duration("ttl", 1*time.Second, "Sentinel hydration cache TTL")
 	refresh := fs.Duration("refresh", 5*time.Second, "Background git fetch interval")
 	noHydrate := fs.Bool("no-hydrate", false, "Disable live sentinel hydration")
 	foreground := fs.Bool("foreground", false, "Run daemon in the foreground")
 	doSync := fs.Bool("sync", false, "Sync bundle before mounting")
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderFlags(args, map[string]bool{
+		"dir":     true,
+		"ttl":     true,
+		"refresh": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
 		return fmt.Errorf("usage: mcpfs mount <bundle> [--dir <path>] [--sync] [--foreground]")
 	}
 	bundle := fs.Arg(0)
-	if fs.NArg() > 1 {
-		if err := fs.Parse(fs.Args()[1:]); err != nil {
-			return err
-		}
+	if err := validateBundleName(bundle); err != nil {
+		return err
 	}
-	if existing, err := loadMountRecord(bundle); err == nil && isProcessAlive(existing.PID) {
+	if existing, err := loadMountRecord(bundle); err == nil && isDaemonAlive(*existing) {
 		return fmt.Errorf("bundle %q is already mounted at %s (pid %d)", bundle, existing.MountPoint, existing.PID)
 	}
 
@@ -551,13 +605,13 @@ func cmdMount(args []string) error {
 	return spawnBackgroundDaemon(opts)
 }
 
+// buildDaemonArgs intentionally excludes cloneToken and gatewayToken so secrets
+// are passed via child environment variables instead of argv (visible in ps).
 func buildDaemonArgs(opts DaemonOptions) []string {
 	args := []string{
 		"_daemon",
 		"--bundle", opts.Bundle,
 		"--remote", opts.Remote,
-		"--clone-token", opts.CloneToken,
-		"--gateway-token", opts.GatewayToken,
 		"--gateway-url", opts.GatewayURL,
 		"--mount", opts.MountPoint,
 		"--cache-dir", opts.CacheDir,
@@ -595,6 +649,10 @@ func spawnBackgroundDaemon(opts DaemonOptions) error {
 	}
 
 	child := exec.Command(exePath, buildDaemonArgs(opts)...)
+	child.Env = append(os.Environ(),
+		"ARTIFACTS_TOKEN="+opts.CloneToken,
+		"MCPFS_TOKEN="+opts.GatewayToken,
+	)
 	child.Stdout = logFile
 	child.Stderr = logFile
 	child.ExtraFiles = []*os.File{readyW}
@@ -640,14 +698,15 @@ func waitForDaemonReady(opts DaemonOptions, readyR *os.File, child *exec.Cmd) er
 		if killErr := child.Process.Kill(); killErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: kill timed-out daemon: %v\n", killErr)
 		}
+		_ = child.Wait()
 		return fmt.Errorf("timed out waiting for mount daemon (see %s)", opts.LogPath)
 	}
 }
 
 func cmdUnmount(args []string) error {
-	fs := flag.NewFlagSet("unmount", flag.ExitOnError)
+	fs := flag.NewFlagSet("unmount", flag.ContinueOnError)
 	all := fs.Bool("all", false, "Unmount all mounted mcpfs volumes")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
 		return err
 	}
 
@@ -672,6 +731,9 @@ func cmdUnmount(args []string) error {
 		return fmt.Errorf("usage: mcpfs unmount <bundle | --all>")
 	}
 	bundle := fs.Arg(0)
+	if err := validateBundleName(bundle); err != nil {
+		return err
+	}
 	rec, err := loadMountRecord(bundle)
 	if err != nil {
 		return fmt.Errorf("bundle %q is not mounted", bundle)
@@ -680,13 +742,13 @@ func cmdUnmount(args []string) error {
 }
 
 func unmountOne(rec MountRecord) error {
-	if isProcessAlive(rec.PID) {
+	if isDaemonAlive(rec) {
 		_ = syscall.Kill(rec.PID, syscall.SIGTERM)
 		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) && isProcessAlive(rec.PID) {
+		for time.Now().Before(deadline) && isDaemonAlive(rec) {
 			time.Sleep(50 * time.Millisecond)
 		}
-		if isProcessAlive(rec.PID) {
+		if isDaemonAlive(rec) {
 			_ = syscall.Kill(rec.PID, syscall.SIGKILL)
 		}
 	}
@@ -697,19 +759,17 @@ func unmountOne(rec MountRecord) error {
 }
 
 func cmdRefresh(args []string) error {
-	fs := flag.NewFlagSet("refresh", flag.ExitOnError)
+	fs := flag.NewFlagSet("refresh", flag.ContinueOnError)
 	doSync := fs.Bool("sync", false, "Sync upstream MCP servers first before refreshing volume")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
 		return fmt.Errorf("usage: mcpfs refresh <bundle> [--sync]")
 	}
 	bundle := fs.Arg(0)
-	if fs.NArg() > 1 {
-		if err := fs.Parse(fs.Args()[1:]); err != nil {
-			return err
-		}
+	if err := validateBundleName(bundle); err != nil {
+		return err
 	}
 
 	if *doSync {
@@ -721,7 +781,7 @@ func cmdRefresh(args []string) error {
 	}
 
 	rec, err := loadMountRecord(bundle)
-	if err != nil || !isProcessAlive(rec.PID) {
+	if err != nil || !isDaemonAlive(*rec) {
 		return fmt.Errorf("bundle %q is not currently mounted", bundle)
 	}
 	if err := syscall.Kill(rec.PID, syscall.SIGHUP); err != nil {
@@ -742,7 +802,7 @@ func cmdStatus() error {
 	}
 	for _, rec := range recs {
 		state := "mounted"
-		if !isProcessAlive(rec.PID) {
+		if !isDaemonAlive(rec) {
 			state = "stale"
 		}
 		fmt.Printf("%-14s %-8s commit=%-12s mount=%s (pid %d)\n",
@@ -768,7 +828,7 @@ func cmdLogs(args []string) error {
 }
 
 func cmdDaemon(args []string) error {
-	fs := flag.NewFlagSet("_daemon", flag.ExitOnError)
+	fs := flag.NewFlagSet("_daemon", flag.ContinueOnError)
 	bundle := fs.String("bundle", "", "Bundle name")
 	remote := fs.String("remote", "", "Cloudflare Artifacts Git remote URL")
 	cloneToken := fs.String("clone-token", os.Getenv("ARTIFACTS_TOKEN"), "Artifacts read token")
@@ -827,6 +887,9 @@ func readLastLines(path string, n int) string {
 // Keep a local 0600 map of server headers per bundle so `mcpfs add` can upsert one
 // server without clearing another server's upstream auth headers.
 func serverHeadersFile(bundle string) (string, error) {
+	if err := validateBundleName(bundle); err != nil {
+		return "", err
+	}
 	root, err := configRoot()
 	if err != nil {
 		return "", err
@@ -852,6 +915,30 @@ func saveLocalServerHeaders(bundle, server string, headers map[string]string) {
 	if data, err := json.MarshalIndent(all, "", "  "); err == nil {
 		if writeErr := os.WriteFile(p, append(data, '\n'), 0o600); writeErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: save server headers %s: %v\n", p, writeErr)
+		}
+	}
+}
+
+func deleteLocalServerHeaders(bundle, server string) {
+	p, err := serverHeadersFile(bundle)
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	all := make(map[string]map[string]string)
+	if json.Unmarshal(raw, &all) != nil {
+		return
+	}
+	if _, exists := all[server]; !exists {
+		return
+	}
+	delete(all, server)
+	if data, err := json.MarshalIndent(all, "", "  "); err == nil {
+		if writeErr := os.WriteFile(p, append(data, '\n'), 0o600); writeErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: update server headers %s: %v\n", p, writeErr)
 		}
 	}
 }

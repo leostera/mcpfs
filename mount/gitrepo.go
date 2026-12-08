@@ -74,13 +74,17 @@ type TreeSnapshot struct {
 	Dirs             map[string][]string // dir ("" for root) -> sorted child basenames
 	Manifest         *CatalogManifest
 	DynamicResources map[string]DynamicResourceSpec // clean relpath -> spec
-	TemplateDirs     map[string]TemplateDirSpec     // parent dir relpath -> template spec
+	TemplateDirs     map[string][]TemplateDirSpec   // parent dir relpath -> template specs
 }
 
 type GitArtifactStore struct {
-	cacheDir   string
-	authRemote string
-	branch     string
+	cacheDir  string
+	rawRemote string
+	branch    string
+
+	gitMu       sync.Mutex
+	authRemote  string
+	onAuthError func() (string, error)
 
 	mu        sync.RWMutex
 	snapshot  *TreeSnapshot
@@ -95,12 +99,13 @@ func NewGitArtifactStore(remote, cloneToken, branch, cacheDir string) (*GitArtif
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(cacheDir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cacheDir), 0o700); err != nil {
 		return nil, err
 	}
 
 	store := &GitArtifactStore{
 		cacheDir:   cacheDir,
+		rawRemote:  remote,
 		authRemote: authRemote,
 		branch:     branch,
 		blobCache:  make(map[string][]byte),
@@ -113,6 +118,32 @@ func NewGitArtifactStore(remote, cloneToken, branch, cacheDir string) (*GitArtif
 		return nil, err
 	}
 	return store, nil
+}
+
+func (s *GitArtifactStore) SetTokenRefresher(fn func() (string, error)) {
+	s.gitMu.Lock()
+	s.onAuthError = fn
+	s.gitMu.Unlock()
+}
+
+func (s *GitArtifactStore) UpdateToken(cloneToken string) error {
+	authRemote, err := injectBasicAuth(s.rawRemote, cloneToken)
+	if err != nil {
+		return err
+	}
+	s.gitMu.Lock()
+	defer s.gitMu.Unlock()
+	return s.applyAuthRemoteLocked(authRemote)
+}
+
+func (s *GitArtifactStore) applyAuthRemoteLocked(authRemote string) error {
+	s.authRemote = authRemote
+	if _, err := os.Stat(filepath.Join(s.cacheDir, "HEAD")); err == nil {
+		if _, setErr := s.gitOutput("remote", "set-url", "origin", authRemote); setErr != nil {
+			return setErr
+		}
+	}
+	return nil
 }
 
 func injectBasicAuth(rawURL, token string) (string, error) {
@@ -129,9 +160,12 @@ func injectBasicAuth(rawURL, token string) (string, error) {
 }
 
 func (s *GitArtifactStore) initClone() error {
+	s.gitMu.Lock()
+	defer s.gitMu.Unlock()
+
 	if _, err := os.Stat(filepath.Join(s.cacheDir, "HEAD")); err == nil {
 		if _, setErr := s.gitOutput("remote", "set-url", "origin", s.authRemote); setErr == nil {
-			if fetchErr := s.Fetch(); fetchErr == nil {
+			if fetchErr := s.fetchLocked(); fetchErr == nil {
 				return nil
 			}
 		}
@@ -156,13 +190,50 @@ func (s *GitArtifactStore) initClone() error {
 }
 
 func (s *GitArtifactStore) Fetch() error {
+	s.gitMu.Lock()
+	err := s.fetchLocked()
+	if err != nil && isGitAuthError(err) && s.onAuthError != nil {
+		refresher := s.onAuthError
+		s.gitMu.Unlock()
+
+		newTok, refErr := refresher()
+		if refErr == nil && newTok != "" {
+			if updErr := s.UpdateToken(newTok); updErr == nil {
+				s.gitMu.Lock()
+				err = s.fetchLocked()
+				s.gitMu.Unlock()
+			}
+		}
+	} else {
+		s.gitMu.Unlock()
+	}
+
+	if err != nil {
+		return err
+	}
+	return s.ReloadSnapshot()
+}
+
+func (s *GitArtifactStore) fetchLocked() error {
 	refspec := fmt.Sprintf("+refs/heads/%s:refs/heads/%s", s.branch, s.branch)
 	cmd := exec.Command("git", "--git-dir", s.cacheDir, "fetch", "--filter=blob:none", "origin", refspec)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git fetch failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return s.ReloadSnapshot()
+	return nil
+}
+
+func isGitAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "401") ||
+		strings.Contains(msg, "403") ||
+		strings.Contains(msg, "authentication failed") ||
+		strings.Contains(msg, "could not read username") ||
+		strings.Contains(msg, "unauthorized")
 }
 
 func (s *GitArtifactStore) ReloadSnapshot() error {
@@ -185,10 +256,23 @@ func (s *GitArtifactStore) ReloadSnapshot() error {
 	}
 
 	snap := buildTreeSnapshot(head, string(treeOut))
-	s.indexManifest(snap)
+	if err := s.indexManifest(snap); err != nil {
+		return fmt.Errorf("load manifest for commit %s: %w", head, err)
+	}
+
+	activeOIDs := make(map[string]struct{}, len(snap.Files))
+	for _, entry := range snap.Files {
+		activeOIDs[entry.OID] = struct{}{}
+	}
 
 	s.mu.Lock()
 	s.snapshot = snap
+	// Evict stale blobs from superseded commits so blobCache stays bounded.
+	for oid := range s.blobCache {
+		if _, keep := activeOIDs[oid]; !keep {
+			delete(s.blobCache, oid)
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -222,7 +306,7 @@ func buildTreeSnapshot(head, treeOut string) *TreeSnapshot {
 		Files:            files,
 		Dirs:             dirs,
 		DynamicResources: make(map[string]DynamicResourceSpec),
-		TemplateDirs:     make(map[string]TemplateDirSpec),
+		TemplateDirs:     make(map[string][]TemplateDirSpec),
 	}
 }
 
@@ -266,52 +350,102 @@ func registerAncestors(dirSets map[string]map[string]struct{}, relPath string) {
 	}
 }
 
-func (s *GitArtifactStore) indexManifest(snap *TreeSnapshot) {
+func (s *GitArtifactStore) indexManifest(snap *TreeSnapshot) error {
 	mfEntry, ok := snap.Files["mcpfs.json"]
 	if !ok {
-		return
+		return nil
 	}
 	data, err := s.ReadBlob(mfEntry.OID)
 	if err != nil {
-		return
+		return err
 	}
 	var mf CatalogManifest
-	if json.Unmarshal(data, &mf) != nil {
-		return
+	if err := json.Unmarshal(data, &mf); err != nil {
+		return err
 	}
 	snap.Manifest = &mf
+	multiServer := len(mf.Servers) > 1
 	for _, srv := range mf.Servers {
-		indexServerEntries(snap, srv)
+		indexServerEntries(snap, srv, multiServer)
 	}
+	return nil
 }
 
-func indexServerEntries(snap *TreeSnapshot, srv CatalogServer) {
+var reservedTopLevel = map[string]bool{
+	"tools":      true,
+	"resources":  true,
+	"skills":     true,
+	"search":     true,
+	"README.md":  true,
+	"mcpfs.json": true,
+	".mcpfs":     true,
+}
+
+func serverNamespacePrefix(name string) string {
+	if reservedTopLevel[name] {
+		return "~server-" + name
+	}
+	return name
+}
+
+func perServerResourcePath(serverName, mergedPath string) string {
+	clean := cleanRel(mergedPath)
+	trimmed := strings.TrimPrefix(clean, "resources/")
+	// If the merged path was collision-prefixed with "<server>:", strip the prefix.
+	trimmed = strings.TrimPrefix(trimmed, serverName+":")
+	return cleanRel(serverNamespacePrefix(serverName) + "/resources/" + trimmed)
+}
+
+func indexServerEntries(snap *TreeSnapshot, srv CatalogServer, multiServer bool) {
 	for _, res := range srv.Resources {
-		if res.Mode == "dynamic" {
-			snap.DynamicResources[cleanRel(res.Path)] = DynamicResourceSpec{
-				Server:   srv.Name,
-				URI:      res.URI,
-				MimeType: res.MimeType,
+		if res.Mode != "dynamic" {
+			continue
+		}
+		spec := DynamicResourceSpec{
+			Server:   srv.Name,
+			URI:      res.URI,
+			MimeType: res.MimeType,
+		}
+		snap.DynamicResources[cleanRel(res.Path)] = spec
+		if multiServer {
+			perSrv := perServerResourcePath(srv.Name, res.Path)
+			if _, exists := snap.Files[perSrv]; exists {
+				snap.DynamicResources[perSrv] = spec
 			}
 		}
 	}
 	for _, tpl := range srv.ResourceTemplates {
-		cleanPath := cleanRel(tpl.Path)
-		base := path.Base(cleanPath)
-		if !strings.HasPrefix(base, ":") || len(base) <= 1 {
-			continue
-		}
-		parentDir := path.Dir(cleanPath)
-		if parentDir == "." {
-			parentDir = ""
-		}
-		snap.TemplateDirs[parentDir] = TemplateDirSpec{
-			Server:      srv.Name,
-			URITemplate: tpl.URITemplate,
-			ParamName:   base[1:],
-			SentinelRel: base,
+		registerTemplatePath(snap, srv.Name, tpl, cleanRel(tpl.Path))
+		if multiServer {
+			perSrv := perServerResourcePath(srv.Name, tpl.Path)
+			if _, exists := snap.Files[perSrv]; exists {
+				registerTemplatePath(snap, srv.Name, tpl, perSrv)
+			}
 		}
 	}
+}
+
+func registerTemplatePath(snap *TreeSnapshot, serverName string, tpl CatalogResourceTemplate, cleanPath string) {
+	base := path.Base(cleanPath)
+	if !strings.HasPrefix(base, ":") || len(base) <= 1 {
+		return
+	}
+	paramName := base[1:]
+	// Only index single-placeholder leaf templates so multi-parameter templates
+	// (e.g. org/{org}/team/{id}) never send unexpanded placeholders.
+	if strings.Count(tpl.URITemplate, "{") != 1 || !strings.Contains(tpl.URITemplate, "{"+paramName+"}") {
+		return
+	}
+	parentDir := path.Dir(cleanPath)
+	if parentDir == "." {
+		parentDir = ""
+	}
+	snap.TemplateDirs[parentDir] = append(snap.TemplateDirs[parentDir], TemplateDirSpec{
+		Server:      serverName,
+		URITemplate: tpl.URITemplate,
+		ParamName:   paramName,
+		SentinelRel: base,
+	})
 }
 
 func (s *GitArtifactStore) Snapshot() *TreeSnapshot {

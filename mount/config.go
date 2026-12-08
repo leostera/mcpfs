@@ -5,10 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 )
+
+var validBundleNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
 type AuthMode string
 
@@ -38,6 +43,13 @@ type MountRecord struct {
 	LogPath    string `json:"logPath"`
 }
 
+func validateBundleName(bundle string) error {
+	if !validBundleNameRe.MatchString(bundle) {
+		return fmt.Errorf("invalid bundle name %q: must start with a letter or digit and use only [A-Za-z0-9._-] (max 63 chars)", bundle)
+	}
+	return nil
+}
+
 func configRoot() (string, error) {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(xdg, "mcpfs"), nil
@@ -50,6 +62,9 @@ func configRoot() (string, error) {
 }
 
 func defaultMountDir(bundle string) (string, error) {
+	if err := validateBundleName(bundle); err != nil {
+		return "", err
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -66,6 +81,9 @@ func configFilePath() (string, error) {
 }
 
 func bundleTokenPath(bundle string) (string, error) {
+	if err := validateBundleName(bundle); err != nil {
+		return "", err
+	}
 	root, err := configRoot()
 	if err != nil {
 		return "", err
@@ -74,6 +92,9 @@ func bundleTokenPath(bundle string) (string, error) {
 }
 
 func mountRecordPath(bundle string) (string, error) {
+	if err := validateBundleName(bundle); err != nil {
+		return "", err
+	}
 	root, err := configRoot()
 	if err != nil {
 		return "", err
@@ -82,6 +103,9 @@ func mountRecordPath(bundle string) (string, error) {
 }
 
 func mountLogPath(bundle string) (string, error) {
+	if err := validateBundleName(bundle); err != nil {
+		return "", err
+	}
 	root, err := configRoot()
 	if err != nil {
 		return "", err
@@ -90,6 +114,9 @@ func mountLogPath(bundle string) (string, error) {
 }
 
 func bundleCacheDir(bundle string) (string, error) {
+	if err := validateBundleName(bundle); err != nil {
+		return "", err
+	}
 	root, err := configRoot()
 	if err != nil {
 		return "", err
@@ -214,10 +241,33 @@ func listMountRecords() ([]MountRecord, error) {
 	return out, nil
 }
 
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
+// isDaemonAlive verifies both that PID exists under the current user AND that
+// its command line still matches our `_daemon` process for this mount record,
+// preventing stale PID reuse from signaling or killing unrelated processes.
+func isDaemonAlive(rec MountRecord) bool {
+	if rec.PID <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	if err := syscall.Kill(rec.PID, 0); err != nil {
+		return false
+	}
+	out, err := exec.Command("ps", "-p", strconv.Itoa(rec.PID), "-o", "command=").Output()
+	if err != nil {
+		return false
+	}
+	cmdline := strings.TrimSpace(string(out))
+	return matchesDaemonCommand(cmdline, rec)
+}
+
+func matchesDaemonCommand(cmdline string, rec MountRecord) bool {
+	if !strings.Contains(cmdline, "_daemon") {
+		return false
+	}
+	if rec.Bundle != "" && !strings.Contains(cmdline, rec.Bundle) {
+		return false
+	}
+	if rec.MountPoint != "" && !strings.Contains(cmdline, rec.MountPoint) {
+		return false
+	}
+	return true
 }

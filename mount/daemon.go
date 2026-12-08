@@ -9,11 +9,18 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
 	nfs "github.com/willscott/go-nfs"
 	nfshelper "github.com/willscott/go-nfs/helpers"
+)
+
+const (
+	proactiveTokenRefreshInterval = 45 * time.Minute
+	reactiveRefreshCooldown       = 10 * time.Second
+	nfsHandleCacheSize            = 16384
 )
 
 type DaemonOptions struct {
@@ -30,6 +37,59 @@ type DaemonOptions struct {
 	NoHydrate       bool
 	ReadyFD         int
 	LogPath         string
+}
+
+type tokenRefreshManager struct {
+	bundle   string
+	store    *GitArtifactStore
+	hydrator *SentinelHydrator
+
+	mu            sync.Mutex
+	lastRefreshed time.Time
+	lastCloneTok  string
+	lastGwTok     string
+}
+
+func newTokenRefreshManager(bundle string, store *GitArtifactStore, hydrator *SentinelHydrator) *tokenRefreshManager {
+	return &tokenRefreshManager{
+		bundle:   bundle,
+		store:    store,
+		hydrator: hydrator,
+	}
+}
+
+func (m *tokenRefreshManager) refreshTokens(force bool) (string, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !force && !m.lastRefreshed.IsZero() && time.Since(m.lastRefreshed) < reactiveRefreshCooldown {
+		return m.lastCloneTok, m.lastGwTok, nil
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", "", fmt.Errorf("load cli config for token refresh: %w", err)
+	}
+	res, err := NewApiClient(*cfg).MintTokens(m.bundle)
+	if err != nil {
+		return "", "", fmt.Errorf("mint fresh tokens for %q: %w", m.bundle, err)
+	}
+
+	if err := m.store.UpdateToken(res.CloneToken); err != nil {
+		log.Printf("warning: update git remote token: %v", err)
+	}
+	if m.hydrator != nil {
+		m.hydrator.UpdateToken(res.GatewayToken)
+	}
+	if err := saveBundleToken(m.bundle, res.GatewayToken); err != nil {
+		log.Printf("warning: save refreshed bundle token: %v", err)
+	}
+
+	m.lastRefreshed = time.Now()
+	m.lastCloneTok = res.CloneToken
+	m.lastGwTok = res.GatewayToken
+	log.Printf("refreshed Artifacts & gateway tokens for bundle %q", m.bundle)
+	return res.CloneToken, res.GatewayToken, nil
 }
 
 func runDaemon(opts DaemonOptions) error {
@@ -57,6 +117,21 @@ func runDaemon(opts DaemonOptions) error {
 		hydrator = NewSentinelHydrator(opts.GatewayURL, opts.GatewayToken, opts.TTL)
 	}
 
+	var tokenMgr *tokenRefreshManager
+	if opts.Bundle != "" {
+		tokenMgr = newTokenRefreshManager(opts.Bundle, store, hydrator)
+		store.SetTokenRefresher(func() (string, error) {
+			cloneTok, _, refErr := tokenMgr.refreshTokens(false)
+			return cloneTok, refErr
+		})
+		if hydrator != nil {
+			hydrator.SetTokenRefresher(func() (string, error) {
+				_, gwTok, refErr := tokenMgr.refreshTokens(false)
+				return gwTok, refErr
+			})
+		}
+	}
+
 	listener, serveErr, err := startNFSServer(store, hydrator)
 	if err != nil {
 		return err
@@ -70,7 +145,7 @@ func runDaemon(opts DaemonOptions) error {
 
 	announceReady(opts, store.Snapshot(), absMount, port, hydrator.Enabled())
 
-	stopRefresh := startRefreshLoop(store, opts.Bundle, opts.RefreshInterval)
+	stopRefresh := startRefreshLoop(store, tokenMgr, opts.Bundle, opts.RefreshInterval)
 	waitForShutdown(absMount, serveErr)
 
 	close(stopRefresh)
@@ -100,7 +175,7 @@ func resolveCacheDir(configured string) (string, func(), error) {
 
 func startNFSServer(store *GitArtifactStore, hydrator *SentinelHydrator) (net.Listener, <-chan error, error) {
 	vfs := NewMcpfsVolumeFS(store, hydrator)
-	handler := nfshelper.NewCachingHandler(nfshelper.NewNullAuthHandler(vfs), 4096)
+	handler := nfshelper.NewCachingHandler(nfshelper.NewNullAuthHandler(vfs), nfsHandleCacheSize)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -148,24 +223,43 @@ func announceReady(opts DaemonOptions, snap *TreeSnapshot, absMount string, port
 	}
 }
 
-func startRefreshLoop(store *GitArtifactStore, bundle string, interval time.Duration) chan struct{} {
+func startRefreshLoop(
+	store *GitArtifactStore,
+	tokenMgr *tokenRefreshManager,
+	bundle string,
+	interval time.Duration,
+) chan struct{} {
 	stopCh := make(chan struct{})
 	sighup := make(chan os.Signal, 1)
 	signal.Notify(sighup, syscall.SIGHUP)
 
 	go func() {
+		defer signal.Stop(sighup)
+
 		var tickerC <-chan time.Time
 		if interval > 0 {
 			t := time.NewTicker(interval)
 			defer t.Stop()
 			tickerC = t.C
 		}
+
+		var tokenTickerC <-chan time.Time
+		if tokenMgr != nil {
+			tt := time.NewTicker(proactiveTokenRefreshInterval)
+			defer tt.Stop()
+			tokenTickerC = tt.C
+		}
+
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-tickerC:
 				refreshStore(store, bundle, false)
+			case <-tokenTickerC:
+				if _, _, err := tokenMgr.refreshTokens(true); err != nil {
+					log.Printf("proactive token refresh warning: %v", err)
+				}
 			case <-sighup:
 				refreshStore(store, bundle, true)
 			}
@@ -196,6 +290,7 @@ func refreshStore(store *GitArtifactStore, bundle string, announce bool) {
 func waitForShutdown(absMount string, serveErr <-chan error) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	select {
 	case sig := <-sigCh:
 		log.Printf("received %s, unmounting %s...", sig, absMount)
