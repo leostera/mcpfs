@@ -32,6 +32,18 @@ export default {
         return Response.json({ ok: true, service: "mcpfs-artifacts" });
       }
 
+      if (url.pathname === "/api/whoami" && request.method === "GET") {
+        const cfEmail = request.headers.get("Cf-Access-Authenticated-User-Email");
+        const hasAccessJwt = Boolean(request.headers.get("Cf-Access-Jwt-Assertion"));
+        const isLocal = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+        return Response.json({
+          ok: true,
+          service: "mcpfs-artifacts",
+          authMode: cfEmail || hasAccessJwt ? "cloudflare-access" : isLocal ? "local-dev" : "bearer",
+          user: cfEmail ?? (isLocal ? "local-dev" : "authenticated"),
+        });
+      }
+
       // Control plane: /api/bundles/:bundle[/:action]
       const apiMatch = /^\/api\/bundles\/([^/]+)(?:\/(sync|tokens))?$/.exec(url.pathname);
       if (apiMatch) {

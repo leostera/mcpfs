@@ -130,7 +130,13 @@ func injectBasicAuth(rawURL, token string) (string, error) {
 
 func (s *GitArtifactStore) initClone() error {
 	if _, err := os.Stat(filepath.Join(s.cacheDir, "HEAD")); err == nil {
-		return s.Fetch()
+		// Always update origin URL so refreshed Artifacts tokens or changed local ports take effect.
+		_, _ = s.gitOutput("remote", "set-url", "origin", s.authRemote)
+		if err := s.Fetch(); err == nil {
+			return nil
+		}
+		// If cached repo is from a different/reset namespace, recreate it cleanly.
+		_ = os.RemoveAll(s.cacheDir)
 	}
 	// Blobless bare clone — fetches commits & trees immediately, blobs hydrate lazily on demand!
 	cmd := exec.Command(
