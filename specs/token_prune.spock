@@ -1,0 +1,178 @@
+// Formal specification of McpfsBundleDO gateway token expiration pruning via
+// a single named DurabilityAlarms slot (pruneExpiredTokens).
+//
+// Because DurabilityAlarms replaces the pending occurrence when scheduled again,
+// unconditionally scheduling pruneExpiredTokens(newTokenExpiry) overwrites an
+// earlier token's scheduled prune time, and failing to reschedule after pruning
+// leaves later-expiring tokens orphaned in SQLite forever.
+
+const MAX_TIME: Int;
+const SCHEDULE_EARLIEST_ONLY: Bool;
+const RESCHEDULE_AFTER_PRUNE: Bool;
+
+type Time = 0..=MAX_TIME;
+
+struct State {
+    now: Time,
+    // Up to two tokens with independent expiry times (None = absent/pruned).
+    tok_early: Option<Time>,
+    tok_late: Option<Time>,
+    // Single named alarm slot (DurabilityAlarms.pruneExpiredTokens).
+    alarm_at: Option<Time>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            tok_early: None,
+            tok_late: None,
+            alarm_at: None,
+        }
+    }
+
+    // Mint a short-lived token expiring at now + 1.
+    action mint_early(self) -> State {
+        require self.tok_early == None;
+        require self.now + 1 <= MAX_TIME;
+        let exp = self.now + 1;
+        let next_alarm = match self.alarm_at {
+            Some(cur) => if SCHEDULE_EARLIEST_ONLY && cur < exp { Some(cur) } else { Some(exp) },
+            None => Some(exp),
+        };
+        Self {
+            ..self,
+            tok_early: Some(exp),
+            alarm_at: next_alarm,
+        }
+    }
+
+    // Mint a longer-lived token expiring at now + 2.
+    action mint_late(self) -> State {
+        require self.tok_late == None;
+        require self.now + 2 <= MAX_TIME;
+        let exp = self.now + 2;
+        let next_alarm = match self.alarm_at {
+            Some(cur) => if SCHEDULE_EARLIEST_ONLY && cur < exp { Some(cur) } else { Some(exp) },
+            None => Some(exp),
+        };
+        Self {
+            ..self,
+            tok_late: Some(exp),
+            alarm_at: next_alarm,
+        }
+    }
+
+    // Wall clock advances by 1 tick.
+    action tick(self) -> State {
+        require self.now < MAX_TIME;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // DurabilityAlarms fires pruneExpiredTokens when now >= alarm_at.
+    action run_prune(self) -> State {
+        require let Some(at) = self.alarm_at;
+        require self.now >= at;
+        let next_early = match self.tok_early {
+            Some(e) => if e <= self.now { None } else { Some(e) },
+            None => None,
+        };
+        let next_late = match self.tok_late {
+            Some(e) => if e <= self.now { None } else { Some(e) },
+            None => None,
+        };
+        let next_alarm = if RESCHEDULE_AFTER_PRUNE {
+            match next_early {
+                Some(e1) => match next_late {
+                    Some(e2) => if e1 <= e2 { Some(e1) } else { Some(e2) },
+                    None => Some(e1),
+                },
+                None => next_late,
+            }
+        } else {
+            None
+        };
+        Self {
+            ..self,
+            tok_early: next_early,
+            tok_late: next_late,
+            alarm_at: next_alarm,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.mint_early(),
+            self.mint_late(),
+            self.tick(),
+            self.run_prune(),
+        }
+    }
+
+    // Safety: whenever any token exists in SQLite, an alarm is armed at or
+    // before the earliest token's expiry time.
+    fn alarm_covers_earliest(self) -> Bool {
+        let early_ok = match self.tok_early {
+            Some(e) => match self.alarm_at {
+                Some(at) => at <= e,
+                None => false,
+            },
+            None => true,
+        };
+        let late_ok = match self.tok_late {
+            Some(e) => match self.alarm_at {
+                Some(at) => at <= e,
+                None => false,
+            },
+            None => true,
+        };
+        early_ok && late_ok
+    }
+
+    // Liveness: every minted token is eventually pruned once time advances.
+    fn tokens_eventually_pruned() -> Temporal {
+        leads_to(
+            |s: State| s.tok_early != None || s.tok_late != None,
+            |s: State| s.tok_early == None && s.tok_late == None,
+        )
+    }
+}
+
+model safe {
+    const MAX_TIME = 4;
+    const SCHEDULE_EARLIEST_ONLY = true;
+    const RESCHEDULE_AFTER_PRUNE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::alarm_covers_earliest];
+    properties = [State::tokens_eventually_pruned];
+    fairness = [
+        weakly_fair(|s: State| s.tick()),
+        weakly_fair(|s: State| s.run_prune()),
+    ];
+    deadlock = false;
+}
+
+// Proves that unconditionally overwriting the named alarm with a longer TTL
+// delays pruning past the earlier token's expiry.
+model bug_overwrite_earlier_alarm {
+    ..safe;
+    const SCHEDULE_EARLIEST_ONLY = false;
+    const RESCHEDULE_AFTER_PRUNE = true;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::alarm_covers_earliest);
+}
+
+// Proves that failing to reschedule after pruning orphans remaining tokens.
+model bug_orphaned_remaining_token {
+    ..safe;
+    const SCHEDULE_EARLIEST_ONLY = true;
+    const RESCHEDULE_AFTER_PRUNE = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::alarm_covers_earliest);
+}

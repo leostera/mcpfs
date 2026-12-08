@@ -1,11 +1,15 @@
 // Formal specification of native macOS NFSv3 sentinel hydration consistency.
 // In NFSv3, `cat` performs GETATTR (Stat) to learn file byte length and then
-// READ(0, size). If a dynamic MCP sentinel changes upstream between GETATTR
-// and READ without a short TTL cache, the reader observes a truncated or
-// mismatched payload.
+// READ(0, size). Even with a TTL cache, if TTL expires in the window between
+// GETATTR and READ, the reader fetches a newer upstream payload of different
+// byte length and observes a truncated or mismatched file.
+//
+// Pinning the cached snapshot on Stat for a short stat-to-open grace window
+// guarantees GETATTR and READ observe identical bytes.
 
 const MAX_TICK: Int;
 const USE_TTL_CACHE: Bool;
+const PIN_STAT_TO_OPEN: Bool;
 
 type Tick = 1..=MAX_TICK;
 type ClientPhase = | Ready | Stated(Tick) | ReadOk | Truncated
@@ -13,6 +17,7 @@ type ClientPhase = | Ready | Stated(Tick) | ReadOk | Truncated
 struct State {
     upstream_tick: Tick,
     cache_tick: Option<Tick>,
+    cache_pinned: Bool,
     client: ClientPhase,
 }
 
@@ -21,6 +26,7 @@ impl State {
         State {
             upstream_tick: 1,
             cache_tick: None,
+            cache_pinned: false,
             client: Ready,
         }
     }
@@ -42,7 +48,20 @@ impl State {
         Self {
             ..self,
             cache_tick: next_cache,
+            cache_pinned: PIN_STAT_TO_OPEN && USE_TTL_CACHE,
             client: Stated(observed),
+        }
+    }
+
+    // TTL timer expires in the background — can happen at ANY time, including
+    // between GETATTR and READ! Without stat-to-open pinning, this drops the
+    // cached entry before READ arrives.
+    action ttl_expire(self) -> State {
+        require self.cache_tick != None;
+        require !self.cache_pinned;
+        Self {
+            ..self,
+            cache_tick: None,
         }
     }
 
@@ -56,16 +75,17 @@ impl State {
         let next_phase = if read_tick == stated_tick { ReadOk } else { Truncated };
         Self {
             ..self,
+            cache_pinned: false,
             client: next_phase,
         }
     }
 
-    // After completing a read, the client may close and TTL may expire.
-    action client_close_and_expire(self) -> State {
+    // After completing a read, the client closes and returns to Ready.
+    action client_close(self) -> State {
         require self.client == ReadOk;
         Self {
             ..self,
-            cache_tick: None,
+            cache_pinned: false,
             client: Ready,
         }
     }
@@ -74,8 +94,9 @@ impl State {
         any {
             self.upstream_advance(),
             self.nfs_getattr(),
+            self.ttl_expire(),
             self.nfs_read(),
-            self.client_close_and_expire(),
+            self.client_close(),
         }
     }
 
@@ -85,9 +106,10 @@ impl State {
     }
 }
 
-model safe_with_ttl {
+model safe_pinned_ttl {
     const MAX_TICK = 4;
     const USE_TTL_CACHE = true;
+    const PIN_STAT_TO_OPEN = true;
     init = State::init;
     next = State::next;
     invariants = [State::stat_read_consistent];
@@ -95,7 +117,17 @@ model safe_with_ttl {
 }
 
 model bug_without_ttl {
-    ..safe_with_ttl;
+    ..safe_pinned_ttl;
     const USE_TTL_CACHE = false;
+    const PIN_STAT_TO_OPEN = false;
+    expect = invariant(State::stat_read_consistent);
+}
+
+// Proves that even WITH a TTL cache, letting TTL expire between GETATTR and
+// READ causes truncated reads unless Stat pins the entry for the imminent Open.
+model bug_ttl_expiry_race {
+    ..safe_pinned_ttl;
+    const USE_TTL_CACHE = true;
+    const PIN_STAT_TO_OPEN = false;
     expect = invariant(State::stat_read_consistent);
 }

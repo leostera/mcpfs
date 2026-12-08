@@ -1,12 +1,16 @@
-// Formal specification of McpfsBundleDO durable sync & config-version monotonicity.
-// Models concurrent config updates, durable alarm-backed sync workers, monotonic
-// sync-record commits, and automatic follow-up scheduling when config advances
-// mid-sync.
+// Formal specification of McpfsBundleDO durable sync, Artifacts repo push
+// serialization, and config-version monotonicity.
+//
+// Models both SQLite metadata (synced_ver) and the remote Cloudflare Artifacts
+// Git HEAD (repo_ver). Even with a monotonic SQLite guard, unserialized
+// concurrent syncs (e.g. syncNow racing with an alarm-driven enqueueSync) can
+// push a stale projection on top of a newer commit, regressing repo_ver.
 
 type Worker;
 
 const MAX_VERSION: Int;
 const GUARD_MONOTONIC: Bool;
+const SERIALIZE_SYNCS: Bool;
 const FOLLOWUP_ON_STALE: Bool;
 
 type Version = 0..=MAX_VERSION;
@@ -15,6 +19,7 @@ type JobState = | Idle | Syncing(Version)
 struct State {
     config_ver: Version,
     synced_ver: Version,
+    repo_ver: Version,
     durable_pending: Bool,
     workers: Map<Worker, JobState>,
 }
@@ -24,6 +29,7 @@ impl State {
         State {
             config_ver: 0,
             synced_ver: 0,
+            repo_ver: 0,
             durable_pending: false,
             workers: { w -> Idle for w: Worker },
         }
@@ -39,12 +45,15 @@ impl State {
         }
     }
 
-    // A sync handler (either synchronous RPC or durability alarm worker) begins
-    // discovering upstream MCP servers for the current config version.
+    // A sync handler (either synchronous syncNow or durability alarm worker)
+    // begins discovering upstream MCP servers for the current config version.
     action start_sync(self, w: Worker) -> State {
         require self.workers[w] == Idle;
         require self.config_ver > 0;
         require self.durable_pending || self.synced_ver < self.config_ver;
+        // When SERIALIZE_SYNCS is true, the DO sync mutex ensures only one
+        // worker runs executeSync at a time.
+        require !SERIALIZE_SYNCS || all other: Worker { self.workers[other] == Idle };
         Self {
             ..self,
             durable_pending: false,
@@ -55,6 +64,14 @@ impl State {
     // Sync completes pushing to Cloudflare Artifacts and records synced_ver.
     action finish_sync(self, w: Worker) -> State {
         require let Syncing(v) = self.workers[w];
+        // Without pre-push serialization/version check, pushing clones remote
+        // HEAD and commits v's projection on top, regressing repo_ver if a
+        // newer version already pushed.
+        let next_repo = if SERIALIZE_SYNCS {
+            if self.config_ver > v { self.repo_ver } else { v }
+        } else {
+            v
+        };
         let next_synced = if GUARD_MONOTONIC {
             if v >= self.synced_ver { v } else { self.synced_ver }
         } else {
@@ -63,6 +80,7 @@ impl State {
         let needs_followup = FOLLOWUP_ON_STALE && self.config_ver > v;
         Self {
             ..self,
+            repo_ver: next_repo,
             synced_ver: next_synced,
             durable_pending: self.durable_pending || needs_followup,
             workers: self.workers.update(w, Idle),
@@ -81,27 +99,26 @@ impl State {
         }
     }
 
-    // Safety: synced version never exceeds the latest configured version.
+    // Safety: synced metadata never exceeds the latest configured version.
     fn synced_never_exceeds_config(self) -> Bool {
-        self.synced_ver <= self.config_ver
+        self.synced_ver <= self.config_ver && self.repo_ver <= self.config_ver
     }
 
-    // Step safety: synced version never regresses when an older in-flight sync finishes late.
+    // Step safety: SQLite synced_ver never regresses.
     fn synced_monotonic(self, next: State) -> Bool {
         next.synced_ver >= self.synced_ver
     }
 
-    // Liveness: once config updates stop, the Artifacts repo eventually catches up.
-    fn eventual_convergence() -> Temporal {
-        always(|s: State| s.synced_ver == s.config_ver)
-            || eventually(|s: State| s.synced_ver == s.config_ver)
+    // Step safety: Artifacts Git repo HEAD never regresses to an older config version.
+    fn repo_monotonic(self, next: State) -> Bool {
+        next.repo_ver >= self.repo_ver
     }
 
-    // Stronger liveness: every pending version eventually converges to synced_ver == config_ver.
+    // Liveness: once config updates stop, both SQLite and Artifacts repo converge.
     fn always_converges() -> Temporal {
         leads_to(
-            |s: State| s.synced_ver < s.config_ver,
-            |s: State| s.synced_ver == s.config_ver,
+            |s: State| s.synced_ver < s.config_ver || s.repo_ver < s.config_ver,
+            |s: State| s.synced_ver == s.config_ver && s.repo_ver == s.config_ver,
         )
     }
 }
@@ -110,11 +127,12 @@ model safe {
     type Worker = {w1, w2};
     const MAX_VERSION = 3;
     const GUARD_MONOTONIC = true;
+    const SERIALIZE_SYNCS = true;
     const FOLLOWUP_ON_STALE = true;
     init = State::init;
     next = State::next;
     invariants = [State::synced_never_exceeds_config];
-    step_properties = [State::synced_monotonic];
+    step_properties = [State::synced_monotonic, State::repo_monotonic];
     properties = [State::always_converges];
     fairness = [
         all w: Worker {
@@ -130,7 +148,21 @@ model safe {
 model bug_stale_overwrite {
     ..safe;
     const GUARD_MONOTONIC = false;
+    const SERIALIZE_SYNCS = false;
+    step_properties = [State::synced_monotonic];
     properties = [];
     fairness = [];
     expect = step_property(State::synced_monotonic);
+}
+
+// Proves that even with GUARD_MONOTONIC = true in SQLite, allowing concurrent
+// syncNow + enqueueSync regresses the Artifacts Git repo to an older version.
+model bug_concurrent_repo_regression {
+    ..safe;
+    const GUARD_MONOTONIC = true;
+    const SERIALIZE_SYNCS = false;
+    step_properties = [State::synced_monotonic, State::repo_monotonic];
+    properties = [];
+    fairness = [];
+    expect = step_property(State::repo_monotonic);
 }
