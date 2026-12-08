@@ -55,6 +55,22 @@ func (h *SentinelHydrator) FetchResource(manifest *CatalogManifest, server, uri 
 	}
 	h.mu.Unlock()
 
+	body, err := h.postResourceRead(manifest, server, uri)
+	if err != nil {
+		return nil, err
+	}
+	result, err := decodeResourceResponse(body)
+	if err != nil {
+		return nil, err
+	}
+
+	h.mu.Lock()
+	h.cache[key] = cachedHydration{data: result, fetchedAt: time.Now()}
+	h.mu.Unlock()
+	return result, nil
+}
+
+func (h *SentinelHydrator) postResourceRead(manifest *CatalogManifest, server, uri string) ([]byte, error) {
 	gwBase := h.gatewayURLOverride
 	if gwBase == "" {
 		gwBase = strings.TrimRight(manifest.GatewayURL, "/")
@@ -89,11 +105,14 @@ func (h *SentinelHydrator) FetchResource(manifest *CatalogManifest, server, uri 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("gateway HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	return body, nil
+}
 
+func decodeResourceResponse(body []byte) ([]byte, error) {
 	var parsed struct {
 		Contents []struct {
-			URI      string `json:"uri"`
-			MimeType string `json:"mimeType,omitempty"`
+			URI      string  `json:"uri"`
+			MimeType string  `json:"mimeType,omitempty"`
 			Text     *string `json:"text,omitempty"`
 			Blob     *string `json:"blob,omitempty"`
 		} `json:"contents"`
@@ -101,38 +120,29 @@ func (h *SentinelHydrator) FetchResource(manifest *CatalogManifest, server, uri 
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("invalid gateway response: %w", err)
 	}
-
-	var result []byte
 	if len(parsed.Contents) == 1 {
 		c := parsed.Contents[0]
-		switch {
-		case c.Text != nil:
-			result = []byte(*c.Text)
+		if c.Text != nil {
+			result := []byte(*c.Text)
 			if len(result) > 0 && result[len(result)-1] != '\n' {
 				result = append(result, '\n')
 			}
-		case c.Blob != nil:
+			return result, nil
+		}
+		if c.Blob != nil {
 			decoded, err := base64.StdEncoding.DecodeString(*c.Blob)
 			if err != nil {
 				return nil, fmt.Errorf("invalid base64 resource blob: %w", err)
 			}
-			result = decoded
-		default:
-			result = body
+			return decoded, nil
 		}
-	} else {
-		pretty, err := json.MarshalIndent(parsed.Contents, "", "  ")
-		if err != nil {
-			result = body
-		} else {
-			result = append(pretty, '\n')
-		}
+		return body, nil
 	}
-
-	h.mu.Lock()
-	h.cache[key] = cachedHydration{data: result, fetchedAt: time.Now()}
-	h.mu.Unlock()
-	return result, nil
+	pretty, err := json.MarshalIndent(parsed.Contents, "", "  ")
+	if err != nil {
+		return body, nil
+	}
+	return append(pretty, '\n'), nil
 }
 
 func expandTemplateURI(uriTemplate, paramName, value string) string {

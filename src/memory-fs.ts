@@ -45,10 +45,18 @@ class MemoryStats {
   }
 }
 
-function makeFsError(code: string, message: string): NodeJS.ErrnoException {
-  const err = new Error(`${code}: ${message}`) as NodeJS.ErrnoException;
-  err.code = code;
-  return err;
+class MemoryFsError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "MemoryFsError";
+  }
+}
+
+function makeFsError(code: string, message: string): MemoryFsError {
+  return new MemoryFsError(code, message);
 }
 
 /**
@@ -182,7 +190,7 @@ export class MemoryFS {
   }
 
   async readdir(path: string): Promise<string[]> {
-    return [...this.requireDir(path).children].sort();
+    return [...this.requireDir(path).children].sort((a, b) => a.localeCompare(b));
   }
 
   async unlink(path: string): Promise<void> {
@@ -218,14 +226,13 @@ export class MemoryFS {
     throw makeFsError("ENOSYS", path);
   }
 
-  /** Walk all non-.git file paths relative to `rootDir`. */
   listWorkingFiles(rootDir: string): string[] {
     const base = this.normalize(rootDir);
     const results: string[] = [];
     const walk = (dir: string, relPrefix: string) => {
       const entry = this.entries.get(dir);
       if (!entry || entry.kind !== "dir") return;
-      for (const name of [...entry.children].sort()) {
+      for (const name of [...entry.children].sort((a, b) => a.localeCompare(b))) {
         if (relPrefix === "" && name === ".git") continue;
         const full = dir === "/" ? `/${name}` : `${dir}/${name}`;
         const rel = relPrefix ? `${relPrefix}/${name}` : name;

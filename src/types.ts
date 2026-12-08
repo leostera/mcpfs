@@ -15,6 +15,11 @@ export interface BundleConfig {
   readonly updatedAt: string;
 }
 
+export interface StoredBundleConfig {
+  readonly config: BundleConfig;
+  readonly version: number;
+}
+
 export interface McpTool {
   readonly name: string;
   readonly description?: string;
@@ -93,19 +98,17 @@ export interface SyncRecord {
   readonly repo: string;
   readonly remote: string;
   readonly commit: string;
+  readonly configVersion: number;
   readonly changed: boolean;
   readonly syncedAt: string;
   readonly summary: SyncSummary;
 }
 
-export interface GatewayTokenRecord {
-  readonly id: string;
-  readonly hash: string;
-  readonly createdAt: string;
-  readonly expiresAt: string;
-}
-
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export function parseValidName(raw: string, label: string): string {
   if (!VALID_NAME_RE.test(raw)) {
@@ -119,36 +122,35 @@ export function parseValidName(raw: string, label: string): string {
 
 export function parseBundleConfigInput(bundle: string, raw: unknown): BundleConfig {
   const validBundle = parseValidName(bundle, "bundle name");
-  if (typeof raw !== "object" || raw === null || !Array.isArray((raw as { servers?: unknown }).servers)) {
+  if (!isRecord(raw) || !Array.isArray(raw.servers)) {
     throw new HttpError(400, "Body must be an object with a 'servers' array");
   }
 
-  const rawServers = (raw as { servers: unknown[] }).servers;
+  const rawServers = raw.servers;
   if (rawServers.length === 0) {
     throw new HttpError(400, "At least one upstream MCP server is required");
   }
 
   const seenNames = new Set<string>();
   const servers: UpstreamServerConfig[] = rawServers.map((item, idx) => {
-    if (typeof item !== "object" || item === null) {
+    if (!isRecord(item)) {
       throw new HttpError(400, `servers[${idx}] must be an object`);
     }
-    const obj = item as Record<string, unknown>;
-    if (typeof obj.name !== "string") {
+    if (typeof item.name !== "string") {
       throw new HttpError(400, `servers[${idx}].name must be a string`);
     }
-    const name = parseValidName(obj.name, `servers[${idx}].name`);
+    const name = parseValidName(item.name, `servers[${idx}].name`);
     if (seenNames.has(name)) {
       throw new HttpError(400, `Duplicate server name "${name}"`);
     }
     seenNames.add(name);
 
-    if (typeof obj.url !== "string") {
+    if (typeof item.url !== "string") {
       throw new HttpError(400, `servers[${idx}].url must be a string`);
     }
     let parsedUrl: URL;
     try {
-      parsedUrl = new URL(obj.url);
+      parsedUrl = new URL(item.url);
     } catch {
       throw new HttpError(400, `servers[${idx}].url is not a valid URL`);
     }
@@ -157,12 +159,12 @@ export function parseBundleConfigInput(bundle: string, raw: unknown): BundleConf
     }
 
     let headers: Record<string, string> | undefined;
-    if (obj.headers !== undefined) {
-      if (typeof obj.headers !== "object" || obj.headers === null || Array.isArray(obj.headers)) {
+    if (item.headers !== undefined) {
+      if (!isRecord(item.headers)) {
         throw new HttpError(400, `servers[${idx}].headers must be a string map`);
       }
       headers = {};
-      for (const [k, v] of Object.entries(obj.headers as Record<string, unknown>)) {
+      for (const [k, v] of Object.entries(item.headers)) {
         if (typeof v !== "string") {
           throw new HttpError(400, `servers[${idx}].headers["${k}"] must be a string`);
         }
@@ -171,16 +173,16 @@ export function parseBundleConfigInput(bundle: string, raw: unknown): BundleConf
     }
 
     const resourceMode: ResourceMode =
-      obj.resourceMode === undefined
+      item.resourceMode === undefined
         ? "dynamic"
-        : obj.resourceMode === "static" || obj.resourceMode === "dynamic"
-          ? obj.resourceMode
+        : item.resourceMode === "static" || item.resourceMode === "dynamic"
+          ? item.resourceMode
           : (() => {
               throw new HttpError(400, `servers[${idx}].resourceMode must be "static" or "dynamic"`);
             })();
 
-    const staticResources = parseStringList(obj.staticResources, `servers[${idx}].staticResources`);
-    const resources = parseStringList(obj.resources, `servers[${idx}].resources`);
+    const staticResources = parseStringList(item.staticResources, `servers[${idx}].staticResources`);
+    const resources = parseStringList(item.resources, `servers[${idx}].resources`);
 
     return {
       name,

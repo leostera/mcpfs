@@ -175,8 +175,12 @@ func loadMountRecord(bundle string) (*MountRecord, error) {
 }
 
 func removeMountRecord(bundle string) {
-	if p, err := mountRecordPath(bundle); err == nil {
-		_ = os.Remove(p)
+	p, err := mountRecordPath(bundle)
+	if err != nil {
+		return
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "warning: remove mount record %s: %v\n", p, err)
 	}
 }
 

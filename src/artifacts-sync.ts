@@ -1,7 +1,7 @@
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { MemoryFS } from "./memory-fs";
-import type { ProjectedFile } from "./types";
+import { isRecord, type ProjectedFile } from "./types";
 
 export interface PushProjectionResult {
   readonly repo: string;
@@ -13,9 +13,9 @@ export interface PushProjectionResult {
 /**
  * Push a full projected tree to a Cloudflare Artifacts repository on branch `main`.
  *
- * When the repository already has commits on `main`, clones depth-1 first so each
- * sync creates a real Git commit on top of the previous HEAD (enabling `git log`
- * and `git diff` across upstream schema changes) and skips committing if nothing
+ * When the repository already has commits on `main`, clones first so each sync
+ * creates a real Git commit on top of the previous HEAD (enabling `git log` and
+ * `git diff` across upstream schema changes) and skips committing if nothing
  * changed.
  */
 export async function pushProjectionToArtifacts(params: {
@@ -48,15 +48,7 @@ export async function pushProjectionToArtifacts(params: {
       await git.resolveRef({ fs, dir, ref: "HEAD" });
       hasParentCommit = true;
     } catch (err) {
-      const inner =
-        typeof err === "object" &&
-        err !== null &&
-        "data" in err &&
-        Array.isArray((err as { data?: { errors?: unknown[] } }).data?.errors)
-          ? (err as { data: { errors: unknown[] } }).data.errors.map((e) => String(e)).join("; ")
-          : "";
-      const msg = err instanceof Error ? `${err.message}${inner ? ` [${inner}]` : ""}` : String(err);
-      // Only treat genuinely empty repositories as fresh; surface real clone errors.
+      const msg = formatGitError(err);
       if (!/empty|Could not find|NotFoundError|404/i.test(msg)) {
         throw new Error(`Failed to clone existing Artifacts repo ${repoName}: ${msg}`);
       }
@@ -70,27 +62,28 @@ export async function pushProjectionToArtifacts(params: {
 
   const desiredPaths = new Set(files.map((f) => f.path));
 
-  // Remove any previously tracked files that are no longer in the projection.
   if (hasParentCommit) {
-    const existingFiles = fs.listWorkingFiles(dir);
-    for (const relPath of existingFiles) {
-      if (!desiredPaths.has(relPath)) {
-        await fs.unlink(`${dir}/${relPath}`);
-        await git.remove({ fs, dir, filepath: relPath });
-      }
-    }
+    const staleFiles = fs.listWorkingFiles(dir).filter((relPath) => !desiredPaths.has(relPath));
+    await Promise.all(staleFiles.map((relPath) => fs.unlink(`${dir}/${relPath}`)));
+    await staleFiles.reduce<Promise<void>>(
+      (chain, relPath) => chain.then(() => git.remove({ fs, dir, filepath: relPath })),
+      Promise.resolve(),
+    );
   }
 
-  // Write every projected file with its exact executable bit and stage it.
-  for (const file of files) {
-    const fullPath = `${dir}/${file.path}`;
-    await fs.writeFile(fullPath, file.content, {
-      mode: file.executable ? 0o100755 : 0o100644,
-    });
-    await git.add({ fs, dir, filepath: file.path });
-  }
+  await Promise.all(
+    files.map((file) =>
+      fs.writeFile(`${dir}/${file.path}`, file.content, {
+        mode: file.executable ? 0o100755 : 0o100644,
+      }),
+    ),
+  );
+  // Stage files sequentially into the Git index (isomorphic-git index writes are not concurrent-safe).
+  await files.reduce<Promise<void>>(
+    (chain, file) => chain.then(() => git.add({ fs, dir, filepath: file.path })),
+    Promise.resolve(),
+  );
 
-  // Check whether anything actually changed relative to HEAD.
   if (hasParentCommit) {
     const matrix = await git.statusMatrix({ fs, dir });
     const hasDiff = matrix.some(([, head, , stage]) => head !== stage);
@@ -130,6 +123,15 @@ export async function pushProjectionToArtifacts(params: {
     commit,
     changed: true,
   };
+}
+
+function formatGitError(err: unknown): string {
+  const base = err instanceof Error ? err.message : String(err);
+  if (isRecord(err) && isRecord(err.data) && Array.isArray(err.data.errors)) {
+    const inner = err.data.errors.map((e) => String(e)).join("; ");
+    return `${base} [${inner}]`;
+  }
+  return base;
 }
 
 async function ensureArtifactsRepo(

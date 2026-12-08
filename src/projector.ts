@@ -69,7 +69,8 @@ export function projectBundle(params: {
     for (const res of srv.resources) {
       const skillRel = parseSkillRelativePath(res.resource.uri);
       if (!skillRel) continue;
-      const skillName = skillRel.split("/")[0]!;
+      const skillName = skillRel.split("/")[0];
+      if (!skillName) continue;
       const owners = skillDirOwners.get(skillName) ?? new Set<string>();
       owners.add(srv.name);
       skillDirOwners.set(skillName, owners);
@@ -214,21 +215,23 @@ export function projectBundle(params: {
       const skillRel = parseSkillRelativePath(item.resource.uri);
       if (skillRel && isStatic) {
         const [skillName, ...rest] = skillRel.split("/");
-        const mergedSkillDir =
-          (skillDirOwners.get(skillName!)?.size ?? 0) > 1 ? `${srv.name}:${skillName}` : skillName!;
-        const skillPath = `skills/${mergedSkillDir}/${rest.join("/")}`;
-        setFile(skillPath, item.content, false);
-        if (multiServer) {
-          setFile(`${serverPrefix}/skills/${skillRel}`, item.content, false);
-        }
-        skillNames.add(`${srv.name}:${skillName}`);
-        if (rest.join("/") === "SKILL.md") {
-          indexEntries.push({
-            kind: "skill",
-            path: skillPath,
-            name: skillName!,
-            description: item.resource.description ?? "",
-          });
+        if (skillName) {
+          const mergedSkillDir =
+            (skillDirOwners.get(skillName)?.size ?? 0) > 1 ? `${srv.name}:${skillName}` : skillName;
+          const skillPath = `skills/${mergedSkillDir}/${rest.join("/")}`;
+          setFile(skillPath, item.content, false);
+          if (multiServer) {
+            setFile(`${serverPrefix}/skills/${skillRel}`, item.content, false);
+          }
+          skillNames.add(`${srv.name}:${skillName}`);
+          if (rest.join("/") === "SKILL.md") {
+            indexEntries.push({
+              kind: "skill",
+              path: skillPath,
+              name: skillName,
+              description: item.resource.description ?? "",
+            });
+          }
         }
       } else {
         indexEntries.push({
@@ -325,8 +328,12 @@ export function uriToRelativePath(uri: string): string {
   if (!match) {
     return `~opaque/${sanitizeSegment(uri)}`;
   }
-  const scheme = sanitizeSegment(match[1]!.toLowerCase());
-  const rest = match[2]!;
+  const rawScheme = match[1];
+  const rest = match[2];
+  if (!rawScheme || rest === undefined) {
+    return `~opaque/${sanitizeSegment(uri)}`;
+  }
+  const scheme = sanitizeSegment(rawScheme.toLowerCase());
   if (!rest.startsWith("//")) {
     return `${scheme}/~opaque/${sanitizeSegment(rest)}`;
   }
@@ -438,7 +445,10 @@ function renderResourceSentinel(serverName: string, item: MaterializedResource):
 }
 
 function renderTemplateSentinel(serverName: string, tpl: McpResourceTemplate): string {
-  const params = [...tpl.uriTemplate.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)].map((m) => m[1]!);
+  const params: string[] = [];
+  for (const m of tpl.uriTemplate.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)) {
+    if (m[1]) params.push(m[1]);
+  }
   const usageFlags = params.map((p) => `--${p} <value>`).join(" ");
   const lines = [
     "#!/usr/bin/env bash",

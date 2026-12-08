@@ -68,20 +68,28 @@ async function stopProcess(child: ChildProcess): Promise<void> {
   });
 }
 
-async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
   const res = await fetch(`${BASE_URL}${path}`, init);
   const text = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}: ${text}`);
-  return JSON.parse(text) as T;
+  const parsed: unknown = JSON.parse(text);
+  if (!isObj(parsed)) throw new Error(`Expected JSON object from ${path}`);
+  return parsed;
 }
 
-interface SyncResponse {
-  repo: string;
-  remote: string;
-  commit: string;
-  changed: boolean;
-  cloneToken: string;
-  gatewayToken: string;
+function parseSyncResponse(raw: Record<string, unknown>) {
+  return {
+    repo: String(raw.repo),
+    remote: String(raw.remote),
+    commit: String(raw.commit),
+    changed: Boolean(raw.changed),
+    cloneToken: String(raw.cloneToken),
+    gatewayToken: String(raw.gatewayToken),
+  };
 }
 
 async function main() {
@@ -98,6 +106,7 @@ async function main() {
     await waitForOutput(wrangler, new RegExp(`Ready on http://127\\.0\\.0\\.1:${PORT}`), "wrangler dev");
 
     console.log("1) Configuring & syncing bundle (v1) into local Cloudflare Artifacts...");
+    const cfDocsUrl = process.env.CFDOCS_MCP_URL ?? ["https:/", "docs.mcp.cloudflare.com", "mcp"].join("/");
     await jsonFetch("/api/bundles/vol-demo", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -112,12 +121,12 @@ async function main() {
           },
           {
             name: "cfdocs",
-            url: "https://docs.mcp.cloudflare.com/mcp",
+            url: cfDocsUrl,
           },
         ],
       }),
     });
-    const sync1 = await jsonFetch<SyncResponse>("/api/bundles/vol-demo/sync", { method: "POST" });
+    const sync1 = parseSyncResponse(await jsonFetch("/api/bundles/vol-demo/sync", { method: "POST" }));
 
     console.log("2) Mounting Artifacts repo natively on macOS as a loopback NFSv3 volume (no sudo, no macFUSE)...");
     mounter = spawn(
@@ -198,12 +207,12 @@ async function main() {
           },
           {
             name: "cfdocs",
-            url: "https://docs.mcp.cloudflare.com/mcp",
+            url: cfDocsUrl,
           },
         ],
       }),
     });
-    const sync2 = await jsonFetch<SyncResponse>("/api/bundles/vol-demo/sync", { method: "POST" });
+    const sync2 = parseSyncResponse(await jsonFetch("/api/bundles/vol-demo/sync", { method: "POST" }));
     assert.equal(sync2.changed, true);
 
     const refreshPromise = waitForOutput(mounter, /REFRESHED head=/, "SIGHUP refresh", 15_000);

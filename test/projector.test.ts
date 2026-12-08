@@ -98,25 +98,29 @@ describe("projectBundle", () => {
 
     // Static resource is 0644 plain bytes; dynamic resource & template are 0755 sentinels
     const staticGuide = byPath.get("resources/docs/guide");
+    expect(staticGuide).toBeDefined();
     expect(staticGuide?.executable).toBe(false);
-    expect(decoder.decode(staticGuide!.content)).toBe("# Guide\n");
+    expect(decoder.decode(staticGuide?.content)).toBe("# Guide\n");
 
     const dynamicLive = byPath.get("resources/records/live");
+    expect(dynamicLive).toBeDefined();
     expect(dynamicLive?.executable).toBe(true);
-    expect(decoder.decode(dynamicLive!.content)).toContain("# mcpfs-sentinel: resource");
+    expect(decoder.decode(dynamicLive?.content)).toContain("# mcpfs-sentinel: resource");
 
     const tplSentinel = byPath.get("resources/records/team/:id");
+    expect(tplSentinel).toBeDefined();
     expect(tplSentinel?.executable).toBe(true);
-    expect(decoder.decode(tplSentinel!.content)).toContain("# uriTemplate: records://team/{id}");
+    expect(decoder.decode(tplSentinel?.content)).toContain("# uriTemplate: records://team/{id}");
 
     // Skill materialized as non-executable file under skills/
     const skill = byPath.get("skills/triage/SKILL.md");
+    expect(skill).toBeDefined();
     expect(skill?.executable).toBe(false);
-    expect(decoder.decode(skill!.content)).toBe("# Triage\n");
+    expect(decoder.decode(skill?.content)).toBe("# Triage\n");
 
     // Offline search & helper are executable
     expect(byPath.get("search")?.executable).toBe(true);
     expect(byPath.get(".mcpfs/call")?.executable).toBe(true);
-    expect(decoder.decode(byPath.get(".mcpfs/gateway")!.content)).toBe("https://mcpfs.example.com\n");
+    expect(decoder.decode(byPath.get(".mcpfs/gateway")?.content)).toBe("https://mcpfs.example.com\n");
   });
 });

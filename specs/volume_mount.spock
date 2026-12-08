@@ -1,0 +1,101 @@
+// Formal specification of native macOS NFSv3 sentinel hydration consistency.
+// In NFSv3, `cat` performs GETATTR (Stat) to learn file byte length and then
+// READ(0, size). If a dynamic MCP sentinel changes upstream between GETATTR
+// and READ without a short TTL cache, the reader observes a truncated or
+// mismatched payload.
+
+const MAX_TICK: Int;
+const USE_TTL_CACHE: Bool;
+
+type Tick = 1..=MAX_TICK;
+type ClientPhase = | Ready | Stated(Tick) | ReadOk | Truncated
+
+struct State {
+    upstream_tick: Tick,
+    cache_tick: Option<Tick>,
+    client: ClientPhase,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            upstream_tick: 1,
+            cache_tick: None,
+            client: Ready,
+        }
+    }
+
+    // Upstream live dynamic MCP resource advances (e.g., records://status ticks).
+    action upstream_advance(self) -> State {
+        require self.upstream_tick < MAX_TICK;
+        Self { ..self, upstream_tick: self.upstream_tick + 1 }
+    }
+
+    // NFSv3 GETATTR (Stat) hydrates the sentinel to determine exact byte size.
+    action nfs_getattr(self) -> State {
+        require self.client == Ready;
+        let observed = match self.cache_tick {
+            Some(cached) => if USE_TTL_CACHE { cached } else { self.upstream_tick },
+            None => self.upstream_tick,
+        };
+        let next_cache = if USE_TTL_CACHE { Some(observed) } else { None };
+        Self {
+            ..self,
+            cache_tick: next_cache,
+            client: Stated(observed),
+        }
+    }
+
+    // NFSv3 READ fetches the payload immediately following GETATTR.
+    action nfs_read(self) -> State {
+        require let Stated(stated_tick) = self.client;
+        let read_tick = match self.cache_tick {
+            Some(cached) => if USE_TTL_CACHE { cached } else { self.upstream_tick },
+            None => self.upstream_tick,
+        };
+        let next_phase = if read_tick == stated_tick { ReadOk } else { Truncated };
+        Self {
+            ..self,
+            client: next_phase,
+        }
+    }
+
+    // After completing a read, the client may close and TTL may expire.
+    action client_close_and_expire(self) -> State {
+        require self.client == ReadOk;
+        Self {
+            ..self,
+            cache_tick: None,
+            client: Ready,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.upstream_advance(),
+            self.nfs_getattr(),
+            self.nfs_read(),
+            self.client_close_and_expire(),
+        }
+    }
+
+    // Safety: GETATTR and READ for the same open cycle must agree on snapshot version.
+    fn stat_read_consistent(self) -> Bool {
+        self.client != Truncated
+    }
+}
+
+model safe_with_ttl {
+    const MAX_TICK = 4;
+    const USE_TTL_CACHE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::stat_read_consistent];
+    deadlock = false;
+}
+
+model bug_without_ttl {
+    ..safe_with_ttl;
+    const USE_TTL_CACHE = false;
+    expect = invariant(State::stat_read_consistent);
+}

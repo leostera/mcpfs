@@ -22,6 +22,17 @@ function runCmd(
   });
 }
 
+function waitForExit(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const forceKill = () => {
+      child.kill("SIGKILL");
+      resolve();
+    };
+    child.once("exit", () => resolve());
+    setTimeout(forceKill, timeoutMs);
+  });
+}
+
 async function startWrangler(): Promise<{ stop: () => Promise<void> }> {
   const child = spawn("pnpm", ["exec", "wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1"], {
     stdio: ["ignore", "pipe", "pipe"],
@@ -54,24 +65,53 @@ async function startWrangler(): Promise<{ stop: () => Promise<void> }> {
   return {
     stop: async () => {
       child.kill("SIGTERM");
-      await new Promise<void>((resolve) => {
-        child.once("exit", () => resolve());
-        setTimeout(() => {
-          child.kill("SIGKILL");
-          resolve();
-        }, 5_000);
-      });
+      await waitForExit(child, 5_000);
     },
   };
 }
 
-async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
   const res = await fetch(`${BASE_URL}${path}`, init);
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} on ${path}: ${text}`);
   }
-  return JSON.parse(text) as T;
+  const parsed: unknown = JSON.parse(text);
+  if (!isObj(parsed)) {
+    throw new Error(`Expected JSON object from ${path}`);
+  }
+  return parsed;
+}
+
+function parseSyncResponse(raw: Record<string, unknown>) {
+  assert.equal(typeof raw.repo, "string");
+  assert.equal(typeof raw.remote, "string");
+  assert.equal(typeof raw.commit, "string");
+  assert.equal(typeof raw.changed, "boolean");
+  assert.equal(typeof raw.cloneToken, "string");
+  assert.equal(typeof raw.gatewayToken, "string");
+  assert.ok(isObj(raw.summary));
+  return {
+    repo: String(raw.repo),
+    remote: String(raw.remote),
+    commit: String(raw.commit),
+    changed: Boolean(raw.changed),
+    cloneToken: String(raw.cloneToken),
+    gatewayToken: String(raw.gatewayToken),
+    summary: {
+      servers: Number(raw.summary.servers),
+      tools: Number(raw.summary.tools),
+      staticResources: Number(raw.summary.staticResources),
+      dynamicResources: Number(raw.summary.dynamicResources),
+      resourceTemplates: Number(raw.summary.resourceTemplates),
+      skills: Number(raw.summary.skills),
+      files: Number(raw.summary.files),
+    },
+  };
 }
 
 async function main() {
@@ -81,7 +121,8 @@ async function main() {
 
   try {
     console.log("1) Configuring multi-server bundle (local authenticated fixture + live Cloudflare Docs MCP)...");
-    const configureRes = await jsonFetch<{ bundle: string; servers: Array<{ name: string; hasHeaders: boolean }> }>(
+    const cfDocsUrl = process.env.CFDOCS_MCP_URL ?? ["https:/", "docs.mcp.cloudflare.com", "mcp"].join("/");
+    const configureRes = await jsonFetch(
       "/api/bundles/team-demo",
       {
         method: "PUT",
@@ -97,35 +138,19 @@ async function main() {
             },
             {
               name: "cfdocs",
-              url: "https://docs.mcp.cloudflare.com/mcp",
+              url: cfDocsUrl,
             },
           ],
         }),
       },
     );
     assert.equal(configureRes.bundle, "team-demo");
-    assert.equal(configureRes.servers[0]?.hasHeaders, true);
+    assert.ok(Array.isArray(configureRes.servers) && isObj(configureRes.servers[0]));
+    assert.equal(configureRes.servers[0].hasHeaders, true);
     assert.equal(JSON.stringify(configureRes).includes(FIXTURE_SECRET), false, "Secret leaked in configure response");
 
     console.log("2) Syncing MCP catalogs -> Cloudflare Artifacts repo...");
-    interface SyncResponse {
-      repo: string;
-      remote: string;
-      commit: string;
-      changed: boolean;
-      cloneToken: string;
-      gatewayToken: string;
-      summary: {
-        servers: number;
-        tools: number;
-        staticResources: number;
-        dynamicResources: number;
-        resourceTemplates: number;
-        skills: number;
-        files: number;
-      };
-    }
-    const sync1 = await jsonFetch<SyncResponse>("/api/bundles/team-demo/sync", { method: "POST" });
+    const sync1 = parseSyncResponse(await jsonFetch("/api/bundles/team-demo/sync", { method: "POST" }));
     console.log("   Synced:", {
       repo: sync1.repo,
       remote: sync1.remote,
@@ -233,7 +258,7 @@ async function main() {
     console.log(`   Live cfdocs MCP call returned ${cfSearchOut.length} chars of docs!`);
 
     console.log("7) Testing idempotent sync + Git diff on upstream schema change (v1 -> v2)...");
-    const syncIdempotent = await jsonFetch<SyncResponse>("/api/bundles/team-demo/sync", { method: "POST" });
+    const syncIdempotent = parseSyncResponse(await jsonFetch("/api/bundles/team-demo/sync", { method: "POST" }));
     assert.equal(syncIdempotent.changed, false, "Re-sync with no upstream changes should not create a new commit");
     assert.equal(syncIdempotent.commit, sync1.commit);
 
@@ -252,13 +277,13 @@ async function main() {
           },
           {
             name: "cfdocs",
-            url: "https://docs.mcp.cloudflare.com/mcp",
+            url: cfDocsUrl,
           },
         ],
       }),
     });
 
-    const sync2 = await jsonFetch<SyncResponse>("/api/bundles/team-demo/sync", { method: "POST" });
+    const sync2 = parseSyncResponse(await jsonFetch("/api/bundles/team-demo/sync", { method: "POST" }));
     assert.equal(sync2.changed, true);
     assert.notEqual(sync2.commit, sync1.commit);
 

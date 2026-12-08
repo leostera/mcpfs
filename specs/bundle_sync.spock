@@ -1,0 +1,136 @@
+// Formal specification of McpfsBundleDO durable sync & config-version monotonicity.
+// Models concurrent config updates, durable alarm-backed sync workers, monotonic
+// sync-record commits, and automatic follow-up scheduling when config advances
+// mid-sync.
+
+type Worker;
+
+const MAX_VERSION: Int;
+const GUARD_MONOTONIC: Bool;
+const FOLLOWUP_ON_STALE: Bool;
+
+type Version = 0..=MAX_VERSION;
+type JobState = | Idle | Syncing(Version)
+
+struct State {
+    config_ver: Version,
+    synced_ver: Version,
+    durable_pending: Bool,
+    workers: Map<Worker, JobState>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            config_ver: 0,
+            synced_ver: 0,
+            durable_pending: false,
+            workers: { w -> Idle for w: Worker },
+        }
+    }
+
+    // PUT /api/bundles/:bundle increments config_ver and marks sync needed.
+    action update_config(self) -> State {
+        require self.config_ver < MAX_VERSION;
+        Self {
+            ..self,
+            config_ver: self.config_ver + 1,
+            durable_pending: true,
+        }
+    }
+
+    // A sync handler (either synchronous RPC or durability alarm worker) begins
+    // discovering upstream MCP servers for the current config version.
+    action start_sync(self, w: Worker) -> State {
+        require self.workers[w] == Idle;
+        require self.config_ver > 0;
+        require self.durable_pending || self.synced_ver < self.config_ver;
+        Self {
+            ..self,
+            durable_pending: false,
+            workers: self.workers.update(w, Syncing(self.config_ver)),
+        }
+    }
+
+    // Sync completes pushing to Cloudflare Artifacts and records synced_ver.
+    action finish_sync(self, w: Worker) -> State {
+        require let Syncing(v) = self.workers[w];
+        let next_synced = if GUARD_MONOTONIC {
+            if v >= self.synced_ver { v } else { self.synced_ver }
+        } else {
+            v
+        };
+        let needs_followup = FOLLOWUP_ON_STALE && self.config_ver > v;
+        Self {
+            ..self,
+            synced_ver: next_synced,
+            durable_pending: self.durable_pending || needs_followup,
+            workers: self.workers.update(w, Idle),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.update_config(),
+            any w: Worker {
+                any {
+                    self.start_sync(w),
+                    self.finish_sync(w),
+                }
+            },
+        }
+    }
+
+    // Safety: synced version never exceeds the latest configured version.
+    fn synced_never_exceeds_config(self) -> Bool {
+        self.synced_ver <= self.config_ver
+    }
+
+    // Step safety: synced version never regresses when an older in-flight sync finishes late.
+    fn synced_monotonic(self, next: State) -> Bool {
+        next.synced_ver >= self.synced_ver
+    }
+
+    // Liveness: once config updates stop, the Artifacts repo eventually catches up.
+    fn eventual_convergence() -> Temporal {
+        always(|s: State| s.synced_ver == s.config_ver)
+            || eventually(|s: State| s.synced_ver == s.config_ver)
+    }
+
+    // Stronger liveness: every pending version eventually converges to synced_ver == config_ver.
+    fn always_converges() -> Temporal {
+        leads_to(
+            |s: State| s.synced_ver < s.config_ver,
+            |s: State| s.synced_ver == s.config_ver,
+        )
+    }
+}
+
+model safe {
+    type Worker = {w1, w2};
+    const MAX_VERSION = 3;
+    const GUARD_MONOTONIC = true;
+    const FOLLOWUP_ON_STALE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::synced_never_exceeds_config];
+    step_properties = [State::synced_monotonic];
+    properties = [State::always_converges];
+    fairness = [
+        all w: Worker {
+            weakly_fair(|s: State| s.start_sync(w))
+        },
+        all w: Worker {
+            weakly_fair(|s: State| s.finish_sync(w))
+        },
+    ];
+    deadlock = false;
+}
+
+model bug_stale_overwrite {
+    ..safe;
+    const GUARD_MONOTONIC = false;
+    properties = [];
+    fairness = [];
+    expect = step_property(State::synced_monotonic);
+}

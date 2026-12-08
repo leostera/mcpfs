@@ -1,11 +1,4 @@
-import type { McpResource, McpResourceTemplate, McpTool } from "./types";
-
-interface JsonRpcReq {
-  jsonrpc?: string;
-  id?: string | number | null;
-  method?: string;
-  params?: Record<string, unknown>;
-}
+import { isRecord, type McpResource, type McpResourceTemplate, type McpTool } from "./types";
 
 let clockCounter = 0;
 
@@ -42,7 +35,7 @@ Reading it with \`cat\` is completely offline.
 `;
 
 function getTools(version: string): McpTool[] {
-  const base: McpTool[] = [
+  return [
     {
       name: "echo",
       description:
@@ -73,7 +66,6 @@ function getTools(version: string): McpTool[] {
       },
     },
   ];
-  return base;
 }
 
 const RESOURCES: McpResource[] = [
@@ -136,10 +128,13 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
     }
   }
 
-  const body = (await request.json()) as JsonRpcReq;
-  const id = body.id ?? null;
+  const rawBody: unknown = await request.json();
+  const body = isRecord(rawBody) ? rawBody : {};
+  const id = typeof body.id === "string" || typeof body.id === "number" ? body.id : null;
+  const method = typeof body.method === "string" ? body.method : "";
+  const params = isRecord(body.params) ? body.params : {};
 
-  if (body.method === "notifications/initialized") {
+  if (method === "notifications/initialized") {
     return new Response(null, { status: 202 });
   }
 
@@ -152,7 +147,7 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
   const err = (code: number, message: string) =>
     Response.json({ jsonrpc: "2.0", id, error: { code, message } });
 
-  switch (body.method) {
+  switch (method) {
     case "initialize":
       return ok({
         protocolVersion: "2025-03-26",
@@ -173,7 +168,7 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
       return ok({ resourceTemplates: TEMPLATES });
 
     case "resources/read": {
-      const uri = String(body.params?.uri ?? "");
+      const uri = typeof params.uri === "string" ? params.uri : "";
       if (uri === "docs://welcome") {
         return ok({ contents: [{ uri, mimeType: "text/markdown", text: STATIC_WELCOME }] });
       }
@@ -193,8 +188,9 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
         return ok({ contents: [{ uri, mimeType: "text/markdown", text: SKILL_CHECKLIST }] });
       }
       const teamMatch = /^records:\/\/team\/([^/]+)$/.exec(uri);
-      if (teamMatch) {
-        const teamId = decodeURIComponent(teamMatch[1]!);
+      const rawTeamId = teamMatch?.[1];
+      if (rawTeamId) {
+        const teamId = decodeURIComponent(rawTeamId);
         const record = TEAMS[teamId];
         if (!record) {
           return err(-32002, `Team not found: ${teamId}`);
@@ -213,10 +209,10 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
     }
 
     case "tools/call": {
-      const toolName = String(body.params?.name ?? "");
-      const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+      const toolName = typeof params.name === "string" ? params.name : "";
+      const args = isRecord(params.arguments) ? params.arguments : {};
       if (toolName === "echo") {
-        const msg = String(args.message ?? "");
+        const msg = typeof args.message === "string" ? args.message : String(args.message ?? "");
         const formatted = args.uppercase === true ? msg.toUpperCase() : msg;
         return ok({
           content: [{ type: "text", text: `fixture(v${version}): ${formatted}` }],
@@ -240,7 +236,7 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
     }
 
     default:
-      return err(-32601, `Method not found: ${String(body.method)}`);
+      return err(-32601, `Method not found: ${method}`);
   }
 }
 

@@ -130,15 +130,15 @@ func injectBasicAuth(rawURL, token string) (string, error) {
 
 func (s *GitArtifactStore) initClone() error {
 	if _, err := os.Stat(filepath.Join(s.cacheDir, "HEAD")); err == nil {
-		// Always update origin URL so refreshed Artifacts tokens or changed local ports take effect.
-		_, _ = s.gitOutput("remote", "set-url", "origin", s.authRemote)
-		if err := s.Fetch(); err == nil {
-			return nil
+		if _, setErr := s.gitOutput("remote", "set-url", "origin", s.authRemote); setErr == nil {
+			if fetchErr := s.Fetch(); fetchErr == nil {
+				return nil
+			}
 		}
-		// If cached repo is from a different/reset namespace, recreate it cleanly.
-		_ = os.RemoveAll(s.cacheDir)
+		if rmErr := os.RemoveAll(s.cacheDir); rmErr != nil {
+			return fmt.Errorf("reset stale git cache %s: %w", s.cacheDir, rmErr)
+		}
 	}
-	// Blobless bare clone — fetches commits & trees immediately, blobs hydrate lazily on demand!
 	cmd := exec.Command(
 		"git", "clone",
 		"--bare",
@@ -184,50 +184,26 @@ func (s *GitArtifactStore) ReloadSnapshot() error {
 		return err
 	}
 
+	snap := buildTreeSnapshot(head, string(treeOut))
+	s.indexManifest(snap)
+
+	s.mu.Lock()
+	s.snapshot = snap
+	s.mu.Unlock()
+	return nil
+}
+
+func buildTreeSnapshot(head, treeOut string) *TreeSnapshot {
 	files := make(map[string]GitFileEntry)
 	dirSets := map[string]map[string]struct{}{"": {}}
 
-	for _, line := range strings.Split(strings.TrimRight(string(treeOut), "\n"), "\n") {
-		if line == "" {
+	for _, line := range strings.Split(strings.TrimRight(treeOut, "\n"), "\n") {
+		entry, ok := parseTreeLine(line)
+		if !ok {
 			continue
 		}
-		tabIdx := strings.IndexByte(line, '\t')
-		if tabIdx < 0 {
-			continue
-		}
-		metaFields := strings.Fields(line[:tabIdx])
-		if len(metaFields) < 4 || metaFields[1] != "blob" {
-			continue
-		}
-		modeStr := metaFields[0]
-		oid := metaFields[2]
-		sizeVal, _ := strconv.ParseInt(metaFields[3], 10, 64)
-		relPath := unquoteGitPath(line[tabIdx+1:])
-
-		files[relPath] = GitFileEntry{
-			Path:       relPath,
-			OID:        oid,
-			Executable: modeStr == "100755",
-			Size:       sizeVal,
-		}
-
-		// Register all ancestor directories
-		cur := relPath
-		for {
-			parent := path.Dir(cur)
-			base := path.Base(cur)
-			if parent == "." {
-				parent = ""
-			}
-			if dirSets[parent] == nil {
-				dirSets[parent] = make(map[string]struct{})
-			}
-			dirSets[parent][base] = struct{}{}
-			if parent == "" {
-				break
-			}
-			cur = parent
-		}
+		files[entry.Path] = entry
+		registerAncestors(dirSets, entry.Path)
 	}
 
 	dirs := make(map[string][]string, len(dirSets))
@@ -240,7 +216,7 @@ func (s *GitArtifactStore) ReloadSnapshot() error {
 		dirs[dir] = list
 	}
 
-	snap := &TreeSnapshot{
+	return &TreeSnapshot{
 		Head:             head,
 		LoadedAt:         time.Now(),
 		Files:            files,
@@ -248,48 +224,94 @@ func (s *GitArtifactStore) ReloadSnapshot() error {
 		DynamicResources: make(map[string]DynamicResourceSpec),
 		TemplateDirs:     make(map[string]TemplateDirSpec),
 	}
+}
 
-	// Hydrate mcpfs.json once to index dynamic sentinels and URI templates
-	if mfEntry, ok := files["mcpfs.json"]; ok {
-		if data, err := s.ReadBlob(mfEntry.OID); err == nil {
-			var mf CatalogManifest
-			if json.Unmarshal(data, &mf) == nil {
-				snap.Manifest = &mf
-				for _, srv := range mf.Servers {
-					for _, res := range srv.Resources {
-						if res.Mode == "dynamic" {
-							snap.DynamicResources[cleanRel(res.Path)] = DynamicResourceSpec{
-								Server:   srv.Name,
-								URI:      res.URI,
-								MimeType: res.MimeType,
-							}
-						}
-					}
-					for _, tpl := range srv.ResourceTemplates {
-						cleanPath := cleanRel(tpl.Path)
-						base := path.Base(cleanPath)
-						if strings.HasPrefix(base, ":") && len(base) > 1 {
-							parentDir := path.Dir(cleanPath)
-							if parentDir == "." {
-								parentDir = ""
-							}
-							snap.TemplateDirs[parentDir] = TemplateDirSpec{
-								Server:      srv.Name,
-								URITemplate: tpl.URITemplate,
-								ParamName:   base[1:],
-								SentinelRel: base,
-							}
-						}
-					}
-				}
+func parseTreeLine(line string) (GitFileEntry, bool) {
+	tabIdx := strings.IndexByte(line, '\t')
+	if tabIdx < 0 {
+		return GitFileEntry{}, false
+	}
+	metaFields := strings.Fields(line[:tabIdx])
+	if len(metaFields) < 4 || metaFields[1] != "blob" {
+		return GitFileEntry{}, false
+	}
+	sizeVal, err := strconv.ParseInt(metaFields[3], 10, 64)
+	if err != nil {
+		sizeVal = 0
+	}
+	return GitFileEntry{
+		Path:       unquoteGitPath(line[tabIdx+1:]),
+		OID:        metaFields[2],
+		Executable: metaFields[0] == "100755",
+		Size:       sizeVal,
+	}, true
+}
+
+func registerAncestors(dirSets map[string]map[string]struct{}, relPath string) {
+	cur := relPath
+	for {
+		parent := path.Dir(cur)
+		base := path.Base(cur)
+		if parent == "." {
+			parent = ""
+		}
+		if dirSets[parent] == nil {
+			dirSets[parent] = make(map[string]struct{})
+		}
+		dirSets[parent][base] = struct{}{}
+		if parent == "" {
+			return
+		}
+		cur = parent
+	}
+}
+
+func (s *GitArtifactStore) indexManifest(snap *TreeSnapshot) {
+	mfEntry, ok := snap.Files["mcpfs.json"]
+	if !ok {
+		return
+	}
+	data, err := s.ReadBlob(mfEntry.OID)
+	if err != nil {
+		return
+	}
+	var mf CatalogManifest
+	if json.Unmarshal(data, &mf) != nil {
+		return
+	}
+	snap.Manifest = &mf
+	for _, srv := range mf.Servers {
+		indexServerEntries(snap, srv)
+	}
+}
+
+func indexServerEntries(snap *TreeSnapshot, srv CatalogServer) {
+	for _, res := range srv.Resources {
+		if res.Mode == "dynamic" {
+			snap.DynamicResources[cleanRel(res.Path)] = DynamicResourceSpec{
+				Server:   srv.Name,
+				URI:      res.URI,
+				MimeType: res.MimeType,
 			}
 		}
 	}
-
-	s.mu.Lock()
-	s.snapshot = snap
-	s.mu.Unlock()
-	return nil
+	for _, tpl := range srv.ResourceTemplates {
+		cleanPath := cleanRel(tpl.Path)
+		base := path.Base(cleanPath)
+		if !strings.HasPrefix(base, ":") || len(base) <= 1 {
+			continue
+		}
+		parentDir := path.Dir(cleanPath)
+		if parentDir == "." {
+			parentDir = ""
+		}
+		snap.TemplateDirs[parentDir] = TemplateDirSpec{
+			Server:      srv.Name,
+			URITemplate: tpl.URITemplate,
+			ParamName:   base[1:],
+			SentinelRel: base,
+		}
+	}
 }
 
 func (s *GitArtifactStore) Snapshot() *TreeSnapshot {

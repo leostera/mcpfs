@@ -32,10 +32,11 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 
-	// Backward compatibility: if invoked directly with --remote/--mount (used by smoke-volume.ts)
+	// Direct flag invocation runs the daemon entrypoint for script automation.
 	if strings.HasPrefix(cmd, "-") {
 		if err := cmdDaemon(os.Args[1:]); err != nil {
-			fatal(err)
+			fmt.Fprintf(os.Stderr, "mcpfs: %v\n", err)
+			os.Exit(1)
 		}
 		return
 	}
@@ -79,13 +80,9 @@ func main() {
 	}
 
 	if err != nil {
-		fatal(err)
+		fmt.Fprintf(os.Stderr, "mcpfs: %v\n", err)
+		os.Exit(1)
 	}
-}
-
-func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "mcpfs: %v\n", err)
-	os.Exit(1)
 }
 
 func printUsage() {
@@ -199,11 +196,21 @@ func cmdLogout() error {
 	return nil
 }
 
+func parseHeaderFlags(headers []string) (map[string]string, error) {
+	headerMap := make(map[string]string)
+	for _, h := range headers {
+		k, v, ok := strings.Cut(h, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("invalid --header %q (expected Key=Value)", h)
+		}
+		headerMap[strings.TrimSpace(k)] = v
+	}
+	return headerMap, nil
+}
+
 func cmdAdd(args []string) error {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
-	var headers stringSliceFlag
-	var staticRes stringSliceFlag
-	var explicitRes stringSliceFlag
+	var headers, staticRes, explicitRes stringSliceFlag
 	fs.Var(&headers, "header", "Upstream HTTP header Key=Value (repeatable)")
 	fs.Var(&staticRes, "static", "Resource URI to snapshot statically into Git (repeatable)")
 	fs.Var(&explicitRes, "resource", "Explicit concrete resource URI to register (repeatable)")
@@ -215,50 +222,22 @@ func cmdAdd(args []string) error {
 	if fs.NArg() < 3 {
 		return fmt.Errorf("usage: mcpfs add <bundle> <server-name> <mcp-url> [--header K=V] [--static URI] [--resource URI] [--sync]")
 	}
-
-	bundle := fs.Arg(0)
-	serverName := fs.Arg(1)
-	serverURL := fs.Arg(2)
-
-	// Note: Go's flag.FlagSet stops parsing at the first positional arg, so also parse flags after positional args!
+	bundle, serverName, serverURL := fs.Arg(0), fs.Arg(1), fs.Arg(2)
 	if fs.NArg() > 3 {
 		if err := fs.Parse(fs.Args()[3:]); err != nil {
 			return err
 		}
 	}
-
-	headerMap := make(map[string]string)
-	for _, h := range headers {
-		k, v, ok := strings.Cut(h, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			return fmt.Errorf("invalid --header %q (expected Key=Value)", h)
-		}
-		headerMap[strings.TrimSpace(k)] = v
+	headerMap, err := parseHeaderFlags(headers)
+	if err != nil {
+		return err
 	}
-
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
 	client := NewApiClient(*cfg)
-
-	// Load existing local server manifest (so headers of other servers are preserved client-side when updating).
-	// For existing servers on the gateway without local secret copies, we preserve their URL & settings cleanly.
-	var servers []ServerConfigInput
-	if existing, err := client.GetBundle(bundle); err == nil {
-		for _, s := range existing.Servers {
-			if s.Name == serverName {
-				continue
-			}
-			servers = append(servers, ServerConfigInput{
-				Name:            s.Name,
-				URL:             s.URL,
-				ResourceMode:    s.ResourceMode,
-				StaticResources: s.StaticResources,
-				Resources:       s.Resources,
-			})
-		}
-	}
+	servers := existingServersWithout(client, bundle, serverName)
 
 	entry := ServerConfigInput{
 		Name:            serverName,
@@ -269,19 +248,44 @@ func cmdAdd(args []string) error {
 	}
 	if len(headerMap) > 0 {
 		entry.Headers = headerMap
-	}
-	servers = append(servers, entry)
-
-	// Merge any locally stored server secrets for sibling servers so `mcpfs add` doesn't wipe another server's header.
-	mergeSavedServerHeaders(bundle, servers)
-	if len(headerMap) > 0 {
 		saveLocalServerHeaders(bundle, serverName, headerMap)
 	}
+	servers = append(servers, entry)
+	mergeSavedServerHeaders(bundle, servers)
 
 	res, err := client.SetBundle(bundle, servers)
 	if err != nil {
 		return err
 	}
+	printConfiguredServers(res)
+	if *doSync {
+		return doSyncBundle(client, bundle)
+	}
+	return nil
+}
+
+func existingServersWithout(client *ApiClient, bundle, omitName string) []ServerConfigInput {
+	existing, err := client.GetBundle(bundle)
+	if err != nil {
+		return nil
+	}
+	var servers []ServerConfigInput
+	for _, s := range existing.Servers {
+		if s.Name == omitName {
+			continue
+		}
+		servers = append(servers, ServerConfigInput{
+			Name:            s.Name,
+			URL:             s.URL,
+			ResourceMode:    s.ResourceMode,
+			StaticResources: s.StaticResources,
+			Resources:       s.Resources,
+		})
+	}
+	return servers
+}
+
+func printConfiguredServers(res *BundleInspectResponse) {
 	fmt.Printf("Configured bundle %q (%d server(s)):\n", res.Bundle, len(res.Servers))
 	for _, s := range res.Servers {
 		authTag := ""
@@ -290,11 +294,6 @@ func cmdAdd(args []string) error {
 		}
 		fmt.Printf("  - %-12s %s%s\n", s.Name, s.URL, authTag)
 	}
-
-	if *doSync {
-		return doSyncBundle(client, bundle)
-	}
-	return nil
 }
 
 func cmdRemove(args []string) error {
@@ -456,6 +455,30 @@ func doSyncBundle(client *ApiClient, bundle string) error {
 	return nil
 }
 
+func resolveMountCredentials(client *ApiClient, bundle string, doSync bool) (string, string, string, error) {
+	if doSync {
+		syncRes, err := client.SyncBundle(bundle)
+		if err != nil {
+			return "", "", "", err
+		}
+		return syncRes.Remote, syncRes.CloneToken, syncRes.GatewayToken, nil
+	}
+	tokRes, err := client.MintTokens(bundle)
+	if err == nil {
+		return tokRes.Remote, tokRes.CloneToken, tokRes.GatewayToken, nil
+	}
+	var apiErr *ApiError
+	if errors.As(err, &apiErr) && apiErr.Status == 404 {
+		fmt.Printf("Bundle %q not synced yet — syncing to Cloudflare Artifacts...\n", bundle)
+		syncRes, syncErr := client.SyncBundle(bundle)
+		if syncErr != nil {
+			return "", "", "", syncErr
+		}
+		return syncRes.Remote, syncRes.CloneToken, syncRes.GatewayToken, nil
+	}
+	return "", "", "", err
+}
+
 func cmdMount(args []string) error {
 	fs := flag.NewFlagSet("mount", flag.ExitOnError)
 	mountDir := fs.String("dir", "", "Mount directory (default: ~/mcpfs/<bundle>)")
@@ -476,7 +499,6 @@ func cmdMount(args []string) error {
 			return err
 		}
 	}
-
 	if existing, err := loadMountRecord(bundle); err == nil && isProcessAlive(existing.PID) {
 		return fmt.Errorf("bundle %q is already mounted at %s (pid %d)", bundle, existing.MountPoint, existing.PID)
 	}
@@ -485,35 +507,10 @@ func cmdMount(args []string) error {
 	if err != nil {
 		return err
 	}
-	client := NewApiClient(*cfg)
-
-	var remote, cloneToken, gatewayToken string
-	if *doSync {
-		syncRes, err := client.SyncBundle(bundle)
-		if err != nil {
-			return err
-		}
-		remote, cloneToken, gatewayToken = syncRes.Remote, syncRes.CloneToken, syncRes.GatewayToken
-	} else {
-		tokRes, err := client.MintTokens(bundle)
-		if err != nil {
-			var apiErr *ApiError
-			if errors.As(err, &apiErr) && apiErr.Status == 404 {
-				// Auto-sync on first mount!
-				fmt.Printf("Bundle %q not synced yet — syncing to Cloudflare Artifacts...\n", bundle)
-				syncRes, syncErr := client.SyncBundle(bundle)
-				if syncErr != nil {
-					return syncErr
-				}
-				remote, cloneToken, gatewayToken = syncRes.Remote, syncRes.CloneToken, syncRes.GatewayToken
-			} else {
-				return err
-			}
-		} else {
-			remote, cloneToken, gatewayToken = tokRes.Remote, tokRes.CloneToken, tokRes.GatewayToken
-		}
+	remote, cloneToken, gatewayToken, err := resolveMountCredentials(NewApiClient(*cfg), bundle, *doSync)
+	if err != nil {
+		return err
 	}
-
 	if err := saveBundleToken(bundle, gatewayToken); err != nil {
 		return err
 	}
@@ -534,75 +531,84 @@ func cmdMount(args []string) error {
 		return err
 	}
 
-	if *foreground {
-		return runDaemon(DaemonOptions{
-			Bundle:          bundle,
-			Remote:          remote,
-			CloneToken:      cloneToken,
-			GatewayToken:    gatewayToken,
-			GatewayURL:      cfg.GatewayURL,
-			Branch:          "main",
-			MountPoint:      targetDir,
-			CacheDir:        cacheDir,
-			TTL:             *ttl,
-			RefreshInterval: *refresh,
-			NoHydrate:       *noHydrate,
-			LogPath:         logPath,
-		})
+	opts := DaemonOptions{
+		Bundle:          bundle,
+		Remote:          remote,
+		CloneToken:      cloneToken,
+		GatewayToken:    gatewayToken,
+		GatewayURL:      cfg.GatewayURL,
+		Branch:          "main",
+		MountPoint:      targetDir,
+		CacheDir:        cacheDir,
+		TTL:             *ttl,
+		RefreshInterval: *refresh,
+		NoHydrate:       *noHydrate,
+		LogPath:         logPath,
 	}
+	if *foreground {
+		return runDaemon(opts)
+	}
+	return spawnBackgroundDaemon(opts)
+}
 
-	// Spawn detached background daemon and wait on fd 3 ready pipe (zero polling / zero sleep!)
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+func buildDaemonArgs(opts DaemonOptions) []string {
+	args := []string{
+		"_daemon",
+		"--bundle", opts.Bundle,
+		"--remote", opts.Remote,
+		"--clone-token", opts.CloneToken,
+		"--gateway-token", opts.GatewayToken,
+		"--gateway-url", opts.GatewayURL,
+		"--mount", opts.MountPoint,
+		"--cache-dir", opts.CacheDir,
+		"--ttl", opts.TTL.String(),
+		"--refresh", opts.RefreshInterval.String(),
+		"--log-path", opts.LogPath,
+		"--ready-fd", "3",
+	}
+	if opts.NoHydrate {
+		args = append(args, "--no-hydrate")
+	}
+	return args
+}
+
+func spawnBackgroundDaemon(opts DaemonOptions) error {
+	if err := os.MkdirAll(filepath.Dir(opts.LogPath), 0o700); err != nil {
 		return err
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := os.OpenFile(opts.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	defer logFile.Close()
+	defer closeLogged(logFile, "daemon log")
 
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	defer readyR.Close()
+	defer closeLogged(readyR, "ready pipe reader")
 
 	exePath, err := os.Executable()
 	if err != nil {
+		closeLogged(readyW, "ready pipe writer")
 		return err
 	}
 
-	daemonArgs := []string{
-		"_daemon",
-		"--bundle", bundle,
-		"--remote", remote,
-		"--clone-token", cloneToken,
-		"--gateway-token", gatewayToken,
-		"--gateway-url", cfg.GatewayURL,
-		"--mount", targetDir,
-		"--cache-dir", cacheDir,
-		"--ttl", ttl.String(),
-		"--refresh", refresh.String(),
-		"--log-path", logPath,
-		"--ready-fd", "3",
-	}
-	if *noHydrate {
-		daemonArgs = append(daemonArgs, "--no-hydrate")
-	}
-
-	child := exec.Command(exePath, daemonArgs...)
+	child := exec.Command(exePath, buildDaemonArgs(opts)...)
 	child.Stdout = logFile
 	child.Stderr = logFile
 	child.ExtraFiles = []*os.File{readyW}
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := child.Start(); err != nil {
-		_ = readyW.Close()
+		closeLogged(readyW, "ready pipe writer")
 		return fmt.Errorf("failed to start mount daemon: %w", err)
 	}
-	_ = readyW.Close()
+	closeLogged(readyW, "ready pipe writer")
+	return waitForDaemonReady(opts, readyR, child)
+}
 
-	// Wait for READY line on pipe
+func waitForDaemonReady(opts DaemonOptions, readyR *os.File, child *exec.Cmd) error {
 	doneCh := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(readyR)
@@ -616,24 +622,25 @@ func cmdMount(args []string) error {
 	select {
 	case line := <-doneCh:
 		if !strings.HasPrefix(line, "READY ") {
-			tail := readLastLines(logPath, 20)
-			return fmt.Errorf("mount daemon exited before becoming ready:\n%s", tail)
+			return fmt.Errorf("mount daemon exited before becoming ready:\n%s", readLastLines(opts.LogPath, 20))
 		}
-		absMount, _ := filepath.Abs(targetDir)
-		rec, _ := loadMountRecord(bundle)
+		absMount, _ := filepath.Abs(opts.MountPoint)
+		rec, _ := loadMountRecord(opts.Bundle)
 		head := ""
 		if rec != nil {
 			head = shortSha(rec.Head)
 		}
-		fmt.Printf("Mounted %q at %s\n", bundle, absMount)
+		fmt.Printf("Mounted %q at %s\n", opts.Bundle, absMount)
 		fmt.Printf("  commit:  %s\n", head)
-		fmt.Printf("  hydrate: %t (ttl %s)\n", !*noHydrate, ttl.String())
+		fmt.Printf("  hydrate: %t (ttl %s)\n", !opts.NoHydrate, opts.TTL.String())
 		fmt.Printf("  try:     ls %s\n", absMount)
 		fmt.Printf("           %s/search\n", absMount)
 		return nil
 	case <-time.After(30 * time.Second):
-		_ = child.Process.Kill()
-		return fmt.Errorf("timed out waiting for mount daemon (see %s)", logPath)
+		if killErr := child.Process.Kill(); killErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: kill timed-out daemon: %v\n", killErr)
+		}
+		return fmt.Errorf("timed out waiting for mount daemon (see %s)", opts.LogPath)
 	}
 }
 
@@ -834,14 +841,18 @@ func saveLocalServerHeaders(bundle, server string, headers map[string]string) {
 	}
 	all := make(map[string]map[string]string)
 	if raw, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(raw, &all)
+		if unmarshalErr := json.Unmarshal(raw, &all); unmarshalErr != nil {
+			all = make(map[string]map[string]string)
+		}
 	}
 	all[server] = headers
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return
 	}
 	if data, err := json.MarshalIndent(all, "", "  "); err == nil {
-		_ = os.WriteFile(p, append(data, '\n'), 0o600)
+		if writeErr := os.WriteFile(p, append(data, '\n'), 0o600); writeErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: save server headers %s: %v\n", p, writeErr)
+		}
 	}
 }
 

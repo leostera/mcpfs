@@ -12,6 +12,7 @@
     "smoke:volume": "node scripts/smoke-volume.ts"
   },
   "dependencies": {
+    "durability": "^5.6.1",
     "isomorphic-git": "^1.30.1"
   },
   "devDependencies": {
