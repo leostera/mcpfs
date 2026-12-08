@@ -190,7 +190,12 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
       const teamMatch = /^records:\/\/team\/([^/]+)$/.exec(uri);
       const rawTeamId = teamMatch?.[1];
       if (rawTeamId) {
-        const teamId = decodeURIComponent(rawTeamId);
+        let teamId: string;
+        try {
+          teamId = decodeURIComponent(rawTeamId);
+        } catch {
+          return err(-32602, `Invalid percent-encoding in team URI: ${uri}`);
+        }
         const record = TEAMS[teamId];
         if (!record) {
           return err(-32002, `Team not found: ${teamId}`);

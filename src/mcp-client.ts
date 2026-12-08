@@ -23,30 +23,54 @@ interface JsonRpcResponse {
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+export interface McpHttpClientOptions {
+  readonly timeoutMs?: number;
+}
+
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const MAX_PAGINATION_DEPTH = 50;
+
 /**
- * Minimal Streamable HTTP MCP client supporting JSON and SSE responses,
- * session IDs, and paginated list discovery.
+ * Streamable HTTP MCP client supporting JSON and SSE responses,
+ * deduplicated session initialization, request timeouts, and cycle-safe pagination.
  */
 export class McpHttpClient {
   private sessionId: string | null = null;
   private nextId = 1;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private readonly timeoutMs: number;
 
   constructor(
     private readonly url: string,
     private readonly headers: Record<string, string> = {},
     private readonly fetchImpl: FetchLike = (input, init) => fetch(input, init),
-  ) {}
+    options: McpHttpClientOptions = {},
+  ) {
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+  }
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.rpc("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "mcpfs-artifacts", version: "0.1.0" },
-    });
-    await this.notify("notifications/initialized", {}).catch(() => {});
-    this.initialized = true;
+    if (this.initPromise) return this.initPromise;
+
+    const pending = (async () => {
+      await this.rpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "mcpfs-artifacts", version: "0.1.0" },
+      });
+      await this.notify("notifications/initialized", {}).catch(() => {});
+      this.initialized = true;
+    })();
+
+    this.initPromise = pending;
+    try {
+      await pending;
+    } catch (err) {
+      this.initPromise = null;
+      throw err;
+    }
   }
 
   async listTools(): Promise<McpTool[]> {
@@ -111,8 +135,14 @@ export class McpHttpClient {
     cursor?: string,
     depth = 0,
     acc: T[] = [],
+    seenCursors = new Set<string>(),
   ): Promise<T[]> {
-    if (depth >= 50) return acc;
+    if (depth >= MAX_PAGINATION_DEPTH) return acc;
+    if (cursor !== undefined) {
+      if (seenCursors.has(cursor)) return acc;
+      seenCursors.add(cursor);
+    }
+
     const res = await this.rpc(method, cursor ? { cursor } : {});
     if (!isRecord(res)) return acc;
     const items = res[field];
@@ -122,9 +152,10 @@ export class McpHttpClient {
         if (parsed) acc.push(parsed);
       }
     }
-    const nextCursor = typeof res.nextCursor === "string" && res.nextCursor.length > 0 ? res.nextCursor : undefined;
-    if (!nextCursor) return acc;
-    return this.collectPages(method, field, parser, nextCursor, depth + 1, acc);
+    const nextCursor =
+      typeof res.nextCursor === "string" && res.nextCursor.length > 0 ? res.nextCursor : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) return acc;
+    return this.collectPages(method, field, parser, nextCursor, depth + 1, acc, seenCursors);
   }
 
   private async notify(method: string, params: Record<string, unknown>): Promise<void> {
@@ -132,6 +163,7 @@ export class McpHttpClient {
       method: "POST",
       headers: this.buildHeaders(),
       body: JSON.stringify({ jsonrpc: "2.0", method, params }),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
   }
 
@@ -141,6 +173,7 @@ export class McpHttpClient {
       method: "POST",
       headers: this.buildHeaders(),
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
 
     const sid = response.headers.get("mcp-session-id");
@@ -157,7 +190,7 @@ export class McpHttpClient {
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
     const msg = contentType.includes("text/event-stream")
       ? parseSseRpcResponse(await response.text(), id)
-      : parseJsonRpcResponse(await response.json());
+      : parseHttpJsonRpcResponse(await response.text(), id);
 
     if (msg.error) {
       throw new McpRpcError(msg.error.code, msg.error.message, msg.error.data);
@@ -165,13 +198,17 @@ export class McpHttpClient {
     return msg.result;
   }
 
-  private buildHeaders(): Record<string, string> {
-    return {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      ...this.headers,
-      ...(this.sessionId ? { "Mcp-Session-Id": this.sessionId } : {}),
-    };
+  private buildHeaders(): Headers {
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(this.headers)) {
+      headers.set(k, v);
+    }
+    headers.set("Content-Type", "application/json");
+    headers.set("Accept", "application/json, text/event-stream");
+    if (this.sessionId) {
+      headers.set("Mcp-Session-Id", this.sessionId);
+    }
+    return headers;
   }
 }
 
@@ -190,10 +227,53 @@ function isMethodNotFound(err: unknown): boolean {
   return err instanceof McpRpcError && (err.code === -32601 || /method not found/i.test(err.message));
 }
 
-function parseJsonRpcResponse(raw: unknown): JsonRpcResponse {
-  if (!isRecord(raw)) {
+function parseHttpJsonRpcResponse(rawText: string, expectedId: number): JsonRpcResponse {
+  if (!rawText.trim()) {
+    throw new McpRpcError(-32700, "Empty JSON-RPC response body");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new McpRpcError(-32700, `Invalid JSON-RPC response: ${msg}`);
+  }
+  const matched = matchJsonRpcPayload(parsed, expectedId);
+  if (!matched) {
+    throw new McpRpcError(-32700, `No matching JSON-RPC response for id ${expectedId}`);
+  }
+  return matched;
+}
+
+function matchJsonRpcPayload(raw: unknown, expectedId: number): JsonRpcResponse | null {
+  if (Array.isArray(raw)) {
+    let errorFallback: JsonRpcResponse | null = null;
+    for (const item of raw) {
+      const msg = tryParseJsonRpcResponse(item);
+      if (!msg) continue;
+      if (matchesRpcId(msg.id, expectedId)) return msg;
+      if (msg.error && (msg.id === null || msg.id === undefined)) {
+        errorFallback = msg;
+      }
+    }
+    return errorFallback;
+  }
+
+  const msg = tryParseJsonRpcResponse(raw);
+  if (!msg) {
     throw new McpRpcError(-32700, "Invalid JSON-RPC payload");
   }
+  if (matchesRpcId(msg.id, expectedId)) return msg;
+  if (msg.error && (msg.id === null || msg.id === undefined)) return msg;
+  return null;
+}
+
+function matchesRpcId(id: JsonRpcResponse["id"], expectedId: number): boolean {
+  return id === expectedId || id === String(expectedId);
+}
+
+function tryParseJsonRpcResponse(raw: unknown): JsonRpcResponse | null {
+  if (!isRecord(raw)) return null;
   let error: JsonRpcError | undefined;
   if (isRecord(raw.error)) {
     error = {
@@ -202,7 +282,9 @@ function parseJsonRpcResponse(raw: unknown): JsonRpcResponse {
       ...("data" in raw.error ? { data: raw.error.data } : {}),
     };
   }
-  const id = typeof raw.id === "string" || typeof raw.id === "number" || raw.id === null ? raw.id : undefined;
+  const id =
+    typeof raw.id === "string" || typeof raw.id === "number" || raw.id === null ? raw.id : undefined;
+  if (!("result" in raw) && !error) return null;
   return {
     jsonrpc: typeof raw.jsonrpc === "string" ? raw.jsonrpc : undefined,
     id,
@@ -213,25 +295,32 @@ function parseJsonRpcResponse(raw: unknown): JsonRpcResponse {
 
 function parseSseRpcResponse(raw: string, expectedId: number): JsonRpcResponse {
   const events = raw.split(/\r?\n\r?\n/);
-  let fallback: JsonRpcResponse | null = null;
+  let errorFallback: JsonRpcResponse | null = null;
+
   for (const event of events) {
-    const dataLines = event
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart());
+    const dataLines: string[] = [];
+    for (const line of event.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      // Per WHATWG SSE spec, strip at most one leading U+0020 space after "data:".
+      dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+    }
     if (dataLines.length === 0) continue;
     const payload = dataLines.join("\n").trim();
     if (!payload) continue;
+    let decoded: unknown;
     try {
-      const parsed = parseJsonRpcResponse(JSON.parse(payload));
-      if (parsed.id === expectedId) return parsed;
-      if ("result" in parsed || "error" in parsed) fallback = parsed;
+      decoded = JSON.parse(payload);
     } catch {
-      // Ignore non-JSON SSE keepalives
+      continue;
     }
+    const matched = matchJsonRpcPayload(decoded, expectedId);
+    if (!matched) continue;
+    if (matchesRpcId(matched.id, expectedId)) return matched;
+    if (matched.error) errorFallback = matched;
   }
-  if (fallback) return fallback;
-  throw new McpRpcError(-32700, "No JSON-RPC response found in SSE stream");
+
+  if (errorFallback) return errorFallback;
+  throw new McpRpcError(-32700, `No matching JSON-RPC response for id ${expectedId} in SSE stream`);
 }
 
 function parseTool(raw: unknown): McpTool | null {

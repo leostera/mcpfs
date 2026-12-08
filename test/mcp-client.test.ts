@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+import { McpHttpClient, McpRpcError, type FetchLike } from "../src/mcp-client";
+import { isRecord } from "../src/types";
+
+function jsonRpcOk(id: unknown, result: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    status: 200,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+describe("McpHttpClient", () => {
+  it("deduplicates concurrent initialize() calls from Promise.all discovery", async () => {
+    let initCalls = 0;
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    const fetchMock: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") {
+        initCalls++;
+        await initGate;
+        return jsonRpcOk(body.id, { protocolVersion: "2025-03-26" }, { "Mcp-Session-Id": `s-${initCalls}` });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") return jsonRpcOk(body.id, { tools: [] });
+      if (body.method === "resources/list") return jsonRpcOk(body.id, { resources: [] });
+      if (body.method === "resources/templates/list") return jsonRpcOk(body.id, { resourceTemplates: [] });
+      return jsonRpcOk(body.id, {});
+    };
+
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, fetchMock);
+    const all = Promise.all([
+      client.listTools(),
+      client.listResources(),
+      client.listResourceTemplates(),
+    ]);
+    await Promise.resolve();
+    releaseInit();
+    await all;
+    expect(initCalls).toBe(1);
+  });
+
+  it("terminates immediately when pagination nextCursor repeats or cycles", async () => {
+    let listCalls = 0;
+    const fetchMock: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "tools/list") {
+        listCalls++;
+        const params = isRecord(body.params) ? body.params : {};
+        const nextCursor = params.cursor === "c1" ? "c2" : "c1";
+        return jsonRpcOk(body.id, {
+          tools: [{ name: `t_${listCalls}`, inputSchema: { type: "object", properties: {} } }],
+          nextCursor,
+        });
+      }
+      return jsonRpcOk(body.id, {});
+    };
+
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, fetchMock);
+    const tools = await client.listTools();
+    // Initial (no cursor -> returns c1), page 2 (cursor c1 -> returns c2), page 3 (cursor c2 -> returns c1 already seen -> stop!)
+    expect(listCalls).toBe(3);
+    expect(tools).toHaveLength(3);
+  });
+
+  it("parses SSE responses strictly by matching JSON-RPC id and ignores foreign ids", async () => {
+    const fetchMock: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+
+      // Return SSE stream with a keepalive, a notification, a mismatched id, then no matching id
+      const sse = [
+        ": keepalive",
+        "",
+        "event: message",
+        'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}',
+        "",
+        "event: message",
+        'data: {"jsonrpc":"2.0","id":99999,"result":{"tools":[{"name":"wrong"}]}}',
+        "",
+      ].join("\n");
+      return new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, fetchMock);
+    await expect(client.listTools()).rejects.toThrow(McpRpcError);
+  });
+
+  it("wraps invalid JSON HTTP 200 responses in McpRpcError and enforces request timeout", async () => {
+    const badJsonFetch: FetchLike = async () =>
+      new Response("not-json", { status: 200, headers: { "Content-Type": "application/json" } });
+    const client1 = new McpHttpClient("https://mcp.example/mcp", {}, badJsonFetch);
+    await expect(client1.listTools()).rejects.toThrow(McpRpcError);
+
+    const hangingFetch: FetchLike = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new Error("aborted by timeout"));
+        });
+      });
+    const client2 = new McpHttpClient("https://mcp.example/mcp", {}, hangingFetch, { timeoutMs: 40 });
+    await expect(client2.listTools()).rejects.toThrow(/aborted|timeout/i);
+  });
+});

@@ -105,6 +105,7 @@ export interface SyncRecord {
 }
 
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -165,8 +166,14 @@ export function parseBundleConfigInput(bundle: string, raw: unknown): BundleConf
       }
       headers = {};
       for (const [k, v] of Object.entries(item.headers)) {
+        if (!VALID_HEADER_NAME_RE.test(k)) {
+          throw new HttpError(400, `servers[${idx}].headers has invalid HTTP header name "${k}"`);
+        }
         if (typeof v !== "string") {
           throw new HttpError(400, `servers[${idx}].headers["${k}"] must be a string`);
+        }
+        if (/[\r\n\0]/.test(v)) {
+          throw new HttpError(400, `servers[${idx}].headers["${k}"] contains invalid control characters`);
         }
         headers[k] = v;
       }
