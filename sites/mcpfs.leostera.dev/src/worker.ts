@@ -1,0 +1,48 @@
+/**
+ * The mcpfs website at mcpfs.leostera.dev: the landing page, /llms.txt for agents, and static
+ * assets (CSS, JS, install.sh, brand marks, fonts).
+ */
+import { landing } from './landing.ts';
+import { onboarding } from './onboarding.ts';
+
+const HTML_HEADERS: Record<string, string> = {
+  'content-type': 'text/html; charset=utf-8',
+  'cache-control': 'public, max-age=300',
+  'content-security-policy':
+    "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+};
+
+const TEXT_HEADERS: Record<string, string> = {
+  'content-type': 'text/plain; charset=utf-8',
+  'cache-control': 'public, max-age=300',
+  'x-content-type-options': 'nosniff',
+};
+
+interface PageSpec {
+  readonly body: () => string;
+  readonly headers: Record<string, string>;
+}
+
+const PAGES: Record<string, PageSpec> = {
+  '/': { body: landing, headers: HTML_HEADERS },
+  '/llms.txt': { body: () => onboarding, headers: TEXT_HEADERS },
+};
+
+/** Route worker-rendered pages; returns null so static assets handle everything else. */
+export function handle(request: Request): Response | null {
+  const { pathname } = new URL(request.url);
+  const page = PAGES[pathname];
+  if (!page) return null;
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+  }
+  return new Response(request.method === 'HEAD' ? null : page.body(), { headers: page.headers });
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    return handle(request) ?? env.ASSETS.fetch(request);
+  },
+} satisfies ExportedHandler<Env>;
