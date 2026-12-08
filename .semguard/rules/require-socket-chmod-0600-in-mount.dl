@@ -1,0 +1,8 @@
+% Every UnixListener::bind in mount/src/ must restrict permissions via fs::set_permissions (0o600).
+%
+% Local Unix sockets proxy authenticated RPC calls and must never be world-readable.
+rust:file(File),
+matchesRegex(File, "^mount/src/"),
+rust:node(BindId, _, Line, _, _),
+rust:text(BindId, "UnixListener::bind"),
+!rust:text(_, "fs::set_permissions")

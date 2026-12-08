@@ -1,133 +1,235 @@
-// Formal specification of native macOS NFSv3 sentinel hydration consistency.
-// In NFSv3, `cat` performs GETATTR (Stat) to learn file byte length and then
-// READ(0, size). Even with a TTL cache, if TTL expires in the window between
-// GETATTR and READ, the reader fetches a newer upstream payload of different
-// byte length and observes a truncated or mismatched file.
-//
-// Pinning the cached snapshot on Stat for a short stat-to-open grace window
-// guarantees GETATTR and READ observe identical bytes.
+// Formal specification of the unified v2 Rust mcpfsd NFSv3 daemon mount:
+// - Read-only `client.ts` & `servers/...` backed by atomic SnapshotSlot swaps
+// - Read-write `skills/...` with serialized debounced commit & push
+// - Varlock pre-commit secret scan blocking tainted commits from reaching Artifacts
+// - Single-flight lazy `workspace/<name>/` provisioning on `mkdir`
 
-const MAX_TICK: Int;
-const USE_TTL_CACHE: Bool;
-const PIN_STAT_TO_OPEN: Bool;
+const MAX_VER: Int;
+const MAX_GEN: Int;
+const ENFORCE_READ_ONLY: Bool;
+const SCAN_BEFORE_COMMIT: Bool;
+const SINGLE_FLIGHT_PROVISION: Bool;
 
-type Tick = 1..=MAX_TICK;
-type ClientPhase = | Ready | Stated(Tick) | ReadOk | Truncated
+type Version = 0..=MAX_VER;
+type Gen = 0..=MAX_GEN;
+type WsState = | Absent | Provisioning | Ready
 
 struct State {
-    upstream_tick: Tick,
-    cache_tick: Option<Tick>,
-    cache_pinned: Bool,
-    client: ClientPhase,
+    servers_ver: Version,
+    servers_mutated: Bool,
+    skills_dirty: Gen,
+    skills_flushed: Gen,
+    skills_flushing: Bool,
+    skills_tainted: Bool,
+    secret_committed: Bool,
+    ws_state: WsState,
+    ws_provision_count: 0..=2,
+    ws_dirty: Gen,
+    ws_flushed: Gen,
 }
 
 impl State {
     action init() -> State {
         State {
-            upstream_tick: 1,
-            cache_tick: None,
-            cache_pinned: false,
-            client: Ready,
+            servers_ver: 0,
+            servers_mutated: false,
+            skills_dirty: 0,
+            skills_flushed: 0,
+            skills_flushing: false,
+            skills_tainted: false,
+            secret_committed: false,
+            ws_state: Absent,
+            ws_provision_count: 0,
+            ws_dirty: 0,
+            ws_flushed: 0,
         }
     }
 
-    // Upstream live dynamic MCP resource advances (e.g., records://status ticks).
-    action upstream_advance(self) -> State {
-        require self.upstream_tick < MAX_TICK;
-        Self { ..self, upstream_tick: self.upstream_tick + 1 }
+    // Background fetch or Unix socket POST /refresh atomically swaps servers snapshot.
+    action servers_snapshot_swap(self) -> State {
+        require self.servers_ver < MAX_VER;
+        Self {
+            ..self,
+            servers_ver: self.servers_ver + 1,
+        }
     }
 
-    // NFSv3 GETATTR (Stat) hydrates the sentinel to determine exact byte size.
-    action nfs_getattr(self) -> State {
-        require self.client == Ready;
-        let observed = match self.cache_tick {
-            Some(cached) => if USE_TTL_CACHE { cached } else { self.upstream_tick },
-            None => self.upstream_tick,
+    // NFS client attempts to create/write inside read-only servers/ or client.ts.
+    action servers_write_attempt(self) -> State {
+        Self {
+            ..self,
+            servers_mutated: self.servers_mutated || !ENFORCE_READ_ONLY,
+        }
+    }
+
+    // NFS client writes clean content into skills/ (or cleans a previously tainted file).
+    action skills_write_clean(self) -> State {
+        require self.skills_dirty < MAX_GEN;
+        Self {
+            ..self,
+            skills_dirty: self.skills_dirty + 1,
+            skills_tainted: false,
+        }
+    }
+
+    // NFS client accidentally writes a secret pattern into skills/.
+    action skills_write_secret(self) -> State {
+        require self.skills_dirty < MAX_GEN;
+        Self {
+            ..self,
+            skills_dirty: self.skills_dirty + 1,
+            skills_tainted: true,
+        }
+    }
+
+    // Debouncer or explicit flush_now claims exclusive flush ownership.
+    action skills_begin_flush(self) -> State {
+        require !self.skills_flushing;
+        require self.skills_dirty > self.skills_flushed;
+        Self {
+            ..self,
+            skills_flushing: true,
+        }
+    }
+
+    // Clean worktree passes secret scan, commits, and pushes to u-*-skills.
+    action skills_finish_flush_clean(self) -> State {
+        require self.skills_flushing;
+        require !self.skills_tainted;
+        Self {
+            ..self,
+            skills_flushing: false,
+            skills_flushed: self.skills_dirty,
+        }
+    }
+
+    // Tainted worktree hits pre-commit Varlock secret scan before git commit.
+    action skills_finish_flush_secret_blocked(self) -> State {
+        require self.skills_flushing;
+        require self.skills_tainted;
+        if SCAN_BEFORE_COMMIT {
+            Self {
+                ..self,
+                skills_flushing: false,
+            }
+        } else {
+            Self {
+                ..self,
+                skills_flushing: false,
+                skills_flushed: self.skills_dirty,
+                secret_committed: true,
+            }
+        }
+    }
+
+    // `mkdir /Volumes/mcpfs/workspace/<name>` begins lazy workspace provisioning.
+    action ws_begin_provision(self) -> State {
+        require self.ws_provision_count < 2;
+        require if SINGLE_FLIGHT_PROVISION {
+            self.ws_state == Absent
+        } else {
+            self.ws_state != Ready
         };
-        let next_cache = if USE_TTL_CACHE { Some(observed) } else { None };
         Self {
             ..self,
-            cache_tick: next_cache,
-            cache_pinned: PIN_STAT_TO_OPEN && USE_TTL_CACHE,
-            client: Stated(observed),
+            ws_state: Provisioning,
+            ws_provision_count: self.ws_provision_count + 1,
         }
     }
 
-    // TTL timer expires in the background — can happen at ANY time, including
-    // between GETATTR and READ! Without stat-to-open pinning, this drops the
-    // cached entry before READ arrives.
-    action ttl_expire(self) -> State {
-        require self.cache_tick != None;
-        require !self.cache_pinned;
+    // POST /api/workspaces/:name returns remote/token and workspace repo is mounted.
+    action ws_finish_provision(self) -> State {
+        require self.ws_state == Provisioning;
         Self {
             ..self,
-            cache_tick: None,
+            ws_state: Ready,
         }
     }
 
-    // NFSv3 READ fetches the payload immediately following GETATTR.
-    action nfs_read(self) -> State {
-        require let Stated(stated_tick) = self.client;
-        let read_tick = match self.cache_tick {
-            Some(cached) => if USE_TTL_CACHE { cached } else { self.upstream_tick },
-            None => self.upstream_tick,
-        };
-        let next_phase = if read_tick == stated_tick { ReadOk } else { Truncated };
+    // NFS client writes clean content into workspace/<name>/.
+    action ws_write_clean(self) -> State {
+        require self.ws_state == Ready;
+        require self.ws_dirty < MAX_GEN;
         Self {
             ..self,
-            cache_pinned: false,
-            client: next_phase,
+            ws_dirty: self.ws_dirty + 1,
         }
     }
 
-    // After completing a read, the client closes and returns to Ready.
-    action client_close(self) -> State {
-        require self.client == ReadOk;
+    // Workspace debouncer commits & pushes clean changes to u-*-ws-<name>.
+    action ws_flush_clean(self) -> State {
+        require self.ws_state == Ready;
+        require self.ws_dirty > self.ws_flushed;
         Self {
             ..self,
-            cache_pinned: false,
-            client: Ready,
+            ws_flushed: self.ws_dirty,
         }
     }
 
     action next(self) -> State {
         any {
-            self.upstream_advance(),
-            self.nfs_getattr(),
-            self.ttl_expire(),
-            self.nfs_read(),
-            self.client_close(),
+            self.servers_snapshot_swap(),
+            self.servers_write_attempt(),
+            self.skills_write_clean(),
+            self.skills_write_secret(),
+            self.skills_begin_flush(),
+            self.skills_finish_flush_clean(),
+            self.skills_finish_flush_secret_blocked(),
+            self.ws_begin_provision(),
+            self.ws_finish_provision(),
+            self.ws_write_clean(),
+            self.ws_flush_clean(),
         }
     }
 
-    // Safety: GETATTR and READ for the same open cycle must agree on snapshot version.
-    fn stat_read_consistent(self) -> Bool {
-        self.client != Truncated
+    fn ro_servers_never_mutated(self) -> Bool {
+        !self.servers_mutated
+    }
+
+    fn no_secret_committed(self) -> Bool {
+        !self.secret_committed
+    }
+
+    fn flushed_never_exceeds_dirty(self) -> Bool {
+        self.skills_flushed <= self.skills_dirty && self.ws_flushed <= self.ws_dirty
+    }
+
+    fn workspace_single_flight(self) -> Bool {
+        self.ws_provision_count <= 1
     }
 }
 
-model safe_pinned_ttl {
-    const MAX_TICK = 4;
-    const USE_TTL_CACHE = true;
-    const PIN_STAT_TO_OPEN = true;
+model safe {
+    const MAX_VER = 2;
+    const MAX_GEN = 3;
+    const ENFORCE_READ_ONLY = true;
+    const SCAN_BEFORE_COMMIT = true;
+    const SINGLE_FLIGHT_PROVISION = true;
     init = State::init;
     next = State::next;
-    invariants = [State::stat_read_consistent];
+    invariants = [
+        State::ro_servers_never_mutated,
+        State::no_secret_committed,
+        State::flushed_never_exceeds_dirty,
+        State::workspace_single_flight,
+    ];
     deadlock = false;
 }
 
-model bug_without_ttl {
-    ..safe_pinned_ttl;
-    const USE_TTL_CACHE = false;
-    const PIN_STAT_TO_OPEN = false;
-    expect = invariant(State::stat_read_consistent);
+model bug_writable_servers {
+    ..safe;
+    const ENFORCE_READ_ONLY = false;
+    expect = invariant(State::ro_servers_never_mutated);
 }
 
-// Proves that even WITH a TTL cache, letting TTL expire between GETATTR and
-// READ causes truncated reads unless Stat pins the entry for the imminent Open.
-model bug_ttl_expiry_race {
-    ..safe_pinned_ttl;
-    const USE_TTL_CACHE = true;
-    const PIN_STAT_TO_OPEN = false;
-    expect = invariant(State::stat_read_consistent);
+model bug_no_secret_scan {
+    ..safe;
+    const SCAN_BEFORE_COMMIT = false;
+    expect = invariant(State::no_secret_committed);
+}
+
+model bug_double_provision_workspace {
+    ..safe;
+    const SINGLE_FLIGHT_PROVISION = false;
+    expect = invariant(State::workspace_single_flight);
 }

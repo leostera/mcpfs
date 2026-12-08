@@ -1,6 +1,8 @@
-% Do not reintroduce blind PID-only liveness checks (isProcessAlive) in mount/.
+% Do not introduce blind PID-only liveness checks (is_process_alive) in mount/.
 %
-% Use isDaemonAlive(rec) so recycled PIDs never receive SIGTERM/SIGKILL/SIGHUP.
-go:call(_, Callee, _, File, Line),
-matchesRegex(File, "^mount/"),
-matchesRegex(Callee, "(^|[.])isProcessAlive$")
+% Use is_daemon_alive(rec) so recycled PIDs never receive SIGTERM/SIGKILL/SIGHUP.
+rust:file(File),
+matchesRegex(File, "^mount/src/"),
+rust:node(Id, _, Line, _, _),
+rust:text(Id, Name),
+matchesRegex(Name, "^(is_process_alive|isProcessAlive)$")

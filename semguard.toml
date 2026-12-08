@@ -10,7 +10,7 @@ exclude = []
 
 [rules]
 # The rule packs semguard ships that are checked: `semguard rules --packs` lists them.
-packs = ["typescript", "go", "json", "spock", "structure"]
+packs = ["typescript", "rust", "json", "spock", "structure"]
 # Where the project's own rules are: one <rule>.dl file per rule.
 dir = ".semguard/rules"
 # Rules whose violations are reported but don't fail `semguard check`, rules that fail it,
@@ -21,8 +21,11 @@ deny = [
   "no-status-matrix-in-artifacts-sync",
   "no-blind-pid-kill-in-mount",
   "no-plaintext-headers-in-sqlite",
+  "no-plaintext-token-file-in-mount",
   "require-encrypt-headers-on-server-upsert",
   "require-secret-check-before-push",
+  "require-secret-scan-before-git-commit-in-mount",
+  "require-socket-chmod-0600-in-mount",
   "require-redaction-on-rpc-tool-call",
   "no-unverified-device-token-routing",
 ]

@@ -1,0 +1,355 @@
+//! Runtime trace conformance tests using `spock_trace`.
+//! Drives the real Rust `mcpfsd` storage, secret scanner, workspace manager, and
+//! `UnifiedVolumeFS` NFSv3 implementation against real bare Git repos, records
+//! every state transition into a `spock_trace::Trace`, and checks it step-for-step
+//! against `../specs/volume_mount.spock`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nfsserve::nfs::{nfsstat3, sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3};
+use nfsserve::vfs::NFSFileSystem;
+use serde_json::json;
+use spock_trace::Trace;
+use tempfile::TempDir;
+
+use mcpfs::client::{WorkspaceBootstrap, WorkspaceProvisioner};
+use mcpfs::fs::UnifiedVolumeFS;
+use mcpfs::gitrepo::{ReadOnlyGitRepo, WorkspaceManager, WritableGitRepo};
+
+const SPEC_PATH: &str = "../specs/volume_mount.spock";
+
+fn run_git_sync(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn init_bare_repo(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    run_git_sync(path, &["init", "--bare", "--initial-branch=main"]);
+}
+
+fn empty_sattr() -> sattr3 {
+    sattr3 {
+        mode: set_mode3::Void,
+        uid: set_uid3::Void,
+        gid: set_gid3::Void,
+        size: set_size3::Void,
+        atime: set_atime::DONT_CHANGE,
+        mtime: set_mtime::DONT_CHANGE,
+    }
+}
+
+fn push_servers_version(bare: &Path, scratch: &Path, version: u32) {
+    let work = scratch.join(format!("servers-v{version}"));
+    run_git_sync(
+        scratch,
+        &["clone", &bare.to_string_lossy(), &work.to_string_lossy()],
+    );
+    run_git_sync(&work, &["config", "user.email", "spock@mcpfs.local"]);
+    run_git_sync(&work, &["config", "user.name", "mcpfs-spock"]);
+
+    std::fs::write(
+        work.join("client.ts"),
+        format!("export const VERSION = {version};\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("servers/demo")).unwrap();
+    std::fs::write(
+        work.join("servers/demo/echo.ts"),
+        format!("export async function echo(v: string) {{ return `v{version}:${{v}}`; }}\n"),
+    )
+    .unwrap();
+
+    run_git_sync(&work, &["add", "-A"]);
+    run_git_sync(&work, &["commit", "-m", &format!("servers v{version}")]);
+    run_git_sync(&work, &["push", "origin", "main"]);
+}
+
+struct TracingProvisioner {
+    remotes_root: PathBuf,
+    provision_count: AtomicUsize,
+    trace: Trace,
+}
+
+#[async_trait]
+impl WorkspaceProvisioner for TracingProvisioner {
+    async fn create_workspace(&self, name: &str) -> anyhow::Result<WorkspaceBootstrap> {
+        let count = self.provision_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.trace.step(
+            "ws_begin_provision",
+            (),
+            json!({
+                "ws_state": "Provisioning",
+                "ws_provision_count": count,
+            }),
+        );
+
+        let bare = self.remotes_root.join(format!("ws-{name}.git"));
+        if !bare.exists() {
+            init_bare_repo(&bare);
+        }
+        Ok(WorkspaceBootstrap {
+            name: name.to_string(),
+            repo: format!("u-spock-ws-{name}"),
+            remote: bare.to_string_lossy().to_string(),
+            token: String::new(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            created_at: None,
+            created: Some(true),
+        })
+    }
+
+    async fn delete_workspace(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn spock_model_check_volume_mount_safe_in_process() {
+    spock_trace::assert_model_ok(SPEC_PATH, Some("safe"));
+}
+
+#[tokio::test]
+async fn runtime_trace_unified_daemon_conforms_to_volume_mount_spec() {
+    let tmp = TempDir::new().unwrap();
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let servers_bare = tmp.path().join("servers.git");
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&servers_bare);
+    init_bare_repo(&skills_bare);
+
+    let servers_repo = Arc::new(
+        ReadOnlyGitRepo::open(
+            servers_bare.to_string_lossy().to_string(),
+            "",
+            "main",
+            tmp.path().join("cache/servers.git"),
+        )
+        .await
+        .unwrap(),
+    );
+    let skills_repo = WritableGitRepo::open(
+        "skills",
+        skills_bare.to_string_lossy().to_string(),
+        "",
+        "main",
+        tmp.path().join("wt/skills"),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+
+    let trace = Trace::for_test("daemon_unified_lifecycle").unwrap();
+    trace.init(json!({
+        "servers_ver": 0,
+        "servers_mutated": false,
+        "skills_dirty": 0,
+        "skills_flushed": 0,
+        "skills_flushing": false,
+        "skills_tainted": false,
+        "secret_committed": false,
+        "ws_state": "Absent",
+        "ws_provision_count": 0,
+        "ws_dirty": 0,
+        "ws_flushed": 0,
+    }));
+
+    let provisioner = Arc::new(TracingProvisioner {
+        remotes_root: tmp.path().join("remotes"),
+        provision_count: AtomicUsize::new(0),
+        trace: trace.clone(),
+    });
+    let ws_mgr = Arc::new(WorkspaceManager::new(
+        tmp.path().join("wt/workspaces"),
+        Duration::from_secs(60),
+        Some(provisioner.clone()),
+    ));
+
+    let vfs = UnifiedVolumeFS::new(servers_repo.clone(), skills_repo.clone(), ws_mgr.clone());
+
+    // 1. Atomic servers snapshot swap (v0 -> v1)
+    push_servers_version(&servers_bare, &scratch, 1);
+    servers_repo.fetch().await.unwrap();
+    let servers_id = vfs.lookup(vfs.root_dir(), &b"servers"[..].into()).await.unwrap();
+    let demo_srv_id = vfs.lookup(servers_id, &b"demo"[..].into()).await.unwrap();
+    let echo_id = vfs.lookup(demo_srv_id, &b"echo.ts"[..].into()).await.unwrap();
+    let (echo_v1, _) = vfs.read(echo_id, 0, 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&echo_v1).contains("v1:"));
+    trace.step("servers_snapshot_swap", (), json!({ "servers_ver": 1 }));
+
+    // 2. Read-only enforcement on servers/
+    let ro_err = vfs
+        .create(demo_srv_id, &b"tamper.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap_err();
+    assert!(matches!(ro_err, nfsstat3::NFS3ERR_ROFS));
+    trace.step(
+        "servers_write_attempt",
+        (),
+        json!({ "servers_mutated": false }),
+    );
+
+    // 3. Read-write skills/ clean write + flush to real bare Git repo
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+    let (skill_fid, _) = vfs
+        .create(skills_id, &b"triage.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(skill_fid, 0, b"export const ok = true;\n")
+        .await
+        .unwrap();
+    trace.step(
+        "skills_write_clean",
+        (),
+        json!({ "skills_dirty": 1, "skills_tainted": false }),
+    );
+
+    trace.step("skills_begin_flush", (), json!({ "skills_flushing": true }));
+    skills_repo.flush_now().await.unwrap();
+    let commits_after_clean: usize = run_git_sync(&skills_bare, &["rev-list", "--count", "refs/heads/main"])
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(commits_after_clean, 1);
+    trace.step(
+        "skills_finish_flush_clean",
+        (),
+        json!({ "skills_flushing": false, "skills_flushed": 1 }),
+    );
+
+    // 4. Secret written into skills/ -> pre-commit Varlock secret scan blocks push!
+    let (leak_fid, _) = vfs
+        .create(skills_id, &b"leak.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    let leaked_key = format!("export const k = \"sk-ant-{}\";\n", "a1b2c3d4e5f6g7h8i9j0k1");
+    vfs.write(leak_fid, 0, leaked_key.as_bytes()).await.unwrap();
+    trace.step(
+        "skills_write_secret",
+        (),
+        json!({ "skills_dirty": 2, "skills_tainted": true }),
+    );
+
+    trace.step("skills_begin_flush", (), json!({ "skills_flushing": true }));
+    let blocked = skills_repo.flush_now().await;
+    assert!(blocked.is_err(), "pre-commit secret scan must block commit");
+    let commits_after_blocked: usize =
+        run_git_sync(&skills_bare, &["rev-list", "--count", "refs/heads/main"])
+            .trim()
+            .parse()
+            .unwrap();
+    assert_eq!(commits_after_blocked, 1, "leaked secret must not reach remote");
+    trace.step(
+        "skills_finish_flush_secret_blocked",
+        (),
+        json!({
+            "skills_flushing": false,
+            "skills_flushed": 1,
+            "secret_committed": false,
+        }),
+    );
+
+    // 5. Remediate secret -> subsequent flush commits cleanly
+    let (clean_fid, _) = vfs
+        .create(skills_id, &b"leak.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(clean_fid, 0, b"export const k = process.env.KEY;\n")
+        .await
+        .unwrap();
+    trace.step(
+        "skills_write_clean",
+        (),
+        json!({ "skills_dirty": 3, "skills_tainted": false }),
+    );
+
+    trace.step("skills_begin_flush", (), json!({ "skills_flushing": true }));
+    skills_repo.flush_now().await.unwrap();
+    let commits_after_recovery: usize =
+        run_git_sync(&skills_bare, &["rev-list", "--count", "refs/heads/main"])
+            .trim()
+            .parse()
+            .unwrap();
+    assert_eq!(commits_after_recovery, 2);
+    trace.step(
+        "skills_finish_flush_clean",
+        (),
+        json!({ "skills_flushing": false, "skills_flushed": 3 }),
+    );
+
+    // 6. Lazy workspace/<name> creation on mkdir + clean write & flush
+    let ws_root_id = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
+    let (demo_ws_id, _) = vfs.mkdir(ws_root_id, &b"demo"[..].into()).await.unwrap();
+    assert_eq!(provisioner.provision_count.load(Ordering::SeqCst), 1);
+    trace.step(
+        "ws_finish_provision",
+        (),
+        json!({ "ws_state": "Ready", "ws_provision_count": 1 }),
+    );
+
+    let (note_fid, _) = vfs
+        .create(demo_ws_id, &b"notes.md"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(note_fid, 0, b"workspace notes\n").await.unwrap();
+    trace.step("ws_write_clean", (), json!({ "ws_dirty": 1 }));
+
+    ws_mgr.flush_all().await;
+    let ws_bare = tmp.path().join("remotes/ws-demo.git");
+    let ws_tree = run_git_sync(&ws_bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+    assert!(ws_tree.contains("notes.md"));
+    trace.step("ws_flush_clean", (), json!({ "ws_flushed": 1 }));
+
+    // 7. Second servers snapshot swap (v1 -> v2) updates live reads atomically
+    push_servers_version(&servers_bare, &scratch, 2);
+    servers_repo.fetch().await.unwrap();
+    let echo_id_v2 = vfs.lookup(demo_srv_id, &b"echo.ts"[..].into()).await.unwrap();
+    let (echo_v2, _) = vfs.read(echo_id_v2, 0, 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&echo_v2).contains("v2:"));
+    trace.step("servers_snapshot_swap", (), json!({ "servers_ver": 2 }));
+
+    // Verify the ENTIRE recorded runtime trace step-for-step against specs/volume_mount.spock!
+    trace.assert_conforms(SPEC_PATH, Some("safe"));
+}
+
+#[test]
+fn spock_trace_rejects_illegal_secret_commit_and_ro_mutation() {
+    let bad_ro = Trace::new();
+    bad_ro.init(json!({ "servers_mutated": false }));
+    bad_ro.step("servers_write_attempt", (), json!({ "servers_mutated": true }));
+    spock_trace::assert_diverges(SPEC_PATH, Some("safe"), &bad_ro);
+
+    let bad_secret = Trace::new();
+    bad_secret.init(json!({
+        "skills_dirty": 0,
+        "skills_flushed": 0,
+        "skills_flushing": false,
+        "skills_tainted": false,
+        "secret_committed": false,
+    }));
+    bad_secret.step("skills_write_secret", (), json!({ "skills_dirty": 1, "skills_tainted": true }));
+    bad_secret.step("skills_begin_flush", (), json!({ "skills_flushing": true }));
+    bad_secret.step(
+        "skills_finish_flush_secret_blocked",
+        (),
+        json!({ "skills_flushing": false, "skills_flushed": 1, "secret_committed": true }),
+    );
+    spock_trace::assert_diverges(SPEC_PATH, Some("safe"), &bad_secret);
+}

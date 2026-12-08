@@ -1,5 +1,5 @@
 //! Concurrent state machines isolated from OS I/O so they can be exhaustively
-//! verified under `loom` (`RUSTFLAGS="--cfg loom" cargo gc test -p mcpfs-sync-core`)
+//! verified under `loom` (`RUSTFLAGS="--cfg loom" cargo gc test -p mcpfs-sync-core --lib`)
 //! and used directly by `mcpfs` in production and DST.
 
 #[cfg(loom)]
@@ -255,19 +255,54 @@ mod loom_tests {
             let slot = Arc::new(SnapshotSlot::new(vec![1u32, 1u32]));
             let s1 = slot.clone();
             let s2 = slot.clone();
+            let s3 = slot.clone();
 
             let writer = thread::spawn(move || {
                 s1.swap(vec![2, 2]);
             });
-            let reader = thread::spawn(move || {
+            let r1 = thread::spawn(move || {
                 let snap = s2.load();
+                assert_eq!(snap.len(), 2);
+                assert_eq!(snap[0], snap[1]);
+            });
+            let r2 = thread::spawn(move || {
+                let snap = s3.load();
                 assert_eq!(snap.len(), 2);
                 assert_eq!(snap[0], snap[1]);
             });
 
             writer.join().unwrap();
-            reader.join().unwrap();
+            r1.join().unwrap();
+            r2.join().unwrap();
             assert_eq!(*slot.load(), vec![2, 2]);
+        });
+    }
+
+    #[test]
+    fn loom_snapshot_slot_concurrent_swaps_never_tear() {
+        loom::model(|| {
+            let slot = Arc::new(SnapshotSlot::new((0u32, 0u32)));
+            let w1 = slot.clone();
+            let w2 = slot.clone();
+            let r = slot.clone();
+
+            let t1 = thread::spawn(move || {
+                w1.swap((1, 1));
+            });
+            let t2 = thread::spawn(move || {
+                w2.swap((2, 2));
+            });
+            let reader = thread::spawn(move || {
+                let snap = r.load();
+                assert_eq!(snap.0, snap.1);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            reader.join().unwrap();
+            let final_snap = slot.load();
+            assert_eq!(final_snap.0, final_snap.1);
+            assert!(final_snap.0 == 1 || final_snap.0 == 2);
         });
     }
 
@@ -320,6 +355,68 @@ mod loom_tests {
     }
 
     #[test]
+    fn loom_dirty_flush_failed_secret_scan_preserves_pending_dirty_state() {
+        loom::model(|| {
+            let coord = Arc::new(DirtyFlushCoordinator::new());
+            coord.mark_dirty();
+
+            let c_flush = coord.clone();
+            let c_write = coord.clone();
+
+            let flusher = thread::spawn(move || {
+                if let Some(ticket) = c_flush.try_begin_flush() {
+                    thread::yield_now();
+                    // Secret scan failed -> finish_flush(ticket, false) MUST leave dirty work pending.
+                    let completion = c_flush.finish_flush(ticket, false);
+                    assert_eq!(completion, FlushCompletion::NeedsAnotherFlush);
+                }
+            });
+            let writer = thread::spawn(move || {
+                c_write.mark_dirty();
+            });
+
+            flusher.join().unwrap();
+            writer.join().unwrap();
+
+            assert!(coord.has_pending_work());
+            let (dirty_gen, flushed_gen, flushing) = coord.stats();
+            assert_eq!(dirty_gen, 2);
+            assert_eq!(flushed_gen, 0);
+            assert!(!flushing);
+        });
+    }
+
+    #[test]
+    fn loom_dirty_flush_close_and_forced_flush_drain_concurrent_writes() {
+        loom::model(|| {
+            let coord = Arc::new(DirtyFlushCoordinator::new());
+            let c_close = coord.clone();
+            let c_write = coord.clone();
+
+            let closer = thread::spawn(move || {
+                c_close.close();
+                if let Some(ticket) = c_close.try_begin_flush_forced() {
+                    c_close.finish_flush(ticket, true);
+                }
+            });
+            let writer = thread::spawn(move || c_write.mark_dirty());
+
+            closer.join().unwrap();
+            let write_accepted = writer.join().unwrap().is_some();
+
+            // Drain any flush that remained after close.
+            while let Some(ticket) = coord.try_begin_flush() {
+                coord.finish_flush(ticket, true);
+            }
+            let (dirty_gen, flushed_gen, flushing) = coord.stats();
+            let expected = u64::from(write_accepted);
+            assert_eq!(dirty_gen, expected);
+            assert_eq!(flushed_gen, expected);
+            assert!(!flushing);
+        });
+    }
+
+    #[test]
     fn loom_workspace_provision_single_flight() {
         loom::model(|| {
             let coord = Arc::new(WorkspaceProvisionCoordinator::<u32>::new());
@@ -352,6 +449,64 @@ mod loom_tests {
                 .count();
             assert_eq!(winners, 1, "exactly one caller must win single-flight provision");
             assert!(coord.get("demo").is_some());
+        });
+    }
+
+    #[test]
+    fn loom_workspace_provision_failure_allows_clean_retry() {
+        loom::model(|| {
+            let coord = Arc::new(WorkspaceProvisionCoordinator::<u32>::new());
+            let c1 = coord.clone();
+            let c2 = coord.clone();
+
+            let t1 = thread::spawn(move || {
+                if c1.begin_ensure("demo") == ProvisionDecision::MustProvision {
+                    thread::yield_now();
+                    c1.finish_failure("demo");
+                }
+            });
+            let t2 = thread::spawn(move || {
+                if c2.begin_ensure("demo") == ProvisionDecision::MustProvision {
+                    c2.finish_success("demo", 42);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            // If t1 won and failed while t2 observed InFlight, a subsequent retry must succeed cleanly.
+            if coord.get("demo").is_none() {
+                assert_eq!(coord.begin_ensure("demo"), ProvisionDecision::MustProvision);
+                coord.finish_success("demo", 99);
+            }
+            assert!(coord.get("demo").is_some());
+        });
+    }
+
+    #[test]
+    fn loom_workspace_distinct_names_provision_concurrently() {
+        loom::model(|| {
+            let coord = Arc::new(WorkspaceProvisionCoordinator::<u32>::new());
+            let c1 = coord.clone();
+            let c2 = coord.clone();
+
+            let t1 = thread::spawn(move || {
+                let d = c1.begin_ensure("alpha");
+                assert_eq!(d, ProvisionDecision::MustProvision);
+                thread::yield_now();
+                c1.finish_success("alpha", 1);
+            });
+            let t2 = thread::spawn(move || {
+                let d = c2.begin_ensure("beta");
+                assert_eq!(d, ProvisionDecision::MustProvision);
+                thread::yield_now();
+                c2.finish_success("beta", 2);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(coord.get("alpha"), Some(1));
+            assert_eq!(coord.get("beta"), Some(2));
         });
     }
 }
