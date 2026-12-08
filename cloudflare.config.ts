@@ -11,10 +11,10 @@ export default defineConfig({
     previewUrls: false,
     env: {
       ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
-      BUNDLES: bindings.durableObject({ worker: "mcpfs", exportName: "McpfsBundleDO" }),
+      ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "AccountDO" }),
     },
     exports: {
-      McpfsBundleDO: exports.durableObject({ storage: "sqlite" }),
+      AccountDO: exports.durableObject({ storage: "sqlite" }),
     },
   },
 });

@@ -10,7 +10,23 @@ export interface PushProjectionResult {
   readonly changed: boolean;
 }
 
+export interface EnsuredArtifactsRepo {
+  readonly remote: string;
+  readonly tokenSecret: string;
+  readonly isFresh: boolean;
+}
+
+export interface MintedRepoToken {
+  readonly remote: string;
+  readonly token: string;
+  readonly expiresAt: string;
+}
+
 const MAX_PUSH_ATTEMPTS = 2;
+const GIT_AUTHOR = {
+  name: "mcpfs",
+  email: "mcpfs@cloudflare.local",
+};
 
 /**
  * Push a full projected tree to a Cloudflare Artifacts repository on branch `main`.
@@ -39,6 +55,73 @@ export async function pushProjectionToArtifacts(params: {
     commitMessage,
     attempt: 1,
   });
+}
+
+/**
+ * Provision a repo if it does not yet exist, and if it has no commits on `main`,
+ * push the seed files so clients can immediately `git clone` a valid `main` branch.
+ */
+export async function ensureRepoWithSeed(params: {
+  artifacts: Artifacts;
+  repoName: string;
+  description: string;
+  seedFiles: readonly ProjectedFile[];
+  commitMessage: string;
+}): Promise<{ remote: string; created: boolean; commit: string }> {
+  const { artifacts, repoName, description, seedFiles, commitMessage } = params;
+  const { remote, tokenSecret, isFresh } = await ensureArtifactsRepo(artifacts, repoName, description);
+  const auth = () => ({ username: "x", password: tokenSecret });
+
+  if (!isFresh) {
+    const refs = await git.listServerRefs({
+      http,
+      url: remote,
+      prefix: "refs/heads/main",
+      onAuth: auth,
+    });
+    const mainRef = refs.find((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
+    if (mainRef?.oid) {
+      return { remote, created: false, commit: mainRef.oid };
+    }
+  }
+
+  const pushed = await runPushAttempt({
+    repoName,
+    remote,
+    tokenSecret,
+    isFresh: true,
+    files: seedFiles,
+    commitMessage,
+    attempt: 1,
+  });
+  return { remote: pushed.remote, created: isFresh, commit: pushed.commit };
+}
+
+export async function mintRepoToken(
+  artifacts: Artifacts,
+  repoName: string,
+  scope: "read" | "write",
+  ttlSeconds = 3600,
+): Promise<MintedRepoToken> {
+  using repoHandle = await artifacts.get(repoName);
+  const [info, created] = await Promise.all([
+    repoHandle.info(),
+    repoHandle.createToken(scope, ttlSeconds),
+  ]);
+  return {
+    remote: info.remote,
+    token: stripTokenExpiry(created.plaintext),
+    expiresAt: created.expiresAt,
+  };
+}
+
+export async function deleteArtifactsRepo(artifacts: Artifacts, repoName: string): Promise<boolean> {
+  try {
+    return await artifacts.delete(repoName);
+  } catch (err) {
+    if (isRepoNotFoundError(err)) return false;
+    throw err;
+  }
 }
 
 async function runPushAttempt(params: {
@@ -72,10 +155,7 @@ async function runPushAttempt(params: {
     fs,
     dir,
     message: commitMessage,
-    author: {
-      name: "mcpfs-artifacts",
-      email: "mcpfs@cloudflare.local",
-    },
+    author: GIT_AUTHOR,
   });
 
   try {
@@ -230,7 +310,12 @@ function isNonFastForwardError(err: unknown): boolean {
 
 function isRepoNotFoundError(err: unknown): boolean {
   const msg = formatGitError(err);
-  return /not found|404|does not exist|no such repo/i.test(msg);
+  return /not found|404|does not exist|no such repo|NOT_FOUND/i.test(msg);
+}
+
+function isRepoAlreadyExistsError(err: unknown): boolean {
+  const msg = formatGitError(err);
+  return /already exists|ALREADY_EXISTS|409/i.test(msg);
 }
 
 function formatGitError(err: unknown): string {
@@ -242,11 +327,11 @@ function formatGitError(err: unknown): string {
   return base;
 }
 
-async function ensureArtifactsRepo(
+export async function ensureArtifactsRepo(
   artifacts: Artifacts,
   repoName: string,
   description: string,
-): Promise<{ remote: string; tokenSecret: string; isFresh: boolean }> {
+): Promise<EnsuredArtifactsRepo> {
   let existing: Awaited<ReturnType<Artifacts["get"]>> | null = null;
   let remoteUrl = "";
   try {
@@ -258,15 +343,31 @@ async function ensureArtifactsRepo(
     if (!isRepoNotFoundError(err)) {
       throw err;
     }
-    const created = await artifacts.create(repoName, {
-      description,
-      setDefaultBranch: "main",
-    });
-    return {
-      remote: created.remote,
-      tokenSecret: stripTokenExpiry(created.token),
-      isFresh: true,
-    };
+    try {
+      const created = await artifacts.create(repoName, {
+        description,
+        setDefaultBranch: "main",
+      });
+      return {
+        remote: created.remote,
+        tokenSecret: stripTokenExpiry(created.token),
+        isFresh: true,
+      };
+    } catch (createErr) {
+      if (!isRepoAlreadyExistsError(createErr)) {
+        throw createErr;
+      }
+      using raceHandle = await artifacts.get(repoName);
+      const [info, token] = await Promise.all([
+        raceHandle.info(),
+        raceHandle.createToken("write", 600),
+      ]);
+      return {
+        remote: info.remote,
+        tokenSecret: stripTokenExpiry(token.plaintext),
+        isFresh: false,
+      };
+    }
   }
 
   using repoHandle = existing;

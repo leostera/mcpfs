@@ -1,29 +1,68 @@
+import { AccountDO, type DoResult } from "./account-do";
 import {
   authenticateControlPlane,
   extractBearerToken,
   isFixtureEnabled,
   type ControlPlaneAuthEnv,
 } from "./auth";
-import { stripTokenExpiry } from "./artifacts-sync";
-import { McpfsBundleDO } from "./bundle-do";
-import { createUpstreamClient } from "./discover";
 import { handleFixtureMcp } from "./fixture-mcp";
 import { McpRpcError } from "./mcp-client";
+import { isDeviceTokenFormat, parseDeviceToken } from "./secrets";
 import {
   HttpError,
   isRecord,
-  parseBundleConfigInput,
+  parseLoginInput,
+  parseRpcCallInput,
+  parseServerUpsertInput,
   parseValidName,
-  type BundleConfig,
+  parseWorkspaceName,
 } from "./types";
 
-export { McpfsBundleDO };
+export { AccountDO };
+
+export type AccountStub = Pick<
+  AccountDO,
+  | "login"
+  | "verifyDeviceToken"
+  | "revokeSession"
+  | "revokeAllSessions"
+  | "bootstrap"
+  | "listServers"
+  | "upsertServer"
+  | "deleteServer"
+  | "syncNow"
+  | "enqueueSync"
+  | "getSyncOperation"
+  | "listWorkspaces"
+  | "ensureWorkspace"
+  | "deleteWorkspace"
+  | "invokeTool"
+>;
+
+export type AccountStubResolver = (userId: string) => AccountStub;
+
+export interface AuthenticatedContext {
+  readonly userId: string;
+  readonly authMode: "device-token" | "cloudflare-access" | "bearer" | "local-dev";
+  readonly deviceId?: string;
+  readonly stub: AccountStub;
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    try {
+    return handleWorkerRequest(request, extractAuthEnv(env), (userId) =>
+      ctx.exports.AccountDO.getByName(userId),
+    );
+  },
+} satisfies ExportedHandler<Env>;
+
+export async function handleWorkerRequest(
+  request: Request,
+  authEnv: ControlPlaneAuthEnv,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  try {
       const url = new URL(request.url);
-      const authEnv = extractAuthEnv(env);
 
       if (url.pathname === "/_fixture/mcp") {
         if (!isFixtureEnabled(url, authEnv)) {
@@ -32,60 +71,183 @@ export default {
         return handleFixtureMcp(request);
       }
 
-      if (url.pathname === "/health") {
-        return Response.json({ ok: true, service: "mcpfs-artifacts" });
+      if (url.pathname === "/health" && request.method === "GET") {
+        return Response.json({ ok: true, service: "mcpfs" });
       }
 
-      if (url.pathname === "/api/whoami" && request.method === "GET") {
+      // 1. POST /api/login (control-plane auth only)
+      if (url.pathname === "/api/login" && request.method === "POST") {
         const identity = await authenticateControlPlane(request, authEnv, url);
+        const body = await readOptionalJsonBody(request);
+        const loginInput = parseLoginInput(body);
+        const stub = resolveAccountStub(identity.user);
+        const session = unwrapDoResult(
+          await stub.login(identity.user, loginInput.deviceName, loginInput.ttlSeconds),
+        );
         return Response.json({
-          ok: true,
-          service: "mcpfs-artifacts",
-          authMode: identity.authMode,
-          user: identity.user,
+          userId: session.userId,
+          deviceId: session.deviceId,
+          deviceName: session.deviceName,
+          token: session.token,
+          expiresAt: session.expiresAt,
+          apiUrl: url.origin,
         });
       }
 
-      // Async durable sync operation status: GET /api/bundles/:bundle/sync/:opId
-      const syncOpMatch = /^\/api\/bundles\/([^/]+)\/sync\/([^/]+)$/.exec(url.pathname);
-      if (syncOpMatch && request.method === "GET") {
-        await authenticateControlPlane(request, authEnv, url);
-        const rawBundle = syncOpMatch[1];
-        const rawOpId = syncOpMatch[2];
-        if (!rawBundle || !rawOpId) throw new HttpError(400, "Invalid sync operation path");
-        const bundle = parseValidName(decodePathParam(rawBundle, "bundle name"), "bundle name");
-        const opId = decodePathParam(rawOpId, "operation id");
-        const stub = getBundleStub(ctx, bundle);
-        const result = await stub.getSyncOperation(opId);
+      // 2. GET /api/whoami (device token OR control-plane)
+      if (url.pathname === "/api/whoami" && request.method === "GET") {
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+        return Response.json({
+          ok: true,
+          userId: auth.userId,
+          authMode: auth.authMode,
+          ...(auth.deviceId ? { deviceId: auth.deviceId } : {}),
+        });
+      }
+
+      // 3. GET /api/bootstrap (device token only)
+      if (url.pathname === "/api/bootstrap" && request.method === "GET") {
+        const auth = await authenticateDeviceToken(request, resolveAccountStub);
+        const payload = unwrapDoResult(await auth.stub.bootstrap(auth.userId));
+        return Response.json(payload);
+      }
+
+      // 4. GET /api/servers (device token OR control-plane)
+      if (url.pathname === "/api/servers" && request.method === "GET") {
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+        const result = await auth.stub.listServers();
         return Response.json(result);
       }
 
-      // Control plane: /api/bundles/:bundle[/:action]
-      const apiMatch = /^\/api\/bundles\/([^/]+)(?:\/(sync|tokens))?$/.exec(url.pathname);
-      if (apiMatch) {
-        await authenticateControlPlane(request, authEnv, url);
-        return await handleControlPlaneBundle(request, env, ctx, url, apiMatch);
+      // 5 & 6. POST / DELETE /api/servers/:name (device token OR control-plane)
+      const serverMatch = /^\/api\/servers\/([^/]+)$/.exec(url.pathname);
+      if (serverMatch) {
+        const rawName = serverMatch[1];
+        if (!rawName) throw new HttpError(400, "Missing server name");
+        const serverName = parseValidName(decodePathParam(rawName, "server name"), "server name");
+
+        if (request.method === "POST") {
+          const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+          const body = await readJsonBody(request);
+          const input = parseServerUpsertInput(serverName, body);
+          const res = unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin));
+          return Response.json(res);
+        }
+
+        if (request.method === "DELETE") {
+          const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+          const res = unwrapDoResult(
+            await auth.stub.deleteServer(auth.userId, serverName, url.origin),
+          );
+          return Response.json(res);
+        }
+
+        throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
       }
 
-      // Execution plane (Gateway): /gw/:bundle/(tools/call | resources/read)
-      const gwMatch = /^\/gw\/([^/]+)\/(tools\/call|resources\/read)$/.exec(url.pathname);
-      if (gwMatch && request.method === "POST") {
-        return await handleGatewayRequest(request, ctx, authEnv, url, gwMatch);
+      // 7. POST /api/sync (device token OR control-plane; ?async=1 optional)
+      if (url.pathname === "/api/sync" && request.method === "POST") {
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+        if (url.searchParams.get("async") === "1") {
+          const idempotencyKey = request.headers.get("Idempotency-Key") ?? undefined;
+          const enqueued = unwrapDoResult(
+            await auth.stub.enqueueSync(auth.userId, url.origin, idempotencyKey),
+          );
+          return Response.json(enqueued, { status: 202 });
+        }
+        const record = unwrapDoResult(await auth.stub.syncNow(auth.userId, url.origin));
+        return Response.json(record);
+      }
+
+      // 8. GET /api/sync/:opId (device token OR control-plane)
+      const syncOpMatch = /^\/api\/sync\/([^/]+)$/.exec(url.pathname);
+      if (syncOpMatch && request.method === "GET") {
+        const rawOpId = syncOpMatch[1];
+        if (!rawOpId) throw new HttpError(400, "Missing operation id");
+        const opId = decodePathParam(rawOpId, "operation id");
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+        const result = await auth.stub.getSyncOperation(opId);
+        return Response.json(result);
+      }
+
+      // 9. GET /api/workspaces (device token only)
+      if (url.pathname === "/api/workspaces" && request.method === "GET") {
+        const auth = await authenticateDeviceToken(request, resolveAccountStub);
+        const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
+        return Response.json({ workspaces });
+      }
+
+      // 10 & 11. POST / DELETE /api/workspaces/:name (device token only)
+      const wsMatch = /^\/api\/workspaces\/([^/]+)$/.exec(url.pathname);
+      if (wsMatch) {
+        const rawName = wsMatch[1];
+        if (!rawName) throw new HttpError(400, "Missing workspace name");
+        const wsName = parseWorkspaceName(decodePathParam(rawName, "workspace name"));
+
+        if (request.method === "POST") {
+          const auth = await authenticateDeviceToken(request, resolveAccountStub);
+          const ws = unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName));
+          return Response.json(ws);
+        }
+
+        if (request.method === "DELETE") {
+          const auth = await authenticateDeviceToken(request, resolveAccountStub);
+          const res = unwrapDoResult(await auth.stub.deleteWorkspace(wsName));
+          return Response.json(res);
+        }
+
+        throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
+      }
+
+      // 12. POST /api/rpc (device token only)
+      if (url.pathname === "/api/rpc" && request.method === "POST") {
+        const auth = await authenticateDeviceToken(request, resolveAccountStub);
+        const body = await readJsonBody(request);
+        const rpcInput = parseRpcCallInput(body);
+        const result = unwrapDoResult(
+          await auth.stub.invokeTool(auth.userId, rpcInput, url.origin),
+        );
+        return Response.json(result);
+      }
+
+      // 13a. DELETE /api/sessions (revoke all device tokens)
+      if (url.pathname === "/api/sessions" && request.method === "DELETE") {
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+        const res = await auth.stub.revokeAllSessions();
+        return Response.json(res);
+      }
+
+      // 13b. DELETE /api/sessions/:deviceId (revoke one device token)
+      const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
+      if (sessionMatch && request.method === "DELETE") {
+        const rawDeviceId = sessionMatch[1];
+        if (!rawDeviceId) throw new HttpError(400, "Missing device id");
+        const deviceId = decodePathParam(rawDeviceId, "device id");
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+        const res = unwrapDoResult(await auth.stub.revokeSession(deviceId));
+        return Response.json(res);
       }
 
       return Response.json(
         {
-          service: "mcpfs-artifacts",
+          service: "mcpfs",
+          version: "v2",
           routes: {
+            health: "GET /health",
+            login: "POST /api/login",
             whoami: "GET /api/whoami",
-            configure: "PUT /api/bundles/:bundle",
-            inspect: "GET /api/bundles/:bundle",
-            sync: "POST /api/bundles/:bundle/sync[?mode=async]",
-            syncStatus: "GET /api/bundles/:bundle/sync/:opId",
-            tokens: "POST /api/bundles/:bundle/tokens",
-            revokeTokens: "DELETE /api/bundles/:bundle/tokens",
-            callTool: "POST /gw/:bundle/tools/call",
-            readResource: "POST /gw/:bundle/resources/read",
+            bootstrap: "GET /api/bootstrap",
+            listServers: "GET /api/servers",
+            upsertServer: "POST /api/servers/:name",
+            deleteServer: "DELETE /api/servers/:name",
+            sync: "POST /api/sync[?async=1]",
+            syncStatus: "GET /api/sync/:opId",
+            listWorkspaces: "GET /api/workspaces",
+            createWorkspace: "POST /api/workspaces/:name",
+            deleteWorkspace: "DELETE /api/workspaces/:name",
+            rpc: "POST /api/rpc",
+            revokeSession: "DELETE /api/sessions/:deviceId",
+            revokeAllSessions: "DELETE /api/sessions",
             ...(isFixtureEnabled(url, authEnv) ? { fixtureMcp: "POST /_fixture/mcp" } : {}),
           },
         },
@@ -99,149 +261,62 @@ export default {
         );
       }
       if (err instanceof McpRpcError) {
-        return Response.json(
-          { error: err.message, code: err.code },
-          { status: 502 },
-        );
+        return Response.json({ error: err.message, code: err.code }, { status: 502 });
       }
       const message = err instanceof Error ? err.message : String(err);
       return Response.json({ error: message }, { status: 500 });
     }
-  },
-} satisfies ExportedHandler<Env>;
-
-async function handleControlPlaneBundle(
-  request: Request,
-  env: Env,
-  ctx: ExecutionContext,
-  url: URL,
-  apiMatch: RegExpExecArray,
-): Promise<Response> {
-  const rawBundle = apiMatch[1];
-  if (!rawBundle) throw new HttpError(400, "Missing bundle name");
-  const bundle = parseValidName(decodePathParam(rawBundle, "bundle name"), "bundle name");
-  const action = apiMatch[2];
-  const stub = getBundleStub(ctx, bundle);
-
-  if (!action && request.method === "PUT") {
-    const body = await readJsonBody(request);
-    const config = parseBundleConfigInput(bundle, body);
-    const stored = await stub.setConfig(config);
-    return Response.json({
-      bundle: stored.config.bundle,
-      version: stored.version,
-      servers: redactServers(stored.config.servers),
-      updatedAt: stored.config.updatedAt,
-    });
-  }
-
-  if (!action && request.method === "GET") {
-    const [stored, lastSync] = await Promise.all([stub.getStoredConfig(), stub.getLastSync()]);
-    if (!stored) throw new HttpError(404, `Bundle "${bundle}" is not configured`);
-    return Response.json({
-      bundle: stored.config.bundle,
-      version: stored.version,
-      servers: redactServers(stored.config.servers),
-      updatedAt: stored.config.updatedAt,
-      lastSync,
-    });
-  }
-
-  if (action === "sync" && request.method === "POST") {
-    if (url.searchParams.get("mode") === "async") {
-      const idempotencyKey = request.headers.get("Idempotency-Key") ?? undefined;
-      const enqueued = await stub.enqueueSync(url.origin, idempotencyKey);
-      return Response.json(enqueued, { status: 202 });
-    }
-
-    const syncRecord = await stub.syncNow(url.origin);
-    using repoHandle = await env.ARTIFACTS.get(syncRecord.repo);
-    const [cloneToken, gatewayToken] = await Promise.all([
-      repoHandle.createToken("read", 3600),
-      stub.mintGatewayToken(3600),
-    ]);
-
-    return Response.json({
-      ...syncRecord,
-      cloneToken: stripTokenExpiry(cloneToken.plaintext),
-      cloneTokenRaw: cloneToken.plaintext,
-      gatewayToken: gatewayToken.token,
-      gatewayTokenExpiresAt: gatewayToken.expiresAt,
-    });
-  }
-
-  if (action === "tokens" && request.method === "POST") {
-    const lastSync = await stub.getLastSync();
-    if (!lastSync) throw new HttpError(404, `Bundle "${bundle}" has not been synced yet`);
-    using repoHandle = await env.ARTIFACTS.get(lastSync.repo);
-    const [cloneToken, gatewayToken] = await Promise.all([
-      repoHandle.createToken("read", 3600),
-      stub.mintGatewayToken(3600),
-    ]);
-    return Response.json({
-      repo: lastSync.repo,
-      remote: lastSync.remote,
-      cloneToken: stripTokenExpiry(cloneToken.plaintext),
-      cloneTokenRaw: cloneToken.plaintext,
-      gatewayToken: gatewayToken.token,
-      gatewayTokenExpiresAt: gatewayToken.expiresAt,
-    });
-  }
-
-  if (action === "tokens" && request.method === "DELETE") {
-    const revoked = await stub.revokeAllGatewayTokens();
-    return Response.json({ bundle, revoked });
-  }
-
-  throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
 }
 
-async function handleGatewayRequest(
+async function authenticateDeviceToken(
   request: Request,
-  ctx: ExecutionContext,
+  resolveAccountStub: AccountStubResolver,
+): Promise<AuthenticatedContext> {
+  const bearer = extractBearerToken(request);
+  if (!bearer) {
+    throw new HttpError(401, "Missing mcpfs device token");
+  }
+  const parsed = parseDeviceToken(bearer);
+  if (!parsed) {
+    throw new HttpError(401, "Invalid mcpfs device token format");
+  }
+  const stub = resolveAccountStub(parsed.userId);
+  const verified = await stub.verifyDeviceToken(parsed.fullToken);
+  if (!verified) {
+    throw new HttpError(401, "Invalid, expired, or revoked mcpfs device token");
+  }
+  return {
+    userId: verified.userId,
+    authMode: "device-token",
+    deviceId: verified.deviceId,
+    stub,
+  };
+}
+
+async function authenticateDeviceOrControlPlane(
+  request: Request,
   authEnv: ControlPlaneAuthEnv,
   url: URL,
-  gwMatch: RegExpExecArray,
-): Promise<Response> {
-  const rawBundle = gwMatch[1];
-  const operation = gwMatch[2];
-  if (!rawBundle || !operation) throw new HttpError(400, "Invalid gateway path");
-  const bundle = parseValidName(decodePathParam(rawBundle, "bundle name"), "bundle name");
-  const stub = getBundleStub(ctx, bundle);
-
-  const token = extractBearerToken(request);
-  if (!token || !(await stub.verifyGatewayToken(token))) {
-    throw new HttpError(401, "Invalid or expired mcpfs gateway token");
+  resolveAccountStub: AccountStubResolver,
+): Promise<AuthenticatedContext> {
+  const bearer = extractBearerToken(request);
+  if (bearer && isDeviceTokenFormat(bearer)) {
+    return authenticateDeviceToken(request, resolveAccountStub);
   }
-
-  const config = await stub.getConfig();
-  if (!config) throw new HttpError(404, `Bundle "${bundle}" is not configured`);
-
-  const body = await readJsonObject(request);
-  const serverName = typeof body.server === "string" ? body.server : "";
-  const server = config.servers.find((s) => s.name === serverName);
-  if (!server) {
-    throw new HttpError(404, `Unknown MCP server "${serverName}" in bundle "${bundle}"`);
-  }
-
-  const client = createUpstreamClient(server, url.origin, authEnv);
-
-  if (operation === "tools/call") {
-    const toolName = typeof body.tool === "string" ? body.tool : "";
-    if (!toolName) throw new HttpError(400, "Missing 'tool' field");
-    const args = isRecord(body.arguments) ? body.arguments : {};
-    const result = await client.callTool(toolName, args);
-    return Response.json(result);
-  }
-
-  const uri = typeof body.uri === "string" ? body.uri : "";
-  if (!uri) throw new HttpError(400, "Missing 'uri' field");
-  const contents = await client.readResource(uri);
-  return Response.json({ contents });
+  const identity = await authenticateControlPlane(request, authEnv, url);
+  return {
+    userId: identity.user,
+    authMode: identity.authMode,
+    stub: resolveAccountStub(identity.user),
+  };
 }
 
-function getBundleStub(ctx: ExecutionContext, bundle: string): DurableObjectStub<McpfsBundleDO> {
-  return ctx.exports.McpfsBundleDO.getByName(bundle);
+function unwrapDoResult<T>(res: DoResult<T>): T {
+  if (res.ok) return res.value;
+  if (res.code !== undefined) {
+    throw new McpRpcError(res.code, res.error);
+  }
+  throw new HttpError(res.status, res.error, res.details);
 }
 
 function extractAuthEnv(env: Env): ControlPlaneAuthEnv {
@@ -255,6 +330,8 @@ function extractAuthEnv(env: Env): ControlPlaneAuthEnv {
       typeof raw.MCPFS_ADMIN_TOKEN === "string" ? raw.MCPFS_ADMIN_TOKEN : undefined,
     MCPFS_ENABLE_FIXTURE:
       typeof raw.MCPFS_ENABLE_FIXTURE === "string" ? raw.MCPFS_ENABLE_FIXTURE : undefined,
+    MCPFS_MASTER_KEY:
+      typeof raw.MCPFS_MASTER_KEY === "string" ? raw.MCPFS_MASTER_KEY : undefined,
   };
 }
 
@@ -266,17 +343,6 @@ function decodePathParam(raw: string, label: string): string {
   }
 }
 
-function redactServers(servers: BundleConfig["servers"]) {
-  return servers.map((s) => ({
-    name: s.name,
-    url: s.url,
-    hasHeaders: Boolean(s.headers && Object.keys(s.headers).length > 0),
-    resourceMode: s.resourceMode,
-    staticResources: s.staticResources,
-    resources: s.resources,
-  }));
-}
-
 async function readJsonBody(request: Request): Promise<unknown> {
   try {
     return await request.json();
@@ -285,10 +351,12 @@ async function readJsonBody(request: Request): Promise<unknown> {
   }
 }
 
-async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
-  const body = await readJsonBody(request);
-  if (!isRecord(body)) {
-    throw new HttpError(400, "Request body must be a JSON object");
+async function readOptionalJsonBody(request: Request): Promise<unknown> {
+  const text = await request.text();
+  if (!text.trim()) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "Request body must be valid JSON");
   }
-  return body;
 }

@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   AsyncMutex,
   computeNextPruneAlarmTime,
+  DEFAULT_SESSION_TTL_SECONDS,
+  MAX_SESSION_TTL_SECONDS,
   shouldSchedulePruneOnMint,
-  validateTokenTtlSeconds,
+  validateSessionTtlSeconds,
 } from "../src/sync-lock";
 import { HttpError } from "../src/types";
 
@@ -45,32 +47,28 @@ describe("AsyncMutex", () => {
   });
 });
 
-describe("token prune alarm planning & TTL validation", () => {
-  it("never overwrites an earlier token expiry with a later token expiry", () => {
+describe("session prune alarm planning & TTL validation", () => {
+  it("never overwrites an earlier session expiry with a later session expiry", () => {
     const now = 10_000;
-    // First token (short TTL: expires at 70_000) -> must schedule
     expect(shouldSchedulePruneOnMint(null, 70_000, now)).toBe(true);
-    // Second token (longer TTL: expires at 3_610_000) -> must NOT overwrite 70_000 alarm!
     expect(shouldSchedulePruneOnMint(70_000, 3_610_000, now)).toBe(false);
-    // Third token (shorter TTL: expires at 30_000) -> MUST pull alarm earlier!
     expect(shouldSchedulePruneOnMint(70_000, 30_000, now)).toBe(true);
-    // Stale past-due token still present -> MUST schedule immediately!
     expect(shouldSchedulePruneOnMint(9_000, 3_610_000, now)).toBe(true);
   });
 
-  it("reschedules prune alarm for remaining earliest token after a prune pass", () => {
+  it("reschedules prune alarm for remaining earliest session after a prune pass", () => {
     expect(computeNextPruneAlarmTime(null, 50_000)).toBeNull();
     expect(computeNextPruneAlarmTime(70_000, 50_000)).toBe(75_000);
-    // Past-due remaining expiry clamps to now + 1000ms
     expect(computeNextPruneAlarmTime(40_000, 50_000)).toBe(51_000);
   });
 
-  it("validates gateway token TTL bounds", () => {
-    expect(validateTokenTtlSeconds(3600)).toBe(3600);
-    expect(() => validateTokenTtlSeconds(0)).toThrow(HttpError);
-    expect(() => validateTokenTtlSeconds(-5)).toThrow(HttpError);
-    expect(() => validateTokenTtlSeconds(Number.NaN)).toThrow(HttpError);
-    expect(() => validateTokenTtlSeconds(Number.POSITIVE_INFINITY)).toThrow(HttpError);
-    expect(() => validateTokenTtlSeconds(100_000)).toThrow(HttpError);
+  it("validates device session TTL bounds", () => {
+    expect(validateSessionTtlSeconds(DEFAULT_SESSION_TTL_SECONDS)).toBe(DEFAULT_SESSION_TTL_SECONDS);
+    expect(validateSessionTtlSeconds(MAX_SESSION_TTL_SECONDS)).toBe(MAX_SESSION_TTL_SECONDS);
+    expect(() => validateSessionTtlSeconds(0)).toThrow(HttpError);
+    expect(() => validateSessionTtlSeconds(-5)).toThrow(HttpError);
+    expect(() => validateSessionTtlSeconds(Number.NaN)).toThrow(HttpError);
+    expect(() => validateSessionTtlSeconds(Number.POSITIVE_INFINITY)).toThrow(HttpError);
+    expect(() => validateSessionTtlSeconds(MAX_SESSION_TTL_SECONDS + 1)).toThrow(HttpError);
   });
 });

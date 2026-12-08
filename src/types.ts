@@ -1,23 +1,21 @@
-export type ResourceMode = "static" | "dynamic";
+export interface ServerUpsertInput {
+  readonly name: string;
+  readonly url: string;
+  readonly headers?: Record<string, string>;
+  readonly sync: boolean;
+}
+
+export interface PublicServerInfo {
+  readonly name: string;
+  readonly url: string;
+  readonly hasHeaders: boolean;
+  readonly updatedAt: string;
+}
 
 export interface UpstreamServerConfig {
   readonly name: string;
   readonly url: string;
   readonly headers?: Record<string, string>;
-  readonly resourceMode: ResourceMode;
-  readonly staticResources: readonly string[];
-  readonly resources: readonly string[];
-}
-
-export interface BundleConfig {
-  readonly bundle: string;
-  readonly servers: readonly UpstreamServerConfig[];
-  readonly updatedAt: string;
-}
-
-export interface StoredBundleConfig {
-  readonly config: BundleConfig;
-  readonly version: number;
 }
 
 export interface McpTool {
@@ -63,19 +61,10 @@ export interface McpResourceContent {
   readonly blob?: string;
 }
 
-export interface MaterializedResource {
-  readonly resource: McpResource;
-  readonly mode: "static" | "dynamic";
-  readonly content?: Uint8Array;
-  readonly mimeType?: string;
-}
-
 export interface DiscoveredServer {
   readonly name: string;
   readonly url: string;
   readonly tools: readonly McpTool[];
-  readonly resources: readonly MaterializedResource[];
-  readonly resourceTemplates: readonly McpResourceTemplate[];
 }
 
 export interface ProjectedFile {
@@ -87,10 +76,6 @@ export interface ProjectedFile {
 export interface SyncSummary {
   readonly servers: number;
   readonly tools: number;
-  readonly staticResources: number;
-  readonly dynamicResources: number;
-  readonly resourceTemplates: number;
-  readonly skills: number;
   readonly files: number;
 }
 
@@ -104,7 +89,56 @@ export interface SyncRecord {
   readonly summary: SyncSummary;
 }
 
+export interface RepoTokenInfo {
+  readonly name: string;
+  readonly remote: string;
+  readonly token: string;
+  readonly expiresAt: string;
+}
+
+export interface ServersRepoInfo extends RepoTokenInfo {
+  readonly commit: string;
+}
+
+export interface WorkspaceRepoInfo {
+  readonly name: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly token: string;
+  readonly expiresAt: string;
+  readonly createdAt?: string;
+}
+
+export interface BootstrapPayload {
+  readonly userId: string;
+  readonly serversRepo: ServersRepoInfo;
+  readonly skillsRepo: RepoTokenInfo;
+  readonly workspaces: readonly WorkspaceRepoInfo[];
+  readonly servers: readonly PublicServerInfo[];
+}
+
+export interface DeviceSessionLogin {
+  readonly userId: string;
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly token: string;
+  readonly expiresAt: string;
+}
+
+export interface VerifiedDeviceSession {
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly userId: string;
+}
+
+export interface RpcCallInput {
+  readonly server: string;
+  readonly tool: string;
+  readonly arguments: Record<string, unknown>;
+}
+
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const VALID_WORKSPACE_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -121,99 +155,118 @@ export function parseValidName(raw: string, label: string): string {
   return raw;
 }
 
-export function parseBundleConfigInput(bundle: string, raw: unknown): BundleConfig {
-  const validBundle = parseValidName(bundle, "bundle name");
-  if (!isRecord(raw) || !Array.isArray(raw.servers)) {
-    throw new HttpError(400, "Body must be an object with a 'servers' array");
+export function parseWorkspaceName(raw: string): string {
+  if (!VALID_WORKSPACE_RE.test(raw)) {
+    throw new HttpError(
+      400,
+      `Invalid workspace name "${raw}": must start with [a-z0-9] and use only [a-z0-9._-] (max 32 chars)`,
+    );
+  }
+  return raw;
+}
+
+export function parseServerUpsertInput(rawName: string, rawBody: unknown): ServerUpsertInput {
+  const name = parseValidName(rawName, "server name");
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  if (typeof rawBody.url !== "string") {
+    throw new HttpError(400, "Field 'url' must be a string");
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawBody.url);
+  } catch {
+    throw new HttpError(400, "Field 'url' is not a valid URL");
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new HttpError(400, "Field 'url' must use http:// or https://");
   }
 
-  const rawServers = raw.servers;
-  if (rawServers.length === 0) {
-    throw new HttpError(400, "At least one upstream MCP server is required");
+  let headers: Record<string, string> | undefined;
+  if (rawBody.headers !== undefined) {
+    if (!isRecord(rawBody.headers)) {
+      throw new HttpError(400, "Field 'headers' must be a string map");
+    }
+    headers = {};
+    for (const [k, v] of Object.entries(rawBody.headers)) {
+      if (!VALID_HEADER_NAME_RE.test(k)) {
+        throw new HttpError(400, `Invalid HTTP header name "${k}"`);
+      }
+      if (typeof v !== "string") {
+        throw new HttpError(400, `Header "${k}" value must be a string`);
+      }
+      if (/[\r\n\0]/.test(v)) {
+        throw new HttpError(400, `Header "${k}" value contains invalid control characters`);
+      }
+      headers[k] = v;
+    }
   }
 
-  const seenNames = new Set<string>();
-  const servers: UpstreamServerConfig[] = rawServers.map((item, idx) => {
-    if (!isRecord(item)) {
-      throw new HttpError(400, `servers[${idx}] must be an object`);
+  let sync = true;
+  if (rawBody.sync !== undefined) {
+    if (typeof rawBody.sync !== "boolean") {
+      throw new HttpError(400, "Field 'sync' must be a boolean");
     }
-    if (typeof item.name !== "string") {
-      throw new HttpError(400, `servers[${idx}].name must be a string`);
-    }
-    const name = parseValidName(item.name, `servers[${idx}].name`);
-    if (seenNames.has(name)) {
-      throw new HttpError(400, `Duplicate server name "${name}"`);
-    }
-    seenNames.add(name);
-
-    if (typeof item.url !== "string") {
-      throw new HttpError(400, `servers[${idx}].url must be a string`);
-    }
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(item.url);
-    } catch {
-      throw new HttpError(400, `servers[${idx}].url is not a valid URL`);
-    }
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new HttpError(400, `servers[${idx}].url must use http:// or https://`);
-    }
-
-    let headers: Record<string, string> | undefined;
-    if (item.headers !== undefined) {
-      if (!isRecord(item.headers)) {
-        throw new HttpError(400, `servers[${idx}].headers must be a string map`);
-      }
-      headers = {};
-      for (const [k, v] of Object.entries(item.headers)) {
-        if (!VALID_HEADER_NAME_RE.test(k)) {
-          throw new HttpError(400, `servers[${idx}].headers has invalid HTTP header name "${k}"`);
-        }
-        if (typeof v !== "string") {
-          throw new HttpError(400, `servers[${idx}].headers["${k}"] must be a string`);
-        }
-        if (/[\r\n\0]/.test(v)) {
-          throw new HttpError(400, `servers[${idx}].headers["${k}"] contains invalid control characters`);
-        }
-        headers[k] = v;
-      }
-    }
-
-    const resourceMode: ResourceMode =
-      item.resourceMode === undefined
-        ? "dynamic"
-        : item.resourceMode === "static" || item.resourceMode === "dynamic"
-          ? item.resourceMode
-          : (() => {
-              throw new HttpError(400, `servers[${idx}].resourceMode must be "static" or "dynamic"`);
-            })();
-
-    const staticResources = parseStringList(item.staticResources, `servers[${idx}].staticResources`);
-    const resources = parseStringList(item.resources, `servers[${idx}].resources`);
-
-    return {
-      name,
-      url: parsedUrl.toString(),
-      ...(headers ? { headers } : {}),
-      resourceMode,
-      staticResources,
-      resources,
-    };
-  });
+    sync = rawBody.sync;
+  }
 
   return {
-    bundle: validBundle,
-    servers,
-    updatedAt: new Date().toISOString(),
+    name,
+    url: parsedUrl.toString(),
+    ...(headers ? { headers } : {}),
+    sync,
   };
 }
 
-function parseStringList(value: unknown, label: string): string[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
-    throw new HttpError(400, `${label} must be an array of strings`);
+export function parseRpcCallInput(rawBody: unknown): RpcCallInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
   }
-  return [...value];
+  const server = typeof rawBody.server === "string" ? rawBody.server.trim() : "";
+  if (!server) {
+    throw new HttpError(400, "Missing required 'server' field");
+  }
+  const tool = typeof rawBody.tool === "string" ? rawBody.tool.trim() : "";
+  if (!tool) {
+    throw new HttpError(400, "Missing required 'tool' field");
+  }
+  if (rawBody.arguments !== undefined && !isRecord(rawBody.arguments)) {
+    throw new HttpError(400, "Field 'arguments' must be an object");
+  }
+  return {
+    server,
+    tool,
+    arguments: isRecord(rawBody.arguments) ? rawBody.arguments : {},
+  };
+}
+
+export function parseLoginInput(rawBody: unknown): { deviceName: string; ttlSeconds?: number } {
+  if (rawBody === undefined || rawBody === null) {
+    return { deviceName: "default" };
+  }
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  let deviceName = "default";
+  if (rawBody.deviceName !== undefined) {
+    if (typeof rawBody.deviceName !== "string") {
+      throw new HttpError(400, "Field 'deviceName' must be a string");
+    }
+    const trimmed = rawBody.deviceName.trim();
+    if (!trimmed || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
+      throw new HttpError(400, "Field 'deviceName' must be 1..128 printable characters");
+    }
+    deviceName = trimmed;
+  }
+  let ttlSeconds: number | undefined;
+  if (rawBody.ttlSeconds !== undefined) {
+    if (typeof rawBody.ttlSeconds !== "number") {
+      throw new HttpError(400, "Field 'ttlSeconds' must be a number");
+    }
+    ttlSeconds = rawBody.ttlSeconds;
+  }
+  return { deviceName, ...(ttlSeconds !== undefined ? { ttlSeconds } : {}) };
 }
 
 export class HttpError extends Error {

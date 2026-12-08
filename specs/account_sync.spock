@@ -1,10 +1,10 @@
-// Formal specification of McpfsBundleDO durable sync, Artifacts repo push
-// serialization, and config-version monotonicity.
+// Formal specification of AccountDO multi-repo provisioning, serialized
+// syncServers pushes, pre-commit secret check invariant, and config-version
+// monotonicity on Cloudflare Artifacts.
 //
-// Models both SQLite metadata (synced_ver) and the remote Cloudflare Artifacts
-// Git HEAD (repo_ver). Even with a monotonic SQLite guard, unserialized
-// concurrent syncs (e.g. syncNow racing with an alarm-driven enqueueSync) can
-// push a stale projection on top of a newer commit, regressing repo_ver.
+// Models both SQLite sync_state (synced_ver), the remote u-<userSlug>-servers
+// Artifacts Git HEAD (repo_ver), core repo lazy provisioning (servers + skills),
+// and the pre-commit secret check before pushing projected TypeScript modules.
 
 type Worker;
 
@@ -12,31 +12,49 @@ const MAX_VERSION: Int;
 const GUARD_MONOTONIC: Bool;
 const SERIALIZE_SYNCS: Bool;
 const FOLLOWUP_ON_STALE: Bool;
+const CHECK_SECRETS_BEFORE_PUSH: Bool;
 
 type Version = 0..=MAX_VERSION;
 type JobState = | Idle | Syncing(Version)
 
 struct State {
+    servers_repo_ready: Bool,
+    skills_repo_ready: Bool,
     config_ver: Version,
     synced_ver: Version,
     repo_ver: Version,
     durable_pending: Bool,
+    secret_leaked_to_repo: Bool,
     workers: Map<Worker, JobState>,
 }
 
 impl State {
     action init() -> State {
         State {
+            servers_repo_ready: false,
+            skills_repo_ready: false,
             config_ver: 0,
             synced_ver: 0,
             repo_ver: 0,
             durable_pending: false,
+            secret_leaked_to_repo: false,
             workers: { w -> Idle for w: Worker },
         }
     }
 
-    // PUT /api/bundles/:bundle increments config_ver and marks sync needed.
-    action update_config(self) -> State {
+    // Lazy provisioning of u-<userSlug>-servers and u-<userSlug>-skills on first
+    // login, bootstrap, or sync.
+    action provision_core_repos(self) -> State {
+        require !self.servers_repo_ready || !self.skills_repo_ready;
+        Self {
+            ..self,
+            servers_repo_ready: true,
+            skills_repo_ready: true,
+        }
+    }
+
+    // POST /api/servers/:name or DELETE /api/servers/:name increments config_ver.
+    action update_servers(self) -> State {
         require self.config_ver < MAX_VERSION;
         Self {
             ..self,
@@ -45,28 +63,24 @@ impl State {
         }
     }
 
-    // A sync handler (either synchronous syncNow or durability alarm worker)
-    // begins discovering upstream MCP servers for the current config version.
+    // Either synchronous syncNow or durability alarm syncServers starts discovery.
     action start_sync(self, w: Worker) -> State {
         require self.workers[w] == Idle;
         require self.config_ver > 0;
         require self.durable_pending || self.synced_ver < self.config_ver;
-        // When SERIALIZE_SYNCS is true, the DO sync mutex ensures only one
-        // worker runs executeSync at a time.
         require !SERIALIZE_SYNCS || all other: Worker { self.workers[other] == Idle };
         Self {
             ..self,
+            servers_repo_ready: true,
+            skills_repo_ready: true,
             durable_pending: false,
             workers: self.workers.update(w, Syncing(self.config_ver)),
         }
     }
 
-    // Sync completes pushing to Cloudflare Artifacts and records synced_ver.
-    action finish_sync(self, w: Worker) -> State {
+    // Clean projection completes pre-commit check and pushes to u-<userSlug>-servers.
+    action finish_sync_clean(self, w: Worker) -> State {
         require let Syncing(v) = self.workers[w];
-        // Without pre-push serialization/version check, pushing clones remote
-        // HEAD and commits v's projection on top, regressing repo_ver if a
-        // newer version already pushed.
         let next_repo = if SERIALIZE_SYNCS {
             if self.config_ver > v { self.repo_ver } else { v }
         } else {
@@ -87,34 +101,53 @@ impl State {
         }
     }
 
+    // An upstream tool description accidentally echoes a stored secret into
+    // projected TS files. With CHECK_SECRETS_BEFORE_PUSH, AccountDO aborts the
+    // push before committing; without it, the secret lands in Artifacts Git.
+    action finish_sync_with_tainted_projection(self, w: Worker) -> State {
+        require let Syncing(_) = self.workers[w];
+        require !CHECK_SECRETS_BEFORE_PUSH;
+        Self {
+            ..self,
+            secret_leaked_to_repo: true,
+            workers: self.workers.update(w, Idle),
+        }
+    }
+
     action next(self) -> State {
         any {
-            self.update_config(),
+            self.provision_core_repos(),
+            self.update_servers(),
             any w: Worker {
                 any {
                     self.start_sync(w),
-                    self.finish_sync(w),
+                    self.finish_sync_clean(w),
+                    self.finish_sync_with_tainted_projection(w),
                 }
             },
         }
     }
 
-    // Safety: synced metadata never exceeds the latest configured version.
     fn synced_never_exceeds_config(self) -> Bool {
         self.synced_ver <= self.config_ver && self.repo_ver <= self.config_ver
     }
 
-    // Step safety: SQLite synced_ver never regresses.
+    fn core_repos_ready_when_synced(self) -> Bool {
+        self.repo_ver == 0 || (self.servers_repo_ready && self.skills_repo_ready)
+    }
+
+    fn no_secrets_in_artifacts(self) -> Bool {
+        !self.secret_leaked_to_repo
+    }
+
     fn synced_monotonic(self, next: State) -> Bool {
         next.synced_ver >= self.synced_ver
     }
 
-    // Step safety: Artifacts Git repo HEAD never regresses to an older config version.
     fn repo_monotonic(self, next: State) -> Bool {
         next.repo_ver >= self.repo_ver
     }
 
-    // Liveness: once config updates stop, both SQLite and Artifacts repo converge.
     fn always_converges() -> Temporal {
         leads_to(
             |s: State| s.synced_ver < s.config_ver || s.repo_ver < s.config_ver,
@@ -129,9 +162,14 @@ model safe {
     const GUARD_MONOTONIC = true;
     const SERIALIZE_SYNCS = true;
     const FOLLOWUP_ON_STALE = true;
+    const CHECK_SECRETS_BEFORE_PUSH = true;
     init = State::init;
     next = State::next;
-    invariants = [State::synced_never_exceeds_config];
+    invariants = [
+        State::synced_never_exceeds_config,
+        State::core_repos_ready_when_synced,
+        State::no_secrets_in_artifacts,
+    ];
     step_properties = [State::synced_monotonic, State::repo_monotonic];
     properties = [State::always_converges];
     fairness = [
@@ -139,7 +177,7 @@ model safe {
             weakly_fair(|s: State| s.start_sync(w))
         },
         all w: Worker {
-            weakly_fair(|s: State| s.finish_sync(w))
+            weakly_fair(|s: State| s.finish_sync_clean(w))
         },
     ];
     deadlock = false;
@@ -155,8 +193,6 @@ model bug_stale_overwrite {
     expect = step_property(State::synced_monotonic);
 }
 
-// Proves that even with GUARD_MONOTONIC = true in SQLite, allowing concurrent
-// syncNow + enqueueSync regresses the Artifacts Git repo to an older version.
 model bug_concurrent_repo_regression {
     ..safe;
     const GUARD_MONOTONIC = true;
@@ -165,4 +201,12 @@ model bug_concurrent_repo_regression {
     properties = [];
     fairness = [];
     expect = step_property(State::repo_monotonic);
+}
+
+model bug_secret_leak_to_artifacts {
+    ..safe;
+    const CHECK_SECRETS_BEFORE_PUSH = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::no_secrets_in_artifacts);
 }

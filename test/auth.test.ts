@@ -4,7 +4,7 @@ import {
   clearJwksCache,
   isFixtureEnabled,
 } from "../src/auth";
-import { HttpError, parseBundleConfigInput } from "../src/types";
+import { HttpError, parseServerUpsertInput } from "../src/types";
 
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = "";
@@ -26,7 +26,7 @@ async function signRs256Jwt(
 
 describe("control-plane authentication", () => {
   it("fails closed (503) on remote hosts when no auth env vars are configured", async () => {
-    const url = new URL("https://mcpfs.example.com/api/bundles/prod/tokens");
+    const url = new URL("https://mcpfs.example.com/api/login");
     const req = new Request(url, {
       method: "POST",
       headers: {
@@ -98,7 +98,6 @@ describe("control-plane authentication", () => {
     const url = new URL("https://mcpfs.example.com/api/whoami");
     const nowSec = Math.floor(Date.now() / 1000);
 
-    // Valid token -> extracts verified email from JWT claims (ignoring spoofed header)
     const validJwt = await signRs256Jwt(
       keyPair.privateKey,
       { alg: "RS256", kid: "k1", typ: "JWT" },
@@ -123,7 +122,6 @@ describe("control-plane authentication", () => {
     );
     expect(ok).toEqual({ authMode: "cloudflare-access", user: "real@example.com" });
 
-    // Expired JWT -> 401
     const expiredJwt = await signRs256Jwt(
       keyPair.privateKey,
       { alg: "RS256", kid: "k1" },
@@ -143,7 +141,6 @@ describe("control-plane authentication", () => {
       ),
     ).rejects.toMatchObject({ status: 401 });
 
-    // Wrong AUD -> 401
     const wrongAudJwt = await signRs256Jwt(
       keyPair.privateKey,
       { alg: "RS256", kid: "k1" },
@@ -163,7 +160,6 @@ describe("control-plane authentication", () => {
       ),
     ).rejects.toMatchObject({ status: 401 });
 
-    // Tampered payload -> 401
     const [h, , s] = validJwt.split(".");
     const fakePayload = base64UrlEncode(
       new TextEncoder().encode(
@@ -196,28 +192,18 @@ describe("control-plane authentication", () => {
     ).toBe(true);
   });
 
-  it("rejects invalid HTTP header names and CR/LF header injection in bundle config", () => {
+  it("rejects invalid HTTP header names and CR/LF header injection in server config", () => {
     expect(() =>
-      parseBundleConfigInput("demo", {
-        servers: [
-          {
-            name: "s1",
-            url: "https://example.com/mcp",
-            headers: { "Bad Header": "ok" },
-          },
-        ],
+      parseServerUpsertInput("s1", {
+        url: "https://example.com/mcp",
+        headers: { "Bad Header": "ok" },
       }),
     ).toThrow(HttpError);
 
     expect(() =>
-      parseBundleConfigInput("demo", {
-        servers: [
-          {
-            name: "s1",
-            url: "https://example.com/mcp",
-            headers: { Authorization: "Bearer ok\r\nX-Injected: 1" },
-          },
-        ],
+      parseServerUpsertInput("s1", {
+        url: "https://example.com/mcp",
+        headers: { Authorization: "Bearer ok\r\nX-Injected: 1" },
       }),
     ).toThrow(HttpError);
   });

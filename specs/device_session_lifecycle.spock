@@ -1,0 +1,236 @@
+// Formal specification of AccountDO device session lifecycle:
+// - POST /api/login mints hashed device tokens into SQLite device_sessions.
+// - DELETE /api/sessions/:deviceId and DELETE /api/sessions immediately revoke
+//   sessions and update the single named DurabilityAlarms slot (pruneExpiredSessions).
+// - verifyDeviceToken rejects revoked and expired tokens.
+// - pruneExpiredSessions always tracks the earliest remaining expiry and
+//   reschedules after each prune pass so expired rows never orphan in SQLite.
+
+const MAX_TIME: Int;
+const SCHEDULE_EARLIEST_ONLY: Bool;
+const RESCHEDULE_AFTER_PRUNE: Bool;
+const REJECT_REVOKED_OR_EXPIRED: Bool;
+
+type Time = 0..=MAX_TIME;
+type SessionStatus = | Absent | Active(Time) | Revoked
+
+struct State {
+    now: Time,
+    dev_early: SessionStatus,
+    dev_late: SessionStatus,
+    alarm_at: Option<Time>,
+    unauthorized_accepted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            dev_early: Absent,
+            dev_late: Absent,
+            alarm_at: None,
+            unauthorized_accepted: false,
+        }
+    }
+
+    action login_early(self) -> State {
+        require self.dev_early == Absent;
+        require self.now + 1 <= MAX_TIME;
+        let exp = self.now + 1;
+        let next_alarm = match self.alarm_at {
+            Some(cur) => if SCHEDULE_EARLIEST_ONLY && cur < exp { Some(cur) } else { Some(exp) },
+            None => Some(exp),
+        };
+        Self {
+            ..self,
+            dev_early: Active(exp),
+            alarm_at: next_alarm,
+        }
+    }
+
+    action login_late(self) -> State {
+        require self.dev_late == Absent;
+        require self.now + 2 <= MAX_TIME;
+        let exp = self.now + 2;
+        let next_alarm = match self.alarm_at {
+            Some(cur) => if SCHEDULE_EARLIEST_ONLY && cur < exp { Some(cur) } else { Some(exp) },
+            None => Some(exp),
+        };
+        Self {
+            ..self,
+            dev_late: Active(exp),
+            alarm_at: next_alarm,
+        }
+    }
+
+    // DELETE /api/sessions/:deviceId deletes the session row and reschedules alarm.
+    action revoke_early(self) -> State {
+        require let Active(_) = self.dev_early;
+        let next_alarm = match self.dev_late {
+            Active(e2) => Some(e2),
+            _ => None,
+        };
+        Self {
+            ..self,
+            dev_early: Revoked,
+            alarm_at: next_alarm,
+        }
+    }
+
+    // DELETE /api/sessions revokes all sessions and cancels alarm.
+    action revoke_all(self) -> State {
+        require self.dev_early != Absent || self.dev_late != Absent;
+        let next_early = match self.dev_early {
+            Active(_) => Revoked,
+            other => other,
+        };
+        let next_late = match self.dev_late {
+            Active(_) => Revoked,
+            other => other,
+        };
+        Self {
+            ..self,
+            dev_early: next_early,
+            dev_late: next_late,
+            alarm_at: None,
+        }
+    }
+
+    // A client presents the early device token to POST /api/rpc or GET /api/bootstrap.
+    action attempt_use_early(self) -> State {
+        require self.dev_early != Absent;
+        let is_valid = match self.dev_early {
+            Active(exp) => self.now < exp,
+            _ => false,
+        };
+        let bad_accept = !REJECT_REVOKED_OR_EXPIRED && !is_valid;
+        Self {
+            ..self,
+            unauthorized_accepted: self.unauthorized_accepted || bad_accept,
+        }
+    }
+
+    action tick(self) -> State {
+        require self.now < MAX_TIME;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    action run_prune(self) -> State {
+        require let Some(at) = self.alarm_at;
+        require self.now >= at;
+        let next_early = match self.dev_early {
+            Active(e) => if e <= self.now { Absent } else { Active(e) },
+            other => other,
+        };
+        let next_late = match self.dev_late {
+            Active(e) => if e <= self.now { Absent } else { Active(e) },
+            other => other,
+        };
+        let next_alarm = if RESCHEDULE_AFTER_PRUNE {
+            match next_early {
+                Active(e1) => match next_late {
+                    Active(e2) => if e1 <= e2 { Some(e1) } else { Some(e2) },
+                    _ => Some(e1),
+                },
+                _ => match next_late {
+                    Active(e2) => Some(e2),
+                    _ => None,
+                },
+            }
+        } else {
+            None
+        };
+        Self {
+            ..self,
+            dev_early: next_early,
+            dev_late: next_late,
+            alarm_at: next_alarm,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.login_early(),
+            self.login_late(),
+            self.revoke_early(),
+            self.revoke_all(),
+            self.attempt_use_early(),
+            self.tick(),
+            self.run_prune(),
+        }
+    }
+
+    fn alarm_covers_earliest(self) -> Bool {
+        let early_ok = match self.dev_early {
+            Active(e) => match self.alarm_at {
+                Some(at) => at <= e,
+                None => false,
+            },
+            _ => true,
+        };
+        let late_ok = match self.dev_late {
+            Active(e) => match self.alarm_at {
+                Some(at) => at <= e,
+                None => false,
+            },
+            _ => true,
+        };
+        early_ok && late_ok
+    }
+
+    fn no_unauthorized_use(self) -> Bool {
+        !self.unauthorized_accepted
+    }
+
+    fn active_sessions_eventually_pruned() -> Temporal {
+        leads_to(
+            |s: State| match s.dev_early { Active(_) => true, _ => false }
+                || match s.dev_late { Active(_) => true, _ => false },
+            |s: State| match s.dev_early { Active(_) => false, _ => true }
+                && match s.dev_late { Active(_) => false, _ => true },
+        )
+    }
+}
+
+model safe {
+    const MAX_TIME = 4;
+    const SCHEDULE_EARLIEST_ONLY = true;
+    const RESCHEDULE_AFTER_PRUNE = true;
+    const REJECT_REVOKED_OR_EXPIRED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::alarm_covers_earliest, State::no_unauthorized_use];
+    properties = [State::active_sessions_eventually_pruned];
+    fairness = [
+        weakly_fair(|s: State| s.tick()),
+        weakly_fair(|s: State| s.run_prune()),
+    ];
+    deadlock = false;
+}
+
+model bug_overwrite_earlier_alarm {
+    ..safe;
+    const SCHEDULE_EARLIEST_ONLY = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::alarm_covers_earliest);
+}
+
+model bug_orphaned_remaining_session {
+    ..safe;
+    const RESCHEDULE_AFTER_PRUNE = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::alarm_covers_earliest);
+}
+
+model bug_revoked_token_accepted {
+    ..safe;
+    const REJECT_REVOKED_OR_EXPIRED = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::no_unauthorized_use);
+}

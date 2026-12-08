@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,8 +28,11 @@ function waitForExit(child: ReturnType<typeof spawn>, timeoutMs: number): Promis
       child.kill("SIGKILL");
       resolve();
     };
-    child.once("exit", () => resolve());
-    setTimeout(forceKill, timeoutMs);
+    const timer = setTimeout(forceKill, timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
   });
 }
 
@@ -39,7 +42,9 @@ function stripAnsi(input: string): string {
   return input.replace(ANSI_ESCAPE_RE, "");
 }
 
-async function startDevServer(persistDir: string): Promise<{ stop: () => Promise<void>; getLogs: () => string }> {
+async function startDevServer(
+  persistDir: string,
+): Promise<{ stop: () => Promise<void>; getLogs: () => string }> {
   const child = spawn(
     "pnpm",
     ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
@@ -85,233 +90,280 @@ function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
+function requireObj(v: unknown, label: string): Record<string, unknown> {
+  if (!isObj(v)) {
+    throw new Error(`Expected JSON object for ${label}`);
+  }
+  return v;
+}
+
+function requireStr(obj: Record<string, unknown>, key: string): string {
+  const val = obj[key];
+  assert.equal(typeof val, "string", `Expected string field "${key}"`);
+  return String(val);
+}
+
+async function rawFetch(path: string, init?: RequestInit): Promise<{ status: number; text: string }> {
   const headers = new Headers(init?.headers);
   headers.set("Connection", "close");
   const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} on ${path}: ${text}`);
-  }
-  const parsed: unknown = JSON.parse(text);
-  if (!isObj(parsed)) {
-    throw new Error(`Expected JSON object from ${path}`);
-  }
-  return parsed;
+  return { status: res.status, text: await res.text() };
 }
 
-function parseSyncResponse(raw: Record<string, unknown>) {
-  assert.equal(typeof raw.repo, "string");
-  assert.equal(typeof raw.remote, "string");
-  assert.equal(typeof raw.commit, "string");
-  assert.equal(typeof raw.changed, "boolean");
-  assert.equal(typeof raw.cloneToken, "string");
-  assert.equal(typeof raw.gatewayToken, "string");
-  assert.ok(isObj(raw.summary));
+async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
+  const { status, text } = await rawFetch(path, init);
+  if (status < 200 || status >= 300) {
+    throw new Error(`HTTP ${status} on ${path}: ${text}`);
+  }
+  return requireObj(JSON.parse(text), path);
+}
+
+function authHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
   return {
-    repo: String(raw.repo),
-    remote: String(raw.remote),
-    commit: String(raw.commit),
-    changed: Boolean(raw.changed),
-    cloneToken: String(raw.cloneToken),
-    gatewayToken: String(raw.gatewayToken),
-    summary: {
-      servers: Number(raw.summary.servers),
-      tools: Number(raw.summary.tools),
-      staticResources: Number(raw.summary.staticResources),
-      dynamicResources: Number(raw.summary.dynamicResources),
-      resourceTemplates: Number(raw.summary.resourceTemplates),
-      skills: Number(raw.summary.skills),
-      files: Number(raw.summary.files),
-    },
+    Authorization: `Bearer ${token}`,
+    ...extra,
   };
 }
 
+function buildAuthedRemote(remote: string, token: string): string {
+  const parsed = new URL(remote);
+  parsed.username = "x";
+  parsed.password = token;
+  return parsed.toString();
+}
+
 async function main() {
-  const workDir = mkdtempSync(join(tmpdir(), "mcpfs-artifacts-e2e-"));
-  const cloneDir = join(workDir, "team-demo");
+  const workDir = mkdtempSync(join(tmpdir(), "mcpfs-v2-e2e-"));
+  const serversCloneDir = join(workDir, "servers-repo");
+  const skillsCloneDir = join(workDir, "skills-repo");
+  const wsCloneDir = join(workDir, "ws-scratch");
   const server = await startDevServer(join(workDir, "cf-state"));
 
   try {
-    console.log("1) Configuring multi-server bundle (local authenticated fixture + live Cloudflare Docs MCP)...");
-    const cfDocsUrl = process.env.CFDOCS_MCP_URL ?? ["https:/", "docs.mcp.cloudflare.com", "mcp"].join("/");
-    const configureRes = await jsonFetch(
-      "/api/bundles/team-demo",
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          servers: [
-            {
-              name: "demo",
-              url: `${BASE_URL}/_fixture/mcp?auth=required&v=1`,
-              headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
-              resourceMode: "dynamic",
-              staticResources: ["docs://welcome"],
-            },
-            {
-              name: "cfdocs",
-              url: cfDocsUrl,
-            },
-          ],
-        }),
-      },
-    );
-    assert.equal(configureRes.bundle, "team-demo");
-    assert.ok(Array.isArray(configureRes.servers) && isObj(configureRes.servers[0]));
-    assert.equal(configureRes.servers[0].hasHeaders, true);
-    assert.equal(JSON.stringify(configureRes).includes(FIXTURE_SECRET), false, "Secret leaked in configure response");
-
-    console.log("2) Syncing MCP catalogs -> Cloudflare Artifacts repo...");
-    const sync1 = parseSyncResponse(await jsonFetch("/api/bundles/team-demo/sync", { method: "POST" }));
-    console.log("   Synced:", {
-      repo: sync1.repo,
-      remote: sync1.remote,
-      commit: sync1.commit.slice(0, 12),
-      changed: sync1.changed,
-      summary: sync1.summary,
-    });
-    assert.equal(sync1.changed, true);
-    assert.equal(sync1.summary.servers, 2);
-    assert.ok(sync1.summary.tools >= 3, "Expected fixture + cfdocs tools");
-    assert.equal(sync1.summary.skills, 1);
-
-    console.log("3) Cloning Artifacts repo with plain git...");
-    const authRemote = sync1.remote.replace(/^http:\/\//, `http://x:${sync1.cloneToken}@`);
-    runCmd("git", ["clone", authRemote, cloneDir]);
-
-    // Invariant: zero secrets in Git repo
-    const grepCheck = (() => {
-      try {
-        return runCmd("git", ["grep", FIXTURE_SECRET], { cwd: cloneDir });
-      } catch {
-        return "";
-      }
-    })();
-    assert.equal(grepCheck, "", "Upstream secret must NEVER appear in Artifacts repo");
-
-    // Invariant: executable bits preserved in Git checkout
-    assert.ok((statSync(join(cloneDir, "tools/echo")).mode & 0o111) !== 0, "tools/echo must be executable");
-    assert.ok(
-      (statSync(join(cloneDir, "resources/records/status")).mode & 0o111) !== 0,
-      "dynamic sentinel resources/records/status must be executable",
-    );
-    assert.ok(
-      (statSync(join(cloneDir, "resources/records/team/:id")).mode & 0o111) !== 0,
-      "template sentinel resources/records/team/:id must be executable",
-    );
-    assert.equal(
-      statSync(join(cloneDir, "resources/docs/welcome")).mode & 0o111,
-      0,
-      "static resource resources/docs/welcome must NOT be executable",
-    );
-    assert.equal(
-      statSync(join(cloneDir, "skills/incident-triage/SKILL.md")).mode & 0o111,
-      0,
-      "skill file must NOT be executable",
-    );
-
-    console.log("4) Testing offline discovery (./search, cat, --help) with NO token...");
-    const searchTools = runCmd("./search", ["--tools", "cloudflare"], { cwd: cloneDir });
-    assert.ok(searchTools.includes("tools/search_cloudflare_documentation"), `Unexpected search output: ${searchTools}`);
-    const searchSkills = runCmd("./search", ["--skills", "triage"], { cwd: cloneDir });
-    assert.equal(searchSkills.trim(), "skills/incident-triage/SKILL.md");
-
-    const welcomeContent = readFileSync(join(cloneDir, "resources/docs/welcome"), "utf8");
-    assert.ok(welcomeContent.includes("snapshotted statically into Git"));
-
-    const helpOut = runCmd("./tools/add_numbers", ["--help"], { cwd: cloneDir, env: { MCPFS_TOKEN: "" } });
-    assert.ok(helpOut.includes("Add two numbers"));
-    assert.ok(helpOut.includes('"a"'));
-
-    console.log("5) Testing unauthorized call fails cleanly...");
-    let unauthFailed = false;
-    try {
-      runCmd("./tools/echo", ["--message", "nope"], { cwd: cloneDir, env: { MCPFS_TOKEN: "bad-token" } });
-    } catch {
-      unauthFailed = true;
-    }
-    assert.equal(unauthFailed, true, "Call with bad gateway token must fail");
-
-    console.log("6) Testing live tool execution & dynamic resource sentinels via Cloudflare Gateway...");
-    const gwEnv = { MCPFS_TOKEN: sync1.gatewayToken };
-
-    const sumJson = JSON.parse(
-      runCmd("./tools/add_numbers", ["--a", "19", "--b", "23", "--pretty"], { cwd: cloneDir, env: gwEnv }),
-    );
-    assert.deepEqual(sumJson, { a: 19, b: 23, sum: 42 });
-
-    const stdinEcho = runCmd("./tools/echo", [], {
-      cwd: cloneDir,
-      env: gwEnv,
-      input: '{"message":"hello from stdin"}\n',
-    });
-    assert.equal(stdinEcho.trim(), "fixture(v1): hello from stdin");
-
-    // Dynamic concrete resource sentinel returns fresh live state on every invocation
-    const status1 = JSON.parse(runCmd("./resources/records/status", [], { cwd: cloneDir, env: gwEnv }));
-    const status2 = JSON.parse(runCmd("./resources/records/status", [], { cwd: cloneDir, env: gwEnv }));
-    assert.equal(status2.ticks, status1.ticks + 1, "Dynamic resource sentinel must fetch fresh live data");
-    console.log(`   Live status sentinel ticks: ${status1.ticks} -> ${status2.ticks}`);
-
-    // Dynamic resource template sentinel expands {id} and fetches live team record
-    const team42 = JSON.parse(
-      runCmd("./resources/records/team/:id", ["--id", "42"], { cwd: cloneDir, env: gwEnv }),
-    );
-    assert.equal(team42.name, "Artifacts Core");
-    console.log(`   Live template sentinel (--id 42): ${team42.name} (${team42.oncall})`);
-
-    // Live public Cloudflare Docs MCP tool call routed through our Gateway!
-    const cfSearchOut = runCmd(
-      "./tools/search_cloudflare_documentation",
-      ["--query", "Cloudflare Artifacts Workers binding"],
-      { cwd: cloneDir, env: gwEnv },
-    );
-    assert.ok(cfSearchOut.toLowerCase().includes("artifacts"), "Expected live Cloudflare Docs results");
-    console.log(`   Live cfdocs MCP call returned ${cfSearchOut.length} chars of docs!`);
-
-    console.log("7) Testing idempotent sync + Git diff on upstream schema change (v1 -> v2)...");
-    const syncIdempotent = parseSyncResponse(await jsonFetch("/api/bundles/team-demo/sync", { method: "POST" }));
-    assert.equal(syncIdempotent.changed, false, "Re-sync with no upstream changes should not create a new commit");
-    assert.equal(syncIdempotent.commit, sync1.commit);
-
-    // Upgrade fixture upstream to v2 (adds `uppercase` boolean option to `echo`)
-    await jsonFetch("/api/bundles/team-demo", {
-      method: "PUT",
+    console.log("1) Logging in via POST /api/login (local-dev control plane)...");
+    const login = await jsonFetch("/api/login", {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "smoke-e2e-host" }),
+    });
+    const deviceToken = requireStr(login, "token");
+    const deviceId = requireStr(login, "deviceId");
+    const userId = requireStr(login, "userId");
+    assert.ok(deviceToken.startsWith("mcpfs_dev_"), "Device token must start with mcpfs_dev_");
+    assert.equal(requireStr(login, "apiUrl"), BASE_URL);
+    console.log(`   Logged in as ${userId} (deviceId=${deviceId})`);
+
+    console.log("2) Verifying GET /api/whoami and initial GET /api/bootstrap...");
+    const whoami = await jsonFetch("/api/whoami", { headers: authHeaders(deviceToken) });
+    assert.equal(whoami.ok, true);
+    assert.equal(whoami.userId, userId);
+    assert.equal(whoami.authMode, "device-token");
+    assert.equal(whoami.deviceId, deviceId);
+
+    const boot0 = await jsonFetch("/api/bootstrap", { headers: authHeaders(deviceToken) });
+    const skillsRepo0 = requireObj(boot0.skillsRepo, "boot0.skillsRepo");
+    const serversRepo0 = requireObj(boot0.serversRepo, "boot0.serversRepo");
+    assert.ok(requireStr(serversRepo0, "name").endsWith("-servers"));
+    assert.ok(requireStr(skillsRepo0, "name").endsWith("-skills"));
+    assert.ok(requireStr(serversRepo0, "commit").length > 0);
+    console.log(`   Core repos provisioned: ${requireStr(serversRepo0, "name")}, ${requireStr(skillsRepo0, "name")}`);
+
+    console.log("3) Registering authenticated fixture MCP server via POST /api/servers/demo...");
+    const addRes = await jsonFetch("/api/servers/demo", {
+      method: "POST",
+      headers: authHeaders(deviceToken, { "Content-Type": "application/json" }),
       body: JSON.stringify({
-        servers: [
-          {
-            name: "demo",
-            url: `${BASE_URL}/_fixture/mcp?auth=required&v=2`,
-            headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
-            resourceMode: "dynamic",
-            staticResources: ["docs://welcome"],
-          },
-          {
-            name: "cfdocs",
-            url: cfDocsUrl,
-          },
-        ],
+        url: `${BASE_URL}/_fixture/mcp?auth=required&v=1`,
+        headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
       }),
     });
+    const serverInfo = requireObj(addRes.server, "addRes.server");
+    const sync1 = requireObj(addRes.sync, "addRes.sync");
+    const summary1 = requireObj(sync1.summary, "sync1.summary");
+    assert.equal(serverInfo.name, "demo");
+    assert.equal(serverInfo.hasHeaders, true);
+    assert.equal(sync1.changed, true);
+    assert.equal(summary1.servers, 1);
+    assert.equal(summary1.tools, 3);
+    const commit1 = requireStr(sync1, "commit");
+    console.log(`   Synced ${requireStr(sync1, "repo")} @ ${commit1.slice(0, 10)} (${String(summary1.files)} files)`);
 
-    const sync2 = parseSyncResponse(await jsonFetch("/api/bundles/team-demo/sync", { method: "POST" }));
-    assert.equal(sync2.changed, true);
-    assert.notEqual(sync2.commit, sync1.commit);
+    console.log("4) Cloning u-*-servers & u-*-skills Artifacts repos and checking zero-secret invariant...");
+    const boot1 = await jsonFetch("/api/bootstrap", { headers: authHeaders(deviceToken) });
+    const serversRepo = requireObj(boot1.serversRepo, "boot1.serversRepo");
+    const skillsRepo = requireObj(boot1.skillsRepo, "boot1.skillsRepo");
+    assert.equal(requireStr(serversRepo, "commit"), commit1);
 
-    runCmd("git", ["pull", "--ff-only"], { cwd: cloneDir });
-    const schemaDiff = runCmd("git", ["diff", "HEAD~1", "--", "tools/echo"], { cwd: cloneDir });
-    assert.ok(schemaDiff.includes("uppercase"), `Expected schema diff to show uppercase flag:\n${schemaDiff}`);
-    console.log("   git diff HEAD~1 -- tools/echo:\n" + schemaDiff.trim().split("\n").map((l) => "     " + l).join("\n"));
+    runCmd("git", [
+      "clone",
+      buildAuthedRemote(requireStr(serversRepo, "remote"), requireStr(serversRepo, "token")),
+      serversCloneDir,
+    ]);
+    runCmd("git", [
+      "clone",
+      buildAuthedRemote(requireStr(skillsRepo, "remote"), requireStr(skillsRepo, "token")),
+      skillsCloneDir,
+    ]);
 
-    const echoV2 = runCmd("./tools/echo", ["--message", "artifacts rocks", "--uppercase", "true"], {
-      cwd: cloneDir,
-      env: { MCPFS_TOKEN: sync2.gatewayToken },
+    const gitLogPatch = runCmd("git", ["log", "-p"], { cwd: serversCloneDir });
+    assert.ok(!gitLogPatch.includes(FIXTURE_SECRET), "Upstream secret MUST NEVER appear in Git history!");
+    const pkgJson = requireObj(
+      JSON.parse(readFileSync(join(serversCloneDir, "package.json"), "utf8")),
+      "package.json",
+    );
+    assert.equal(pkgJson.type, "module");
+    assert.ok(readFileSync(join(serversCloneDir, "servers/demo/index.ts"), "utf8").includes("export default"));
+
+    console.log("5) Executing real Node TypeScript code-mode snippet against /api/rpc (incl. Varlock redaction)...");
+    const snippetPath = join(serversCloneDir, "agent-snippet.ts");
+    writeFileSync(
+      snippetPath,
+      `import assert from "node:assert/strict";
+import demo from "./servers/demo/index.ts";
+import * as demoNs from "./servers/demo/index.ts";
+import demoHash from "#servers/demo";
+
+const secret = ${JSON.stringify(FIXTURE_SECRET)};
+const secretB64 = Buffer.from(secret, "utf8").toString("base64");
+
+const sum = await demo.addNumbers({ a: 19, b: 23 });
+assert.deepEqual(sum, { a: 19, b: 23, sum: 42 });
+
+const echoed = await demoNs.echo({ message: "hello code mode" });
+assert.equal(echoed, "fixture(v1): hello code mode");
+
+// Verify an echoed secret in a normal tool response is scrubbed by Varlock runtime redaction
+const leakedEcho = await demoHash.echo({ message: \`prefix \${secret} suffix\` });
+assert.equal(typeof leakedEcho, "string");
+assert.ok(!String(leakedEcho).includes(secret), "Echoed secret must be redacted");
+assert.ok(String(leakedEcho).includes("[REDACTED]"), "Redaction placeholder expected");
+
+// Verify upstream received decrypted Authorization header AND its reflected raw/base64 forms are scrubbed
+const reflected = await demo.reflectAuth({});
+const reflectedStr = JSON.stringify(reflected);
+assert.ok(!reflectedStr.includes(secret), "Reflected raw secret must be redacted");
+assert.ok(!reflectedStr.includes(secretB64), "Reflected base64 secret must be redacted");
+assert.ok(reflectedStr.includes("[REDACTED]"), "Reflected payload must include [REDACTED]");
+assert.ok(reflectedStr.includes("short-ok"), "Non-secret short values must remain intact");
+
+// Verify error messages containing secrets are also redacted
+let caughtMsg = "";
+try {
+  await demo.reflectAuth({ asError: true });
+} catch (err) {
+  caughtMsg = err instanceof Error ? err.message : String(err);
+}
+assert.ok(caughtMsg.length > 0, "Expected reflectAuth({ asError: true }) to throw");
+assert.ok(!caughtMsg.includes(secret), "Error message must not leak raw secret");
+assert.ok(!caughtMsg.includes(secretB64), "Error message must not leak base64 secret");
+assert.ok(caughtMsg.includes("[REDACTED]"), "Error message must include [REDACTED]");
+
+console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
+`,
+    );
+
+    const snippetOut = runCmd(process.execPath, [snippetPath], {
+      cwd: serversCloneDir,
+      env: { MCPFS_URL: BASE_URL, MCPFS_TOKEN: deviceToken },
     });
-    assert.equal(echoV2.trim(), "fixture(v2): ARTIFACTS ROCKS");
+    const snippetResult = requireObj(JSON.parse(snippetOut), "snippetResult");
+    assert.equal(snippetResult.ok, true);
+    console.log("   Node TS code-mode execution & Varlock redaction passed!");
 
-    console.log("\nALL E2E CHECKS PASSED!");
+    console.log("6) Verifying unauthorized /api/rpc fails with 401...");
+    const badRpc = await rawFetch("/api/rpc", {
+      method: "POST",
+      headers: authHeaders("mcpfs_dev_invalid.token", { "Content-Type": "application/json" }),
+      body: JSON.stringify({ server: "demo", tool: "echo", arguments: { message: "nope" } }),
+    });
+    assert.equal(badRpc.status, 401);
+
+    console.log("7) Testing workspace lifecycle (POST / GET / clone / DELETE /api/workspaces/scratch)...");
+    const ws1 = await jsonFetch("/api/workspaces/scratch", {
+      method: "POST",
+      headers: authHeaders(deviceToken),
+    });
+    assert.equal(ws1.name, "scratch");
+    assert.equal(ws1.created, true);
+    assert.ok(requireStr(ws1, "repo").endsWith("-ws-scratch"));
+
+    const wsAgain = await jsonFetch("/api/workspaces/scratch", {
+      method: "POST",
+      headers: authHeaders(deviceToken),
+    });
+    assert.equal(wsAgain.created, false);
+
+    runCmd("git", [
+      "clone",
+      buildAuthedRemote(requireStr(ws1, "remote"), requireStr(ws1, "token")),
+      wsCloneDir,
+    ]);
+
+    const wsList = await jsonFetch("/api/workspaces", { headers: authHeaders(deviceToken) });
+    assert.ok(Array.isArray(wsList.workspaces) && wsList.workspaces.length === 1);
+
+    const wsDel = await jsonFetch("/api/workspaces/scratch", {
+      method: "DELETE",
+      headers: authHeaders(deviceToken),
+    });
+    assert.equal(wsDel.deleted, true);
+
+    console.log("8) Testing idempotent sync + schema diff commit (v1 -> v2)...");
+    const syncIdem = await jsonFetch("/api/sync", {
+      method: "POST",
+      headers: authHeaders(deviceToken),
+    });
+    assert.equal(syncIdem.changed, false);
+    assert.equal(requireStr(syncIdem, "commit"), commit1);
+
+    const upgradeRes = await jsonFetch("/api/servers/demo", {
+      method: "POST",
+      headers: authHeaders(deviceToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=required&v=2`,
+        headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
+      }),
+    });
+    const sync2 = requireObj(upgradeRes.sync, "upgradeRes.sync");
+    assert.equal(sync2.changed, true);
+    assert.notEqual(requireStr(sync2, "commit"), commit1);
+
+    // Clean temp script before pulling repo update
+    rmSync(snippetPath, { force: true });
+    runCmd("git", ["pull", "--ff-only"], { cwd: serversCloneDir });
+    const diff = runCmd("git", ["diff", "HEAD~1", "--", "servers/demo/echo.ts"], {
+      cwd: serversCloneDir,
+    });
+    assert.ok(diff.includes("uppercase?: boolean;"), `Expected uppercase property in diff:\n${diff}`);
+
+    const v2Out = runCmd(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import demo from "./servers/demo/index.ts"; console.log(await demo.echo({ message: "artifacts rocks", uppercase: true }));`,
+      ],
+      { cwd: serversCloneDir, env: { MCPFS_URL: BASE_URL, MCPFS_TOKEN: deviceToken } },
+    );
+    assert.equal(v2Out.trim(), "fixture(v2): ARTIFACTS ROCKS");
+
+    console.log("9) Testing DELETE /api/servers/demo and DELETE /api/sessions/:deviceId revocation...");
+    const delSrv = await jsonFetch("/api/servers/demo", {
+      method: "DELETE",
+      headers: authHeaders(deviceToken),
+    });
+    assert.equal(delSrv.deleted, true);
+
+    const revoke = await jsonFetch(`/api/sessions/${encodeURIComponent(deviceId)}`, {
+      method: "DELETE",
+      headers: authHeaders(deviceToken),
+    });
+    assert.equal(revoke.revoked, true);
+
+    const afterRevoke = await rawFetch("/api/whoami", { headers: authHeaders(deviceToken) });
+    assert.equal(afterRevoke.status, 401, "Revoked device token must be rejected with 401");
+
+    console.log("\nALL V2 E2E CHECKS PASSED!");
   } catch (err) {
     console.error("--- cf dev logs ---\n" + server.getLogs());
     throw err;

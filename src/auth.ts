@@ -1,3 +1,4 @@
+import { isLoopbackHostname, base64UrlDecode } from "./secrets";
 import { HttpError, isRecord } from "./types";
 
 export interface ControlPlaneAuthEnv {
@@ -5,6 +6,7 @@ export interface ControlPlaneAuthEnv {
   readonly CF_ACCESS_AUD?: string;
   readonly MCPFS_ADMIN_TOKEN?: string;
   readonly MCPFS_ENABLE_FIXTURE?: string;
+  readonly MCPFS_MASTER_KEY?: string;
 }
 
 export interface ControlPlaneIdentity {
@@ -22,8 +24,7 @@ const CLOCK_SKEW_SECONDS = 60;
 const jwksCache = new Map<string, JwksCacheEntry>();
 
 export function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === "127.0.0.1" || lower === "localhost" || lower === "[::1]" || lower === "::1";
+  return isLoopbackHostname(hostname);
 }
 
 export function isFixtureEnabled(url: URL, env: ControlPlaneAuthEnv): boolean {
@@ -39,10 +40,10 @@ export function extractBearerToken(request: Request): string | null {
 }
 
 /**
- * Authenticate a control-plane `/api/*` request.
+ * Authenticate a control-plane request.
  *
  * Security invariants:
- * - Never trusts unverified `Cf-Access-Authenticated-User-Email` headers.
+ * - Never trusts unverified Cloudflare Access email headers.
  * - Verifies `Cf-Access-Jwt-Assertion` cryptographically against team JWKS.
  * - Fails closed on non-loopback deployments when no auth env vars are set.
  */
@@ -186,7 +187,6 @@ async function verifyWithJwks(
   if (await tryVerifyWithKeys(keys, kid, signingInput, signature)) {
     return true;
   }
-  // Key rotation fallback: force refresh JWKS once if kid wasn't matched.
   const freshKeys = await fetchJwksKeys(teamDomain, true, fetchImpl);
   return tryVerifyWithKeys(freshKeys, kid, signingInput, signature);
 }
@@ -205,6 +205,11 @@ async function tryVerifyWithKeys(
     : keys;
   const toTry = candidates.length > 0 ? candidates : keys;
 
+  const sigCopy = new Uint8Array(signature.byteLength);
+  sigCopy.set(signature);
+  const inputCopy = new Uint8Array(signingInput.byteLength);
+  inputCopy.set(signingInput);
+
   const results = await Promise.all(
     toTry.map(async (jwk) => {
       try {
@@ -215,7 +220,7 @@ async function tryVerifyWithKeys(
           false,
           ["verify"],
         );
-        return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, signature, signingInput);
+        return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigCopy, inputCopy);
       } catch {
         return false;
       }
@@ -259,17 +264,6 @@ function decodeJwtJson(segment: string, label: string): Record<string, unknown> 
   } catch {
     throw new HttpError(401, `Malformed Cloudflare Access JWT ${label}`);
   }
-}
-
-function base64UrlDecode(input: string): Uint8Array {
-  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
-  const binary = atob(normalized + pad);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
 }
 
 async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {

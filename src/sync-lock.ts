@@ -1,10 +1,11 @@
 import { HttpError } from "./types";
 
-const MAX_TOKEN_TTL_SECONDS = 86_400;
+export const DEFAULT_SESSION_TTL_SECONDS = 30 * 86_400; // 30 days
+export const MAX_SESSION_TTL_SECONDS = 90 * 86_400; // 90 days
 
 /**
  * In-memory FIFO async mutex for serializing non-overlapping Durable Object
- * sync operations (both synchronous `syncNow` and alarm-driven `enqueueSync`).
+ * sync operations (synchronous syncs and alarm-driven durability syncs).
  */
 export class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
@@ -25,20 +26,20 @@ export class AsyncMutex {
   }
 }
 
-export function validateTokenTtlSeconds(ttlSeconds: number): number {
-  if (!Number.isFinite(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > MAX_TOKEN_TTL_SECONDS) {
+export function validateSessionTtlSeconds(ttlSeconds: number): number {
+  if (!Number.isFinite(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > MAX_SESSION_TTL_SECONDS) {
     throw new HttpError(
       400,
-      `Invalid token TTL ${String(ttlSeconds)}: must be between 1 and ${MAX_TOKEN_TTL_SECONDS} seconds`,
+      `Invalid session TTL ${String(ttlSeconds)}: must be between 1 and ${MAX_SESSION_TTL_SECONDS} seconds`,
     );
   }
   return Math.floor(ttlSeconds);
 }
 
 /**
- * Determine whether minting a token with `newExpiryMs` must arm/advance the
- * single named `pruneExpiredTokens` alarm. Never overwrites an earlier pending
- * token's prune deadline with a later one.
+ * Determine whether minting a session with `newExpiryMs` must arm/advance the
+ * single named `pruneExpiredSessions` alarm. Never overwrites an earlier pending
+ * session's prune deadline with a later one.
  */
 export function shouldSchedulePruneOnMint(
   prevEarliestExpiryMs: number | null,
