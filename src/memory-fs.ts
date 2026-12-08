@@ -3,12 +3,14 @@ type FileEntry = {
   data: Uint8Array;
   mode: number;
   mtimeMs: number;
+  ino: number;
 };
 
 type DirEntry = {
   kind: "dir";
   children: Set<string>;
   mtimeMs: number;
+  ino: number;
 };
 
 type Entry = FileEntry | DirEntry;
@@ -19,7 +21,7 @@ class MemoryStats {
   ctimeMs: number;
   mode: number;
   dev = 1;
-  ino = 1;
+  ino: number;
   uid = 1000;
   gid = 1000;
   private readonly kind: Entry["kind"];
@@ -30,6 +32,7 @@ class MemoryStats {
     this.mtimeMs = entry.mtimeMs;
     this.ctimeMs = entry.mtimeMs;
     this.mode = entry.kind === "file" ? entry.mode : 0o040755;
+    this.ino = entry.ino;
   }
 
   isFile(): boolean {
@@ -66,9 +69,17 @@ function makeFsError(code: string, message: string): MemoryFsError {
 export class MemoryFS {
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder();
+  private nextIno = 2;
+  private lastMtimeMs = Date.now();
   private readonly entries = new Map<string, Entry>([
-    ["/", { kind: "dir", children: new Set(), mtimeMs: Date.now() }],
+    ["/", { kind: "dir", children: new Set(), mtimeMs: Date.now(), ino: 1 }],
   ]);
+
+  private nextTimestamp(): number {
+    const now = Date.now();
+    this.lastMtimeMs = now > this.lastMtimeMs ? now : this.lastMtimeMs + 1;
+    return this.lastMtimeMs;
+  }
 
   readonly promises = {
     readFile: this.readFile.bind(this),
@@ -137,7 +148,12 @@ export class MemoryFS {
       throw makeFsError("EEXIST", target);
     }
 
-    this.entries.set(target, { kind: "dir", children: new Set(), mtimeMs: Date.now() });
+    this.entries.set(target, {
+      kind: "dir",
+      children: new Set(),
+      mtimeMs: this.nextTimestamp(),
+      ino: this.nextIno++,
+    });
     this.requireDir(parentPath).children.add(this.basename(target));
   }
 
@@ -149,6 +165,11 @@ export class MemoryFS {
     const target = this.normalize(path);
     await this.mkdir(this.parent(target), { recursive: true });
 
+    const existing = this.entries.get(target);
+    if (existing?.kind === "dir") {
+      throw makeFsError("EISDIR", path);
+    }
+
     const bytes =
       typeof data === "string"
         ? this.encoder.encode(data)
@@ -156,7 +177,6 @@ export class MemoryFS {
           ? new Uint8Array(data)
           : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 
-    const existing = this.entries.get(target);
     const defaultMode = existing?.kind === "file" ? existing.mode : 0o100644;
     const requestedMode =
       typeof options === "object" && options !== null && typeof options.mode === "number"
@@ -167,7 +187,8 @@ export class MemoryFS {
       kind: "file",
       data: bytes,
       mode: requestedMode,
-      mtimeMs: Date.now(),
+      mtimeMs: this.nextTimestamp(),
+      ino: this.nextIno++,
     });
     this.requireDir(this.parent(target)).children.add(this.basename(target));
   }
@@ -176,6 +197,7 @@ export class MemoryFS {
     const entry = this.requireEntry(path);
     if (entry.kind === "file") {
       entry.mode = normalizeFileMode(mode);
+      entry.mtimeMs = this.nextTimestamp();
     }
   }
 
@@ -198,7 +220,22 @@ export class MemoryFS {
     const entry = this.requireEntry(target);
     if (entry.kind !== "file") throw makeFsError("EISDIR", path);
     this.entries.delete(target);
-    this.requireDir(this.parent(target)).children.delete(this.basename(target));
+    const parentPath = this.parent(target);
+    this.requireDir(parentPath).children.delete(this.basename(target));
+
+    // Prune now-empty working-tree parent directories (never touch /.git internals or root/top-level repo dir)
+    if (!target.split("/").includes(".git")) {
+      let cur = parentPath;
+      while (cur !== "/" && cur.split("/").filter(Boolean).length > 1) {
+        const dirEntry = this.entries.get(cur);
+        if (!dirEntry || dirEntry.kind !== "dir" || dirEntry.children.size > 0) break;
+        this.entries.delete(cur);
+        const up = this.parent(cur);
+        const upEntry = this.entries.get(up);
+        if (upEntry?.kind === "dir") upEntry.children.delete(this.basename(cur));
+        cur = up;
+      }
+    }
   }
 
   async rmdir(path: string): Promise<void> {
