@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AsyncMutex,
+  computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
   DEFAULT_SESSION_TTL_SECONDS,
   MAX_SESSION_TTL_SECONDS,
@@ -54,6 +55,13 @@ describe("session prune alarm planning & TTL validation", () => {
     expect(shouldSchedulePruneOnMint(70_000, 3_610_000, now)).toBe(false);
     expect(shouldSchedulePruneOnMint(70_000, 30_000, now)).toBe(true);
     expect(shouldSchedulePruneOnMint(9_000, 3_610_000, now)).toBe(true);
+  });
+
+  it("always selects the earliest session expiry so re-arming before insert never delays pruning", () => {
+    expect(computeEarliestPruneTarget(null, 70_000)).toBe(70_000);
+    expect(computeEarliestPruneTarget(30_000, 300_000)).toBe(30_000);
+    expect(computeEarliestPruneTarget(300_000, 30_000)).toBe(30_000);
+    expect(computeEarliestPruneTarget(30_000, 30_000)).toBe(30_000);
   });
 
   it("reschedules prune alarm for remaining earliest session after a prune pass", () => {

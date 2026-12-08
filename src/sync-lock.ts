@@ -49,6 +49,20 @@ export function shouldSchedulePruneOnMint(
   return prevEarliestExpiryMs === null || newExpiryMs < prevEarliestExpiryMs || prevEarliestExpiryMs <= nowMs;
 }
 
+/**
+ * Choose the earliest expiry across existing sessions and a newly minted session
+ * so arming `pruneExpiredSessions` before inserting the row never pushes an
+ * earlier session's prune deadline later.
+ */
+export function computeEarliestPruneTarget(
+  prevEarliestExpiryMs: number | null,
+  newExpiryMs: number,
+): number {
+  return prevEarliestExpiryMs !== null && prevEarliestExpiryMs < newExpiryMs
+    ? prevEarliestExpiryMs
+    : newExpiryMs;
+}
+
 export function computeNextPruneAlarmTime(
   earliestExpiryMs: number | null,
   nowMs: number,

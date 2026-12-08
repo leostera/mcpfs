@@ -32,9 +32,9 @@ import {
 } from "./secrets";
 import {
   AsyncMutex,
+  computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
   DEFAULT_SESSION_TTL_SECONDS,
-  shouldSchedulePruneOnMint,
   validateSessionTtlSeconds,
 } from "./sync-lock";
 import {
@@ -145,6 +145,7 @@ export class AccountDO extends DurableObject<Env> {
   private readonly scheduler: DurabilityScheduler;
   private readonly syncLock = new AsyncMutex();
   private readonly repoInitLock = new AsyncMutex();
+  private readonly sessionLock = new AsyncMutex();
   private readonly ops: InstanceType<
     typeof Durability<{
       syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
@@ -179,6 +180,7 @@ export class AccountDO extends DurableObject<Env> {
     this.alarms = new DurabilityAlarms({
       scheduler: this.scheduler,
       channel: "account-maintenance",
+      retries: { maxAttempts: 5 },
       handlers: {
         pruneExpiredSessions: async () => {
           await this.pruneExpiredSessionsNow();
@@ -188,6 +190,13 @@ export class AccountDO extends DurableObject<Env> {
 
     ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
+      const earliest = this.earliestSessionExpiry();
+      if (earliest !== null && (await this.ctx.storage.getAlarm()) === null) {
+        const alarmAt = computeNextPruneAlarmTime(earliest, Date.now());
+        if (alarmAt !== null) {
+          await this.alarms.pruneExpiredSessions(alarmAt);
+        }
+      }
     });
   }
 
@@ -255,31 +264,33 @@ export class AccountDO extends DurableObject<Env> {
       const deviceId = crypto.randomUUID();
       const token = generateDeviceToken(userId);
       const tokenHash = await sha256Hex(token);
-      const now = Date.now();
-      const expiresAtMs = now + validTtl * 1000;
-      const expiresAt = new Date(expiresAtMs).toISOString();
 
-      const prevEarliest = this.earliestSessionExpiry();
-      this.ctx.storage.sql.exec(
-        `INSERT INTO device_sessions (device_id, device_name, token_hash, created_at, expires_at_ms)
-         VALUES (?, ?, ?, ?, ?)`,
-        deviceId,
-        deviceName,
-        tokenHash,
-        new Date(now).toISOString(),
-        expiresAtMs,
-      );
+      return this.sessionLock.runExclusive(async () => {
+        const now = Date.now();
+        const expiresAtMs = now + validTtl * 1000;
+        const expiresAt = new Date(expiresAtMs).toISOString();
 
-      if (shouldSchedulePruneOnMint(prevEarliest, expiresAtMs, now)) {
-        const targetExpiry =
-          prevEarliest !== null && prevEarliest < expiresAtMs ? prevEarliest : expiresAtMs;
+        // Arm the prune alarm BEFORE inserting the session row so a storage fault
+        // while scheduling can never leave an orphaned session in SQLite.
+        const prevEarliest = this.earliestSessionExpiry();
+        const targetExpiry = computeEarliestPruneTarget(prevEarliest, expiresAtMs);
         const alarmAt = computeNextPruneAlarmTime(targetExpiry, now);
         if (alarmAt !== null) {
           await this.alarms.pruneExpiredSessions(alarmAt);
         }
-      }
 
-      return { userId, deviceId, deviceName, token, expiresAt };
+        this.ctx.storage.sql.exec(
+          `INSERT INTO device_sessions (device_id, device_name, token_hash, created_at, expires_at_ms)
+           VALUES (?, ?, ?, ?, ?)`,
+          deviceId,
+          deviceName,
+          tokenHash,
+          new Date(now).toISOString(),
+          expiresAtMs,
+        );
+
+        return { userId, deviceId, deviceName, token, expiresAt };
+      });
     });
   }
 
@@ -307,29 +318,33 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   async revokeSession(deviceId: string): Promise<DoResult<{ revoked: true; deviceId: string }>> {
-    return captureDoResult(async () => {
-      const rows = this.ctx.storage.sql
-        .exec<{ [key: string]: SqlStorageValue; device_id: string }>(
-          "DELETE FROM device_sessions WHERE device_id = ? RETURNING device_id",
-          deviceId,
-        )
-        .toArray();
-      if (rows.length === 0) {
-        throw new HttpError(404, `Unknown device session "${deviceId}"`);
-      }
-      await this.reschedulePruneAlarm();
-      return { revoked: true as const, deviceId };
-    });
+    return captureDoResult(() =>
+      this.sessionLock.runExclusive(async () => {
+        const rows = this.ctx.storage.sql
+          .exec<{ [key: string]: SqlStorageValue; device_id: string }>(
+            "DELETE FROM device_sessions WHERE device_id = ? RETURNING device_id",
+            deviceId,
+          )
+          .toArray();
+        if (rows.length === 0) {
+          throw new HttpError(404, `Unknown device session "${deviceId}"`);
+        }
+        await this.reschedulePruneAlarm();
+        return { revoked: true as const, deviceId };
+      }),
+    );
   }
 
   async revokeAllSessions(): Promise<{ revoked: number }> {
-    const countRows = this.ctx.storage.sql
-      .exec<CountRow>("SELECT COUNT(*) AS count FROM device_sessions")
-      .toArray();
-    const count = countRows[0]?.count ?? 0;
-    this.ctx.storage.sql.exec("DELETE FROM device_sessions");
-    await this.alarms.pruneExpiredSessions.cancel();
-    return { revoked: count };
+    return this.sessionLock.runExclusive(async () => {
+      const countRows = this.ctx.storage.sql
+        .exec<CountRow>("SELECT COUNT(*) AS count FROM device_sessions")
+        .toArray();
+      const count = countRows[0]?.count ?? 0;
+      this.ctx.storage.sql.exec("DELETE FROM device_sessions");
+      await this.alarms.pruneExpiredSessions.cancel();
+      return { revoked: count };
+    });
   }
 
   async bootstrap(userId: string): Promise<DoResult<BootstrapPayload>> {
@@ -1005,9 +1020,11 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   private async pruneExpiredSessionsNow(): Promise<void> {
-    const now = Date.now();
-    this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", now);
-    await this.reschedulePruneAlarm();
+    await this.sessionLock.runExclusive(async () => {
+      const now = Date.now();
+      this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", now);
+      await this.reschedulePruneAlarm();
+    });
   }
 }
 
