@@ -1,0 +1,106 @@
+# Contributing to mcpfs
+
+Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloudflare Worker backend (TypeScript), the native volume daemon & CLI (Go), formal models (Spock), and the public site.
+
+## Prerequisites
+
+- **Node.js 22.6+** (native TypeScript execution is used by generated `/Volumes/mcpfs/` modules and smoke tests)
+- **pnpm** (workspace package manager; `cf` CLI is installed as a project devDependency — use `pnpm exec cf`)
+- **Go 1.23+** (builds `mount/` → `bin/mcpfs`)
+- **git** with **`git twig`** for linked worktrees
+- **`spock`** (`~/.local/bin/spock`) — formal model checker for `specs/*.spock`
+- **`semguard`** (`~/.local/bin/semguard`) — static invariant checker (`semguard.toml`)
+
+## Repository Layout
+
+```text
+.
+├── cloudflare.config.ts         # Cloudflare cf CLI config (Worker + Artifacts + AccountDO)
+├── src/                         # Worker, AccountDO, projector, Artifacts sync, auth, secrets
+├── test/                        # Vitest unit & integration tests
+├── scripts/                     # End-to-end smokes (smoke-e2e.ts, smoke-volume.ts)
+├── mount/                       # Go daemon (mcpfsd), NFSv3 filesystem, CLI, Go tests
+├── packages/mcpfs-cli/          # npm package wrapper for mcpfs-cli
+├── sites/mcpfs.leostera.dev/    # Documentation & landing site (Vite + cf CLI)
+├── specs/                       # Spock formal specs
+└── semguard.toml                # SemGuard project invariant rules
+```
+
+## Local Setup
+
+```bash
+pnpm install
+pnpm types
+```
+
+Build the native `mcpfs` binary:
+
+```bash
+cd mount && go build -o ../bin/mcpfs .
+```
+
+Run the local Cloudflare Worker + local Artifacts store:
+
+```bash
+pnpm dev
+```
+
+Run the website locally:
+
+```bash
+pnpm --dir sites/mcpfs.leostera.dev dev
+```
+
+## Quality Gates
+
+Every change merged to `main` must pass all gates cleanly:
+
+```bash
+# 1. TypeScript types & unit tests
+pnpm types
+pnpm typecheck
+pnpm test
+
+# 2. Go daemon & CLI tests
+(cd mount && go test -race ./...)
+
+# 3. Formal specs & static invariants (must be 0 violations)
+~/.local/bin/spock specs/*.spock
+~/.local/bin/semguard check
+
+# 4. End-to-end live Worker + volume smoke tests
+pnpm smoke:e2e
+pnpm smoke:volume
+
+# 5. Website tests & build (when touching sites/)
+pnpm --dir sites/mcpfs.leostera.dev test
+pnpm --dir sites/mcpfs.leostera.dev build
+```
+
+> Note: `smoke:e2e` and `smoke:volume` spawn isolated `cf dev` instances on dedicated ports (`8791` / `8792`) and temporary mount directories so they do not disturb a running dev gateway on `8787` or `/Volumes/mcpfs`.
+
+## Git & Worktree Workflow
+
+This repository uses the `<repo>/main` + sibling worktree layout via `git twig`:
+
+```bash
+# Start a feature or fix in a sibling worktree
+git twig add -b feat/my-change ../feat-my-change HEAD
+
+# Before integrating, rebase onto latest main
+git fetch origin
+git rebase origin/main
+
+# Fast-forward integrate into main, push, and clean up
+git -C ../main merge --ff-only feat/my-change
+git -C ../main push origin main
+git twig remove ../feat-my-change
+```
+
+## Engineering Conventions
+
+- **Clean cutovers:** Replace superseded designs completely rather than keeping unused compatibility shims.
+- **Parse, don't validate:** Parse untrusted HTTP, JSON, path, and header inputs into precise domain types at the boundary (`src/types.ts`).
+- **Explicit invariants:** Encode critical invariants in types, Spock specs (`specs/`), and SemGuard rules (`semguard.toml`).
+- **Zero secrets in Git or disk plaintext:** Upstream MCP credentials stay AES-GCM encrypted inside `AccountDO`; local device tokens live in macOS Keychain; never commit tokens or test credentials.
+- **Durable Objects use `durability`:** All scheduled work, retries, and alarms in `AccountDO` go through `DurabilityScheduler`, `Durability`, and `DurabilityAlarms`.
