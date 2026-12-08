@@ -20,7 +20,7 @@ import {
 export { McpfsBundleDO };
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
       const authEnv = extractAuthEnv(env);
@@ -55,7 +55,7 @@ export default {
         if (!rawBundle || !rawOpId) throw new HttpError(400, "Invalid sync operation path");
         const bundle = parseValidName(decodePathParam(rawBundle, "bundle name"), "bundle name");
         const opId = decodePathParam(rawOpId, "operation id");
-        const stub = getBundleStub(env, bundle);
+        const stub = getBundleStub(ctx, bundle);
         const result = await stub.getSyncOperation(opId);
         return Response.json(result);
       }
@@ -64,13 +64,13 @@ export default {
       const apiMatch = /^\/api\/bundles\/([^/]+)(?:\/(sync|tokens))?$/.exec(url.pathname);
       if (apiMatch) {
         await authenticateControlPlane(request, authEnv, url);
-        return await handleControlPlaneBundle(request, env, url, apiMatch);
+        return await handleControlPlaneBundle(request, env, ctx, url, apiMatch);
       }
 
       // Execution plane (Gateway): /gw/:bundle/(tools/call | resources/read)
       const gwMatch = /^\/gw\/([^/]+)\/(tools\/call|resources\/read)$/.exec(url.pathname);
       if (gwMatch && request.method === "POST") {
-        return await handleGatewayRequest(request, env, authEnv, url, gwMatch);
+        return await handleGatewayRequest(request, ctx, authEnv, url, gwMatch);
       }
 
       return Response.json(
@@ -113,6 +113,7 @@ export default {
 async function handleControlPlaneBundle(
   request: Request,
   env: Env,
+  ctx: ExecutionContext,
   url: URL,
   apiMatch: RegExpExecArray,
 ): Promise<Response> {
@@ -120,7 +121,7 @@ async function handleControlPlaneBundle(
   if (!rawBundle) throw new HttpError(400, "Missing bundle name");
   const bundle = parseValidName(decodePathParam(rawBundle, "bundle name"), "bundle name");
   const action = apiMatch[2];
-  const stub = getBundleStub(env, bundle);
+  const stub = getBundleStub(ctx, bundle);
 
   if (!action && request.method === "PUT") {
     const body = await readJsonBody(request);
@@ -197,7 +198,7 @@ async function handleControlPlaneBundle(
 
 async function handleGatewayRequest(
   request: Request,
-  env: Env,
+  ctx: ExecutionContext,
   authEnv: ControlPlaneAuthEnv,
   url: URL,
   gwMatch: RegExpExecArray,
@@ -206,7 +207,7 @@ async function handleGatewayRequest(
   const operation = gwMatch[2];
   if (!rawBundle || !operation) throw new HttpError(400, "Invalid gateway path");
   const bundle = parseValidName(decodePathParam(rawBundle, "bundle name"), "bundle name");
-  const stub = getBundleStub(env, bundle);
+  const stub = getBundleStub(ctx, bundle);
 
   const token = extractBearerToken(request);
   if (!token || !(await stub.verifyGatewayToken(token))) {
@@ -239,9 +240,8 @@ async function handleGatewayRequest(
   return Response.json({ contents });
 }
 
-function getBundleStub(env: Env, bundle: string): DurableObjectStub<McpfsBundleDO> {
-  const id = env.BUNDLES.idFromName(bundle);
-  return env.BUNDLES.get(id);
+function getBundleStub(ctx: ExecutionContext, bundle: string): DurableObjectStub<McpfsBundleDO> {
+  return ctx.exports.McpfsBundleDO.getByName(bundle);
 }
 
 function extractAuthEnv(env: Env): ControlPlaneAuthEnv {

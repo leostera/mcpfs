@@ -1,5 +1,4 @@
 node_modules/
-.wrangler/
+.cloudflare/
 .tmp/
 bin/
-worker-configuration.d.ts

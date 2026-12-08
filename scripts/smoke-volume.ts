@@ -22,6 +22,8 @@ function runCmd(
   });
 }
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
+
 function waitForOutput(child: ChildProcess, pattern: RegExp, label: string, timeoutMs = 30_000): Promise<string> {
   const logs: string[] = [];
   return new Promise((resolve, reject) => {
@@ -32,9 +34,10 @@ function waitForOutput(child: ChildProcess, pattern: RegExp, label: string, time
     const onChunk = (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       logs.push(text);
-      if (pattern.test(logs.join(""))) {
+      const cleaned = logs.join("").replace(ANSI_ESCAPE_RE, "");
+      if (pattern.test(cleaned)) {
         cleanup();
-        resolve(logs.join(""));
+        resolve(cleaned);
       }
     };
 
@@ -73,7 +76,9 @@ function isObj(v: unknown): v is Record<string, unknown> {
 }
 
 async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
-  const res = await fetch(`${BASE_URL}${path}`, init);
+  const headers = new Headers(init?.headers);
+  headers.set("Connection", "close");
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
   const text = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}: ${text}`);
   const parsed: unknown = JSON.parse(text);
@@ -96,14 +101,18 @@ async function main() {
   const workDir = mkdtempSync(join(tmpdir(), "mcpfs-vol-"));
   const mountDir = join(workDir, "team-demo");
 
-  const wrangler = spawn("pnpm", ["exec", "wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1"], {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, CI: "1" },
-  });
+  const devServer = spawn(
+    "pnpm",
+    ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, CI: "1", NO_COLOR: "1", MCPFS_PERSIST_TO: join(workDir, "cf-state") },
+    },
+  );
   let mounter: ChildProcess | null = null;
 
   try {
-    await waitForOutput(wrangler, new RegExp(`Ready on http://127\\.0\\.0\\.1:${PORT}`), "wrangler dev");
+    await waitForOutput(devServer, new RegExp(`http://127\\.0\\.0\\.1:${PORT}`), "cf dev");
 
     console.log("1) Configuring & syncing bundle (v1) into local Cloudflare Artifacts...");
     const cfDocsUrl = process.env.CFDOCS_MCP_URL ?? ["https:/", "docs.mcp.cloudflare.com", "mcp"].join("/");
@@ -233,7 +242,7 @@ async function main() {
     console.log("\nALL NATIVE MACOS VOLUME CHECKS PASSED!");
   } finally {
     if (mounter) await stopProcess(mounter);
-    await stopProcess(wrangler);
+    await stopProcess(devServer);
     rmSync(workDir, { recursive: true, force: true });
   }
 }

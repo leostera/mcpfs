@@ -8,15 +8,17 @@
     ],
     "strict": true,
     "noUncheckedIndexedAccess": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "skipLibCheck": true,
     "types": [
-      "./worker-configuration.d.ts"
+      "./.cloudflare/types"
     ]
   },
   "include": [
     "src/**/*.ts",
     "test/**/*.ts",
-    "worker-configuration.d.ts"
+    "cloudflare.config.ts",
+    ".cloudflare/types/**/*.d.ts"
   ]
 }

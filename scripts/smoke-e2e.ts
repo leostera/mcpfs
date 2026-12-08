@@ -33,22 +33,32 @@ function waitForExit(child: ReturnType<typeof spawn>, timeoutMs: number): Promis
   });
 }
 
-async function startWrangler(): Promise<{ stop: () => Promise<void> }> {
-  const child = spawn("pnpm", ["exec", "wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1"], {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, CI: "1" },
-  });
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
+
+function stripAnsi(input: string): string {
+  return input.replace(ANSI_ESCAPE_RE, "");
+}
+
+async function startDevServer(persistDir: string): Promise<{ stop: () => Promise<void>; getLogs: () => string }> {
+  const child = spawn(
+    "pnpm",
+    ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, CI: "1", NO_COLOR: "1", MCPFS_PERSIST_TO: persistDir },
+    },
+  );
 
   const logs: string[] = [];
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for wrangler dev.\nLogs:\n${logs.join("")}`));
+      reject(new Error(`Timed out waiting for cf dev.\nLogs:\n${logs.join("")}`));
     }, 30_000);
 
     const onChunk = (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       logs.push(text);
-      if (text.includes(`Ready on http://127.0.0.1:${PORT}`)) {
+      if (stripAnsi(logs.join("")).includes(`http://127.0.0.1:${PORT}`)) {
         clearTimeout(timer);
         resolve();
       }
@@ -58,11 +68,12 @@ async function startWrangler(): Promise<{ stop: () => Promise<void> }> {
     child.stderr.on("data", onChunk);
     child.on("exit", (code) => {
       clearTimeout(timer);
-      reject(new Error(`wrangler dev exited early (${code}).\nLogs:\n${logs.join("")}`));
+      reject(new Error(`cf dev exited early (${code}).\nLogs:\n${logs.join("")}`));
     });
   });
 
   return {
+    getLogs: () => logs.join(""),
     stop: async () => {
       child.kill("SIGTERM");
       await waitForExit(child, 5_000);
@@ -75,7 +86,9 @@ function isObj(v: unknown): v is Record<string, unknown> {
 }
 
 async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
-  const res = await fetch(`${BASE_URL}${path}`, init);
+  const headers = new Headers(init?.headers);
+  headers.set("Connection", "close");
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} on ${path}: ${text}`);
@@ -117,7 +130,7 @@ function parseSyncResponse(raw: Record<string, unknown>) {
 async function main() {
   const workDir = mkdtempSync(join(tmpdir(), "mcpfs-artifacts-e2e-"));
   const cloneDir = join(workDir, "team-demo");
-  const server = await startWrangler();
+  const server = await startDevServer(join(workDir, "cf-state"));
 
   try {
     console.log("1) Configuring multi-server bundle (local authenticated fixture + live Cloudflare Docs MCP)...");
@@ -299,6 +312,9 @@ async function main() {
     assert.equal(echoV2.trim(), "fixture(v2): ARTIFACTS ROCKS");
 
     console.log("\nALL E2E CHECKS PASSED!");
+  } catch (err) {
+    console.error("--- cf dev logs ---\n" + server.getLogs());
+    throw err;
   } finally {
     await server.stop();
     rmSync(workDir, { recursive: true, force: true });
