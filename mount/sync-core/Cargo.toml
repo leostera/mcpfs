@@ -1,0 +1,11 @@
+[package]
+name = "mcpfs-sync-core"
+version = "0.2.0"
+edition = "2024"
+description = "Loom-verifiable concurrent state primitives for mcpfsd"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

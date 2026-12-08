@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const PORT = 8792;
-const BASE_URL = `http://127.0.0.1:${PORT}`;
 const FIXTURE_SECRET = "fixture-upstream-secret-do-not-leak";
+const USE_MOCK = process.argv.includes("--mock");
 
 function runCmd(
   cmd: string,
@@ -24,7 +33,12 @@ function runCmd(
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
 
-function waitForOutput(child: ChildProcess, pattern: RegExp, label: string, timeoutMs = 30_000): Promise<string> {
+function waitForOutput(
+  child: ChildProcess,
+  pattern: RegExp,
+  label: string,
+  timeoutMs = 30_000,
+): Promise<string> {
   const logs: string[] = [];
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -75,10 +89,20 @@ function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-async function jsonFetch(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
+function parseJsonObject(raw: string): Record<string, unknown> {
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  return isObj(parsed) ? parsed : {};
+}
+
+async function jsonFetch(
+  baseUrl: string,
+  path: string,
+  init?: RequestInit,
+): Promise<Record<string, unknown>> {
   const headers = new Headers(init?.headers);
   headers.set("Connection", "close");
-  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
+  const res = await fetch(`${baseUrl}${path}`, { ...init, headers });
   const text = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}: ${text}`);
   const parsed: unknown = JSON.parse(text);
@@ -86,163 +110,412 @@ async function jsonFetch(path: string, init?: RequestInit): Promise<Record<strin
   return parsed;
 }
 
-function parseSyncResponse(raw: Record<string, unknown>) {
+function collectHttpResponse(
+  res: http.IncomingMessage,
+  resolve: (val: { status: number; body: Record<string, unknown> }) => void,
+  reject: (err: Error) => void,
+) {
+  const chunks: Buffer[] = [];
+  res.on("data", (chunk: Buffer) => chunks.push(chunk));
+  res.on("end", () => {
+    const text = Buffer.concat(chunks).toString("utf8");
+    try {
+      const parsed: unknown = JSON.parse(text);
+      resolve({
+        status: res.statusCode ?? 0,
+        body: isObj(parsed) ? parsed : { raw: parsed },
+      });
+    } catch {
+      reject(new Error(`Non-JSON socket response (${res.statusCode}): ${text}`));
+    }
+  });
+}
+
+function socketRequest(
+  socketPath: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const req = http.request(
+      {
+        socketPath,
+        path,
+        method,
+        headers:
+          payload === undefined
+            ? undefined
+            : {
+                "Content-Type": "application/json",
+                "Content-Length": Buffer.byteLength(payload),
+              },
+      },
+      (res) => collectHttpResponse(res, resolve, reject),
+    );
+    req.on("error", reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+function closeHttpServer(srv: http.Server): Promise<void> {
+  return new Promise((resolve) => {
+    srv.close(() => resolve());
+  });
+}
+
+function initBareRepo(dir: string) {
+  mkdirSync(dir, { recursive: true });
+  runCmd("git", ["init", "--bare", "--initial-branch=main", dir]);
+}
+
+function commitServersFixture(bareDir: string, scratchDir: string, version: number) {
+  const work = join(scratchDir, `srv-v${version}`);
+  runCmd("git", ["clone", bareDir, work]);
+  runCmd("git", ["config", "user.email", "smoke@mcpfs.local"], { cwd: work });
+  runCmd("git", ["config", "user.name", "mcpfs-smoke"], { cwd: work });
+
+  writeFileSync(
+    join(work, "client.ts"),
+    "export async function callMCPTool(server: string, tool: string, args: unknown) { return { server, tool, args }; }\n",
+  );
+  writeFileSync(join(work, "package.json"), JSON.stringify({ type: "module" }, null, 2) + "\n");
+  mkdirSync(join(work, "servers", "demo"), { recursive: true });
+  writeFileSync(
+    join(work, "servers", "demo", "add_numbers.ts"),
+    `export async function add_numbers(input: { a: number; b: number }) { return input.a + input.b; }\n`,
+  );
+  writeFileSync(
+    join(work, "servers", "demo", "echo.ts"),
+    version === 1
+      ? `export async function echo(input: { message: string }) { return input.message; }\n`
+      : `export async function echo(input: { message: string; uppercase?: boolean }) { return input.message; }\n`,
+  );
+  writeFileSync(
+    join(work, "servers", "demo", "index.ts"),
+    `export { add_numbers } from "./add_numbers.ts";\nexport { echo } from "./echo.ts";\n`,
+  );
+
+  runCmd("git", ["add", "-A"], { cwd: work });
+  runCmd("git", ["commit", "-m", `sync demo v${version}`], { cwd: work });
+  runCmd("git", ["push", "origin", "main"], { cwd: work });
+  return runCmd("git", ["rev-parse", "HEAD"], { cwd: work }).trim();
+}
+
+async function startMockV2Worker(workDir: string): Promise<{
+  baseUrl: string;
+  close: () => Promise<void>;
+}> {
+  const remotesDir = join(workDir, "mock-remotes");
+  const scratchDir = join(workDir, "mock-scratch");
+  const serversBare = join(remotesDir, "u-smoke-servers.git");
+  const skillsBare = join(remotesDir, "u-smoke-skills.git");
+  initBareRepo(serversBare);
+  initBareRepo(skillsBare);
+
+  const token = `mcpfs_dev_c21va2U.${"a".repeat(32)}`;
+  const workspaces = new Map<string, { name: string; repo: string; remote: string }>();
+  const servers = new Map<
+    string,
+    { name: string; url: string; hasHeaders: boolean; updatedAt: string }
+  >();
+  let serversCommit = "";
+
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const parsedBody = parseJsonObject(Buffer.concat(chunks).toString("utf8"));
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+    const send = (status: number, obj: unknown) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (req.method === "POST" && url.pathname === "/api/login") {
+      return send(200, {
+        userId: "smoke",
+        deviceId: "dev_smoke",
+        deviceName: String(parsedBody.deviceName ?? "smoke-host"),
+        token,
+        expiresAt: "2099-01-01T00:00:00Z",
+        apiUrl: "",
+      });
+    }
+
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      return send(401, { error: "unauthorized" });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/whoami") {
+      return send(200, { ok: true, userId: "smoke", authMode: "device", deviceId: "dev_smoke" });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/bootstrap") {
+      return send(200, {
+        userId: "smoke",
+        serversRepo: {
+          name: "u-smoke-servers",
+          remote: serversBare,
+          token: "",
+          expiresAt: "2099-01-01T00:00:00Z",
+          commit: serversCommit,
+        },
+        skillsRepo: {
+          name: "u-smoke-skills",
+          remote: skillsBare,
+          token: "",
+          expiresAt: "2099-01-01T00:00:00Z",
+        },
+        workspaces: [...workspaces.values()].map((w) => ({
+          ...w,
+          token: "",
+          expiresAt: "2099-01-01T00:00:00Z",
+        })),
+        servers: [...servers.values()],
+      });
+    }
+
+    if (req.method === "POST" && url.pathname.startsWith("/api/servers/")) {
+      const name = decodeURIComponent(url.pathname.slice("/api/servers/".length));
+      const srvUrl = String(parsedBody.url ?? "");
+      const version = srvUrl.includes("v=2") ? 2 : 1;
+      const entry = {
+        name,
+        url: srvUrl,
+        hasHeaders: isObj(parsedBody.headers) && Object.keys(parsedBody.headers).length > 0,
+        updatedAt: new Date().toISOString(),
+      };
+      servers.set(name, entry);
+      serversCommit = commitServersFixture(serversBare, scratchDir, version);
+      return send(200, {
+        server: entry,
+        sync: { repo: "u-smoke-servers", commit: serversCommit, changed: true },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/workspaces") {
+      return send(200, {
+        workspaces: [...workspaces.values()].map((w) => ({
+          ...w,
+          token: "",
+          expiresAt: "2099-01-01T00:00:00Z",
+          createdAt: new Date().toISOString(),
+        })),
+      });
+    }
+
+    if (req.method === "POST" && url.pathname.startsWith("/api/workspaces/")) {
+      const name = decodeURIComponent(url.pathname.slice("/api/workspaces/".length));
+      let ws = workspaces.get(name);
+      const created = ws === undefined;
+      if (ws === undefined) {
+        const wsBare = join(remotesDir, `u-smoke-ws-${name}.git`);
+        initBareRepo(wsBare);
+        ws = { name, repo: `u-smoke-ws-${name}`, remote: wsBare };
+        workspaces.set(name, ws);
+      }
+      return send(200, {
+        ...ws,
+        token: "",
+        expiresAt: "2099-01-01T00:00:00Z",
+        created,
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/rpc") {
+      const args = isObj(parsedBody.arguments) ? parsedBody.arguments : {};
+      if (parsedBody.server === "demo" && parsedBody.tool === "add_numbers") {
+        const a = Number(args.a ?? 0);
+        const b = Number(args.b ?? 0);
+        return send(200, { a, b, sum: a + b });
+      }
+      return send(404, { error: "unknown tool" });
+    }
+
+    return send(404, { error: `unhandled ${req.method} ${url.pathname}` });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === "object");
   return {
-    repo: String(raw.repo),
-    remote: String(raw.remote),
-    commit: String(raw.commit),
-    changed: Boolean(raw.changed),
-    cloneToken: String(raw.cloneToken),
-    gatewayToken: String(raw.gatewayToken),
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => closeHttpServer(srv),
   };
 }
 
 async function main() {
-  const workDir = mkdtempSync(join(tmpdir(), "mcpfs-vol-"));
-  const mountDir = join(workDir, "team-demo");
+  const workDir = mkdtempSync(join(tmpdir(), "mcpfs-v2-vol-"));
+  const mountDir = join(workDir, "mcpfs-vol");
+  const sockPath = join(workDir, "mcpfsd.sock");
+  const cacheDir = join(workDir, "cache", "servers.git");
+  const worktreesDir = join(workDir, "worktrees");
 
-  const devServer = spawn(
-    "pnpm",
-    ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "1", NO_COLOR: "1", MCPFS_PERSIST_TO: join(workDir, "cf-state") },
-    },
-  );
-  let mounter: ChildProcess | null = null;
+  let baseUrl = `http://127.0.0.1:${PORT}`;
+  let devServer: ChildProcess | null = null;
+  let mockWorker: { baseUrl: string; close: () => Promise<void> } | null = null;
+  let daemon: ChildProcess | null = null;
 
   try {
-    await waitForOutput(devServer, new RegExp(`http://127\\.0\\.0\\.1:${PORT}`), "cf dev");
+    if (USE_MOCK) {
+      mockWorker = await startMockV2Worker(workDir);
+      baseUrl = mockWorker.baseUrl;
+      console.log(`0) Using mock v2 Worker at ${baseUrl}`);
+    } else {
+      devServer = spawn(
+        "pnpm",
+        ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            CI: "1",
+            NO_COLOR: "1",
+            MCPFS_PERSIST_TO: join(workDir, "cf-state"),
+          },
+        },
+      );
+      await waitForOutput(devServer, new RegExp(`http://127\\.0\\.0\\.1:${PORT}`), "cf dev");
+    }
 
-    console.log("1) Configuring & syncing bundle (v1) into local Cloudflare Artifacts...");
-    const cfDocsUrl = process.env.CFDOCS_MCP_URL ?? ["https:/", "docs.mcp.cloudflare.com", "mcp"].join("/");
-    await jsonFetch("/api/bundles/vol-demo", {
-      method: "PUT",
+    console.log("1) Authenticating device session via POST /api/login...");
+    const loginRes = await jsonFetch(baseUrl, "/api/login", {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "smoke-volume" }),
+    });
+    const deviceToken = String(loginRes.token);
+    assert.ok(deviceToken.startsWith("mcpfs_dev_"), `Expected mcpfs_dev_ token, got ${deviceToken}`);
+    const authHeaders = {
+      Authorization: `Bearer ${deviceToken}`,
+      "Content-Type": "application/json",
+    };
+
+    const whoami = await jsonFetch(baseUrl, "/api/whoami", { headers: authHeaders });
+    assert.equal(whoami.ok, true);
+
+    console.log("2) Registering upstream MCP server (v1) via POST /api/servers/demo...");
+    await jsonFetch(baseUrl, "/api/servers/demo", {
+      method: "POST",
+      headers: authHeaders,
       body: JSON.stringify({
-        servers: [
-          {
-            name: "demo",
-            url: `${BASE_URL}/_fixture/mcp?auth=required&v=1`,
-            headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
-            resourceMode: "dynamic",
-            staticResources: ["docs://welcome"],
-          },
-          {
-            name: "cfdocs",
-            url: cfDocsUrl,
-          },
-        ],
+        url: `${baseUrl}/_fixture/mcp?auth=required&v=1`,
+        headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
+        sync: true,
       }),
     });
-    const sync1 = parseSyncResponse(await jsonFetch("/api/bundles/vol-demo/sync", { method: "POST" }));
 
-    console.log("2) Mounting Artifacts repo natively on macOS as a loopback NFSv3 volume (no sudo, no macFUSE)...");
-    mounter = spawn(
-      "./bin/mcpfs-mount",
+    console.log("3) Starting Rust mcpfsd NFSv3 daemon on loopback mountpoint...");
+    daemon = spawn(
+      "./bin/mcpfs",
       [
-        "--remote",
-        sync1.remote,
-        "--clone-token",
-        sync1.cloneToken,
-        "--gateway-token",
-        sync1.gatewayToken,
-        "--mount",
+        "daemon",
+        "--foreground",
+        "--worker-url",
+        baseUrl,
+        "--mountpoint",
         mountDir,
-        "--ttl",
-        "2s",
-        "--refresh",
+        "--socket",
+        sockPath,
+        "--cache-dir",
+        cacheDir,
+        "--worktrees-dir",
+        worktreesDir,
+        "--debounce-ms",
+        "150",
+        "--refresh-secs",
         "0",
       ],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          MCPFS_TOKEN: deviceToken,
+          MCPFS_TOKEN_STORE: "memory",
+        },
+      },
     );
-    const readyLine = await waitForOutput(mounter, /READY mount=/, "mcpfs-mount");
+    const readyLine = await waitForOutput(daemon, /READY mount=/, "mcpfs daemon");
     console.log("   " + readyLine.trim());
 
-    // Verify macOS sees it as a real mounted NFS volume
     const mountTable = runCmd("mount", []);
-    assert.ok(mountTable.includes("team-demo"), "Expected mountDir in macOS mount table");
+    assert.ok(mountTable.includes("mcpfs-vol"), "Expected mountDir in macOS mount table");
 
-    console.log("3) Reading static Git files & skills directly from mounted volume...");
-    const skillMd = readFileSync(join(mountDir, "skills/incident-triage/SKILL.md"), "utf8");
-    assert.ok(skillMd.includes("# Incident Triage Skill"));
-    const welcomeMd = readFileSync(join(mountDir, "resources/docs/welcome"), "utf8");
-    assert.ok(welcomeMd.includes("snapshotted statically into Git"));
+    console.log("4) Verifying unified v2 layout (client.ts, servers/, skills/, workspace/)...");
+    const topEntries = readdirSync(mountDir).sort((a, b) => a.localeCompare(b));
+    assert.ok(topEntries.includes("client.ts"), `Missing client.ts in ${topEntries}`);
+    assert.ok(topEntries.includes("servers"), `Missing servers/ in ${topEntries}`);
+    assert.ok(topEntries.includes("skills"), `Missing skills/ in ${topEntries}`);
+    assert.ok(topEntries.includes("workspace"), `Missing workspace/ in ${topEntries}`);
 
-    console.log("4) Testing LIVE sentinel hydration via plain cat on macOS volume...");
-    const statusJson = JSON.parse(readFileSync(join(mountDir, "resources/records/status"), "utf8"));
-    assert.equal(statusJson.status, "ok");
-    assert.equal(statusJson.version, "1");
-    console.log(`   cat resources/records/status -> ticks=${statusJson.ticks}, status=${statusJson.status}`);
+    const echoV1 = readFileSync(join(mountDir, "servers", "demo", "echo.ts"), "utf8");
+    assert.ok(echoV1.includes("export async function echo"));
 
-    console.log("5) Testing LIVE URI-template path hydration via plain cat (resources/records/team/42 & /7)...");
-    const team42 = JSON.parse(readFileSync(join(mountDir, "resources/records/team/42"), "utf8"));
-    const team7 = JSON.parse(readFileSync(join(mountDir, "resources/records/team/7"), "utf8"));
-    assert.equal(team42.name, "Artifacts Core");
-    assert.equal(team7.name, "Workers Runtime");
-    console.log(`   cat resources/records/team/42 -> ${team42.name} (${team42.oncall})`);
-    console.log(`   cat resources/records/team/7  -> ${team7.name} (${team7.oncall})`);
+    // Verify servers/ is read-only at OS level
+    assert.throws(() => {
+      writeFileSync(join(mountDir, "servers", "demo", "readonly-check.ts"), "fail");
+    }, "Expected write to read-only servers/ to fail");
 
-    console.log("6) Executing ./search and ./tools/* directly from the mounted macOS volume...");
-    const gwEnv = { MCPFS_TOKEN: sync1.gatewayToken };
-    const searchOut = runCmd(join(mountDir, "search"), ["--tools", "cloudflare"]);
-    assert.ok(searchOut.includes("tools/search_cloudflare_documentation"));
+    console.log("5) Testing Unix socket GET /status and POST /rpc...");
+    const sockStatus = await socketRequest(sockPath, "GET", "/status");
+    assert.equal(sockStatus.status, 200);
+    assert.equal(sockStatus.body.ok, true);
 
-    const sumOut = JSON.parse(
-      runCmd(join(mountDir, "tools/add_numbers"), ["--a", "19", "--b", "23"], { env: gwEnv }),
+    const rpcRes = await socketRequest(sockPath, "POST", "/rpc", {
+      server: "demo",
+      tool: "add_numbers",
+      arguments: { a: 19, b: 23 },
+    });
+    assert.equal(rpcRes.status, 200);
+    assert.deepEqual(rpcRes.body, { a: 19, b: 23, sum: 42 });
+
+    console.log("6) Writing reusable skill into read-write /skills/...");
+    await mkdir(join(mountDir, "skills", "triage"), { recursive: true });
+    await writeFile(
+      join(mountDir, "skills", "triage", "SKILL.md"),
+      "# Triage Skill\nCall servers/demo/add_numbers.ts\n",
     );
-    assert.deepEqual(sumOut, { a: 19, b: 23, sum: 42 });
+    const skillRead = await readFile(join(mountDir, "skills", "triage", "SKILL.md"), "utf8");
+    assert.ok(skillRead.includes("# Triage Skill"));
 
-    const cfOut = runCmd(
-      join(mountDir, "tools/search_cloudflare_documentation"),
-      ["--query", "ArtifactFS"],
-      { env: gwEnv },
+    console.log("7) Lazily provisioning /workspace/demo via plain mkdir...");
+    await mkdir(join(mountDir, "workspace", "demo"));
+    await writeFile(join(mountDir, "workspace", "demo", "notes.md"), "workspace note v1\n");
+    assert.equal(
+      await readFile(join(mountDir, "workspace", "demo", "notes.md"), "utf8"),
+      "workspace note v1\n",
     );
-    assert.ok(cfOut.toLowerCase().includes("artifactfs"));
-    console.log(`   ./tools/search_cloudflare_documentation -> ${cfOut.length} chars`);
 
-    console.log("7) Testing live Artifacts commit refresh (v1 -> v2) on the mounted volume...");
-    await jsonFetch("/api/bundles/vol-demo", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
+    const wsList = await jsonFetch(baseUrl, "/api/workspaces", { headers: authHeaders });
+    const wsNames = Array.isArray(wsList.workspaces)
+      ? wsList.workspaces.map((w: unknown) => (isObj(w) ? String(w.name) : ""))
+      : [];
+    assert.ok(wsNames.includes("demo"), `Expected demo in /api/workspaces, got ${wsNames}`);
+
+    console.log("8) Updating server (v1 -> v2) & refreshing live via Unix socket POST /refresh...");
+    await jsonFetch(baseUrl, "/api/servers/demo", {
+      method: "POST",
+      headers: authHeaders,
       body: JSON.stringify({
-        servers: [
-          {
-            name: "demo",
-            url: `${BASE_URL}/_fixture/mcp?auth=required&v=2`,
-            headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
-            resourceMode: "dynamic",
-            staticResources: ["docs://welcome"],
-          },
-          {
-            name: "cfdocs",
-            url: cfDocsUrl,
-          },
-        ],
+        url: `${baseUrl}/_fixture/mcp?auth=required&v=2`,
+        headers: { Authorization: `Bearer ${FIXTURE_SECRET}` },
+        sync: true,
       }),
     });
-    const sync2 = parseSyncResponse(await jsonFetch("/api/bundles/vol-demo/sync", { method: "POST" }));
-    assert.equal(sync2.changed, true);
+    const refreshRes = await socketRequest(sockPath, "POST", "/refresh");
+    assert.equal(refreshRes.status, 200);
 
-    const refreshPromise = waitForOutput(mounter, /REFRESHED head=/, "SIGHUP refresh", 15_000);
-    mounter.kill("SIGHUP");
-    const refreshLine = await refreshPromise;
-    console.log("   " + refreshLine.trim());
+    const echoV2 = await readFile(join(mountDir, "servers", "demo", "echo.ts"), "utf8");
+    assert.ok(echoV2.includes("uppercase"), "Expected mounted servers/demo/echo.ts to update to v2");
 
-    const echoScriptV2 = readFileSync(join(mountDir, "tools/echo"), "utf8");
-    assert.ok(echoScriptV2.includes("uppercase"), "Expected mounted tools/echo to update live to v2");
-    const echoOut = runCmd(
-      join(mountDir, "tools/echo"),
-      ["--message", "native macos volume", "--uppercase", "true"],
-      { env: { MCPFS_TOKEN: sync2.gatewayToken } },
-    );
-    assert.equal(echoOut.trim(), "fixture(v2): NATIVE MACOS VOLUME");
-    console.log(`   ./tools/echo (v2) -> ${echoOut.trim()}`);
-
-    console.log("\nALL NATIVE MACOS VOLUME CHECKS PASSED!");
+    console.log("\nALL V2 UNIFIED VOLUME CHECKS PASSED!");
   } finally {
-    if (mounter) await stopProcess(mounter);
-    await stopProcess(devServer);
+    if (daemon) await stopProcess(daemon);
+    if (devServer) await stopProcess(devServer);
+    if (mockWorker) await mockWorker.close();
     rmSync(workDir, { recursive: true, force: true });
   }
 }

@@ -1,0 +1,624 @@
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nfsserve::nfs::{fattr3, ftype3, nfsstat3, sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3};
+use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
+use tempfile::TempDir;
+
+use mcpfs::client::{RpcForwarder, RpcRequest, WorkspaceBootstrap, WorkspaceProvisioner};
+use mcpfs::config::{CliConfig, DaemonRecord, matches_daemon_command, validate_name};
+use mcpfs::fs::UnifiedVolumeFS;
+use mcpfs::gitrepo::{
+    GitFileEntry, ReadOnlyGitRepo, TreeSnapshot, WorkspaceManager, WritableGitRepo,
+};
+use mcpfs::keychain::{EnvFallbackTokenStore, MemoryTokenStore, TokenStore, TokenStoreError};
+use mcpfs::secretscan::{scan_content, scan_worktree};
+use mcpfs::secrets_input::collect_server_headers;
+use mcpfs::socket::{ControlHandler, ControlSocketServer, DaemonStatus, SocketClient, WorkspaceStatus};
+
+fn run_git_sync(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_bare_repo(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    run_git_sync(path, &["init", "--bare", "--initial-branch=main"]);
+}
+
+fn empty_sattr() -> sattr3 {
+    sattr3 {
+        mode: set_mode3::Void,
+        uid: set_uid3::Void,
+        gid: set_gid3::Void,
+        size: set_size3::Void,
+        atime: set_atime::DONT_CHANGE,
+        mtime: set_mtime::DONT_CHANGE,
+    }
+}
+
+struct MockProvisioner {
+    remotes_root: PathBuf,
+    calls: AtomicUsize,
+    created_names: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl WorkspaceProvisioner for MockProvisioner {
+    async fn create_workspace(&self, name: &str) -> anyhow::Result<WorkspaceBootstrap> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.created_names.lock().unwrap().push(name.to_string());
+        let bare = self.remotes_root.join(format!("ws-{name}.git"));
+        if !bare.exists() {
+            init_bare_repo(&bare);
+        }
+        Ok(WorkspaceBootstrap {
+            name: name.to_string(),
+            repo: format!("u-test-ws-{name}"),
+            remote: bare.to_string_lossy().to_string(),
+            token: String::new(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            created_at: None,
+            created: Some(true),
+        })
+    }
+
+    async fn delete_workspace(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn unified_vfs_ro_servers_rw_skills_and_lazy_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+
+    // Build mock read-only servers snapshot
+    let mut files = HashMap::new();
+    let mut blobs = HashMap::new();
+    let client_src = b"export async function callMCPTool() { return {}; }\n".to_vec();
+    let pkg_src = b"{\"type\":\"module\"}\n".to_vec();
+    let tool_src = b"export async function echo(i: { msg: string }) { return i; }\n".to_vec();
+    files.insert(
+        "client.ts".to_string(),
+        GitFileEntry {
+            path: "client.ts".into(),
+            oid: "oid-client".into(),
+            executable: false,
+            size: client_src.len() as u64,
+        },
+    );
+    files.insert(
+        "package.json".to_string(),
+        GitFileEntry {
+            path: "package.json".into(),
+            oid: "oid-pkg".into(),
+            executable: false,
+            size: pkg_src.len() as u64,
+        },
+    );
+    files.insert(
+        "servers/demo/echo.ts".to_string(),
+        GitFileEntry {
+            path: "servers/demo/echo.ts".into(),
+            oid: "oid-echo".into(),
+            executable: false,
+            size: tool_src.len() as u64,
+        },
+    );
+    blobs.insert("oid-client".into(), client_src.clone());
+    blobs.insert("oid-pkg".into(), pkg_src.clone());
+    blobs.insert("oid-echo".into(), tool_src.clone());
+
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        String::new(),
+        vec!["client.ts".into(), "package.json".into(), "servers".into()],
+    );
+    dirs.insert("servers".into(), vec!["demo".into()]);
+    dirs.insert("servers/demo".into(), vec!["echo.ts".into()]);
+
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot {
+            head: "abc123def456".into(),
+            loaded_at: std::time::SystemTime::now(),
+            files,
+            dirs,
+        },
+        blobs,
+    ));
+
+    let skills_repo = WritableGitRepo::open(
+        "skills",
+        skills_bare.to_string_lossy().to_string(),
+        "",
+        "main",
+        tmp.path().join("wt/skills"),
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+
+    let provisioner = Arc::new(MockProvisioner {
+        remotes_root: tmp.path().join("remotes"),
+        calls: AtomicUsize::new(0),
+        created_names: Mutex::new(Vec::new()),
+    });
+    let ws_mgr = Arc::new(WorkspaceManager::new(
+        tmp.path().join("wt/workspaces"),
+        Duration::from_millis(50),
+        Some(provisioner.clone()),
+    ));
+
+    let vfs = UnifiedVolumeFS::new(servers_repo, skills_repo.clone(), ws_mgr.clone());
+    assert!(matches!(vfs.capabilities(), VFSCapabilities::ReadWrite));
+
+    // 1. Root listing includes client.ts, package.json, servers, skills, workspace
+    let root_entries = vfs.readdir(vfs.root_dir(), 0, 50).await.unwrap();
+    let root_names: Vec<String> = root_entries
+        .entries
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.name.0).to_string())
+        .collect();
+    assert_eq!(
+        root_names,
+        vec!["client.ts", "package.json", "servers", "skills", "workspace"]
+    );
+    assert!(root_entries.end);
+
+    // 2. Reading client.ts and servers/demo/echo.ts works
+    let client_id = vfs.lookup(vfs.root_dir(), &b"client.ts"[..].into()).await.unwrap();
+    let (data, eof) = vfs.read(client_id, 0, 4096).await.unwrap();
+    assert!(eof);
+    assert_eq!(data, client_src);
+
+    let servers_id = vfs.lookup(vfs.root_dir(), &b"servers"[..].into()).await.unwrap();
+    let demo_srv_id = vfs.lookup(servers_id, &b"demo"[..].into()).await.unwrap();
+    let echo_id = vfs.lookup(demo_srv_id, &b"echo.ts"[..].into()).await.unwrap();
+    let (echo_data, _) = vfs.read(echo_id, 0, 4096).await.unwrap();
+    assert_eq!(echo_data, tool_src);
+
+    // 3. Mutations in servers/ and root are strictly rejected with NFS3ERR_ROFS
+    assert!(matches!(
+        vfs.write(client_id, 0, b"nope").await,
+        Err(nfsstat3::NFS3ERR_ROFS)
+    ));
+    assert!(matches!(
+        vfs.create(demo_srv_id, &b"evil.ts"[..].into(), empty_sattr()).await,
+        Err(nfsstat3::NFS3ERR_ROFS)
+    ));
+    assert!(matches!(
+        vfs.mkdir(servers_id, &b"hacked"[..].into()).await,
+        Err(nfsstat3::NFS3ERR_ROFS)
+    ));
+    assert!(matches!(
+        vfs.remove(demo_srv_id, &b"echo.ts"[..].into()).await,
+        Err(nfsstat3::NFS3ERR_ROFS)
+    ));
+
+    // 4. skills/ is read-write, hides .git, and flushes commits to bare remote
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+    assert!(matches!(
+        vfs.lookup(skills_id, &b".git"[..].into()).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    ));
+    let (triage_dir, _) = vfs.mkdir(skills_id, &b"triage"[..].into()).await.unwrap();
+    let (skill_md, _) = vfs
+        .create(triage_dir, &b"SKILL.md"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    let skill_body = b"# Triage Skill\nUse servers/demo/echo.ts\n";
+    let fattr: fattr3 = vfs.write(skill_md, 0, skill_body).await.unwrap();
+    assert_eq!(fattr.size, skill_body.len() as u64);
+
+    let (read_back, eof) = vfs.read(skill_md, 0, 4096).await.unwrap();
+    assert!(eof);
+    assert_eq!(read_back, skill_body);
+
+    // Flush skills repo and verify commit arrived in bare remote!
+    skills_repo.flush_now().await.unwrap();
+    let ls_tree = Command::new("git")
+        .args(["--git-dir", &skills_bare.to_string_lossy(), "ls-tree", "-r", "--name-only", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(ls_tree.status.success());
+    assert!(
+        String::from_utf8_lossy(&ls_tree.stdout).contains("triage/SKILL.md"),
+        "expected triage/SKILL.md in pushed skills bare repo"
+    );
+
+    // 5. Finder metadata probes under workspace/ MUST NOT provision repos!
+    let ws_root_id = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
+    assert!(matches!(
+        vfs.mkdir(ws_root_id, &b".DS_Store"[..].into()).await,
+        Err(nfsstat3::NFS3ERR_ACCES)
+    ));
+    assert_eq!(provisioner.calls.load(Ordering::SeqCst), 0);
+
+    // 6. mkdir /workspace/demo lazily calls POST /api/workspaces/demo and mounts its own repo!
+    let (demo_ws_id, demo_attr) = vfs.mkdir(ws_root_id, &b"demo"[..].into()).await.unwrap();
+    assert!(matches!(demo_attr.ftype, ftype3::NF3DIR));
+    assert_eq!(provisioner.calls.load(Ordering::SeqCst), 1);
+
+    let (notes_id, _) = vfs
+        .create(demo_ws_id, &b"notes.txt"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(notes_id, 0, b"hello workspace\n").await.unwrap();
+
+    // Rename inside workspace works
+    vfs.rename(demo_ws_id, &b"notes.txt"[..].into(), demo_ws_id, &b"README.md"[..].into())
+        .await
+        .unwrap();
+    let readme_id = vfs.lookup(demo_ws_id, &b"README.md"[..].into()).await.unwrap();
+    let (readme_bytes, _) = vfs.read(readme_id, 0, 1024).await.unwrap();
+    assert_eq!(readme_bytes, b"hello workspace\n");
+
+    ws_mgr.flush_all().await;
+    let ws_bare = tmp.path().join("remotes/ws-demo.git");
+    let ws_tree = Command::new("git")
+        .args(["--git-dir", &ws_bare.to_string_lossy(), "ls-tree", "-r", "--name-only", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(ws_tree.status.success());
+    assert!(String::from_utf8_lossy(&ws_tree.stdout).contains("README.md"));
+
+    // 7. Readdir pagination with start_after & max_entries works deterministically
+    let page1 = vfs.readdir(vfs.root_dir(), 0, 2).await.unwrap();
+    assert_eq!(page1.entries.len(), 2);
+    assert!(!page1.end);
+    let page2 = vfs
+        .readdir(vfs.root_dir(), page1.entries[1].fileid, 10)
+        .await
+        .unwrap();
+    assert_eq!(page2.entries.len(), 3);
+    assert!(page2.end);
+}
+
+#[tokio::test]
+async fn secret_scanner_blocks_leaked_commits_and_recovers_after_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("skills.git");
+    init_bare_repo(&bare);
+
+    let repo = WritableGitRepo::open(
+        "skills",
+        bare.to_string_lossy().to_string(),
+        "",
+        "main",
+        tmp.path().join("wt"),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+
+    // Write a file with a leaked GitHub PAT + Anthropic key + mcpfs device token
+    let leaked_path = repo.dir().join("leaky.ts");
+    let fake_gh = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let fake_sk = format!("sk-ant-{}", "1234567890abcdefghijklmno");
+    let fake_mcpfs = format!("mcpfs_dev_dXNlcg.{}", "abcdefghijklmnopqrstuvwxyz012345");
+    std::fs::write(
+        &leaked_path,
+        format!("const a = \"{fake_gh}\";\nconst b = \"{fake_sk}\";\nconst c = \"{fake_mcpfs}\";\n"),
+    )
+    .unwrap();
+
+    let flush_err = repo.flush_now().await.unwrap_err();
+    assert!(flush_err.to_string().contains("secret detected"));
+    assert_eq!(repo.last_findings().len(), 3);
+    // Ensure preview never exposes the raw secret!
+    for f in repo.last_findings() {
+        assert!(!f.preview.contains(&fake_gh));
+        assert!(!f.preview.contains(&fake_sk));
+        assert!(!f.preview.contains(&fake_mcpfs));
+    }
+    // Verify NOTHING was pushed to the bare remote
+    let rev = Command::new("git")
+        .args(["--git-dir", &bare.to_string_lossy(), "rev-parse", "--verify", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(!rev.status.success(), "leaked secret must never be committed or pushed");
+
+    // Clean the file and verify flush now succeeds
+    std::fs::write(&leaked_path, "export const safe = true;\n").unwrap();
+    repo.flush_now().await.unwrap();
+    assert!(repo.last_findings().is_empty());
+    let rev_ok = Command::new("git")
+        .args(["--git-dir", &bare.to_string_lossy(), "rev-parse", "--verify", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(rev_ok.status.success());
+}
+
+#[test]
+fn secret_scanner_patterns_cover_all_required_types_and_skip_binary() {
+    let jwt = format!(
+        "Bearer eyJ{}.eyJ{}.sig{}",
+        "abcdefghijk", "lmnopqrstuv", "wxyz0123456"
+    );
+    let samples = [
+        ("ghp", format!("token=ghp_{}", "a".repeat(36)), "github-token"),
+        ("pat", format!("token=github_pat_{}", "b".repeat(24)), "github-pat"),
+        ("sk", format!("key=sk-proj-{}", "c".repeat(24)), "openai-anthropic-key"),
+        ("aws", format!("aws=AKIA{}", "1234567890ABCDEF"), "aws-access-key"),
+        ("slack", format!("slack=xoxb-{}", "123456-abcdef"), "slack-token"),
+        ("linear", format!("lin=lin_api_{}", "d".repeat(24)), "linear-api-key"),
+        ("pem", "-----BEGIN OPENSSH PRIVATE KEY-----".to_string(), "private-key-block"),
+        ("jwt", jwt, "bearer-jwt"),
+        ("mcpfs", format!("tok=mcpfs_dev_YWJj.{}", "e".repeat(24)), "mcpfs-device-token"),
+    ];
+
+    for (label, content, expected_rule) in samples {
+        let findings = scan_content("test.ts", content.as_bytes());
+        assert!(
+            findings.iter().any(|f| f.rule == expected_rule),
+            "sample {label} failed to trigger {expected_rule}: got {findings:?}"
+        );
+    }
+
+    // Binary content with NUL byte must be skipped
+    let mut bin = b"sk-ant-1234567890abcdefghijklmnop".to_vec();
+    bin.insert(0, 0u8);
+    assert!(scan_content("blob.bin", &bin).is_empty());
+
+    // Clean worktree check
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("clean.ts"), "export const x = 42;\n").unwrap();
+    assert!(scan_worktree(tmp.path()).unwrap().is_empty());
+}
+
+struct MockRpc;
+
+#[async_trait]
+impl RpcForwarder for MockRpc {
+    async fn call_rpc(&self, req: &RpcRequest) -> anyhow::Result<(u16, Vec<u8>)> {
+        let resp = serde_json::json!({
+            "ok": true,
+            "server": req.server,
+            "tool": req.tool,
+            "arguments": req.arguments,
+        });
+        Ok((200, serde_json::to_vec(&resp)?))
+    }
+}
+
+struct MockControl {
+    refreshes: AtomicUsize,
+}
+
+#[async_trait]
+impl ControlHandler for MockControl {
+    async fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            ok: true,
+            pid: 4242,
+            user_id: Some("usr_test".into()),
+            worker_url: "https://mcpfs.example.com".into(),
+            mount_point: "/Volumes/mcpfs".into(),
+            socket_path: "/tmp/test.sock".into(),
+            servers_commit: "111122223333".into(),
+            skills_commit: "444455556666".into(),
+            workspaces: vec!["demo".into()],
+            last_refresh: "2026-01-01T00:00:00Z".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    async fn refresh(&self) -> anyhow::Result<DaemonStatus> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        Ok(self.status().await)
+    }
+
+    async fn ensure_workspace(&self, name: &str) -> anyhow::Result<WorkspaceStatus> {
+        Ok(WorkspaceStatus {
+            name: name.to_string(),
+            dir: format!("/Volumes/mcpfs/workspace/{name}"),
+            commit: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("mcpfsd.sock");
+    let control = Arc::new(MockControl {
+        refreshes: AtomicUsize::new(0),
+    });
+
+    let mut srv = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(MockRpc),
+        control.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Verify 0600 mode
+    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let client = SocketClient::new(sock_path.clone());
+
+    // GET /status
+    let st = client.status().await.unwrap();
+    assert!(st.ok);
+    assert_eq!(st.pid, 4242);
+    assert_eq!(st.workspaces, vec!["demo"]);
+
+    // POST /refresh
+    let st2 = client.refresh().await.unwrap();
+    assert!(st2.ok);
+    assert_eq!(control.refreshes.load(Ordering::SeqCst), 1);
+
+    // POST /workspaces/alpha
+    let ws = client.ensure_workspace("alpha").await.unwrap();
+    assert_eq!(ws.name, "alpha");
+    assert_eq!(ws.dir, "/Volumes/mcpfs/workspace/alpha");
+
+    // POST /rpc
+    let (code, body) = client
+        .call_rpc(&RpcRequest {
+            server: "demo".into(),
+            tool: "add".into(),
+            arguments: Some(serde_json::json!({ "a": 19, "b": 23 })),
+        })
+        .await
+        .unwrap();
+    assert_eq!(code, 200);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["server"], "demo");
+    assert_eq!(parsed["tool"], "add");
+    assert_eq!(parsed["arguments"]["a"], 19);
+
+    // Invalid RPC missing tool returns 400
+    let (bad_code, _) = client
+        .call_rpc(&RpcRequest {
+            server: "demo".into(),
+            tool: String::new(),
+            arguments: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bad_code, 400);
+
+    srv.close();
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn token_store_and_zero_plaintext_config() {
+    let mem = Arc::new(MemoryTokenStore::new());
+    let store = EnvFallbackTokenStore::with_env_var("MCPFS_TEST_NONEXISTENT_TOKEN_VAR", mem.clone());
+
+    assert!(matches!(store.load("usr_1"), Err(TokenStoreError::NotFound)));
+    store.save("usr_1", "mcpfs_dev_abc.secret123").unwrap();
+    assert_eq!(store.load("usr_1").unwrap(), "mcpfs_dev_abc.secret123");
+    store.delete("usr_1").unwrap();
+    assert!(matches!(store.load("usr_1"), Err(TokenStoreError::NotFound)));
+
+    // CliConfig JSON never holds a token field
+    let cfg = CliConfig {
+        worker_url: "https://mcpfs.example.com".into(),
+        user_id: Some("usr_1".into()),
+        device_id: Some("dev_1".into()),
+        device_name: Some("macbook".into()),
+        mount_point: Some("/Volumes/mcpfs".into()),
+    };
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(!json.contains("token"));
+}
+
+#[test]
+fn secrets_input_supports_stdin_hidden_prompt_and_op_refs() {
+    let stdin_data = Cursor::new("# comment\nX-Api-Key=op://Dev/Service/key\nX-Plain: hello\n");
+    let flags = vec![
+        "Authorization=Bearer op://Dev/Linear/token".to_string(),
+        "X-Prompted".to_string(),
+    ];
+
+    let headers = collect_server_headers(
+        &flags,
+        true,
+        false,
+        stdin_data,
+        |prompt| {
+            assert!(prompt.contains("X-Prompted"));
+            Ok("hidden-secret-value".to_string())
+        },
+        |reference| match reference {
+            "op://Dev/Service/key" => Ok("resolved-svc-key".to_string()),
+            "op://Dev/Linear/token" => Ok("resolved-linear-tok".to_string()),
+            other => anyhow::bail!("unexpected op ref {other}"),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(headers.get("X-Api-Key").map(String::as_str), Some("resolved-svc-key"));
+    assert_eq!(headers.get("X-Plain").map(String::as_str), Some("hello"));
+    assert_eq!(
+        headers.get("Authorization").map(String::as_str),
+        Some("Bearer resolved-linear-tok")
+    );
+    assert_eq!(
+        headers.get("X-Prompted").map(String::as_str),
+        Some("hidden-secret-value")
+    );
+}
+
+#[tokio::test]
+async fn read_only_git_repo_evicts_stale_blobs_on_fetch() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let work = tmp.path().join("work");
+    let cache = tmp.path().join("cache.git");
+
+    init_bare_repo(&bare);
+    run_git_sync(tmp.path(), &["clone", &bare.to_string_lossy(), &work.to_string_lossy()]);
+    run_git_sync(&work, &["config", "user.email", "test@example.com"]);
+    run_git_sync(&work, &["config", "user.name", "test"]);
+
+    std::fs::write(work.join("client.ts"), "v1\n").unwrap();
+    run_git_sync(&work, &["add", "."]);
+    run_git_sync(&work, &["commit", "-m", "v1"]);
+    run_git_sync(&work, &["push", "origin", "main"]);
+
+    let repo = ReadOnlyGitRepo::open(bare.to_string_lossy().to_string(), "", "main", cache)
+        .await
+        .unwrap();
+    let oid1 = repo.snapshot().files["client.ts"].oid.clone();
+    assert_eq!(repo.read_blob(&oid1).await.unwrap(), b"v1\n");
+    assert_eq!(repo.blob_cache_len(), 1);
+
+    std::fs::write(work.join("client.ts"), "v2\n").unwrap();
+    run_git_sync(&work, &["add", "."]);
+    run_git_sync(&work, &["commit", "-m", "v2"]);
+    run_git_sync(&work, &["push", "origin", "main"]);
+
+    repo.fetch().await.unwrap();
+    assert_eq!(repo.blob_cache_len(), 0, "stale v1 blob must be evicted on reload");
+    let oid2 = repo.snapshot().files["client.ts"].oid.clone();
+    assert_ne!(oid1, oid2);
+    assert_eq!(repo.read_blob(&oid2).await.unwrap(), b"v2\n");
+}
+
+#[test]
+fn validate_name_and_daemon_pid_safety() {
+    for bad in ["", ".", "..", "../etc/passwd", "a/b", "-lead", ".DS_Store"] {
+        assert!(validate_name("workspace", bad).is_err(), "{bad:?} should fail");
+    }
+    for good in ["demo", "team-a", "prod_1.0"] {
+        assert!(validate_name("workspace", good).is_ok(), "{good:?} should pass");
+    }
+
+    let rec = DaemonRecord {
+        pid: 12345,
+        port: 2049,
+        mount_point: "/Volumes/mcpfs".into(),
+        socket_path: "/Users/leo/.config/mcpfs/mcpfsd.sock".into(),
+        worker_url: "https://mcpfs.example.com".into(),
+        user_id: None,
+        started_at: String::new(),
+        log_path: String::new(),
+    };
+    assert!(!matches_daemon_command("/Applications/Safari.app/Safari", &rec));
+    assert!(!matches_daemon_command("/usr/local/bin/mcpfs daemon --mountpoint /tmp/other", &rec));
+    assert!(matches_daemon_command("/usr/local/bin/mcpfs daemon --foreground --mountpoint /Volumes/mcpfs", &rec));
+}

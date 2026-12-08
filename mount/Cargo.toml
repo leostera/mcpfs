@@ -1,0 +1,44 @@
+[workspace]
+members = [".", "sync-core"]
+
+[package]
+name = "mcpfs"
+version = "0.2.0"
+edition = "2024"
+description = "Anthropic code-mode MCP filesystem daemon (mcpfsd) and CLI powered by Cloudflare Artifacts"
+
+[[bin]]
+name = "mcpfs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+libc = "0.2"
+mcpfs-sync-core = { path = "sync-core" }
+nfsserve = "0.11.0"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rpassword = "7.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+urlencoding = "2.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.2"
+
+[dev-dependencies]
+loom = "0.7"
+rand = "0.9"
+tempfile = "3.15"
+tokio = { version = "1.43", features = ["full", "test-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

@@ -1,0 +1,381 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
+
+use crate::client::{RpcForwarder, RpcRequest};
+use crate::config::validate_name;
+
+const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatus {
+    pub ok: bool,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    pub worker_url: String,
+    pub mount_point: String,
+    pub socket_path: String,
+    #[serde(default)]
+    pub servers_commit: String,
+    #[serde(default)]
+    pub skills_commit: String,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    #[serde(default)]
+    pub last_refresh: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceStatus {
+    pub name: String,
+    pub dir: String,
+    #[serde(default)]
+    pub commit: String,
+}
+
+#[async_trait]
+pub trait ControlHandler: Send + Sync {
+    async fn status(&self) -> DaemonStatus;
+    async fn refresh(&self) -> Result<DaemonStatus>;
+    async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus>;
+}
+
+pub struct ControlSocketServer {
+    socket_path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl ControlSocketServer {
+    pub async fn start(
+        socket_path: PathBuf,
+        rpc: Arc<dyn RpcForwarder>,
+        control: Arc<dyn ControlHandler>,
+    ) -> Result<Self> {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create socket parent {}", parent.display()))?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        if socket_path.exists() {
+            fs::remove_file(&socket_path)
+                .with_context(|| format!("remove stale socket {}", socket_path.display()))?;
+        }
+
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", socket_path.display()))?;
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        let rpc = rpc.clone();
+                        let control = control.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_connection(stream, rpc, control).await {
+                                tracing::debug!("unix socket connection error: {e}");
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            shutdown_tx: Some(shutdown_tx),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn close(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for ControlSocketServer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut UnixStream) -> Result<Option<ParsedHttpRequest>> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        bail!("malformed HTTP request line");
+    }
+    let method = parts[0].to_string();
+    let raw_target = parts[1];
+    let path = raw_target
+        .split('?')
+        .next()
+        .unwrap_or(raw_target)
+        .to_string();
+
+    let mut content_length: usize = 0;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+
+    let body = if chunked {
+        read_chunked_body(&mut reader).await?
+    } else if content_length > 0 {
+        if content_length > MAX_SOCKET_BODY_BYTES {
+            bail!("request body exceeds limit");
+        }
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf).await?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some(ParsedHttpRequest { method, path, body }))
+}
+
+async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line).await?;
+        let hex = size_line.trim().split(';').next().unwrap_or("0");
+        let chunk_len = usize::from_str_radix(hex, 16).unwrap_or(0);
+        if chunk_len == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer).await;
+            break;
+        }
+        if out.len() + chunk_len > MAX_SOCKET_BODY_BYTES {
+            bail!("chunked body exceeds limit");
+        }
+        let mut chunk = vec![0u8; chunk_len];
+        reader.read_exact(&mut chunk).await?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf).await;
+    }
+    Ok(out)
+}
+
+async fn write_http_response(stream: &mut UnixStream, status: u16, body: &[u8]) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Response",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn json_error_body(msg: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default()
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    rpc: Arc<dyn RpcForwarder>,
+    control: Arc<dyn ControlHandler>,
+) -> Result<()> {
+    let Some(req) = read_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+
+    let (status, body) = match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/rpc") => match serde_json::from_slice::<RpcRequest>(&req.body) {
+            Ok(rpc_req) if !rpc_req.server.is_empty() && !rpc_req.tool.is_empty() => {
+                match rpc.call_rpc(&rpc_req).await {
+                    Ok((st, raw)) => (st, raw),
+                    Err(e) => (502, json_error_body(&e.to_string())),
+                }
+            }
+            Ok(_) => (400, json_error_body("server and tool are required")),
+            Err(e) => (400, json_error_body(&format!("invalid json: {e}"))),
+        },
+        ("GET", "/status") => {
+            let st = control.status().await;
+            (200, serde_json::to_vec(&st).unwrap_or_default())
+        }
+        ("POST", "/refresh") => match control.refresh().await {
+            Ok(st) => (200, serde_json::to_vec(&st).unwrap_or_default()),
+            Err(e) => (502, json_error_body(&e.to_string())),
+        },
+        ("POST", path) if path.starts_with("/workspaces/") => {
+            let raw_name = path.trim_start_matches("/workspaces/");
+            match urlencoding::decode(raw_name) {
+                Ok(decoded) if !decoded.contains('/') && validate_name("workspace", &decoded).is_ok() => {
+                    match control.ensure_workspace(&decoded).await {
+                        Ok(ws) => (200, serde_json::to_vec(&ws).unwrap_or_default()),
+                        Err(e) => (502, json_error_body(&e.to_string())),
+                    }
+                }
+                _ => (400, json_error_body("invalid workspace name")),
+            }
+        }
+        (_, "/rpc" | "/status" | "/refresh") => (405, json_error_body("method not allowed")),
+        (_, path) if path.starts_with("/workspaces/") => {
+            (405, json_error_body("method not allowed"))
+        }
+        _ => (404, json_error_body("not found")),
+    };
+
+    write_http_response(&mut stream, status, &body).await
+}
+
+/// Async HTTP/1.1 client over the local `mcpfsd` Unix domain socket.
+#[derive(Debug, Clone)]
+pub struct SocketClient {
+    socket_path: PathBuf,
+}
+
+impl SocketClient {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+
+    async fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| format!("connect unix socket {}", self.socket_path.display()))?;
+        let payload = body.unwrap_or(&[]);
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: mcpfsd\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        if !payload.is_empty() {
+            stream.write_all(payload).await?;
+        }
+        stream.flush().await?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| anyhow::anyhow!("malformed HTTP status line: {status_line:?}"))?;
+
+        let mut content_length: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse::<usize>().ok();
+            }
+        }
+
+        let resp_body = if let Some(len) = content_length {
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).await?;
+            buf
+        } else {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await?;
+            buf
+        };
+
+        Ok((status, resp_body))
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatus> {
+        let (st, raw) = self.request("GET", "/status", None).await?;
+        if !(200..300).contains(&st) {
+            bail!("socket /status HTTP {st}: {}", String::from_utf8_lossy(&raw));
+        }
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    pub async fn refresh(&self) -> Result<DaemonStatus> {
+        let (st, raw) = self.request("POST", "/refresh", None).await?;
+        if !(200..300).contains(&st) {
+            bail!("socket /refresh HTTP {st}: {}", String::from_utf8_lossy(&raw));
+        }
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    pub async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus> {
+        validate_name("workspace", name)?;
+        let path = format!("/workspaces/{}", urlencoding::encode(name));
+        let (st, raw) = self.request("POST", &path, None).await?;
+        if !(200..300).contains(&st) {
+            bail!(
+                "socket /workspaces/{name} HTTP {st}: {}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    pub async fn call_rpc(&self, req: &RpcRequest) -> Result<(u16, Vec<u8>)> {
+        let payload = serde_json::to_vec(req)?;
+        self.request("POST", "/rpc", Some(&payload)).await
+    }
+}

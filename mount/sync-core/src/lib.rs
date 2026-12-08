@@ -1,0 +1,357 @@
+//! Concurrent state machines isolated from OS I/O so they can be exhaustively
+//! verified under `loom` (`RUSTFLAGS="--cfg loom" cargo gc test -p mcpfs-sync-core`)
+//! and used directly by `mcpfs` in production and DST.
+
+#[cfg(loom)]
+pub mod sync_primitives {
+    pub use loom::sync::{Arc, Mutex, RwLock};
+}
+
+#[cfg(not(loom))]
+pub mod sync_primitives {
+    pub use std::sync::{Arc, Mutex, RwLock};
+}
+
+use std::collections::{HashMap, HashSet};
+use sync_primitives::{Arc, Mutex, RwLock};
+
+/// Lock-protected immutable snapshot holder.
+/// Readers always observe a complete, consistent `Arc<T>` while writers swap in
+/// new snapshots without tearing in-flight reads.
+#[derive(Debug)]
+pub struct SnapshotSlot<T> {
+    inner: RwLock<Arc<T>>,
+}
+
+impl<T> SnapshotSlot<T> {
+    pub fn new(initial: T) -> Self {
+        Self {
+            inner: RwLock::new(Arc::new(initial)),
+        }
+    }
+
+    pub fn load(&self) -> Arc<T> {
+        self.inner.read().expect("snapshot lock poisoned").clone()
+    }
+
+    pub fn swap(&self, next: T) -> Arc<T> {
+        let mut guard = self.inner.write().expect("snapshot lock poisoned");
+        std::mem::replace(&mut *guard, Arc::new(next))
+    }
+}
+
+#[derive(Debug, Default)]
+struct DirtyState {
+    dirty_gen: u64,
+    flushed_gen: u64,
+    flushing: bool,
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushTicket {
+    pub target_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushCompletion {
+    UpToDate,
+    NeedsAnotherFlush,
+}
+
+/// Serializes debounced flush execution while guaranteeing no concurrent write
+/// is ever dropped between `mark_dirty()` and `finish_flush()`.
+#[derive(Debug)]
+pub struct DirtyFlushCoordinator {
+    state: Mutex<DirtyState>,
+}
+
+impl Default for DirtyFlushCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirtyFlushCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(DirtyState::default()),
+        }
+    }
+
+    pub fn mark_dirty(&self) -> Option<u64> {
+        let mut st = self.state.lock().expect("dirty lock poisoned");
+        if st.closed {
+            return None;
+        }
+        st.dirty_gen += 1;
+        Some(st.dirty_gen)
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        let st = self.state.lock().expect("dirty lock poisoned");
+        st.flushing || st.dirty_gen > st.flushed_gen
+    }
+
+    pub fn try_begin_flush(&self) -> Option<FlushTicket> {
+        let mut st = self.state.lock().expect("dirty lock poisoned");
+        if st.flushing || st.dirty_gen == st.flushed_gen {
+            return None;
+        }
+        st.flushing = true;
+        Some(FlushTicket {
+            target_gen: st.dirty_gen,
+        })
+    }
+
+    pub fn try_begin_flush_forced(&self) -> Option<FlushTicket> {
+        let mut st = self.state.lock().expect("dirty lock poisoned");
+        if st.flushing {
+            return None;
+        }
+        st.flushing = true;
+        Some(FlushTicket {
+            target_gen: st.dirty_gen,
+        })
+    }
+
+    pub fn finish_flush(&self, ticket: FlushTicket, succeeded: bool) -> FlushCompletion {
+        let mut st = self.state.lock().expect("dirty lock poisoned");
+        debug_assert!(st.flushing, "finish_flush called without active flush");
+        st.flushing = false;
+        if succeeded && ticket.target_gen > st.flushed_gen {
+            st.flushed_gen = ticket.target_gen;
+        }
+        if st.dirty_gen > st.flushed_gen {
+            FlushCompletion::NeedsAnotherFlush
+        } else {
+            FlushCompletion::UpToDate
+        }
+    }
+
+    pub fn close(&self) {
+        let mut st = self.state.lock().expect("dirty lock poisoned");
+        st.closed = true;
+    }
+
+    pub fn stats(&self) -> (u64, u64, bool) {
+        let st = self.state.lock().expect("dirty lock poisoned");
+        (st.dirty_gen, st.flushed_gen, st.flushing)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProvisionDecision<V> {
+    Existing(V),
+    MustProvision,
+    InFlight,
+}
+
+#[derive(Debug)]
+struct ProvisionState<V> {
+    ready: HashMap<String, V>,
+    in_flight: HashSet<String>,
+}
+
+/// Single-flight coordinator for lazy `mkdir /Volumes/mcpfs/workspace/<name>`.
+#[derive(Debug)]
+pub struct WorkspaceProvisionCoordinator<V: Clone> {
+    state: Mutex<ProvisionState<V>>,
+}
+
+impl<V: Clone> Default for WorkspaceProvisionCoordinator<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Clone> WorkspaceProvisionCoordinator<V> {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ProvisionState {
+                ready: HashMap::new(),
+                in_flight: HashSet::new(),
+            }),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<V> {
+        self.state
+            .lock()
+            .expect("provision lock poisoned")
+            .ready
+            .get(name)
+            .cloned()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .state
+            .lock()
+            .expect("provision lock poisoned")
+            .ready
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn values(&self) -> Vec<(String, V)> {
+        self.state
+            .lock()
+            .expect("provision lock poisoned")
+            .ready
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn insert_ready(&self, name: String, value: V) {
+        let mut st = self.state.lock().expect("provision lock poisoned");
+        st.in_flight.remove(&name);
+        st.ready.insert(name, value);
+    }
+
+    pub fn remove(&self, name: &str) -> Option<V> {
+        let mut st = self.state.lock().expect("provision lock poisoned");
+        st.in_flight.remove(name);
+        st.ready.remove(name)
+    }
+
+    pub fn begin_ensure(&self, name: &str) -> ProvisionDecision<V> {
+        let mut st = self.state.lock().expect("provision lock poisoned");
+        if let Some(existing) = st.ready.get(name) {
+            return ProvisionDecision::Existing(existing.clone());
+        }
+        if st.in_flight.contains(name) {
+            return ProvisionDecision::InFlight;
+        }
+        st.in_flight.insert(name.to_string());
+        ProvisionDecision::MustProvision
+    }
+
+    pub fn finish_success(&self, name: &str, value: V) {
+        let mut st = self.state.lock().expect("provision lock poisoned");
+        st.in_flight.remove(name);
+        st.ready.insert(name.to_string(), value);
+    }
+
+    pub fn finish_failure(&self, name: &str) {
+        let mut st = self.state.lock().expect("provision lock poisoned");
+        st.in_flight.remove(name);
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    use loom::thread;
+
+    #[test]
+    fn loom_snapshot_slot_readers_never_observe_torn_state() {
+        loom::model(|| {
+            let slot = Arc::new(SnapshotSlot::new(vec![1u32, 1u32]));
+            let s1 = slot.clone();
+            let s2 = slot.clone();
+
+            let writer = thread::spawn(move || {
+                s1.swap(vec![2, 2]);
+            });
+            let reader = thread::spawn(move || {
+                let snap = s2.load();
+                assert_eq!(snap.len(), 2);
+                assert_eq!(snap[0], snap[1]);
+            });
+
+            writer.join().unwrap();
+            reader.join().unwrap();
+            assert_eq!(*slot.load(), vec![2, 2]);
+        });
+    }
+
+    #[test]
+    fn loom_dirty_flush_never_drops_concurrent_write_and_serializes_flushes() {
+        loom::model(|| {
+            let coord = Arc::new(DirtyFlushCoordinator::new());
+            let active = Arc::new(AtomicUsize::new(0));
+            coord.mark_dirty();
+
+            let c_f1 = coord.clone();
+            let a1 = active.clone();
+            let flusher1 = thread::spawn(move || {
+                if let Some(ticket) = c_f1.try_begin_flush() {
+                    assert_eq!(a1.fetch_add(1, Ordering::SeqCst), 0, "overlapping flush!");
+                    thread::yield_now();
+                    a1.fetch_sub(1, Ordering::SeqCst);
+                    c_f1.finish_flush(ticket, true);
+                }
+            });
+
+            let c_f2 = coord.clone();
+            let a2 = active.clone();
+            let flusher2 = thread::spawn(move || {
+                if let Some(ticket) = c_f2.try_begin_flush() {
+                    assert_eq!(a2.fetch_add(1, Ordering::SeqCst), 0, "overlapping flush!");
+                    thread::yield_now();
+                    a2.fetch_sub(1, Ordering::SeqCst);
+                    c_f2.finish_flush(ticket, true);
+                }
+            });
+
+            let c_write = coord.clone();
+            let writer = thread::spawn(move || {
+                c_write.mark_dirty();
+            });
+
+            flusher1.join().unwrap();
+            flusher2.join().unwrap();
+            writer.join().unwrap();
+
+            while let Some(ticket) = coord.try_begin_flush() {
+                coord.finish_flush(ticket, true);
+            }
+            let (dirty_gen, flushed_gen, flushing) = coord.stats();
+            assert_eq!(dirty_gen, 2);
+            assert_eq!(flushed_gen, 2);
+            assert!(!flushing);
+        });
+    }
+
+    #[test]
+    fn loom_workspace_provision_single_flight() {
+        loom::model(|| {
+            let coord = Arc::new(WorkspaceProvisionCoordinator::<u32>::new());
+            let c1 = coord.clone();
+            let c2 = coord.clone();
+
+            let t1 = thread::spawn(move || {
+                let d = c1.begin_ensure("demo");
+                if d == ProvisionDecision::MustProvision {
+                    thread::yield_now();
+                    c1.finish_success("demo", 1);
+                }
+                d
+            });
+            let t2 = thread::spawn(move || {
+                let d = c2.begin_ensure("demo");
+                if d == ProvisionDecision::MustProvision {
+                    thread::yield_now();
+                    c2.finish_success("demo", 2);
+                }
+                d
+            });
+
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+
+            let winners = [r1, r2]
+                .into_iter()
+                .filter(|r| matches!(r, ProvisionDecision::MustProvision))
+                .count();
+            assert_eq!(winners, 1, "exactly one caller must win single-flight provision");
+            assert!(coord.get("demo").is_some());
+        });
+    }
+}

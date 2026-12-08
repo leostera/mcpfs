@@ -1,0 +1,10 @@
+pub mod client;
+pub mod config;
+pub mod daemon;
+pub mod fs;
+pub mod gitrepo;
+pub mod keychain;
+pub mod secretscan;
+pub mod secrets_input;
+pub mod socket;
+pub mod sync_core;
