@@ -1,4 +1,5 @@
 node_modules/
 .wrangler/
 .tmp/
+bin/
 worker-configuration.d.ts

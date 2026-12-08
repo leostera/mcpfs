@@ -8,7 +8,8 @@
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "smoke:e2e": "node scripts/smoke-e2e.ts"
+    "smoke:e2e": "node scripts/smoke-e2e.ts",
+    "smoke:volume": "node scripts/smoke-volume.ts"
   },
   "dependencies": {
     "isomorphic-git": "^1.30.1"
