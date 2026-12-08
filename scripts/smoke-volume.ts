@@ -330,7 +330,11 @@ async function startMockV2Worker(workDir: string): Promise<{
       if (parsedBody.server === "demo" && parsedBody.tool === "add_numbers") {
         const a = Number(args.a ?? 0);
         const b = Number(args.b ?? 0);
-        return send(200, { a, b, sum: a + b });
+        const sum = a + b;
+        return send(200, {
+          content: [{ type: "text", text: String(sum) }],
+          structuredContent: { a, b, sum },
+        });
       }
       return send(404, { error: "unknown tool" });
     }
@@ -470,7 +474,7 @@ async function main() {
       arguments: { a: 19, b: 23 },
     });
     assert.equal(rpcRes.status, 200);
-    assert.deepEqual(rpcRes.body, { a: 19, b: 23, sum: 42 });
+    assert.deepEqual(rpcRes.body.structuredContent, { a: 19, b: 23, sum: 42 });
 
     console.log("6) Writing reusable skill into read-write /skills/...");
     await mkdir(join(mountDir, "skills", "triage"), { recursive: true });
