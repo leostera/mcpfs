@@ -1,12 +1,22 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CAPABILITIES, comparisonTable, renderTree } from '../src/comparison.ts';
+import {
+  CAPABILITIES,
+  comparisonTable,
+  FOLDERS,
+  renderFolders,
+  renderSafetyGrid,
+  renderTree,
+  SAFETY_BOUNDARIES,
+} from '../src/comparison.ts';
 import { esc } from '../src/html.ts';
-import { INSTALLS } from '../src/landing.ts';
+import { INSTALLS, QUICKSTART_COMMANDS } from '../src/landing.ts';
 import { NPM_PACKAGE, ORIGIN, REPO_URL } from '../src/onboarding.ts';
 import { paint, SESSIONS } from '../src/sessions.ts';
 import { handle } from '../src/worker.ts';
+
+const FORBIDDEN_V1_TERMS = /\b(bundles?|packs?)\b/i;
 
 function mustRespond(request: Request): Response {
   const response = handle(request);
@@ -14,7 +24,7 @@ function mustRespond(request: Request): Response {
   return response;
 }
 
-test('the landing page names mcpfs, shows every walkthrough step, and onboards from llms.txt', async () => {
+test('the landing page reflects the v2 Anthropic code-mode architecture on Cloudflare Artifacts', async () => {
   const response = mustRespond(new Request(`${ORIGIN}/`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/html');
@@ -24,9 +34,24 @@ test('the landing page names mcpfs, shows every walkthrough step, and onboards f
   const page = await response.text();
   expect(page).toContain('<h1 id="title">mcpfs</h1>');
   expect(page).toContain('src="/mcpfs.svg"');
+  expect(page).toContain('Code execution with MCP');
+  expect(page).toContain('Cloudflare Artifacts');
+  expect(page).toContain('/Volumes/mcpfs/');
+  expect(page).toContain('git clone');
+  expect(page).toContain('Cloudflare Sandbox');
   expect(page).toContain(`${ORIGIN}/llms.txt`);
   expect(page).toContain(REPO_URL);
   expect(page).toContain(`https://www.npmjs.com/package/${NPM_PACKAGE}`);
+
+  // 3-command quickstart + TypeScript import snippet.
+  for (const cmd of QUICKSTART_COMMANDS) {
+    expect(page).toContain(esc(cmd));
+  }
+  expect(page).toContain('import</span> linear <span class="kw">from</span> <span class="s">&quot;/Volumes/mcpfs/servers/linear&quot;</span>');
+  expect(page).toContain('linear.listIssues');
+  expect(page).toContain('i.priority &lt;= 2');
+
+  // Install tabs, walkthrough steps, 3 Artifacts folders, secret safety boundaries, and comparison rows.
   for (const install of INSTALLS) {
     expect(page).toContain(install.cmd);
   }
@@ -34,14 +59,30 @@ test('the landing page names mcpfs, shows every walkthrough step, and onboards f
     expect(page).toContain(`id="tab-${session.id}"`);
     expect(page).toContain(`role="tabpanel" id="shot-${session.id}"`);
   }
+  for (const folder of FOLDERS) {
+    expect(page).toContain(esc(folder.path));
+  }
+  for (const boundary of SAFETY_BOUNDARIES) {
+    expect(page).toContain(esc(boundary.title));
+  }
   for (const row of CAPABILITIES) {
     expect(page).toContain(esc(row.capability));
   }
-  expect(page).toContain('Pack');
-  expect(page.toLowerCase()).not.toContain('bundle');
+
+  // Varlock-grade secret safety copy.
+  expect(page).toContain('Schemas for agents, secrets for humans');
+  expect(page).toContain('macOS Keychain');
+  expect(page).toContain('Unix socket');
+  expect(page).toContain('AccountDO');
+  expect(page).toContain('AES-GCM');
+  expect(page).toContain('&gt;=12 chars');
+  expect(page).toContain('leak-scans');
+
+  // Zero "bundles" or "packs" anywhere in v2 copy.
+  expect(page).not.toMatch(FORBIDDEN_V1_TERMS);
 });
 
-test('llms.txt gives agents real install, auth, Pack, and mount instructions matching the CLI', async () => {
+test('llms.txt teaches agents the v2 /Volumes/mcpfs/ layout, 3-command quickstart, and secret safety', async () => {
   const response = mustRespond(new Request(`${ORIGIN}/llms.txt`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/plain');
@@ -49,44 +90,42 @@ test('llms.txt gives agents real install, auth, Pack, and mount instructions mat
 
   const text = await response.text();
   for (const section of [
-    '## Install',
-    '## Authenticate',
-    '## Configure & sync a Pack',
-    '## Mount natively on macOS',
-    '## Work inside a mounted Pack',
-    '## Security invariants',
+    '## Quickstart (3 commands)',
+    '## The 3 Artifacts-backed folders under /Volumes/mcpfs/',
+    '## Cloudflare Sandboxes & CI (git clone)',
+    '## CLI commands',
+    '## Varlock-grade secret safety',
   ]) {
     expect(text).toContain(section);
   }
-  expect(text).toContain('npm install -g mcpfs-cli');
-  expect(text).toContain(`${ORIGIN}/install.sh`);
-  expect(text).toContain('durability-backed Durable Object');
-  expect(text).toContain('cat resources/records/team/42');
-  expect(text).toContain('SIGHUP');
-  expect(text).toContain('Pack');
-  expect(text.toLowerCase()).not.toContain('bundle');
-  expect(text).not.toContain('/Users/');
 
-  // Every top-level CLI subcommand documented in mount/main.go is covered in /llms.txt.
-  const cliSource = readFileSync(join(import.meta.dir, '../../../mount/main.go'), 'utf8');
-  for (const subcommand of [
-    'login',
-    'whoami',
-    'logout',
-    'add',
-    'rm',
-    'apply',
-    'show',
-    'sync',
-    'mount',
-    'unmount',
-    'refresh',
-    'status',
-    'logs',
-  ]) {
-    expect(cliSource).toContain(`"${subcommand}"`);
-    expect(text).toContain(`mcpfs ${subcommand}`);
-  }
+  // 3-command quickstart + TypeScript import snippet.
+  expect(text).toContain('npm i -g mcpfs-cli');
+  expect(text).toContain('mcpfs login https://mcpfs.yourdomain.com');
+  expect(text).toContain('mcpfs add linear https://mcp.linear.app/mcp');
+  expect(text).toContain('import linear from "/Volumes/mcpfs/servers/linear";');
+  expect(text).toContain('linear.listIssues({ team: "ENG" })');
+  expect(text).toContain('.filter((i) => i.priority <= 2)');
+  expect(text).toContain(`${ORIGIN}/install.sh`);
+
+  // 3 Artifacts-backed folders.
+  expect(text).toContain('/Volumes/mcpfs/servers/');
+  expect(text).toContain('/Volumes/mcpfs/skills/');
+  expect(text).toContain('/Volumes/mcpfs/workspace/<folder>/');
+  expect(text).toContain('repo.fork()');
+
+  // Varlock-grade secret safety invariants.
+  expect(text).toContain('Schemas for agents, secrets for humans');
+  expect(text).toContain('macOS Keychain');
+  expect(text).toContain('Unix socket');
+  expect(text).toContain('AccountDO');
+  expect(text).toContain('AES-GCM');
+  expect(text).toContain('>=12 chars');
+  expect(text).toContain('leak-scans');
+
+  // Zero v1 terminology or local machine paths.
+  expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
+  expect(text).not.toContain('/Users/');
 });
 
 test('static assets pass through and pages only allow GET and HEAD', async () => {
@@ -103,38 +142,61 @@ test('static assets pass through and pages only allow GET and HEAD', async () =>
   expect(await head.text()).toBe('');
 });
 
-test('paint escapes HTML and highlights prompts, diffs, comments, and quoted strings', () => {
-  expect(paint('$ mcpfs mount <dev>')).toBe('<span class="p">$</span> mcpfs mount &lt;dev&gt;');
-  expect(paint('+  "uppercase": true')).toBe('<span class="add">+  &quot;uppercase&quot;: true</span>');
-  expect(paint('-  "old": false')).toBe('<span class="del">-  &quot;old&quot;: false</span>');
+test('paint escapes HTML and highlights prompts, diffs, comments, TS keywords, and quoted strings', () => {
+  expect(paint('$ mcpfs add <linear>')).toBe('<span class="p">$</span> mcpfs add &lt;linear&gt;');
+  expect(paint('+  priority?: 1 | 2;')).toBe('<span class="add">+  priority?: 1 | 2;</span>');
+  expect(paint('-  old?: boolean;')).toBe('<span class="del">-  old?: boolean;</span>');
   expect(paint('# comment <ok>')).toBe('<span class="c"># comment &lt;ok&gt;</span>');
+  expect(paint('// ts comment <ok>')).toBe('<span class="c">// ts comment &lt;ok&gt;</span>');
   expect(paint('diff --git a/x b/x')).toBe('<span class="d">diff --git a/x b/x</span>');
-  expect(paint('name "dev"')).toBe('name <span class="s">&quot;dev&quot;</span>');
+  expect(paint('import linear from "/Volumes/mcpfs/servers/linear";')).toBe(
+    '<span class="kw">import</span> linear <span class="kw">from</span> <span class="s">&quot;/Volumes/mcpfs/servers/linear&quot;</span>;',
+  );
+  expect(paint('const label = "from import";')).toBe(
+    '<span class="kw">const</span> label = <span class="s">&quot;from import&quot;</span>;',
+  );
 });
 
-test('comparison table and tree include screen-reader labels and projected paths', () => {
+test('folders, secret safety grid, comparison table, and /Volumes/mcpfs/ tree render cleanly', () => {
+  const folders = renderFolders();
+  expect(folders).toContain('/Volumes/mcpfs/servers/');
+  expect(folders).toContain('/Volumes/mcpfs/skills/');
+  expect(folders).toContain('/Volumes/mcpfs/workspace/&lt;folder&gt;/');
+  expect(folders).toContain('repo.fork()');
+
+  const safety = renderSafetyGrid();
+  expect(safety).toContain('macOS Keychain');
+  expect(safety).toContain('local Unix socket');
+  expect(safety).toContain('AES-GCM');
+  expect(safety).toContain('leak-scans');
+
   const table = comparisonTable();
   expect(table).toContain('<span class="sr">supported</span>');
-  expect(table).toContain('<span class="sr">partial</span>');
   expect(table).toContain('<span class="sr">not supported</span>');
-  expect(table).toContain('mcpfs mount');
+  expect(table).toContain('/Volumes/mcpfs/');
   expect(table).toContain('git clone');
 
   const tree = renderTree();
-  expect(tree).toContain('~/mcpfs/dev/');
-  expect(tree).toContain('records/team/:id');
-  expect(tree).toContain('incident-triage/SKILL.md');
-  expect(tree).toContain('.mcpfs/');
+  expect(tree).toContain('/Volumes/mcpfs/');
+  expect(tree).toContain('servers/');
+  expect(tree).toContain('client.ts');
+  expect(tree).toContain('skills/');
+  expect(tree).toContain('SKILL.md');
+  expect(tree).toContain('workspace/');
+  expect(tree).toContain('repo.fork()');
 });
 
-test('install.sh verifies SHA-256 and points to leostera/mcpfs and mcpfs-cli', () => {
+test('install.sh verifies SHA-256, avoids backtick execution in errors, and installs mcpfs / mcpfsd', () => {
   const script = readFileSync(join(import.meta.dir, '../public/install.sh'), 'utf8');
   expect(script.startsWith('#!/bin/sh\n')).toBe(true);
   expect(script).toContain('set -eu');
   expect(script).toContain('leostera/mcpfs');
   expect(script).toContain('sha256sum');
   expect(script).toContain('shasum -a 256');
-  expect(script).toContain('npm install -g mcpfs-cli');
+  expect(script).toContain("'npm i -g mcpfs-cli'");
+  expect(script).toContain('mcpfsd');
+  expect(script).not.toContain('`npm ');
+  expect(script).not.toMatch(FORBIDDEN_V1_TERMS);
 });
 
 test('cloudflare.config.ts disables workers.dev & preview URLs and sets mcpfs.leostera.dev only in production', () => {

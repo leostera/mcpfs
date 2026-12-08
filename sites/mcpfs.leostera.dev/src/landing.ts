@@ -1,8 +1,9 @@
 /**
- * The mcpfs landing page: warm paper, folder-branch mark, 1-click agent onboarding + install,
- * interactive 5-step walkthrough, projected bundle layout, comparison table, and quick start.
+ * The mcpfs v2 landing page: Anthropic's "Code execution with MCP" filesystem as a service on
+ * Cloudflare Artifacts — one mounted volume at /Volumes/mcpfs/ on macOS or git clone in any
+ * Cloudflare Sandbox / CI.
  */
-import { comparisonTable, renderTree } from './comparison.ts';
+import { comparisonTable, renderFolders, renderSafetyGrid, renderTree } from './comparison.ts';
 import { esc } from './html.ts';
 import { AUTHOR_URL, NPM_PACKAGE, NPM_URL, onboardPrompt, ORG_URL, ORIGIN, REPO_URL } from './onboarding.ts';
 import { paint, SESSIONS } from './sessions.ts';
@@ -10,20 +11,27 @@ import { paint, SESSIONS } from './sessions.ts';
 const AGENTS = ['pi', 'claude', 'codex', 'opencode'] as const;
 
 export const INSTALLS = [
-  { id: 'npm', label: 'npm', cmd: `npm install -g ${NPM_PACKAGE}` },
+  { id: 'npm', label: 'npm', cmd: `npm i -g ${NPM_PACKAGE}` },
   { id: 'pnpm', label: 'pnpm', cmd: `pnpm add -g ${NPM_PACKAGE}` },
   { id: 'curl', label: 'curl', cmd: `curl -fsSL ${ORIGIN}/install.sh | sh` },
 ] as const;
 
-const QUICKSTART = [
-  'mcpfs login https://mcpfs.example.com --access',
-  'mcpfs add dev cfdocs https://docs.mcp.cloudflare.com/mcp --sync',
-  'mcpfs mount dev',
-  'ls ~/mcpfs/dev/tools',
-];
+export const QUICKSTART_COMMANDS = [
+  'npm i -g mcpfs-cli',
+  'mcpfs login https://mcpfs.yourdomain.com',
+  'mcpfs add linear https://mcp.linear.app/mcp',
+] as const;
 
-function renderQuickstart(): string {
-  return QUICKSTART.map((cmd) => `<span class="p">$</span> ${esc(cmd)}`).join('\n');
+export const QUICKSTART_TS = `import linear from "/Volumes/mcpfs/servers/linear";
+const open = (await linear.listIssues({ team: "ENG" }))
+  .filter((i) => i.priority <= 2);`;
+
+function renderQuickstartCommands(): string {
+  return QUICKSTART_COMMANDS.map((cmd) => `<span class="p">$</span> ${esc(cmd)}`).join('\n');
+}
+
+function renderQuickstartTs(): string {
+  return paint(QUICKSTART_TS);
 }
 
 export function landing(): string {
@@ -58,14 +66,14 @@ export function landing(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#faf8f4" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#131615" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Turn remote MCP servers into Git-versioned folders and native macOS volumes backed by Cloudflare Artifacts. Zero secrets in Git, zero sudo, zero FUSE.">
-<meta property="og:title" content="mcpfs: remote MCP servers as Git folders &amp; native volumes">
-<meta property="og:description" content="Configure MCP servers once on Cloudflare. Sync tools, skills, and dynamic resources to Cloudflare Artifacts, then git clone anywhere or mount natively on macOS.">
+<meta name="description" content="Anthropic's Code execution with MCP filesystem — as a service on Cloudflare Artifacts. One mounted volume at /Volumes/mcpfs/ on macOS or git clone in any Cloudflare Sandbox / CI.">
+<meta property="og:title" content="mcpfs: Code execution with MCP on Cloudflare Artifacts">
+<meta property="og:description" content="One mounted volume at /Volumes/mcpfs/ on macOS (or git clone in any Cloudflare Sandbox / CI). Typed TypeScript modules for MCP servers, synced skills, repo-per-folder workspaces, and Varlock-grade secret safety.">
 <meta property="og:url" content="${ORIGIN}">
 <link rel="icon" type="image/svg+xml" href="/mcpfs.svg">
 <link rel="stylesheet" href="/site.css">
 <script src="/site.js" defer></script>
-<title>mcpfs: remote MCP servers as Git folders &amp; native volumes</title>
+<title>mcpfs: Code execution with MCP on Cloudflare Artifacts</title>
 </head>
 <body>
 <a class="github-link" href="${REPO_URL}" aria-label="mcpfs on GitHub" title="mcpfs on GitHub">
@@ -77,8 +85,8 @@ export function landing(): string {
 <header class="hero">
   <img class="mark" src="/mcpfs.svg" width="88" height="88" alt="">
   <h1 id="title">mcpfs</h1>
-  <p class="tagline">remote MCP servers as Git folders &amp; native volumes</p>
-  <p class="description">Group your MCP servers into a Pack once on Cloudflare. Sync compiles tools, skills, and dynamic resources into one Cloudflare Artifacts Git repo — clone it anywhere, or mount it natively on macOS with zero sudo and zero macFUSE.</p>
+  <p class="tagline">Anthropic’s <em>“Code execution with MCP”</em> filesystem — as a service on Cloudflare Artifacts</p>
+  <p class="description">One mounted volume at <code>/Volumes/mcpfs/</code> on macOS — or <code>git clone</code> in any Cloudflare Sandbox or CI. Coding agents import typed TypeScript modules from <code>servers/</code>, save reusable scripts in <code>skills/</code>, and spin up per-task Git workspaces under <code>workspace/</code> with zero secrets on disk or in Git.</p>
   <div class="actions">
     <div class="onboard-action">
       <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Prompt copied: paste it into your agent">
@@ -94,13 +102,20 @@ export function landing(): string {
         <p class="copy-toast" role="status" hidden></p>
       </div>
     </div>
-    <p class="small">Cloudflare Artifacts · Git-versioned schemas · macOS loopback NFSv3 · zero secrets in Git</p>
+    <p class="small">Cloudflare Artifacts · /Volumes/mcpfs/ on macOS · git clone in Sandboxes &amp; CI · schemas for agents, secrets for humans</p>
   </div>
 </header>
 <main>
+  <section class="section" aria-labelledby="quickstart">
+    <h2 id="quickstart">Three commands, then just write TypeScript</h2>
+    <p>Install the CLI, sign in to your Cloudflare gateway, and connect an upstream MCP server. Your volume mounts at <code>/Volumes/mcpfs/</code> automatically.</p>
+    <pre class="code"><code>${renderQuickstartCommands()}</code></pre>
+    <p>Then any coding agent imports typed TypeScript modules straight from <code>/Volumes/mcpfs/servers/</code> — filtering and composing in code without stuffing raw tool schemas into context:</p>
+    <pre class="code code-ts"><code>${renderQuickstartTs()}</code></pre>
+  </section>
   <section class="section shots" aria-labelledby="walkthrough">
-    <h2 id="walkthrough">From remote MCP to native folder</h2>
-    <p>Add your upstream servers once, commit their schemas to Cloudflare Artifacts, and let every agent use standard POSIX tools — <code>ls</code>, <code>cat</code>, <code>git diff</code>, and executable scripts.</p>
+    <h2 id="walkthrough">How code-mode MCP works end to end</h2>
+    <p>Connect remote MCP servers once, compile their JSON Schemas into Git-versioned TypeScript modules, and keep every credential sealed inside Cloudflare.</p>
     <div class="turn">
       <div class="steps" role="tablist" aria-orientation="vertical" aria-label="Walkthrough steps">
       ${tabs}
@@ -111,20 +126,21 @@ export function landing(): string {
     </div>
   </section>
   <section class="section" aria-labelledby="layout">
-    <h2 id="layout">What lives inside a mounted Pack</h2>
-    <p>Every Pack syncs into a deterministic directory tree. Multiple servers in a Pack merge cleanly under top-level <code>tools/</code>, <code>resources/</code>, and <code>skills/</code> (disambiguating collisions as <code>server:name</code>), while upstream credentials remain sealed in a <code>durability</code>-backed Durable Object on Cloudflare.</p>
+    <h2 id="layout">Three Artifacts-backed folders under /Volumes/mcpfs/</h2>
+    <p>One mounted volume on macOS — backed by three distinct Cloudflare Artifacts repository semantics so schemas, skills, and task workspaces scale cleanly.</p>
+${renderFolders()}
     <pre class="code"><code>${renderTree()}</code></pre>
-    <p class="note">Reading static resources and <code>SKILL.md</code> files hits local Git objects directly. Reading dynamic sentinels or URI templates such as <code>resources/records/team/42</code> hydrates live through your Cloudflare gateway with a short configurable TTL.</p>
+    <p class="note">Every <code>mkdir</code> under <code>/Volumes/mcpfs/workspace/</code> provisions its own Cloudflare Artifacts repository — giving agents effectively infinite isolated storage with per-task Git history and instant <code>repo.fork()</code>.</p>
+  </section>
+  <section class="section" aria-labelledby="safety">
+    <h2 id="safety">Schemas for agents, secrets for humans</h2>
+    <p>Varlock-grade secret safety is built into every layer from macOS Keychain to Cloudflare’s <code>AccountDO</code> — so agents get full TypeScript ergonomics without ever seeing a token.</p>
+${renderSafetyGrid()}
   </section>
   <section class="section" aria-labelledby="compare">
-    <h2 id="compare">Two ways to consume, one source of truth</h2>
-    <p>Every Pack compiles into one ordinary Git repository in Cloudflare Artifacts. Mount it natively on macOS for live <code>cat</code> hydration and <code>SIGHUP</code> refreshes, or run plain <code>git clone</code> anywhere else — Linux, CI runners, or ephemeral sandboxes.</p>
+    <h2 id="compare">Mount on macOS or git clone in any sandbox</h2>
+    <p>Use the native <code>/Volumes/mcpfs/</code> volume on macOS with <code>mcpfsd</code>, or run plain <code>git clone</code> in any Cloudflare Sandbox, Linux host, or CI job — backed by the exact same Artifacts repositories.</p>
 ${comparisonTable()}
-  </section>
-  <section class="section" aria-labelledby="quickstart">
-    <h2 id="quickstart">Up and mounted in four lines</h2>
-    <pre class="code"><code>${renderQuickstart()}</code></pre>
-    <p>Authenticate with Cloudflare Access (<code>cloudflared</code>) or a bearer token, add servers to a Pack imperatively with <code>mcpfs add</code> or declaratively with <code>mcpfs apply dev -f pack.json --sync</code>, and manage mounted volumes with <code>mcpfs status</code>, <code>mcpfs refresh</code>, and <code>mcpfs unmount</code>.</p>
   </section>
 </main>
 <footer>

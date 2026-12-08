@@ -1,5 +1,6 @@
 /**
- * Real walkthrough sessions grounded in mcpfs's CLI, projector, and native macOS volume mounter.
+ * Walkthrough sessions grounded in mcpfs v2: Anthropic's "Code execution with MCP" filesystem
+ * on Cloudflare Artifacts, mounted at /Volumes/mcpfs/ with Varlock-grade secret safety.
  */
 import { esc } from './html.ts';
 
@@ -14,102 +15,93 @@ export interface Session {
 
 export const SESSIONS: readonly Session[] = [
   {
-    id: 'sync',
-    title: 'mcpfs add & sync',
+    id: 'connect',
+    title: '3-command setup',
     look: 'terminal',
-    name: 'Configure once',
-    caption: 'group remote MCP servers into a Pack on Cloudflare; secrets stay in a Durable Object, never in Git.',
-    text: `$ mcpfs add dev cfdocs https://docs.mcp.cloudflare.com/mcp
-Configured pack "dev" (1 server(s)):
-  - cfdocs       https://docs.mcp.cloudflare.com/mcp
+    name: 'Connect & mount',
+    caption:
+      'login saves your device token in macOS Keychain, mounts /Volumes/mcpfs/, and compiles Linear into typed .ts modules.',
+    text: `$ npm i -g mcpfs-cli
+$ mcpfs login https://mcpfs.yourdomain.com
+  keychain: device token saved (never plaintext on disk)
+  mounted:  /Volumes/mcpfs (mcpfsd on local Unix socket)
 
-$ mcpfs add dev internal https://mcp.internal.example/mcp \\
-    --header "Authorization=Bearer $UPSTREAM_TOKEN" \\
-    --static docs://welcome --sync
-Configured pack "dev" (2 server(s)):
-  - cfdocs       https://docs.mcp.cloudflare.com/mcp
-  - internal     https://mcp.internal.example/mcp [auth headers]
-Synced "dev" -> mcpfs/dev (committed, commit 7a4c91e03b12)
-  2 servers | 6 tools | 2 static + 1 dynamic resources | 1 templates | 1 skills | 29 files`,
+$ mcpfs add linear https://mcp.linear.app/mcp
+  oauth:    encrypted via AES-GCM inside AccountDO
+  compiled: /Volumes/mcpfs/servers/linear/ (18 tools, commit 7a4c91e03b12)`,
+  },
+  {
+    id: 'code',
+    title: 'agent-task.ts',
+    look: 'editor',
+    name: 'Write TypeScript',
+    caption:
+      'agents import typed modules from /Volumes/mcpfs/servers/ — filtering data in code instead of bloating context.',
+    text: `// Anthropic's "Code execution with MCP" — typed modules, zero prompt bloat.
+import linear from "/Volumes/mcpfs/servers/linear";
+
+const open = (await linear.listIssues({ team: "ENG" }))
+  .filter((i) => i.priority <= 2);
+
+console.log(open.map((i) => i.identifier));`,
   },
   {
     id: 'diff',
-    title: 'git diff HEAD~1..HEAD',
+    title: 'git diff servers/',
     look: 'editor',
     name: 'Diff every schema',
-    caption: 'upstream tool & skill changes land as real Git commits you can inspect and pin by SHA.',
-    text: `# Every tool wrapper carries its JSON Schema offline — zero secrets in Git.
-diff --git a/tools/echo b/tools/echo
---- a/tools/echo
-+++ b/tools/echo
-@@ -8,6 +8,10 @@
- #   "properties": {
- #     "message": {
- #       "type": "string"
-+#     },
-+#     "uppercase": {
-+#       "type": "boolean",
-+#       "description": "Return the message in uppercase"
- #     }
- #   },
- #   "required": ["message"]`,
+    caption:
+      'servers/ is a read-only Cloudflare Artifacts repo: every MCP schema change is a git diff, pinnable by SHA.',
+    text: `# Every MCP server's JSON Schema compiles into a reviewable TypeScript commit.
+diff --git a/linear/listIssues.ts b/linear/listIssues.ts
+--- a/linear/listIssues.ts
++++ b/linear/listIssues.ts
+@@ -4,6 +4,8 @@ export interface ListIssuesInput {
+   team: string;
++  /** Filter by priority (1 = Urgent, 4 = Low). */
++  priority?: 1 | 2 | 3 | 4;
+   limit?: number;
+ }`,
   },
   {
-    id: 'mount',
-    title: 'mcpfs mount dev',
+    id: 'folders',
+    title: 'skills/ & workspace/',
     look: 'terminal',
-    name: 'Mount natively',
-    caption: 'built-in macOS loopback NFSv3 with zero sudo, zero macFUSE, and zero Docker — or git clone anywhere.',
-    text: `$ mcpfs mount dev
-Mounted "dev" at /Users/leo/mcpfs/dev
-  commit:  7a4c91e03b12
-  hydrate: true (ttl 1s)
-  try:     ls /Users/leo/mcpfs/dev
-           /Users/leo/mcpfs/dev/search
+    name: 'Skills & workspaces',
+    caption:
+      'save reusable scripts + SKILL.md in skills/, or mkdir a workspace folder for its own Artifacts repo with instant repo.fork().',
+    text: `$ cat > /Volumes/mcpfs/skills/triage-urgent/SKILL.md <<'EOF'
+# Triage Urgent Issues
+Import /Volumes/mcpfs/servers/linear and write P1/P2 digests to workspace/.
+EOF
+  scan:   mcpfsd leak-scan passed -> committed skills/ to Artifacts
 
-$ mcpfs status
-dev            mounted  commit=7a4c91e03b12 mount=/Users/leo/mcpfs/dev (pid 48210)`,
+$ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
+  repo:   provisioned isolated Artifacts repo for workspace/eng-sprint-42
+  fork:   instant repo.fork() ready for parallel agent runs`,
   },
   {
-    id: 'hydrate',
-    title: '~/mcpfs/dev',
+    id: 'safety',
+    title: 'Varlock-grade secret safety',
     look: 'terminal',
-    name: 'Live cat hydration',
-    caption: 'static docs and SKILL.md read from Git; dynamic sentinels and URI templates hydrate live on cat.',
-    text: `$ head -n 3 ~/mcpfs/dev/skills/incident-triage/SKILL.md
-# Incident Triage Skill
-Use tools/search_cloudflare_documentation and resources/records/team/:id
-before paging an on-call engineer.
+    name: 'Zero-leak boundary',
+    caption:
+      'schemas for agents, secrets for humans: Keychain token, Unix socket RPC, Cloudflare AES-GCM, and >=12 char scrubbing.',
+    text: `# Schemas for agents, secrets for humans.
+client.ts --(Unix socket)--> mcpfsd --(Keychain token)--> AccountDO
+  decrypt: AccountDO decrypts upstream OAuth/API keys via AES-GCM in Cloudflare only
+  scrub:   AccountDO scrubs secrets (>=12 chars) from all RPC responses & errors
+  commit:  mcpfsd leak-scans skills/ & workspace/ before pushing to Artifacts
 
-$ cat ~/mcpfs/dev/resources/records/status
-{"status":"ok","version":"2","ticks":14}
-
-$ cat ~/mcpfs/dev/resources/records/team/42
-{"id":"42","name":"Artifacts Core","oncall":"@leostera"}`,
-  },
-  {
-    id: 'tools',
-    title: 'tools & live refresh',
-    look: 'terminal',
-    name: 'Run tools & refresh',
-    caption: 'offline --help with JSON Schema, authenticated calls via Cloudflare, and live SIGHUP commit swaps.',
-    text: `$ ~/mcpfs/dev/search --tools cloudflare
-tool	tools/search_cloudflare_documentation	Search Cloudflare developer docs
-
-$ ~/mcpfs/dev/tools/echo --help
-tool: echo (server: internal)
-schema: {"type":"object","properties":{"message":{"type":"string"},"uppercase":{"type":"boolean"}}}
-
-$ ~/mcpfs/dev/tools/echo --message "native macos volume" --uppercase true
-NATIVE MACOS VOLUME
-
-$ mcpfs refresh dev --sync
-Synced "dev" -> mcpfs/dev (committed, commit c91e4f820a5d)
-  refreshed mounted volume at /Users/leo/mcpfs/dev`,
+$ grep -rn "lin_api_" /Volumes/mcpfs/
+  (0 matches — zero secrets on disk, zero secrets in Git)`,
   },
 ];
 
-/** Highlight terminal prompts, diff lines, comments, and quoted strings safely. */
+const TS_LINE_START = /^\s*(import|from|const|let|export|interface|return|await|async)\b/;
+const TS_TOKENS = /(&quot;[^&]*&quot;)|\b(import|from|const|let|export|interface|return|await|async)\b/g;
+
+/** Highlight terminal prompts, diffs, comments, TS lines, and quoted strings safely. */
 export function paint(text: string): string {
   return text
     .split('\n')
@@ -127,11 +119,20 @@ export function paint(text: string): string {
       if (line.startsWith('-#') || line.startsWith('-')) {
         return `<span class="del">${escaped}</span>`;
       }
-      if (line.startsWith('#')) {
+      if (line.startsWith('#') || line.trimStart().startsWith('//')) {
         return `<span class="c">${escaped}</span>`;
       }
-      if (/^\s{2}(commit:|hydrate:|try:|refreshed|- |\d+ servers)/.test(line)) {
+      if (
+        /^\s{2}(keychain:|mounted:|oauth:|compiled:|scan:|repo:|fork:|decrypt:|scrub:|commit:|\(0 matches)/.test(
+          line,
+        )
+      ) {
         return `<span class="d">${escaped}</span>`;
+      }
+      if (TS_LINE_START.test(line)) {
+        return escaped.replace(TS_TOKENS, (match, quoted?: string) =>
+          quoted ? `<span class="s">${quoted}</span>` : `<span class="kw">${match}</span>`,
+        );
       }
       return escaped.replace(/&quot;[^&]*&quot;/g, (quoted) => `<span class="s">${quoted}</span>`);
     })

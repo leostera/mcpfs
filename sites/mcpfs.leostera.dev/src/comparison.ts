@@ -1,9 +1,21 @@
 /**
- * Comparison table and projected tree layout shown on mcpfs.leostera.dev.
+ * The 3 Artifacts-backed folders, projected /Volumes/mcpfs/ layout, Varlock-grade secret safety
+ * invariants, and comparison table shown on mcpfs.leostera.dev.
  */
 import { esc } from './html.ts';
 
 export type SupportLevel = 'yes' | 'some' | 'no';
+
+export interface FolderSpec {
+  readonly path: string;
+  readonly badge: string;
+  readonly summary: string;
+}
+
+export interface SafetyBoundary {
+  readonly title: string;
+  readonly detail: string;
+}
 
 export interface CapabilityCell {
   readonly level: SupportLevel;
@@ -19,74 +31,114 @@ export interface CapabilityRow {
   readonly direct: CapabilityCell;
 }
 
+export const FOLDERS: readonly FolderSpec[] = [
+  {
+    path: '/Volumes/mcpfs/servers/',
+    badge: 'read-only repo',
+    summary:
+      'Cloudflare Artifacts repo of typed .ts modules compiled from each MCP server’s JSON Schema. Every schema change is a git diff and pinnable by SHA.',
+  },
+  {
+    path: '/Volumes/mcpfs/skills/',
+    badge: 'read-write repo',
+    summary:
+      'Cloudflare Artifacts repo where agents save reusable TypeScript scripts + SKILL.md that leak-scan and sync across every machine & sandbox.',
+  },
+  {
+    path: '/Volumes/mcpfs/workspace/<folder>/',
+    badge: 'repo per mkdir',
+    summary:
+      'Each folder is its own Cloudflare Artifacts repo: mkdir gives effectively infinite isolated workspace storage with per-task Git history & instant repo.fork().',
+  },
+];
+
+export const SAFETY_BOUNDARIES: readonly SafetyBoundary[] = [
+  {
+    title: 'Device token in macOS Keychain',
+    detail:
+      'Stored exclusively in macOS Keychain — never written as plaintext to disk, dotfiles, or Git.',
+  },
+  {
+    title: 'client.ts -> mcpfsd over local Unix socket',
+    detail:
+      'Generated server modules call mcpfsd over a local Unix socket; agents never hold tokens or upstream URLs.',
+  },
+  {
+    title: 'AES-GCM in AccountDO + >=12 char scrubbing',
+    detail:
+      'AccountDO decrypts upstream OAuth/API keys via AES-GCM inside Cloudflare only and scrubs secrets (>=12 chars) from all RPC responses and errors.',
+  },
+  {
+    title: 'Pre-commit leak scanning in mcpfsd',
+    detail:
+      'Before pushing edits in skills/ or workspace/ to Cloudflare Artifacts, mcpfsd leak-scans staged changes so secrets never enter Git history.',
+  },
+];
+
 export const CAPABILITIES: readonly CapabilityRow[] = [
   {
-    capability: 'Secrets stay off laptops & out of Git',
-    summary: 'Upstream headers live only in a durability-backed Durable Object',
-    mounted: { level: 'yes', label: 'supported', detail: 'DO-backed gateway' },
-    cloned: { level: 'yes', label: 'supported', detail: 'DO-backed gateway' },
+    capability: 'Anthropic code-mode TypeScript modules',
+    summary: 'Import typed .ts tools & filter in code instead of dumping schemas into context',
+    mounted: { level: 'yes', label: 'supported', detail: '/Volumes/mcpfs/servers/' },
+    cloned: { level: 'yes', label: 'supported', detail: 'servers/ Git repo' },
+    direct: { level: 'no', label: 'not supported', detail: 'schemas in prompt' },
+  },
+  {
+    capability: 'Varlock-grade secret boundary',
+    summary: 'Keychain token, Unix socket RPC, Cloudflare AES-GCM & >=12 char scrubbing',
+    mounted: { level: 'yes', label: 'supported', detail: 'Keychain + AccountDO' },
+    cloned: { level: 'yes', label: 'supported', detail: 'sandbox token + DO' },
     direct: { level: 'no', label: 'not supported', detail: 'local env & JSON' },
   },
   {
-    capability: 'Review upstream changes as git diff',
-    summary: 'Every sync compiles tools, resources & skills into a commit',
+    capability: 'Review MCP schema changes as git diff',
+    summary: 'Every upstream JSON Schema compiles into a read-only Artifacts commit',
     mounted: { level: 'yes', label: 'supported', detail: 'commit per sync' },
-    cloned: { level: 'yes', label: 'supported', detail: 'commit per sync' },
+    cloned: { level: 'yes', label: 'supported', detail: 'git checkout <sha>' },
     direct: { level: 'no', label: 'not supported', detail: 'live mutable list' },
   },
   {
-    capability: 'Pin agents to an exact commit SHA',
-    summary: 'Reproducible tool schemas and SKILL.md files in CI & prod',
-    mounted: { level: 'yes', label: 'supported', detail: 'Artifacts HEAD' },
-    cloned: { level: 'yes', label: 'supported', detail: 'git checkout <sha>' },
-    direct: { level: 'no', label: 'not supported', detail: 'always latest' },
+    capability: 'Shared read-write skills/ repo',
+    summary: 'Agents commit reusable scripts + SKILL.md that sync across machines & sandboxes',
+    mounted: { level: 'yes', label: 'supported', detail: 'leak-scanned auto-sync' },
+    cloned: { level: 'yes', label: 'supported', detail: 'git pull / push' },
+    direct: { level: 'no', label: 'not supported', detail: 'machine-local only' },
   },
   {
-    capability: 'Offline --help, JSON Schema & ./search',
-    summary: 'Agents inspect tools and search catalogs without network calls',
-    mounted: { level: 'yes', label: 'supported', detail: 'embedded in scripts' },
-    cloned: { level: 'yes', label: 'supported', detail: 'embedded in scripts' },
-    direct: { level: 'no', label: 'not supported', detail: 'requires live RPC' },
-  },
-  {
-    capability: 'Live cat on dynamic resources & URI templates',
-    summary: 'cat resources/records/team/42 hydrates on read',
-    mounted: { level: 'yes', label: 'supported', detail: 'NFSv3 hydration' },
-    cloned: { level: 'some', label: 'partial', detail: 'run sentinel script' },
-    direct: { level: 'no', label: 'not supported', detail: 'MCP resources/read' },
+    capability: 'Repo-per-folder workspace/<folder>/',
+    summary: 'Each mkdir provisions its own Artifacts repo with Git history & instant repo.fork()',
+    mounted: { level: 'yes', label: 'supported', detail: 'mkdir -> Artifacts repo' },
+    cloned: { level: 'yes', label: 'supported', detail: 'git clone / repo.fork()' },
+    direct: { level: 'no', label: 'not supported', detail: 'ephemeral temp dir' },
   },
   {
     capability: 'Zero sudo, zero macFUSE, zero Docker',
-    summary: 'No kernel extensions, system extensions, or root mounts',
-    mounted: { level: 'yes', label: 'supported', detail: 'macOS mount_nfs' },
+    summary: 'One mounted volume on macOS or plain git clone in any Cloudflare Sandbox / CI',
+    mounted: { level: 'yes', label: 'supported', detail: '/Volumes/mcpfs/' },
     cloned: { level: 'yes', label: 'supported', detail: 'plain Git anywhere' },
     direct: { level: 'yes', label: 'supported', detail: 'no mount layer' },
-  },
-  {
-    capability: 'Swap to a new commit without remounting',
-    summary: 'SIGHUP hot-reloads the mounted tree after mcpfs sync',
-    mounted: { level: 'yes', label: 'supported', detail: 'live SIGHUP swap' },
-    cloned: { level: 'some', label: 'partial', detail: 'git pull' },
-    direct: { level: 'no', label: 'not supported', detail: 'reconnect client' },
   },
 ];
 
 export const TREE_LINES: readonly { readonly line: string; readonly comment?: string }[] = [
-  { line: '~/mcpfs/dev/' },
-  { line: '├── search', comment: 'offline search across tools, resources & skills' },
-  { line: '├── mcpfs.json', comment: 'catalog metadata (zero secrets)' },
-  { line: '├── tools/' },
-  { line: '│   ├── echo', comment: 'executable script; offline --help + JSON Schema' },
-  { line: '│   └── search_cloudflare_docs' },
-  { line: '├── resources/' },
-  { line: '│   ├── docs/welcome', comment: 'static snapshot committed in Git' },
-  { line: '│   ├── records/status', comment: 'dynamic sentinel — hydrates live on cat' },
-  { line: '│   └── records/team/:id', comment: 'URI template — cat .../team/42 hydrates live' },
-  { line: '├── skills/' },
-  { line: '│   └── incident-triage/SKILL.md', comment: 'versioned skill files for agents' },
-  { line: '└── .mcpfs/' },
-  { line: '    ├── gateway', comment: 'gateway URL (tokens stay out of Git)' },
-  { line: '    └── call', comment: 'shared authenticated invocation helper' },
+  { line: '/Volumes/mcpfs/' },
+  { line: '├── servers/', comment: 'read-only Artifacts repo (typed .ts from MCP JSON Schema)' },
+  { line: '│   ├── client.ts', comment: 'calls mcpfsd over local Unix socket (zero secrets)' },
+  { line: '│   ├── linear/' },
+  { line: '│   │   ├── index.ts', comment: 'import linear from "/Volumes/mcpfs/servers/linear"' },
+  { line: '│   │   ├── listIssues.ts', comment: 'typed params & return types; diffable via git diff' },
+  { line: '│   │   └── createIssue.ts' },
+  { line: '│   └── cfdocs/' },
+  { line: '│       └── index.ts' },
+  { line: '├── skills/', comment: 'read-write Artifacts repo (syncs across machines & sandboxes)' },
+  { line: '│   └── triage-urgent/' },
+  { line: '│       ├── SKILL.md', comment: 'reusable agent guide; leak-scanned before commit' },
+  { line: '│       └── run.ts', comment: 'composed TypeScript workflow importing ../../servers/' },
+  { line: '└── workspace/', comment: 'each folder is its own Cloudflare Artifacts repo' },
+  { line: '    ├── eng-sprint-42/', comment: 'mkdir -> isolated Git history + instant repo.fork()' },
+  { line: '    │   └── urgent-issues.json' },
+  { line: '    └── incident-881/' },
+  { line: '        └── timeline.md' },
 ];
 
 function glyph(level: SupportLevel): string {
@@ -99,6 +151,32 @@ function renderCell(cell: CapabilityCell, us: boolean): string {
   const classes = [cell.level, us ? 'us' : ''].filter(Boolean).join(' ');
   const detail = cell.detail ? `<small>${esc(cell.detail)}</small>` : '';
   return `<td class="${classes}"><span aria-hidden="true">${glyph(cell.level)}</span><span class="sr">${esc(cell.label)}</span>${detail}</td>`;
+}
+
+export function renderFolders(): string {
+  const cards = FOLDERS.map(
+    (folder) => `      <article class="folder-card">
+        <div class="folder-head">
+          <code>${esc(folder.path)}</code>
+          <span class="badge">${esc(folder.badge)}</span>
+        </div>
+        <p>${esc(folder.summary)}</p>
+      </article>`,
+  ).join('\n');
+  return `    <div class="folders">\n${cards}\n    </div>`;
+}
+
+export function renderSafetyGrid(): string {
+  const items = SAFETY_BOUNDARIES.map(
+    (item, index) => `      <div class="safety-item">
+        <span class="n" aria-hidden="true">${index + 1}</span>
+        <div>
+          <h3>${esc(item.title)}</h3>
+          <p>${esc(item.detail)}</p>
+        </div>
+      </div>`,
+  ).join('\n');
+  return `    <div class="safety-grid">\n${items}\n    </div>`;
 }
 
 export function comparisonTable(): string {
@@ -116,9 +194,9 @@ export function comparisonTable(): string {
         <thead>
           <tr>
             <th scope="col">Capability</th>
-            <th scope="col" class="us">mcpfs mount<small>macOS loopback NFSv3</small></th>
-            <th scope="col">git clone<small>Linux, CI &amp; sandboxes</small></th>
-            <th scope="col">Direct MCP<small>per-laptop JSON config</small></th>
+            <th scope="col" class="us">/Volumes/mcpfs/<small>macOS volume + mcpfsd</small></th>
+            <th scope="col">git clone<small>Cloudflare Sandbox &amp; CI</small></th>
+            <th scope="col">Direct MCP<small>tool-calling in prompt</small></th>
           </tr>
         </thead>
         <tbody>
