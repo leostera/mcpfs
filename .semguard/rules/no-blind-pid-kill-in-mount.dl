@@ -1,0 +1,6 @@
+% Do not reintroduce blind PID-only liveness checks (isProcessAlive) in mount/.
+%
+% Use isDaemonAlive(rec) so recycled PIDs never receive SIGTERM/SIGKILL/SIGHUP.
+go:call(_, Callee, _, File, Line),
+matchesRegex(File, "^mount/"),
+matchesRegex(Callee, "(^|[.])isProcessAlive$")

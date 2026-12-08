@@ -1,0 +1,5 @@
+% Do not use git.statusMatrix in src/artifacts-sync.ts.
+%
+% isomorphic-git statusMatrix misses POSIX mode-only (0644 <-> 0755) transitions;
+% use hasStagedTreeDiff (git.walk comparing both oid and mode) instead.
+ts:expr(_, _, member, "statusMatrix", "src/artifacts-sync.ts", Line)
