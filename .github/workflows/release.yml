@@ -1,0 +1,160 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event_name == 'push'
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          # Static musl binaries run on any Linux distribution, independent of
+          # its glibc version.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - shell: bash
+        run: |
+          python3 scripts/check-release-version.py "${GITHUB_REF_NAME#v}"
+          cargo test --manifest-path mount/Cargo.toml --workspace --locked
+          cargo build --manifest-path mount/Cargo.toml --release --locked -p mcpfs --target ${{ matrix.target }}
+      - name: Require a static Linux release binary
+        if: runner.os == 'Linux'
+        run: file mount/target/${{ matrix.target }}/release/mcpfs | tee /dev/stderr | grep -q 'static'
+      - name: Package Unix binary
+        run: |
+          mkdir -p package dist
+          cp mount/target/${{ matrix.target }}/release/mcpfs README.md package/
+          if [ -f LICENSE ]; then cp LICENSE package/; fi
+          tar -czf dist/mcpfs-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz -C package .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          python3 scripts/check-release-version.py "${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum *.tar.gz) > dist/SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+  npm:
+    # One package carrying every platform's binary, published after the GitHub
+    # release so it holds exactly the released archives' binaries.
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      # Do not set registry-url here: actions/setup-node writes
+      # //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN} into .npmrc, and
+      # with no secret set npm keeps that literal string as a token, masking
+      # OIDC exchange failures as E404 instead of ENEEDAUTH.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      # npm trusted publishing: npm exchanges this job's OIDC token (id-token:
+      # write) for a short-lived publish token, so no npm secret exists. It is
+      # configured for release.yml in the release environment and needs npm
+      # 11.5.1 or newer. Provenance is attached automatically.
+      - run: |
+          version="${GITHUB_REF_NAME#v}"
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" \
+            || { echo "npm trusted publishing needs npm 11.5.1 or newer" >&2; exit 1; }
+          package=$(python3 scripts/npm-package.py "$version" --dist dist --out "$RUNNER_TEMP/npm")
+          # A rerun after a successful publish must not fail the release.
+          if npm view "mcpfs-cli@$version" version >/dev/null 2>&1; then
+            echo "mcpfs-cli@$version is already on npm"
+          else
+            npm publish --provenance --access public --loglevel=verbose "$package"
+          fi
+  verify-npm-oidc:
+    # Manual dry check of npm trusted publishing from release.yml in the
+    # release environment, without tagging or publishing anything.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Verify npm OIDC token exchange without publishing
+        run: |
+          node - <<'EOF'
+          const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+          const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+          if (!reqUrl || !reqToken) {
+            console.error("missing GitHub OIDC request environment");
+            process.exit(1);
+          }
+          const oidcUrl = new URL(reqUrl);
+          oidcUrl.searchParams.set("audience", "npm:registry.npmjs.org");
+          const oidcRes = await fetch(oidcUrl, {
+            headers: { Accept: "application/json", Authorization: `Bearer ${reqToken}` },
+          });
+          if (!oidcRes.ok) {
+            console.error(`GitHub OIDC token request failed: HTTP ${oidcRes.status}`);
+            process.exit(1);
+          }
+          const { value: idToken } = await oidcRes.json();
+          const claims = JSON.parse(Buffer.from(idToken.split(".")[1], "base64url").toString("utf8"));
+          console.log("OIDC claims:", JSON.stringify({
+            repository: claims.repository,
+            job_workflow_ref: claims.job_workflow_ref,
+            environment: claims.environment,
+          }));
+          const exchange = await fetch("https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/mcpfs-cli", {
+            method: "POST",
+            headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` },
+          });
+          const body = await exchange.json().catch(() => ({}));
+          if (!exchange.ok || !body.token) {
+            console.error(`npm OIDC exchange failed: HTTP ${exchange.status}`, body.message || body.error || "");
+            process.exit(1);
+          }
+          console.log("npm OIDC token exchange succeeded for mcpfs-cli (token redacted).");
+          EOF
