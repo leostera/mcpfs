@@ -63,7 +63,7 @@ Hosted and mobile agents (Cloudflare Managed Agents, Claude Managed Agents, Grok
 
 - **URL:** `https://<username>.mcpfs.xyz/mcp`
 - **Tool discovery & execution:** `search_tools`, `describe_tool`, `call_tool`, and **`run_code`** — executes multi-tool JS scripts (`mcpfs.<server>.<tool>(args)`) inside an isolated zero-egress cloud sandbox with full `act_…` audit logging.
-- **MCP Resources & Final `SEP-2640` Skills (`io.modelcontextprotocol/skills`):** exposes `file:///skills/...` and `file:///workspaces/<name>/...` over standard `resources/list`, `resources/read`, `resources/templates/list`, and `resources/directory/read` (`directoryRead: true`), plus `skills/list` and `skills/get` with verbatim YAML frontmatter and SHA-256 file manifests.
+- **MCP Resources, Final `SEP-2640` Skills (`io.modelcontextprotocol/skills`), & MCP Filesystems (`io.modelcontextprotocol/resource-operations`):** exposes `file:///skills/...` and `file:///workspaces/<name>/...` over `resources/list`, `resources/read`, `resources/templates/list`, `resources/directory/read`, `resources/stat`, conditional `resources/write` (`ifMatch` / `ifNoneMatch: "*"`), and `resources/delete` (Git-backed with ETag concurrency + secret scanning), plus `skills/list` and `skills/get` with verbatim YAML frontmatter and SHA-256 manifests.
 - **Account tools:** `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `sync_mcp_servers`, `list_workspaces`, `create_workspace`, `audit_log`.
 
 ```js

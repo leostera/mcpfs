@@ -769,19 +769,32 @@ export interface WorkspaceTreeResult {
   readonly commits: readonly RepoCommitEntry[];
 }
 
+export type RepoWritePrecondition =
+  | { readonly mode: "if_none_match" }
+  | { readonly mode: "if_match"; readonly expectedRevision: string };
+
+export interface RepoDeletePrecondition {
+  readonly mode: "if_match";
+  readonly expectedRevision: string;
+}
+
 export interface RepoFileReadResult {
   readonly path: string;
   readonly size: number;
   readonly isBinary: boolean;
   readonly content: string | null;
   readonly blobBase64?: string;
+  readonly sha256?: string;
+  readonly lastModified?: string;
   readonly commit: string | null;
 }
 
 export interface RepoFileWriteInput {
   readonly path: string;
   readonly content: string;
+  readonly blobBase64?: string;
   readonly message?: string;
+  readonly precondition?: RepoWritePrecondition;
 }
 
 export interface RepoFileWriteResult {
@@ -789,6 +802,9 @@ export interface RepoFileWriteResult {
   readonly size: number;
   readonly commit: string;
   readonly changed: boolean;
+  readonly sha256?: string;
+  readonly previousSha256?: string;
+  readonly lastModified?: string;
 }
 
 export interface RepoFileDeleteResult {
@@ -796,13 +812,20 @@ export interface RepoFileDeleteResult {
   readonly deletedFiles: readonly string[];
   readonly commit: string;
   readonly changed: boolean;
+  readonly previousSha256?: string;
 }
 
 export type RepoFileAction =
   | { readonly scope: "skills"; readonly op: "list" }
   | { readonly scope: "skills"; readonly op: "read"; readonly path: string }
   | { readonly scope: "skills"; readonly op: "write"; readonly input: RepoFileWriteInput }
-  | { readonly scope: "skills"; readonly op: "delete"; readonly path: string; readonly message?: string }
+  | {
+      readonly scope: "skills";
+      readonly op: "delete";
+      readonly path: string;
+      readonly message?: string;
+      readonly precondition?: RepoDeletePrecondition;
+    }
   | { readonly scope: "workspace"; readonly workspace: string; readonly op: "tree" }
   | { readonly scope: "workspace"; readonly workspace: string; readonly op: "read"; readonly path: string }
   | { readonly scope: "workspace"; readonly workspace: string; readonly op: "write"; readonly input: RepoFileWriteInput }
@@ -812,6 +835,7 @@ export type RepoFileAction =
       readonly op: "delete";
       readonly path: string;
       readonly message?: string;
+      readonly precondition?: RepoDeletePrecondition;
     };
 
 export type RepoFileActionResult =

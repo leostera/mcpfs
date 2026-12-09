@@ -9,6 +9,7 @@ import {
   normalizeRepoRelativePath,
   parseWorkspaceName,
   type RepoCommitEntry,
+  type RepoDeletePrecondition,
   type RepoFileAction,
   type RepoFileActionResult,
   type RepoFileDeleteResult,
@@ -16,6 +17,7 @@ import {
   type RepoFileReadResult,
   type RepoFileWriteInput,
   type RepoFileWriteResult,
+  type RepoWritePrecondition,
   type SkillSummary,
   type SkillsListResult,
   type WorkspaceLastCommit,
@@ -30,6 +32,7 @@ import { parseYamlFrontmatter } from "./mcp/yaml-frontmatter";
 export { normalizeRepoRelativePath };
 
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
+const MAX_BINARY_WRITE_BYTES = 1024 * 1024;
 const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
 const MAX_COMMIT_LOG = 15;
 const MAX_PUSH_ATTEMPTS = 2;
@@ -41,6 +44,61 @@ const GIT_AUTHOR = {
 
 const encoder = new TextEncoder();
 const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const lossyDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+
+function decodeWriteBytes(input: RepoFileWriteInput): { readonly bytes: Uint8Array; readonly scanText: string } {
+  if (input.blobBase64 !== undefined) {
+    const cleaned = input.blobBase64.replace(/\s+/g, "");
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(cleaned)) {
+      throw new HttpError(400, "Field 'blob' must be valid base64", undefined, "invalid_blob");
+    }
+    let bin: string;
+    try {
+      bin = atob(cleaned);
+    } catch {
+      throw new HttpError(400, "Field 'blob' must be valid base64", undefined, "invalid_blob");
+    }
+    if (bin.length > MAX_BINARY_WRITE_BYTES) {
+      throw new HttpError(
+        400,
+        `Binary file exceeds maximum write size of ${MAX_BINARY_WRITE_BYTES} bytes`,
+        undefined,
+        "file_too_large",
+      );
+    }
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return { bytes, scanText: lossyDecoder.decode(bytes) };
+  }
+
+  const bytes = encoder.encode(input.content);
+  if (bytes.byteLength > MAX_TEXT_FILE_BYTES) {
+    throw new HttpError(
+      400,
+      `File exceeds maximum size of ${MAX_TEXT_FILE_BYTES} bytes`,
+      undefined,
+      "file_too_large",
+    );
+  }
+  return { bytes, scanText: input.content };
+}
+
+function hasPathHierarchyConflict(allFiles: readonly string[], relPath: string): string | null {
+  const dirPrefix = `${relPath}/`;
+  if (allFiles.some((p) => p.startsWith(dirPrefix))) {
+    return `Target "${relPath}" is a directory`;
+  }
+  const parts = relPath.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const ancestor = parts.slice(0, i).join("/");
+    if (allFiles.includes(ancestor)) {
+      return `Ancestor "${ancestor}" is a regular file`;
+    }
+  }
+  return null;
+}
 
 async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
@@ -523,6 +581,12 @@ export async function readArtifactsRepoFile(
   } catch {
     throw new HttpError(404, `File "${relPath}" not found`, undefined, "file_not_found");
   }
+  const [sha256, commits] = await Promise.all([
+    sha256HexBytes(bytes),
+    headCommit ? readRecentCommits(fs, dir, headCommit) : Promise.resolve([]),
+  ]);
+  const lastModified =
+    commits[0]?.timestamp !== undefined ? new Date(commits[0].timestamp).toISOString() : undefined;
   const binary = isBinaryBytes(bytes) || bytes.byteLength > MAX_TEXT_FILE_BYTES;
   const blobBase64 =
     binary && bytes.byteLength <= MAX_BINARY_READ_BYTES ? encodeBase64(bytes) : undefined;
@@ -532,6 +596,8 @@ export async function readArtifactsRepoFile(
     isBinary: binary,
     content: binary ? null : strictDecoder.decode(bytes),
     ...(blobBase64 !== undefined ? { blobBase64 } : {}),
+    sha256,
+    ...(lastModified !== undefined ? { lastModified } : {}),
     commit: headCommit,
   };
 }
@@ -543,16 +609,8 @@ export async function writeArtifactsRepoFile(params: {
   accountSecretPatterns: readonly string[];
 }): Promise<RepoFileWriteResult> {
   const relPath = normalizeRepoRelativePath(params.input.path);
-  const bytes = encoder.encode(params.input.content);
-  if (bytes.byteLength > MAX_TEXT_FILE_BYTES) {
-    throw new HttpError(
-      400,
-      `File exceeds maximum size of ${MAX_TEXT_FILE_BYTES} bytes`,
-      undefined,
-      "file_too_large",
-    );
-  }
-  assertNoSecretsInRepoContent(relPath, params.input.content, params.accountSecretPatterns);
+  const { bytes, scanText } = decodeWriteBytes(params.input);
+  assertNoSecretsInRepoContent(relPath, scanText, params.accountSecretPatterns);
 
   return runWriteAttempt({
     artifacts: params.artifacts,
@@ -560,6 +618,7 @@ export async function writeArtifactsRepoFile(params: {
     relPath,
     bytes,
     message: params.input.message ?? `Update ${relPath}`,
+    ...(params.input.precondition ? { precondition: params.input.precondition } : {}),
     attempt: 1,
   });
 }
@@ -570,6 +629,7 @@ async function runWriteAttempt(params: {
   relPath: string;
   bytes: Uint8Array;
   message: string;
+  precondition?: RepoWritePrecondition;
   attempt: number;
 }): Promise<RepoFileWriteResult> {
   const { fs, dir, remote, auth, headCommit } = await cloneMainIntoMemory({
@@ -578,24 +638,70 @@ async function runWriteAttempt(params: {
     scope: "write",
   });
 
-  if (headCommit) {
+  const allFiles = fs.listWorkingFiles(dir);
+  const conflict = hasPathHierarchyConflict(allFiles, params.relPath);
+  if (conflict) {
+    throw new HttpError(409, conflict, undefined, "operation_not_supported");
+  }
+
+  let existingBytes: Uint8Array | null = null;
+  let existingSha256: string | null = null;
+  if (headCommit && allFiles.includes(params.relPath)) {
     try {
-      const existing = await readBinaryFile(fs, `${dir}/${params.relPath}`);
-      if (bytesEqual(existing, params.bytes)) {
-        return {
-          path: params.relPath,
-          size: params.bytes.byteLength,
-          commit: headCommit,
-          changed: false,
-        };
-      }
+      existingBytes = await readBinaryFile(fs, `${dir}/${params.relPath}`);
+      existingSha256 = await sha256HexBytes(existingBytes);
     } catch {
-      // File does not yet exist — proceed to create.
+      existingBytes = null;
+      existingSha256 = null;
     }
+  }
+
+  if (params.precondition?.mode === "if_none_match" && existingSha256 !== null) {
+    throw new HttpError(
+      412,
+      `Resource already exists: ${params.relPath}`,
+      undefined,
+      "already_exists",
+      { currentRevision: `sha256:${existingSha256}` },
+    );
+  }
+  if (params.precondition?.mode === "if_match") {
+    if (existingSha256 === null) {
+      throw new HttpError(404, `File "${params.relPath}" not found`, undefined, "file_not_found");
+    }
+    const currentRevision = `sha256:${existingSha256}`;
+    if (currentRevision !== params.precondition.expectedRevision) {
+      throw new HttpError(
+        412,
+        `ifMatch does not match current revision of ${params.relPath}`,
+        undefined,
+        "revision_mismatch",
+        { currentRevision },
+      );
+    }
+  }
+
+  const newSha256 = await sha256HexBytes(params.bytes);
+  if (headCommit && existingBytes && bytesEqual(existingBytes, params.bytes)) {
+    const commits = await readRecentCommits(fs, dir, headCommit);
+    const lastModified =
+      commits[0]?.timestamp !== undefined
+        ? new Date(commits[0].timestamp).toISOString()
+        : new Date().toISOString();
+    return {
+      path: params.relPath,
+      size: params.bytes.byteLength,
+      commit: headCommit,
+      changed: false,
+      sha256: newSha256,
+      ...(existingSha256 !== null ? { previousSha256: existingSha256 } : {}),
+      lastModified,
+    };
   }
 
   await fs.writeFile(`${dir}/${params.relPath}`, params.bytes, { mode: 0o100644 });
   await git.add({ fs, dir, filepath: params.relPath });
+  const nowIso = new Date().toISOString();
   const commit = await git.commit({
     fs,
     dir,
@@ -624,6 +730,9 @@ async function runWriteAttempt(params: {
     size: params.bytes.byteLength,
     commit,
     changed: true,
+    sha256: newSha256,
+    ...(existingSha256 !== null ? { previousSha256: existingSha256 } : {}),
+    lastModified: nowIso,
   };
 }
 
@@ -632,13 +741,17 @@ export async function deleteArtifactsRepoPath(params: {
   repoName: string;
   rawPath: string;
   message?: string;
+  precondition?: RepoDeletePrecondition;
 }): Promise<RepoFileDeleteResult> {
-  const relPath = normalizeRepoRelativePath(params.rawPath, { allowTrailingSlash: true });
+  const relPath = normalizeRepoRelativePath(params.rawPath, {
+    allowTrailingSlash: params.precondition === undefined,
+  });
   return runDeleteAttempt({
     artifacts: params.artifacts,
     repoName: params.repoName,
     relPath,
     message: params.message?.trim() || `Delete ${relPath}`,
+    ...(params.precondition ? { precondition: params.precondition } : {}),
     attempt: 1,
   });
 }
@@ -648,6 +761,7 @@ async function runDeleteAttempt(params: {
   repoName: string;
   relPath: string;
   message: string;
+  precondition?: RepoDeletePrecondition;
   attempt: number;
 }): Promise<RepoFileDeleteResult> {
   const { fs, dir, remote, auth, headCommit } = await cloneMainIntoMemory({
@@ -658,9 +772,40 @@ async function runDeleteAttempt(params: {
 
   const allFiles = fs.listWorkingFiles(dir);
   const folderPrefix = `${params.relPath}/`;
-  const targets = allFiles.filter((p) => p === params.relPath || p.startsWith(folderPrefix));
-  if (targets.length === 0) {
-    throw new HttpError(404, `Path "${params.relPath}" not found`, undefined, "file_not_found");
+  let targets: string[];
+  let previousSha256: string | undefined;
+
+  if (params.precondition) {
+    const isExactFile = allFiles.includes(params.relPath);
+    if (!isExactFile) {
+      if (allFiles.some((p) => p.startsWith(folderPrefix))) {
+        throw new HttpError(
+          409,
+          `Deleting directory "${params.relPath}" is not supported`,
+          undefined,
+          "operation_not_supported",
+        );
+      }
+      throw new HttpError(404, `Path "${params.relPath}" not found`, undefined, "file_not_found");
+    }
+    const existingBytes = await readBinaryFile(fs, `${dir}/${params.relPath}`);
+    previousSha256 = await sha256HexBytes(existingBytes);
+    const currentRevision = `sha256:${previousSha256}`;
+    if (currentRevision !== params.precondition.expectedRevision) {
+      throw new HttpError(
+        412,
+        `ifMatch does not match current revision of ${params.relPath}`,
+        undefined,
+        "revision_mismatch",
+        { currentRevision },
+      );
+    }
+    targets = [params.relPath];
+  } else {
+    targets = allFiles.filter((p) => p === params.relPath || p.startsWith(folderPrefix));
+    if (targets.length === 0) {
+      throw new HttpError(404, `Path "${params.relPath}" not found`, undefined, "file_not_found");
+    }
   }
 
   await Promise.all(targets.map((p) => fs.unlink(`${dir}/${p}`)));
@@ -701,6 +846,7 @@ async function runDeleteAttempt(params: {
     deletedFiles: targets,
     commit,
     changed: true,
+    ...(previousSha256 !== undefined ? { previousSha256 } : {}),
   };
 }
 
@@ -731,20 +877,12 @@ export async function executeAccountRepoFileAction(params: {
   if (action.op === "read") {
     normalizeRepoRelativePath(action.path);
   } else if (action.op === "delete") {
-    normalizeRepoRelativePath(action.path, { allowTrailingSlash: true });
+    normalizeRepoRelativePath(action.path, { allowTrailingSlash: action.precondition === undefined });
   } else if (action.op === "write") {
     const relPath = normalizeRepoRelativePath(action.input.path);
-    const bytes = encoder.encode(action.input.content);
-    if (bytes.byteLength > MAX_TEXT_FILE_BYTES) {
-      throw new HttpError(
-        400,
-        `File exceeds maximum size of ${MAX_TEXT_FILE_BYTES} bytes`,
-        undefined,
-        "file_too_large",
-      );
-    }
+    const { scanText } = decodeWriteBytes(action.input);
     accountSecrets = await collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin);
-    assertNoSecretsInRepoContent(relPath, action.input.content, accountSecrets);
+    assertNoSecretsInRepoContent(relPath, scanText, accountSecrets);
   }
 
   let repoName: string;
@@ -801,6 +939,7 @@ export async function executeAccountRepoFileAction(params: {
       repoName,
       rawPath: action.path,
       ...(action.message ? { message: action.message } : {}),
+      ...(action.precondition ? { precondition: action.precondition } : {}),
     }),
   );
 }

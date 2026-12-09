@@ -19,8 +19,13 @@ import {
 } from "../../types";
 
 export const MCP_RESOURCE_NOT_FOUND_CODE = -32002;
+export const MCP_PRECONDITION_FAILED_CODE = -32010;
+export const MCP_OPERATION_NOT_SUPPORTED_CODE = -32011;
 export const MCP_INVALID_PARAMS_CODE = -32602;
 export const MCP_INTERNAL_ERROR_CODE = -32603;
+
+export const RESOURCE_OPS_EXTENSION_ID = "io.modelcontextprotocol/resource-operations";
+export const RESOURCE_REVISION_META_KEY = "io.modelcontextprotocol/resource-revision";
 
 export const MCP_RESOURCES_PAGE_SIZE = 50;
 export const MCP_RESOURCES_TTL_MS = 60_000;
@@ -52,7 +57,13 @@ export interface McpResourcesDoResult<T> {
 export interface McpResourcesAccountStub {
   listWorkspaces(userId: string): Promise<
     | { readonly ok: true; readonly value: WorkspaceRepoInfo[] }
-    | { readonly ok: false; readonly status: number; readonly error: string; readonly errorCode?: string }
+    | {
+        readonly ok: false;
+        readonly status: number;
+        readonly error: string;
+        readonly errorCode?: string;
+        readonly extra?: Record<string, unknown>;
+      }
   >;
   repoFiles(
     userId: string,
@@ -60,12 +71,19 @@ export interface McpResourcesAccountStub {
     selfOrigin: string,
   ): Promise<
     | { readonly ok: true; readonly value: RepoFileActionResult }
-    | { readonly ok: false; readonly status: number; readonly error: string; readonly errorCode?: string }
+    | {
+        readonly ok: false;
+        readonly status: number;
+        readonly error: string;
+        readonly errorCode?: string;
+        readonly extra?: Record<string, unknown>;
+      }
   >;
 }
 
 export interface McpResourcesAuthContext {
   readonly userId: string;
+  readonly allowedServers?: readonly string[];
   readonly stub: McpResourcesAccountStub;
 }
 
@@ -80,6 +98,7 @@ export interface McpResource {
   readonly mimeType?: string;
   readonly size?: number;
   readonly annotations?: McpResourceAnnotations;
+  readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface McpResourceTemplate {
@@ -90,8 +109,18 @@ export interface McpResourceTemplate {
 }
 
 export type McpResourceContents =
-  | { readonly uri: string; readonly mimeType?: string; readonly text: string }
-  | { readonly uri: string; readonly mimeType?: string; readonly blob: string };
+  | {
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly text: string;
+      readonly _meta?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly blob: string;
+      readonly _meta?: Readonly<Record<string, unknown>>;
+    };
 
 export interface McpSkillResource {
   readonly uri: string;
@@ -618,6 +647,10 @@ export async function handleResourcesRead(
 
   const file = assertRepoFileReadResult(res.value);
   const mimeType = inferMimeType(file.path, file.isBinary);
+  const revisionMeta =
+    typeof file.sha256 === "string" && SHA256_HEX_RE.test(file.sha256)
+      ? { _meta: { [RESOURCE_REVISION_META_KEY]: `sha256:${file.sha256}` } }
+      : {};
 
   let contentItem: McpResourceContents;
   if (!file.isBinary && file.content !== null) {
@@ -625,12 +658,14 @@ export async function handleResourcesRead(
       uri: target.canonicalUri,
       mimeType,
       text: file.content,
+      ...revisionMeta,
     };
   } else if (typeof file.blobBase64 === "string") {
     contentItem = {
       uri: target.canonicalUri,
       mimeType,
       blob: file.blobBase64,
+      ...revisionMeta,
     };
   } else {
     throw new McpJsonRpcError(
@@ -892,12 +927,17 @@ function listDirectDirectoryChildren(params: {
 
   for (const file of sortFiles(childFiles)) {
     const skillMeta = params.skillMetaByEntry?.get(file.path);
+    const revisionMeta =
+      typeof file.sha256 === "string" && SHA256_HEX_RE.test(file.sha256)
+        ? { [RESOURCE_REVISION_META_KEY]: `sha256:${file.sha256}` }
+        : undefined;
     resources.push(
       buildFileResource({
         uri: encodeFileUri(params.uriPrefix, file.path),
         file,
         description: skillMeta?.description,
         lastModified: params.lastModified,
+        meta: revisionMeta,
       }),
     );
   }
@@ -911,6 +951,7 @@ function buildFileResource(params: {
   readonly nameOverride?: string;
   readonly description?: string;
   readonly lastModified?: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
 }): McpResource {
   return {
     uri: params.uri,
@@ -919,6 +960,7 @@ function buildFileResource(params: {
     mimeType: inferMimeType(params.file.path, params.file.isBinary),
     size: params.file.size,
     ...(params.lastModified ? { annotations: { lastModified: params.lastModified } } : {}),
+    ...(params.meta ? { _meta: params.meta } : {}),
   };
 }
 

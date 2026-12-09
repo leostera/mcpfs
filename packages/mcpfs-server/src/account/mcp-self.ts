@@ -5,6 +5,11 @@ import {
 } from "../codemode-runner";
 import { McpRpcError } from "../mcp-client";
 import {
+  handleResourcesDelete,
+  handleResourcesStat,
+  handleResourcesWrite,
+} from "./mcp/resource-ops";
+import {
   handleResourcesDirectoryRead,
   handleResourcesList,
   handleResourcesRead,
@@ -13,6 +18,7 @@ import {
   handleSkillsList,
   McpJsonRpcError,
   MCP_INTERNAL_ERROR_CODE,
+  RESOURCE_OPS_EXTENSION_ID,
 } from "./mcp/resources";
 import { extractSessionRequestMeta } from "./web-auth";
 import {
@@ -119,11 +125,14 @@ const SERVER_CAPABILITIES = {
     "io.modelcontextprotocol/skills": {
       directoryRead: true,
     },
+    [RESOURCE_OPS_EXTENSION_ID]: {
+      directoryRead: true,
+    },
   },
 };
 
 const SERVER_INSTRUCTIONS =
-  "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls). Skills and workspace files are exposed as MCP resources under file:///skills/... and file:///workspaces/<name>/... and via the io.modelcontextprotocol/skills extension (skills/list, skills/get, resources/directory/read).";
+  "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls). Skills and workspace files are exposed as MCP resources under file:///skills/... and file:///workspaces/<name>/... with SEP-2640 Skills (skills/list, skills/get, resources/directory/read) and MCP Filesystems resource operations (resources/stat, resources/write, resources/delete with revision-checked concurrency).";
 
 interface McpSelfToolDefinition {
   readonly name: string;
@@ -374,6 +383,12 @@ async function dispatchResourceOrSkillMethod(
         return jsonRpcResult(id, await handleResourcesRead(params, url, auth));
       case "resources/directory/read":
         return jsonRpcResult(id, await handleResourcesDirectoryRead(params, url, auth));
+      case "resources/stat":
+        return jsonRpcResult(id, await handleResourcesStat(params, url, auth));
+      case "resources/write":
+        return jsonRpcResult(id, await handleResourcesWrite(params, url, auth));
+      case "resources/delete":
+        return jsonRpcResult(id, await handleResourcesDelete(params, url, auth));
       case "skills/list":
         return jsonRpcResult(id, await handleSkillsList(params, url, auth));
       case "skills/get":
