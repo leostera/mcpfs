@@ -522,8 +522,15 @@ export class AccountDO extends DurableObject<Env> {
     const hash = await sha256Hex(fullToken);
     const nowMs = Date.now();
     const rows = this.ctx.storage.sql
-      .exec<SessionLookupRow & { last_active_at: string | null }>(
-        `SELECT device_id, device_name, allowed_servers_json, last_active_at FROM device_sessions
+      .exec<
+        SessionLookupRow & {
+          last_active_at: string | null;
+          client_ip: string | null;
+          location: string | null;
+        }
+      >(
+        `SELECT device_id, device_name, allowed_servers_json, last_active_at, client_ip, location
+         FROM device_sessions
          WHERE token_hash = ? AND expires_at_ms > ?`,
         hash,
         nowMs,
@@ -534,7 +541,11 @@ export class AccountDO extends DurableObject<Env> {
     touchDeviceSessionLastSeen(
       this.ctx.storage.sql,
       row.device_id,
-      row.last_active_at,
+      {
+        lastSeenAt: row.last_active_at,
+        ip: row.client_ip,
+        location: row.location,
+      },
       nowMs,
       requestMeta,
     );

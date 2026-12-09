@@ -137,7 +137,7 @@ export function DevicesPage({ onSignedOut, onNotify }: DevicesPageProps) {
                     {session.ip ? <span className="mono">{session.ip}</span> : null}
                     {uaSummary ? <span title={session.userAgent}>{uaSummary}</span> : null}
                     <span title={session.lastSeenAt ?? session.createdAt}>
-                      Last seen {formatRelativeTime(session.lastSeenAt ?? session.createdAt)}
+                      Active {formatRelativeTime(session.lastSeenAt ?? session.createdAt)}
                     </span>
                     <span title={session.createdAt}>
                       Signed in {formatRelativeTime(session.createdAt)}

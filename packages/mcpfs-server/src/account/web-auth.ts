@@ -116,21 +116,61 @@ export function buildWebHandoffUrl(
   return `${base}/auth/session?t=${encodeURIComponent(handoffToken)}`;
 }
 
+export function summarizeClientUserAgent(rawUa: string | null | undefined): string | undefined {
+  if (!rawUa) return undefined;
+  const cleaned = rawUa.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+
+  const mcpfsCli = /mcpfs(?:-cli)?\/[\w.-]+/i.exec(cleaned);
+  if (mcpfsCli) return mcpfsCli[0];
+  if (/chatgpt|openai/i.test(cleaned)) return "ChatGPT";
+  if (/claude/i.test(cleaned)) return "Claude";
+  if (/cursor/i.test(cleaned)) return "Cursor";
+  if (/codex/i.test(cleaned)) return "Codex";
+  if (/grok/i.test(cleaned)) return "Grokbot";
+
+  const browser = /Edg\//.test(cleaned)
+    ? "Edge"
+    : /Chrome\//.test(cleaned)
+      ? "Chrome"
+      : /Firefox\//.test(cleaned)
+        ? "Firefox"
+        : /Safari\//.test(cleaned) && !/Chrome\//.test(cleaned)
+          ? "Safari"
+          : null;
+  const os = /Mac OS X|Macintosh/.test(cleaned)
+    ? "macOS"
+    : /iPhone|iPad/.test(cleaned)
+      ? "iOS"
+      : /Android/.test(cleaned)
+        ? "Android"
+        : /Windows/.test(cleaned)
+          ? "Windows"
+          : /Linux/.test(cleaned)
+            ? "Linux"
+            : null;
+  if (os && browser) return `${os} · ${browser}`;
+  if (browser) return browser;
+
+  const curlMatch = /curl\/[\w.-]+/i.exec(cleaned);
+  if (curlMatch) return curlMatch[0];
+  return cleaned.length > 64 ? cleaned.slice(0, 64) : cleaned;
+}
+
 export function extractSessionRequestMeta(request: Request): SessionRequestMeta {
   const ip =
     request.headers.get("CF-Connecting-IP")?.trim() ||
     request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
     undefined;
-  const rawUa = request.headers.get("User-Agent")?.trim();
-  const userAgent = rawUa ? rawUa.slice(0, 180) : undefined;
+  const userAgent = summarizeClientUserAgent(request.headers.get("User-Agent"));
   let location: string | undefined;
   const cf: unknown = "cf" in request ? request.cf : undefined;
   if (isRecord(cf)) {
-    const parts: string[] = [];
-    if (typeof cf.city === "string" && cf.city.trim()) parts.push(cf.city.trim());
-    if (typeof cf.regionCode === "string" && cf.regionCode.trim()) parts.push(cf.regionCode.trim());
-    if (typeof cf.country === "string" && cf.country.trim()) parts.push(cf.country.trim());
-    if (parts.length > 0) location = parts.join(", ");
+    const city = typeof cf.city === "string" ? cf.city.trim() : "";
+    const country = typeof cf.country === "string" ? cf.country.trim() : "";
+    if (city && country) location = `${city}, ${country}`;
+    else if (country) location = country;
+    else if (city) location = city;
   }
   return {
     ...(ip ? { ip } : {}),

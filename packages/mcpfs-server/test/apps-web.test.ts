@@ -10,11 +10,13 @@ import {
   normalizeMcpUrl,
   suggestNextConnectionAlias,
 } from "../src/account/apps-catalog";
+import { shouldRefreshSessionActivity } from "../src/account/store";
 import {
   extractSessionRequestMeta,
   generateWebHandoffToken,
   parseWebHandoffToken,
   SESSION_COOKIE_NAME,
+  summarizeClientUserAgent,
 } from "../src/account/web-auth";
 import type { AuthEmailMessage } from "../src/email-auth";
 import { handleWorkerRequest, type AccountStub, type DirectoryStub } from "../src/index";
@@ -702,9 +704,57 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     });
     expect(extractSessionRequestMeta(req)).toEqual({
       ip: "203.0.113.42",
-      location: "London, ENG, GB",
-      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+      location: "London, GB",
+      userAgent: "macOS · Chrome",
     });
+
+    expect(summarizeClientUserAgent("mcpfs-cli/0.2.0 (darwin arm64)")).toBe("mcpfs-cli/0.2.0");
+    expect(summarizeClientUserAgent("ChatGPT-User/1.0")).toBe("ChatGPT");
+    expect(summarizeClientUserAgent("Claude-User/1.0")).toBe("Claude");
+
+    const xffReq = new Request("https://alice.mcpfs.xyz/api/sessions", {
+      headers: {
+        "X-Forwarded-For": "198.51.100.7, 10.0.0.1",
+        "User-Agent": "mcpfs-cli/0.2.0",
+      },
+    });
+    Object.defineProperty(xffReq, "cf", { value: { country: "US" } });
+    expect(extractSessionRequestMeta(xffReq)).toEqual({
+      ip: "198.51.100.7",
+      location: "US",
+      userAgent: "mcpfs-cli/0.2.0",
+    });
+
+    const baseMs = Date.parse("2026-06-01T12:00:00.000Z");
+    const prev = {
+      lastSeenAt: new Date(baseMs).toISOString(),
+      ip: "203.0.113.42",
+      location: "London, GB",
+    };
+    expect(
+      shouldRefreshSessionActivity(prev, baseMs + 60_000, {
+        ip: "203.0.113.42",
+        location: "London, GB",
+      }),
+    ).toBe(false);
+    expect(
+      shouldRefreshSessionActivity(prev, baseMs + 60_000, {
+        ip: "198.51.100.9",
+        location: "London, GB",
+      }),
+    ).toBe(true);
+    expect(
+      shouldRefreshSessionActivity(prev, baseMs + 60_000, {
+        ip: "203.0.113.42",
+        location: "Paris, FR",
+      }),
+    ).toBe(true);
+    expect(
+      shouldRefreshSessionActivity(prev, baseMs + 5 * 60_000, {
+        ip: "203.0.113.42",
+        location: "London, GB",
+      }),
+    ).toBe(true);
 
     const webToken = generateDeviceToken("alice");
     const stub = makeStub({

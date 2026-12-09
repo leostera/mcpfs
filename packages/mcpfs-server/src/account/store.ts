@@ -513,18 +513,36 @@ export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessio
 
 const LAST_SEEN_THROTTLE_MS = 5 * 60_000;
 
+export function shouldRefreshSessionActivity(
+  prev: {
+    readonly lastSeenAt: string | null;
+    readonly ip: string | null;
+    readonly location: string | null;
+  },
+  nowMs: number,
+  meta?: SessionRequestMeta,
+): boolean {
+  if (meta?.ip && meta.ip !== prev.ip) return true;
+  if (meta?.location && meta.location !== prev.location) return true;
+  if (!prev.lastSeenAt) return true;
+  const prevMs = Date.parse(prev.lastSeenAt);
+  if (!Number.isFinite(prevMs)) return true;
+  return nowMs - prevMs >= LAST_SEEN_THROTTLE_MS;
+}
+
 export function touchDeviceSessionLastSeen(
   sql: SqlStorage,
   deviceId: string,
-  prevLastSeenAt: string | null,
+  prev: {
+    readonly lastSeenAt: string | null;
+    readonly ip: string | null;
+    readonly location: string | null;
+  },
   nowMs: number,
   meta?: SessionRequestMeta,
-): void {
-  if (prevLastSeenAt) {
-    const prevMs = Date.parse(prevLastSeenAt);
-    if (Number.isFinite(prevMs) && nowMs - prevMs < LAST_SEEN_THROTTLE_MS) {
-      return;
-    }
+): boolean {
+  if (!shouldRefreshSessionActivity(prev, nowMs, meta)) {
+    return false;
   }
   sql.exec(
     `UPDATE device_sessions
@@ -539,6 +557,7 @@ export function touchDeviceSessionLastSeen(
     meta?.userAgent ?? null,
     deviceId,
   );
+  return true;
 }
 
 export function insertDeviceSessionAtomic(
