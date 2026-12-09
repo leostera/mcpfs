@@ -5,7 +5,7 @@ import {
   verifyChallengeSharded,
   type AccountOwnershipStub,
   type ShardedAuthDeps,
-} from "../account/sharded-auth";
+} from "../account/identity/sharded-auth";
 import {
   appendClearWebSessionCookies,
   appendWebSessionCookies,
@@ -286,29 +286,14 @@ function buildShardedAuthDeps(
     resolveAccount: (username: string): AccountOwnershipStub => {
       const stub = resolveAccountStub(username);
       return {
-        claimOwnership: (rawEmail, createdAt) => {
-          if (!stub.claimOwnership) {
+        ownership: (action) => {
+          if (!stub.ownership) {
             throw new HttpError(500, "Account stub does not support sharded ownership");
           }
-          return stub.claimOwnership(rawEmail, createdAt);
-        },
-        releaseUnlinkedOwnership: (rawEmail) => {
-          if (!stub.releaseUnlinkedOwnership) {
-            throw new HttpError(500, "Account stub does not support sharded ownership");
-          }
-          return stub.releaseUnlinkedOwnership(rawEmail);
-        },
-        getOwnerProfile: (name) => {
-          if (!stub.getOwnerProfile) {
-            throw new HttpError(500, "Account stub does not support sharded ownership");
-          }
-          return stub.getOwnerProfile(name);
+          return stub.ownership(action);
         },
       };
     },
-    ...(options.resolveDirectoryStub
-      ? { resolveLegacyDirectory: options.resolveDirectoryStub }
-      : {}),
   };
 }
 

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { resolveAccountProfileSharded } from "../account/sharded-auth";
+import { resolveAccountProfileSharded } from "../account/identity/sharded-auth";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   appendClearWebSessionCookies,
@@ -67,28 +67,11 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     let createdAt: string | undefined;
     try {
       const accountStub = resolveAccountStub(session.username);
-      const claimFn = accountStub.claimOwnership;
-      const releaseFn = accountStub.releaseUnlinkedOwnership;
-      const profileFn = accountStub.getOwnerProfile;
-      if (claimFn && releaseFn && profileFn) {
-        const profile = await resolveAccountProfileSharded(
-          session.username,
-          {
-            claimOwnership: (rawEmail, createdAt) =>
-              Reflect.apply(claimFn, accountStub, [rawEmail, createdAt]),
-            releaseUnlinkedOwnership: (rawEmail) =>
-              Reflect.apply(releaseFn, accountStub, [rawEmail]),
-            getOwnerProfile: (name) => Reflect.apply(profileFn, accountStub, [name]),
-          },
-          {
-            ...(runtimeOptions?.resolveIdentityStub
-              ? { resolveIdentity: runtimeOptions.resolveIdentityStub }
-              : {}),
-            ...(runtimeOptions?.resolveDirectoryStub
-              ? { resolveLegacyDirectory: runtimeOptions.resolveDirectoryStub }
-              : {}),
-          },
-        );
+      const ownershipFn = accountStub.ownership;
+      if (ownershipFn) {
+        const profile = await resolveAccountProfileSharded(session.username, {
+          ownership: (action) => Reflect.apply(ownershipFn, accountStub, [action]),
+        });
         if (profile) {
           email = profile.email;
           createdAt = profile.createdAt;

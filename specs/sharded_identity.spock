@@ -93,7 +93,7 @@ impl State {
         }
     }
 
-    // Step 2: Account(h).claimOwnership(email) — strict CAS / if-unclaimed!
+    // Account(h).claimOwnership(email) applies strict CAS/if-unclaimed locking.
     action alice_claim_h1(self) -> State {
         require self.id_alice.pending == SomeHandle(H1);
         require self.id_alice.linked == NoHandle;
@@ -162,7 +162,7 @@ impl State {
         }
     }
 
-    // Step 3: Identity(email).linkAccount(h) — only called after CAS succeeded!
+    // Identity(email).linkAccount(h) runs only after CAS ownership succeeds.
     action alice_link_h1(self) -> State {
         require self.id_alice.pending == SomeHandle(H1);
         require self.id_alice.linked == NoHandle;

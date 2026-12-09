@@ -1,11 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { DurabilityAlarms, DurabilityScheduler } from "durability";
-import type { DoResult } from "./repos";
-import type {
-  ClaimUsernameResult,
-  StartChallengeResult,
-  VerifyChallengeResult,
-} from "./directory-do";
+import type { DoResult } from "../repos";
 import {
   AUTH_CODE_TTL_MS,
   AUTH_CODE_TTL_SECONDS,
@@ -21,15 +16,39 @@ import {
   parseUsername,
   SEND_COOLDOWN_MS,
   timingSafeEqualHex,
-} from "../email-auth";
+} from "../../email-auth";
 import {
   AsyncMutex,
   computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
-} from "../sync-lock";
-import { HttpError } from "../types";
+} from "../../sync-lock";
+import { HttpError } from "../../types";
 
 const ZERO_HASH_HEX = "0".repeat(64);
+
+export interface StartChallengeResult {
+  readonly email: string;
+  readonly code: string;
+  readonly expiresInSeconds: number;
+}
+
+export type VerifyChallengeResult =
+  | {
+      readonly status: "existing_user";
+      readonly email: string;
+      readonly username: string;
+    }
+  | {
+      readonly status: "needs_username";
+      readonly email: string;
+      readonly claimToken: string;
+      readonly suggestedUsername: string;
+    };
+
+export interface ClaimUsernameResult {
+  readonly username: string;
+  readonly email: string;
+}
 
 interface IdentityStateRow {
   [key: string]: SqlStorageValue;
@@ -69,9 +88,8 @@ export type BeginUsernameClaimResult =
 /**
  * Per-email SQLite-backed Durable Object (`Identity.getByName(normalizedEmail)`).
  *
- * Uses the platform's DO identity uniqueness to shard email authentication,
- * 6-digit OTP challenges, short-lived claim tokens, and `email -> username`
- * links with zero global singleton bottleneck.
+ * Shards email authentication, 6-digit OTP challenges, short-lived claim tokens,
+ * and `email -> username` links by email with zero global singleton bottleneck.
  */
 export class Identity extends DurableObject<Env> {
   private readonly scheduler: DurabilityScheduler;
@@ -253,7 +271,10 @@ export class Identity extends DurableObject<Env> {
 
         if (challenge.attempts >= MAX_VERIFY_ATTEMPTS) {
           this.ctx.storage.sql.exec("DELETE FROM auth_challenge WHERE id = 1");
-          throw new HttpError(401, "Verification code locked after too many attempts; request a new code");
+          throw new HttpError(
+            401,
+            "Verification code locked after too many attempts; request a new code",
+          );
         }
 
         const matched = timingSafeEqualHex(expectedHash, challenge.code_hash);
@@ -273,7 +294,6 @@ export class Identity extends DurableObject<Env> {
           throw new HttpError(401, "Invalid verification code");
         }
 
-        // Single-use code: consume immediately on match.
         this.ctx.storage.sql.exec("DELETE FROM auth_challenge WHERE id = 1");
 
         const state = this.ensureState(email, new Date(now).toISOString());
@@ -345,11 +365,6 @@ export class Identity extends DurableObject<Env> {
     return state;
   }
 
-  /**
-   * Step 1 of sharded username claiming: validate `claimToken` & `candidate`,
-   * and record `pending_username` write-ahead so crash recovery can never strand
-   * an unlinked `Account` reservation.
-   */
   async beginUsernameClaim(
     rawClaimToken: string,
     rawUsername: string,
@@ -397,11 +412,6 @@ export class Identity extends DurableObject<Env> {
     });
   }
 
-  /**
-   * Step 3 of sharded username claiming (called strictly after
-   * `Account(username).claimOwnership(email)` CAS succeeds): consumes the claim
-   * token and permanently binds `email -> username`.
-   */
   async finishUsernameClaim(
     rawClaimToken: string,
     claimedUsername: string,
@@ -442,10 +452,6 @@ export class Identity extends DurableObject<Env> {
     });
   }
 
-  /**
-   * Clear `pending_username` on `409 Conflict` while preserving the claim token
-   * so the user can immediately try another username.
-   */
   async clearPendingUsername(rawClaimToken: string, failedUsername: string): Promise<void> {
     await this.authLock.runExclusive(async () => {
       try {
@@ -457,45 +463,6 @@ export class Identity extends DurableObject<Env> {
         );
       } catch {
         // Best-effort cleanup only.
-      }
-    });
-  }
-
-  /**
-   * Idempotent migration helper used during Deploy 1 to backfill an existing
-   * `email -> username` link from the legacy singleton `McpfsDirectory`.
-   */
-  async seedLegacyLink(
-    rawEmail: string,
-    rawUsername: string,
-    createdAt?: string,
-  ): Promise<DoResult<ClaimUsernameResult>> {
-    return this.authLock.runExclusive(async () => {
-      try {
-        const email = parseNormalizedEmail(rawEmail);
-        const username = parseUsername(rawUsername);
-        const nowIso = createdAt?.trim() || new Date().toISOString();
-        const state = this.ensureState(email, nowIso);
-        if (state.username) {
-          return {
-            ok: true,
-            value: {
-              email: state.email,
-              username: state.username,
-            },
-          };
-        }
-        this.ctx.storage.sql.exec(
-          "UPDATE identity_state SET username = ?, pending_username = NULL WHERE id = 1",
-          username,
-        );
-        this.ctx.storage.sql.exec("DELETE FROM username_claim WHERE id = 1");
-        return {
-          ok: true,
-          value: { email, username },
-        };
-      } catch (err) {
-        return toDoError(err);
       }
     });
   }

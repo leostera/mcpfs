@@ -1,9 +1,9 @@
 # Architecture
 
-`mcpfs` (`0.4.0`) splits MCP integration into two planes on Cloudflare:
+`mcpfs` (`0.5.0`) splits MCP integration into two planes on Cloudflare:
 
 1. **The Git Plane (Cloudflare Artifacts):** Compiled, versioned TypeScript bindings (`servers/`), reusable agent scripts (`skills/`), and per-task workspaces (`workspace/<name>/`). Zero secrets ever enter Git.
-2. **The Control & Execution Plane (Cloudflare Worker + `McpfsAccount` / `McpfsDirectory` Durable Objects + Dynamic Workers + R2 CDN):** Serves the Hono + Zod v4 API and React SPA (Vite + Workers Static Assets), holds AES-GCM encrypted credentials for MCP servers, REST connectors, and AI providers, executes Cloud Code Mode (`run_code`) inside zero-egress Dynamic Workers, and logs metadata-only `act_<base62>` activity records.
+2. **The Control & Execution Plane (Cloudflare Worker + sharded `Account` & `Identity` Durable Objects + Dynamic Workers + R2 CDN):** Zero global singletons. Serves the Hono + Zod v4 API and React SPA (Vite + Workers Static Assets), holds AES-GCM encrypted credentials for MCP servers, REST connectors, and AI providers, executes Cloud Code Mode (`run_code`) inside zero-egress Dynamic Workers, and logs metadata-only `act_<base62>` activity records.
 
 ## High-Level Topology
 
@@ -36,14 +36,15 @@
 │   │    /settings, /auth/login                                           │
 │   ├─ R2 Logo CDN (binding: CDN -> bucket "mcpfs-cdn" + Cache API)       │
 │   │    409+ verified MCP server & REST connector SVG/PNG icons          │
-│   ├─ McpfsDirectory (SQLite + durability)                               │
-│   │    email <-> username registry, passwordless OTP/link challenges    │
+│   ├─ Identity (SQLite + durability, 1 per email — zero singleton)       │
+│   │    email -> username link, passwordless OTP/link challenges         │
+│   ├─ Stateless OAuth 2.1 DCR (AES-GCM sealed client_id, 0 DOs)          │
 │   ├─ Cloud Code Mode Runner (env.LOADER — Cloudflare Dynamic Workers)   │
 │   │    ephemeral isolate ID, globalOutbound: null, McpfsToolBridge RPC  │
-│   └─ Routes O(1) to McpfsAccount(userId) via verified device/session    │
+│   └─ Routes O(1) to Account(username) via verified device/session       │
 │                               │                                         │
 │                               ▼                                         │
-│   McpfsAccount (SQLite + durability, 1 per user)                        │
+│   Account (SQLite + durability, 1 per username)                         │
 │     ├─ Verifies SHA-256(device token) / HttpOnly cookie + CSRF / OAuth  │
 │     ├─ AES-GCM vault (MCPFS_MASTER_KEY): servers, REST connectors,      │
 │     │    AI providers (Cloudflare, Claude, OpenAI / Codex)              │
@@ -97,13 +98,13 @@ Each user has an isolated `McpfsAccount` with SQLite storage managed in `package
 
 ### 1. Passwordless Email Setup & Bootstrap (`npx mcpfs-cli setup`)
 
-1. The CLI initiates email sign-in via `McpfsDirectory` (`EMAIL` Send Email binding sends a 1-click magic link and 6-digit OTP).
-2. On first sign-in, the user claims `<username>` in `McpfsDirectory`, establishing `https://<username>.mcpfs.xyz`.
-3. `McpfsAccount(userId)` creates a device session and returns:
+1. The CLI initiates email sign-in via `Identity.getByName(email)` (`EMAIL` Send Email binding sends a 1-click magic link and 6-digit OTP).
+2. On first sign-in, `Identity(email)` records `pending_username` write-ahead, calls atomic CAS `Account.getByName(username).ownership({ type: "claim", email })` (using DO ID uniqueness as the global username lock), and binds `email -> username`, establishing `https://<username>.mcpfs.xyz`.
+3. `Account(username)` creates a device session and returns:
    ```text
    mcpfs_dev_<base64url(userId)>.<32-random-bytes-base64url>
    ```
-   Only `SHA-256(token)` is stored in SQLite. The prefix enables O(1) Durable Object routing without a central lookup database while verification remains strictly unforgeable inside `McpfsAccount`.
+   Only `SHA-256(token)` is stored in SQLite. The prefix enables O(1) Durable Object routing without a central lookup database while verification remains strictly unforgeable inside `Account`.
 4. The CLI stores the token in **macOS Keychain** (`dev.leostera.mcpfs`), installs the bundled agent skill (`mcpfs skill --install`), and starts `mcpfsd` (`mcpfs daemon start|stop|restart|status|logs`).
 5. `mcpfsd` calls `GET /api/bootstrap`, receives short-lived repo-scoped Artifacts Git tokens, and mounts `/Volumes/mcpfs/` over a local loopback NFSv3 server (`nfsserve`).
 
@@ -141,10 +142,10 @@ When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`
 
 | Path | Role |
 | --- | --- |
-| `packages/mcpfs-server/cloudflare.config.ts` | Cloudflare `cf` CLI config: Worker, Static Assets, `CDN` R2 (`mcpfs-cdn`), `ARTIFACTS`, `McpfsAccount`, `McpfsDirectory`, `EMAIL`, and `LOADER` (Dynamic Workers) |
-| `packages/mcpfs-server/src/index.ts` & `src/routes/*` | Hono + Zod v4 API, OAuth 2.1 endpoints, `/mcp`, `/api/*`, R2 CDN cache route, and SPA asset routing |
+| `packages/mcpfs-server/cloudflare.config.ts` | Cloudflare `cf` CLI config: Worker, Static Assets, `CDN` R2 (`mcpfs-cdn`), `ARTIFACTS`, sharded `Account` & `Identity` DOs, `EMAIL`, and `LOADER` (Dynamic Workers) |
+| `packages/mcpfs-server/src/index.ts` & `src/routes/*` | Hono + Zod v4 API, stateless OAuth 2.1 DCR & AS endpoints, `/mcp`, `/api/*`, R2 CDN cache route, and SPA asset routing |
 | `packages/mcpfs-server/src/codemode-runner.ts` | Cloud Code Mode (`run_code`): Dynamic Worker launcher (`env.LOADER`), `globalOutbound: null`, `McpfsToolBridge` RPC, and execution budgets |
-| `packages/mcpfs-server/src/account-do.ts` & `src/account/*` | Per-user `McpfsAccount` (SQLite vault, catalog, providers, agents, repo files, `act_<base62>` `call_log`, self-MCP) |
+| `packages/mcpfs-server/src/account-do.ts` & `src/account/*` | Per-username `Account` DO (CAS ownership, SQLite vault, catalog, providers, agents, repo files, `act_<base62>` `call_log`, Hibernatable WS, self-MCP) & per-email `Identity` DO |
 | `packages/mcpfs-server/src/connectors/*` | OAuth 2.0 & API-key REST connector templates, host-allowlisted HTTP client, and auto-refreshing OAuth flow |
 | `packages/mcpfs-server/src/secrets.ts` | AES-GCM envelope encryption + runtime secret redaction |
 | `packages/mcpfs-server/src/projection/` | Schema → typed code-mode TypeScript generator |

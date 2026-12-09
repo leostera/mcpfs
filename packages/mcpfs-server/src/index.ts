@@ -7,9 +7,8 @@ import {
   runAccountCodemode,
   type CodemodeLoader,
 } from "./codemode-runner";
-import { McpfsDirectory } from "./account/directory-do";
-import { Identity } from "./account/identity-do";
-import { backfillLegacyDirectoryUsers } from "./account/sharded-auth";
+import { Identity } from "./account/identity/identity-do";
+import { identityKeyForEmail } from "./account/identity/sharded-auth";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   parseAccountHintCookie,
@@ -59,7 +58,7 @@ import { createMcpRoutes } from "./routes/mcp";
 import { createOAuthRoutes } from "./routes/oauth";
 import { HttpError, isRecord } from "./types";
 
-export { Account, Identity, McpfsDirectory, McpfsToolBridge, executeCodemode, runAccountCodemode };
+export { Account, Identity, McpfsToolBridge, executeCodemode, runAccountCodemode };
 export type {
   AccountStub,
   AccountStubResolver,
@@ -500,8 +499,6 @@ export interface CreateMcpfsWorkerOptions {
   readonly emailSender?: EmailSender;
 }
 
-let legacyBackfillTriggered = false;
-
 export function createMcpfsWorker(
   workerOptions?: CreateMcpfsWorkerOptions,
 ): ExportedHandler<Env> {
@@ -533,10 +530,10 @@ export function createMcpfsWorker(
       return handleWorkerRequest(
         request,
         extractAuthEnv(env),
-        resolveAccount,
+        (userId) => ctx.exports.Account.getByName(userId),
         {
-          resolveIdentityStub: resolveIdentity,
-          resolveDirectoryStub: resolveLegacyDirectory,
+          resolveIdentityStub: (email) =>
+            ctx.exports.Identity.getByName(identityKeyForEmail(email)),
           ...(masterKey ? { masterKey } : {}),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),

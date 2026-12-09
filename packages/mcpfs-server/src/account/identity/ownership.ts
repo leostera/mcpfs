@@ -1,4 +1,4 @@
-import { parseNormalizedEmail } from "../email-auth";
+import { parseNormalizedEmail } from "../../email-auth";
 
 export interface AccountOwnerProfile {
   readonly username: string;
@@ -21,6 +21,23 @@ export type ClaimOwnershipResult =
       readonly status: "conflict";
     };
 
+export type AccountOwnershipAction =
+  | { readonly type: "claim"; readonly email: string; readonly createdAt?: string }
+  | { readonly type: "release_unlinked"; readonly email: string }
+  | { readonly type: "get_profile"; readonly username: string };
+
+export type AccountOwnershipActionResult =
+  | { readonly type: "claim"; readonly result: ClaimOwnershipResult }
+  | { readonly type: "release_unlinked"; readonly released: boolean }
+  | { readonly type: "get_profile"; readonly profile: AccountOwnerProfile | null };
+
+export interface OwnerSqlStorage {
+  exec<T extends Record<string, SqlStorageValue>>(
+    query: string,
+    ...bindings: unknown[]
+  ): { toArray(): T[] };
+}
+
 interface AccountOwnerRow {
   [key: string]: SqlStorageValue;
   owner_email: string;
@@ -32,7 +49,7 @@ interface CountRow {
   cnt: number;
 }
 
-export function ensureAccountOwnerSchema(sql: SqlStorage): void {
+export function ensureAccountOwnerSchema(sql: OwnerSqlStorage): void {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS account_owner (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -42,7 +59,7 @@ export function ensureAccountOwnerSchema(sql: SqlStorage): void {
   `);
 }
 
-function readAccountOwnerRow(sql: SqlStorage): AccountOwnerRow | null {
+function readAccountOwnerRow(sql: OwnerSqlStorage): AccountOwnerRow | null {
   const rows = sql
     .exec<AccountOwnerRow>("SELECT owner_email, created_at FROM account_owner WHERE id = 1")
     .toArray();
@@ -57,7 +74,7 @@ function readAccountOwnerRow(sql: SqlStorage): AccountOwnerRow | null {
  * - If owned by any other `email`: never overwrites; returns `"conflict"`.
  */
 export function claimAccountOwnershipCas(
-  sql: SqlStorage,
+  sql: OwnerSqlStorage,
   rawEmail: string,
   createdAt?: string,
 ): ClaimOwnershipResult {
@@ -77,7 +94,6 @@ export function claimAccountOwnershipCas(
     return { status: "conflict" };
   }
 
-  // Strict SQLite CAS via single-row CHECK(id = 1) primary key constraint.
   sql.exec(
     "INSERT OR IGNORE INTO account_owner (id, owner_email, created_at) VALUES (1, ?, ?)",
     email,
@@ -95,7 +111,7 @@ export function claimAccountOwnershipCas(
   return { status: "conflict" };
 }
 
-function tableRowCount(sql: SqlStorage, tableName: string): number {
+function tableRowCount(sql: OwnerSqlStorage, tableName: string): number {
   const rows = sql
     .exec<CountRow>(`SELECT COUNT(*) AS cnt FROM ${tableName}`)
     .toArray();
@@ -105,13 +121,9 @@ function tableRowCount(sql: SqlStorage, tableName: string): number {
 /**
  * Guarded CAS release of an unlinked ownership reservation (used only when a
  * signup crashes mid-claim and the user subsequently chooses a different handle).
- *
- * Refuses to release if:
- * - owner_email does not match caller's normalized email, OR
- * - the Account already has any sessions, servers, workspaces, or agents.
  */
 export function releaseUnlinkedAccountOwnershipCas(
-  sql: SqlStorage,
+  sql: OwnerSqlStorage,
   rawEmail: string,
 ): boolean {
   const email = parseNormalizedEmail(rawEmail);
@@ -135,7 +147,7 @@ export function releaseUnlinkedAccountOwnershipCas(
 }
 
 export function readAccountOwnerProfile(
-  sql: SqlStorage,
+  sql: OwnerSqlStorage,
   username: string,
 ): AccountOwnerProfile | null {
   ensureAccountOwnerSchema(sql);
@@ -148,4 +160,27 @@ export function readAccountOwnerProfile(
     email: row.owner_email,
     createdAt: row.created_at,
   };
+}
+
+export function executeAccountOwnershipAction(
+  sql: OwnerSqlStorage,
+  action: AccountOwnershipAction,
+): AccountOwnershipActionResult {
+  switch (action.type) {
+    case "claim":
+      return {
+        type: "claim",
+        result: claimAccountOwnershipCas(sql, action.email, action.createdAt),
+      };
+    case "release_unlinked":
+      return {
+        type: "release_unlinked",
+        released: releaseUnlinkedAccountOwnershipCas(sql, action.email),
+      };
+    case "get_profile":
+      return {
+        type: "get_profile",
+        profile: readAccountOwnerProfile(sql, action.username),
+      };
+  }
 }

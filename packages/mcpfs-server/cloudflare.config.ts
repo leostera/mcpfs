@@ -39,15 +39,13 @@ export default defineConfig(({ mode }) => {
         ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
         ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "Account" }),
         IDENTITIES: bindings.durableObject({ worker: "mcpfs", exportName: "Identity" }),
-        DIRECTORY: bindings.durableObject({ worker: "mcpfs", exportName: "McpfsDirectory" }),
         EMAIL: bindings.sendEmail(),
         LOADER: bindings.workerLoader(),
       },
       exports: {
-        McpfsAccount: exports.durableObject({ state: "renamed", renamedTo: "Account" }),
         Account: exports.durableObject({ storage: "sqlite" }),
         Identity: exports.durableObject({ storage: "sqlite" }),
-        McpfsDirectory: exports.durableObject({ storage: "sqlite" }),
+        McpfsDirectory: exports.durableObject({ state: "deleted" }),
       },
     },
   };

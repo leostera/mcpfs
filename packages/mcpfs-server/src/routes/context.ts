@@ -1,6 +1,13 @@
 import type { Context } from "hono";
 import type { Account, DoResult } from "../account-do";
-import type { IdentityStub } from "../account/sharded-auth";
+import type {
+  ClaimUsernameResult,
+  StartChallengeResult,
+  VerifyChallengeResult,
+} from "../account/identity/identity-do";
+import type { AccountOwnerProfile } from "../account/identity/ownership";
+import type { IdentityStub } from "../account/identity/sharded-auth";
+import type { RegisteredOAuthClient } from "../account/mcp-oauth-as";
 import {
   applyThemeCookieToHtml,
   assertCookieCsrf,
@@ -14,7 +21,6 @@ import {
   extractBearerToken,
   type ControlPlaneAuthEnv,
 } from "../auth";
-import type { McpfsDirectory } from "../account/directory-do";
 import {
   extractTenantSubdomain,
   isPublicDomainHost,
@@ -62,23 +68,17 @@ export type AccountStub = Pick<
   | "queryToolCatalog"
 > & {
   readonly fetch?: Account["fetch"];
-  readonly claimOwnership?: Account["claimOwnership"];
-  readonly releaseUnlinkedOwnership?: Account["releaseUnlinkedOwnership"];
-  readonly getOwnerProfile?: Account["getOwnerProfile"];
+  readonly ownership?: Account["ownership"];
 };
 
-export type DirectoryStub = Pick<
-  McpfsDirectory,
-  | "createChallenge"
-  | "verifyChallenge"
-  | "claimUsername"
-  | "registerOAuthClient"
-  | "getOAuthClient"
-> & {
-  readonly getAccountProfile?: McpfsDirectory["getAccountProfile"];
-  readonly findUserByEmail?: McpfsDirectory["findUserByEmail"];
-  readonly listAllUsersForMigration?: McpfsDirectory["listAllUsersForMigration"];
-};
+export interface DirectoryStub {
+  createChallenge(rawEmail: string): Promise<DoResult<StartChallengeResult>>;
+  verifyChallenge(rawEmail: string, rawCode: string): Promise<DoResult<VerifyChallengeResult>>;
+  claimUsername(rawClaimToken: string, rawUsername: string): Promise<DoResult<ClaimUsernameResult>>;
+  registerOAuthClient(rawInput: unknown): Promise<DoResult<RegisteredOAuthClient>>;
+  getOAuthClient(clientId: string): Promise<RegisteredOAuthClient | null>;
+  getAccountProfile?(username: string): Promise<AccountOwnerProfile | null>;
+}
 
 export type AccountStubResolver = (userId: string) => AccountStub;
 export type DirectoryStubResolver = () => DirectoryStub;

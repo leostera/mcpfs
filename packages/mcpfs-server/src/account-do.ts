@@ -59,7 +59,7 @@ import {
   WS_PING_TEXT,
   WS_PONG_TEXT,
 } from "./account/mcp/ws-events-hub";
-import { claimAccountOwnershipCas, ensureAccountOwnerSchema, readAccountOwnerProfile, releaseUnlinkedAccountOwnershipCas, type AccountOwnerProfile, type ClaimOwnershipResult } from "./account/ownership";
+import { ensureAccountOwnerSchema, executeAccountOwnershipAction, type AccountOwnershipAction, type AccountOwnershipActionResult } from "./account/identity/ownership";
 import { executeAccountProviderAction } from "./account/providers";
 import { enrichWorkspacesWithSummaries, executeAccountRepoFileAction } from "./account/repo-files";
 import { generateOAuthAuthCode, hashOAuthAuthCode, OAUTH_CODE_TTL_MS } from "./account/mcp-oauth-as";
@@ -1975,16 +1975,8 @@ export class Account extends DurableObject<Env> {
     return record;
   }
 
-  async claimOwnership(rawEmail: string, createdAt?: string): Promise<DoResult<ClaimOwnershipResult>> {
-    return captureDoResult(async () => claimAccountOwnershipCas(this.ctx.storage.sql, rawEmail, createdAt));
-  }
-
-  async releaseUnlinkedOwnership(rawEmail: string): Promise<boolean> {
-    return releaseUnlinkedAccountOwnershipCas(this.ctx.storage.sql, rawEmail);
-  }
-
-  async getOwnerProfile(username: string): Promise<AccountOwnerProfile | null> {
-    return readAccountOwnerProfile(this.ctx.storage.sql, username);
+  async ownership(action: AccountOwnershipAction): Promise<DoResult<AccountOwnershipActionResult>> {
+    return captureDoResult(async () => executeAccountOwnershipAction(this.ctx.storage.sql, action));
   }
 }
 
