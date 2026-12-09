@@ -18,6 +18,6 @@
   "include": [
     "web/**/*.ts",
     "web/**/*.tsx",
-    "src/account/apps-catalog.ts"
+    "src/account/catalog/types.ts"
   ]
 }

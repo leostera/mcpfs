@@ -26,7 +26,7 @@ import {
   suggestNextConnectionAlias,
   type AppCategoryId,
   type CuratedAppEntry,
-} from "../../src/account/apps-catalog";
+} from "../../src/account/catalog/types";
 import {
   apiRequest,
   type ConnectorTemplateInfo,

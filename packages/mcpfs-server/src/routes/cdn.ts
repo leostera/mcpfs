@@ -1,3 +1,5 @@
+import { isRecord } from "../types";
+
 export const CDN_HOSTNAME = "cdn.mcpfs.xyz";
 
 const SAFE_LOGO_PATH_RE = /^\/logos\/([a-z0-9][a-z0-9._-]{0,127}\.(?:png|svg|webp|jpg|ico))$/;
@@ -16,6 +18,52 @@ export interface CdnBucket {
   get(key: string): Promise<CdnObject | null>;
 }
 
+export interface EdgeCache {
+  match(request: Request): Promise<Response | undefined>;
+  put(request: Request, response: Response): Promise<void>;
+}
+
+export type WaitUntilFn = (promise: Promise<unknown>) => void;
+
+export interface EdgeCacheContext {
+  readonly cache?: EdgeCache;
+  readonly waitUntil?: WaitUntilFn;
+}
+
+export function resolveDefaultEdgeCache(): EdgeCache | undefined {
+  const rawGlobal: unknown = globalThis;
+  if (!isRecord(rawGlobal)) return undefined;
+  const cachesVal = rawGlobal.caches;
+  if (!isRecord(cachesVal)) return undefined;
+  const def = cachesVal.default;
+  if (isRecord(def) && typeof def.match === "function" && typeof def.put === "function") {
+    const matchFn = def.match;
+    const putFn = def.put;
+    return {
+      match(request: Request): Promise<Response | undefined> {
+        return Reflect.apply(matchFn, def, [request]);
+      },
+      put(request: Request, response: Response): Promise<void> {
+        return Reflect.apply(putFn, def, [request, response]);
+      },
+    };
+  }
+  return undefined;
+}
+
+export function scheduleCacheWrite(
+  cache: EdgeCache | undefined,
+  waitUntil: WaitUntilFn | undefined,
+  cacheKey: Request,
+  response: Response,
+): void {
+  if (!cache) return;
+  const putPromise = cache.put(cacheKey, response).catch(() => undefined);
+  if (waitUntil) {
+    waitUntil(putPromise);
+  }
+}
+
 function contentTypeForKey(key: string, metaType?: string): string {
   if (metaType && metaType.trim().length > 0) return metaType;
   if (key.endsWith(".png")) return "image/png";
@@ -30,7 +78,7 @@ function normalizeEtag(raw: string): string {
   return raw.trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "");
 }
 
-function matchesIfNoneMatch(header: string | null, etag: string | undefined): boolean {
+export function matchesIfNoneMatch(header: string | null, etag: string | undefined): boolean {
   if (!header || !etag) return false;
   const target = normalizeEtag(etag);
   return header
@@ -55,9 +103,27 @@ function buildCdnHeaders(key: string, object: CdnObject): Headers {
   return headers;
 }
 
+function serveCachedResponse(
+  request: Request,
+  method: string,
+  cached: Response,
+): Response {
+  const headers = new Headers(cached.headers);
+  headers.set("X-Cache", "HIT");
+  const etag = headers.get("ETag") ?? undefined;
+  if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(method === "HEAD" ? null : cached.body, {
+    status: cached.status,
+    headers,
+  });
+}
+
 export async function handleCdnRequest(
   request: Request,
   cdn: CdnBucket | undefined,
+  cacheCtx?: EdgeCacheContext,
 ): Promise<Response> {
   const method = request.method.toUpperCase();
   if (method === "OPTIONS") {
@@ -82,6 +148,16 @@ export async function handleCdnRequest(
   if (!match) {
     return Response.json({ error: "Not Found" }, { status: 404 });
   }
+
+  const cache = cacheCtx?.cache;
+  const cacheKey = new Request(`${url.origin}${url.pathname}`, { method: "GET" });
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return serveCachedResponse(request, method, cached);
+    }
+  }
+
   if (!cdn) {
     return Response.json({ error: "CDN unavailable" }, { status: 503 });
   }
@@ -93,13 +169,21 @@ export async function handleCdnRequest(
   }
 
   const headers = buildCdnHeaders(key, object);
-  const etag = headers.get("ETag") ?? undefined;
-  if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
-    return new Response(null, { status: 304, headers });
+  const fullResponse = new Response(object.body, { status: 200, headers });
+
+  if (cache) {
+    scheduleCacheWrite(cache, cacheCtx?.waitUntil, cacheKey, fullResponse.clone());
   }
 
-  return new Response(method === "HEAD" ? null : object.body, {
+  const clientHeaders = new Headers(headers);
+  clientHeaders.set("X-Cache", "MISS");
+  const etag = clientHeaders.get("ETag") ?? undefined;
+  if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, { status: 304, headers: clientHeaders });
+  }
+
+  return new Response(method === "HEAD" ? null : fullResponse.body, {
     status: 200,
-    headers,
+    headers: clientHeaders,
   });
 }

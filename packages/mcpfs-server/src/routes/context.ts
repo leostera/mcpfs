@@ -21,7 +21,7 @@ import { McpRpcError } from "../mcp-client";
 import { readCookieValue } from "../mcp-oauth";
 import { isDeviceTokenFormat, parseDeviceToken } from "../secrets";
 import { HttpError, parseValidName } from "../types";
-import type { CdnBucket } from "./cdn";
+import type { CdnBucket, EdgeCache, WaitUntilFn } from "./cdn";
 
 export const DEFAULT_APP_PATH = "/mcp_servers";
 
@@ -82,6 +82,8 @@ export interface WorkerRuntimeOptions {
   readonly assets?: AssetsFetcher;
   readonly connectorEnv?: Readonly<Record<string, string | undefined>>;
   readonly cdn?: CdnBucket;
+  readonly cache?: EdgeCache;
+  readonly waitUntil?: WaitUntilFn;
 }
 
 export interface AuthenticatedContext {

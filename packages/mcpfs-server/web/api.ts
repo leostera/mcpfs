@@ -1,3 +1,5 @@
+import type { SerializedCatalogEntry } from "../src/account/catalog/types";
+
 export interface AuthenticatedMe {
   readonly authenticated: true;
   readonly username: string;
@@ -29,6 +31,7 @@ export interface ServerInfo {
   readonly toolsCount?: number;
   readonly lastError?: string | null;
   readonly signInUrl?: string | null;
+  readonly curated?: SerializedCatalogEntry;
 }
 
 export interface ConnectorTemplateInfo {

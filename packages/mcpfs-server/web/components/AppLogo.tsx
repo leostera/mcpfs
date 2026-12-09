@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { CuratedAppEntry } from "../../src/account/apps-catalog";
+import type { CuratedAppEntry } from "../../src/account/catalog/types";
 
 interface AppLogoProps {
   readonly curated?: CuratedAppEntry;
@@ -35,6 +35,7 @@ export function AppLogo({
           height={px}
           loading="lazy"
           decoding="async"
+          fetchPriority="low"
           onError={() => setImgFailed(true)}
         />
       </span>

@@ -6,6 +6,7 @@ import {
 } from "../account/web-auth";
 import { authenticateControlPlane } from "../auth";
 import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth";
+import { findCuratedAppByUrl, serializeCatalogEntry } from "../account/catalog/apps-catalog";
 import { serializeConnectorTemplatesForClient } from "../connectors/registry";
 import { resolveAccountUrl } from "../email-auth";
 import {
@@ -226,14 +227,19 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       resolveAccountStub,
     );
     const res = await auth.stub.listServers();
-    if (auth.allowedServers !== undefined) {
-      const allowed = new Set(auth.allowedServers);
-      return Response.json({
-        ...res,
-        servers: res.servers.filter((srv) => allowed.has(srv.name)),
-      });
-    }
-    return Response.json(res);
+    const filteredServers =
+      auth.allowedServers !== undefined
+        ? res.servers.filter((srv) => auth.allowedServers?.includes(srv.name))
+        : res.servers;
+    const enrichedServers = filteredServers.map((srv) => {
+      if (srv.kind && srv.kind !== "mcp") return srv;
+      const curated = findCuratedAppByUrl(srv.url);
+      return curated ? { ...srv, curated: serializeCatalogEntry(curated) } : srv;
+    });
+    return Response.json({
+      ...res,
+      servers: enrichedServers,
+    });
   });
 
   app.get("/api/servers/:name/tools", async (c) => {

@@ -1,45 +1,34 @@
-export type AppCategoryId =
-  | "cloud"
-  | "observability"
-  | "developer"
-  | "ai-data"
-  | "productivity"
-  | "design"
-  | "comms"
-  | "finance"
-  | "security";
+import {
+  APP_CATEGORIES,
+  buildCatalogLogoUrl,
+  buildCatalogServerUrl,
+  isAppCategoryId,
+  MCPFS_CDN_HOST,
+  normalizeMcpUrl,
+  suggestNextConnectionAlias,
+  type AppAuthMode,
+  type AppCategoryId,
+  type CatalogCategoryCounts,
+  type CatalogPageResponse,
+  type CuratedAppEntry,
+  type SerializedCatalogEntry,
+} from "./types";
 
-export type AppAuthMode = "oauth" | "instant" | "bearer";
-
-export const MCPFS_CDN_HOST = "cdn.mcpfs.xyz";
-
-export interface CuratedAppEntry {
-  readonly id: string;
-  readonly name: string;
-  readonly title: string;
-  readonly category: AppCategoryId;
-  readonly host: string;
-  readonly path: string;
-  readonly auth: AppAuthMode;
-  readonly badge: string;
-  readonly color: string;
-  readonly iconSvg: string;
-  readonly logoUrl: string;
-  readonly description: string;
-}
-
-export const APP_CATEGORIES: ReadonlyArray<{ readonly id: AppCategoryId; readonly label: string }> =
-  [
-    { id: "cloud", label: "Cloud & Infra" },
-    { id: "observability", label: "Observability" },
-    { id: "developer", label: "Code & Dev Tools" },
-    { id: "ai-data", label: "AI, Search & Data" },
-    { id: "productivity", label: "Productivity" },
-    { id: "design", label: "Design & Media" },
-    { id: "comms", label: "Comms & CRM" },
-    { id: "finance", label: "Payments & Finance" },
-    { id: "security", label: "Security & Identity" },
-  ];
+export {
+  APP_CATEGORIES,
+  buildCatalogLogoUrl,
+  buildCatalogServerUrl,
+  isAppCategoryId,
+  MCPFS_CDN_HOST,
+  normalizeMcpUrl,
+  suggestNextConnectionAlias,
+  type AppAuthMode,
+  type AppCategoryId,
+  type CatalogCategoryCounts,
+  type CatalogPageResponse,
+  type CuratedAppEntry,
+  type SerializedCatalogEntry,
+};
 
 const ICON_CLOUD =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H7a4 4 0 0 1-.4-7.98A5.5 5.5 0 0 1 17.3 9.2 3.5 3.5 0 0 1 17.5 19Z"/></svg>';
@@ -130,10 +119,6 @@ type RawCatalogTuple = readonly [
   iconSvg: string,
   description: string,
 ];
-
-export function buildCatalogLogoUrl(id: string): string {
-  return `https://${MCPFS_CDN_HOST}/logos/${id}.png`;
-}
 
 function toEntry(tuple: RawCatalogTuple): CuratedAppEntry {
   const [id, title, category, host, path, auth, badge, color, iconSvg, description] = tuple;
@@ -986,88 +971,115 @@ export const CURATED_MCP_APPS: readonly CuratedAppEntry[] = [
   ...DIRECTORY_ENTRIES.map(toEntry),
 ];
 
-export function buildCatalogServerUrl(entry: CuratedAppEntry): string {
-  return `https://${entry.host}${entry.path}`;
+const CATEGORY_LABEL_BY_ID: ReadonlyMap<AppCategoryId, string> = new Map(
+  APP_CATEGORIES.map((c) => [c.id, c.label.toLowerCase()]),
+);
+
+function authSearchLabel(auth: AppAuthMode): string {
+  if (auth === "instant") return "instant";
+  if (auth === "bearer") return "api key";
+  return "oauth";
 }
 
-/**
- * Normalize an MCP endpoint URL for reliable grouping across multiple connections
- * (e.g. "https://api.githubcopilot.com/mcp/" and "https://api.githubcopilot.com/mcp"
- * both group under the GitHub app card).
- */
-export function normalizeMcpUrl(raw: string): string {
-  try {
-    const parsed = new URL(raw.trim());
-    const protocol = parsed.protocol.toLowerCase();
-    const hostname = parsed.hostname.toLowerCase();
-    const isDefaultPort =
-      (protocol === "https:" && (parsed.port === "" || parsed.port === "443")) ||
-      (protocol === "http:" && (parsed.port === "" || parsed.port === "80"));
-    const host = isDefaultPort ? hostname : `${hostname}:${parsed.port}`;
-    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
-    return `${protocol}//${host}${pathname}${parsed.search}`;
-  } catch {
-    return raw.trim().replace(/\/+$/, "").toLowerCase();
-  }
+export function serializeCatalogEntry(entry: CuratedAppEntry): SerializedCatalogEntry {
+  const url = buildCatalogServerUrl(entry);
+  return {
+    ...entry,
+    url,
+    normalizedUrl: normalizeMcpUrl(url),
+  };
 }
 
-export function findCuratedAppByUrl(rawUrl: string): CuratedAppEntry | null {
-  const target = normalizeMcpUrl(rawUrl);
-  for (const entry of CURATED_MCP_APPS) {
-    if (normalizeMcpUrl(buildCatalogServerUrl(entry)) === target) {
-      return entry;
+interface IndexedCatalogEntry {
+  readonly entry: CuratedAppEntry;
+  readonly serialized: SerializedCatalogEntry;
+  readonly searchText: string;
+}
+
+const INDEXED_CATALOG: readonly IndexedCatalogEntry[] = CURATED_MCP_APPS.map((entry) => {
+  const serialized = serializeCatalogEntry(entry);
+  const searchText = [
+    entry.title,
+    entry.name,
+    entry.description,
+    entry.host,
+    CATEGORY_LABEL_BY_ID.get(entry.category) ?? entry.category,
+    entry.category,
+    authSearchLabel(entry.auth),
+  ]
+    .join(" ")
+    .toLowerCase();
+  return { entry, serialized, searchText };
+});
+
+const CURATED_BY_NORMALIZED_URL: ReadonlyMap<string, CuratedAppEntry> = new Map(
+  INDEXED_CATALOG.map((item) => [item.serialized.normalizedUrl, item.entry]),
+);
+
+function computeCatalogVersion(): string {
+  let hash = 2166136261;
+  for (const item of INDEXED_CATALOG) {
+    const line = `${item.entry.id}|${item.entry.host}${item.entry.path}|${item.entry.auth}|${item.entry.title}`;
+    for (let i = 0; i < line.length; i++) {
+      hash ^= line.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
     }
   }
-  return null;
+  return `${INDEXED_CATALOG.length}-${(hash >>> 0).toString(36)}`;
 }
 
-export function suggestNextConnectionAlias(
-  baseName: string,
-  existingNames: readonly string[],
-): string {
-  const taken = new Set(existingNames.map((n) => n.toLowerCase()));
-  const clean = baseName.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "app";
-  if (!taken.has(clean)) return clean;
-  const workAlias = `${clean}-work`;
-  if (!taken.has(workAlias)) return workAlias;
-  for (let i = 2; i < 100; i++) {
-    const candidate = `${clean}-${i}`;
-    if (!taken.has(candidate)) return candidate;
+export const CATALOG_VERSION: string = computeCatalogVersion();
+
+export const CATALOG_CATEGORY_COUNTS: CatalogCategoryCounts = (() => {
+  const counts: Record<"all" | AppCategoryId, number> = {
+    all: INDEXED_CATALOG.length,
+    cloud: 0,
+    observability: 0,
+    developer: 0,
+    "ai-data": 0,
+    productivity: 0,
+    design: 0,
+    comms: 0,
+    finance: 0,
+    security: 0,
+  };
+  for (const item of INDEXED_CATALOG) {
+    counts[item.entry.category] += 1;
   }
-  return `${clean}-${Date.now().toString(36).slice(-4)}`;
+  return counts;
+})();
+
+export function findCuratedAppByUrl(rawUrl: string): CuratedAppEntry | null {
+  return CURATED_BY_NORMALIZED_URL.get(normalizeMcpUrl(rawUrl)) ?? null;
 }
 
-export function serializeCatalogForClient(): Array<{
-  readonly id: string;
-  readonly name: string;
-  readonly title: string;
-  readonly category: AppCategoryId;
-  readonly url: string;
-  readonly normalizedUrl: string;
-  readonly host: string;
-  readonly auth: AppAuthMode;
-  readonly badge: string;
-  readonly color: string;
-  readonly iconSvg: string;
-  readonly logoUrl: string;
-  readonly description: string;
-}> {
-  return CURATED_MCP_APPS.map((entry) => {
-    const url = buildCatalogServerUrl(entry);
-    return {
-      id: entry.id,
-      name: entry.name,
-      title: entry.title,
-      category: entry.category,
-      url,
-      normalizedUrl: normalizeMcpUrl(url),
-      host: entry.host,
-      auth: entry.auth,
-      badge: entry.badge,
-      color: entry.color,
-      iconSvg: entry.iconSvg,
-      logoUrl: entry.logoUrl,
-      description: entry.description,
-    };
-  });
+export function queryCatalogPage(params: {
+  readonly category: "all" | AppCategoryId;
+  readonly q: string;
+  readonly offset: number;
+  readonly limit: number;
+}): CatalogPageResponse {
+  const q = params.q.trim().toLowerCase();
+  const filtered: SerializedCatalogEntry[] = [];
+  for (const item of INDEXED_CATALOG) {
+    if (params.category !== "all" && item.entry.category !== params.category) continue;
+    if (q && !item.searchText.includes(q)) continue;
+    filtered.push(item.serialized);
+  }
+  const offset = Math.max(0, params.offset);
+  const limit = Math.max(1, params.limit);
+  const items = filtered.slice(offset, offset + limit);
+  return {
+    version: CATALOG_VERSION,
+    items,
+    total: filtered.length,
+    offset,
+    limit,
+    hasMore: offset + items.length < filtered.length,
+    counts: CATALOG_CATEGORY_COUNTS,
+  };
+}
+
+export function serializeCatalogForClient(): SerializedCatalogEntry[] {
+  return INDEXED_CATALOG.map((item) => item.serialized);
 }

@@ -13,7 +13,7 @@ import {
   normalizeMcpUrl,
   serializeCatalogForClient,
   suggestNextConnectionAlias,
-} from "../src/account/apps-catalog";
+} from "../src/account/catalog/apps-catalog";
 import { runAuditedRpcCall } from "../src/account/repos";
 import {
   ensureAccountSchema,
@@ -534,6 +534,140 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     );
     expect(traversal.status).toBe(404);
     expect(cdnGet).not.toHaveBeenCalled();
+
+    // Edge cache HIT avoids hitting R2 on subsequent requests
+    const cacheStore = new Map<string, Response>();
+    const pending: Promise<unknown>[] = [];
+    const cache = {
+      async match(req: Request): Promise<Response | undefined> {
+        const hit = cacheStore.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req: Request, res: Response): Promise<void> {
+        cacheStore.set(req.url, res.clone());
+      },
+    };
+    const waitUntil = (p: Promise<unknown>) => {
+      pending.push(p);
+    };
+
+    cdnGet.mockClear();
+    const missRes = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png"),
+      {},
+      () => stub,
+      { cdn, cache, waitUntil },
+    );
+    expect(missRes.status).toBe(200);
+    expect(missRes.headers.get("X-Cache")).toBe("MISS");
+    expect(cdnGet).toHaveBeenCalledTimes(1);
+    await Promise.all(pending);
+
+    const hitRes = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png"),
+      {},
+      () => stub,
+      { cdn, cache, waitUntil },
+    );
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get("X-Cache")).toBe("HIT");
+    expect(cdnGet).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(await hitRes.arrayBuffer())).toEqual(fakePng);
+
+    const cached304 = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png", {
+        headers: { "If-None-Match": '"cf-logo-v1"' },
+      }),
+      {},
+      () => stub,
+      { cdn, cache, waitUntil },
+    );
+    expect(cached304.status).toBe(304);
+    expect(cached304.headers.get("X-Cache")).toBe("HIT");
+    expect(cdnGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves paginated /api/catalog backed by Workers Cache with filtering and ETag/304", async () => {
+    const stub = makeStub({});
+    const cacheStore = new Map<string, Response>();
+    const pending: Promise<unknown>[] = [];
+    const cache = {
+      async match(req: Request): Promise<Response | undefined> {
+        const hit = cacheStore.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req: Request, res: Response): Promise<void> {
+        cacheStore.set(req.url, res.clone());
+      },
+    };
+    const waitUntil = (p: Promise<unknown>) => {
+      pending.push(p);
+    };
+
+    const page1Res = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/catalog?category=all&offset=0&limit=24"),
+      {},
+      () => stub,
+      { cache, waitUntil },
+    );
+    expect(page1Res.status).toBe(200);
+    expect(page1Res.headers.get("X-Cache")).toBe("MISS");
+    expect(page1Res.headers.get("Cache-Control")).toContain("s-maxage=86400");
+    const etag = page1Res.headers.get("ETag");
+    expect(etag).toBeTruthy();
+
+    if (!etag) throw new Error("Expected ETag header on /api/catalog");
+
+    const page1: {
+      items: Array<{ id: string; logoUrl: string }>;
+      total: number;
+      offset: number;
+      limit: number;
+      hasMore: boolean;
+      counts: Record<string, number>;
+    } = await page1Res.json();
+    expect(page1.items.length).toBe(24);
+    expect(page1.total).toBe(CURATED_MCP_APPS.length);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.counts.all).toBe(CURATED_MCP_APPS.length);
+    expect(page1.items[0]?.logoUrl).toBe(`https://cdn.mcpfs.xyz/logos/${page1.items[0]?.id}.png`);
+    await Promise.all(pending);
+
+    const hitRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/catalog?offset=0&limit=24"),
+      {},
+      () => stub,
+      { cache, waitUntil },
+    );
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get("X-Cache")).toBe("HIT");
+
+    const notModified = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/catalog?offset=0&limit=24", {
+        headers: { "If-None-Match": etag },
+      }),
+      {},
+      () => stub,
+      { cache, waitUntil },
+    );
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("X-Cache")).toBe("HIT");
+
+    const searchRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/catalog?category=cloud&q=cloudflare&limit=999"),
+      {},
+      () => stub,
+      { cache, waitUntil },
+    );
+    expect(searchRes.status).toBe(200);
+    const searchData: {
+      items: Array<{ id: string; category: string }>;
+      limit: number;
+    } = await searchRes.json();
+    expect(searchData.limit).toBe(60);
+    expect(searchData.items.length).toBeGreaterThan(0);
+    expect(searchData.items.every((i) => i.category === "cloud")).toBe(true);
+    expect(searchData.items.some((i) => i.id === "cloudflare")).toBe(true);
   });
 
   it("maintains a deduplicated, well-formed remote MCP catalog across all categories", () => {

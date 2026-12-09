@@ -7,7 +7,14 @@ import { FAVICON_SVG } from "./routes/favicon";
 import { handleFixtureMcp, handleFixtureOAuth } from "./account/fixture-mcp";
 import { McpRpcError } from "./mcp-client";
 import { createAgentsRoutes } from "./routes/agents";
-import { CDN_HOSTNAME, handleCdnRequest, type CdnBucket, type CdnObject } from "./routes/cdn";
+import { createCatalogRoutes } from "./routes/catalog";
+import {
+  CDN_HOSTNAME,
+  handleCdnRequest,
+  resolveDefaultEdgeCache,
+  type CdnBucket,
+  type CdnObject,
+} from "./routes/cdn";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
 import { createFilesRoutes } from "./routes/files";
@@ -87,6 +94,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/auth/mcp/status": ["GET"],
   "/api/auth/connector/start": ["GET"],
   "/api/auth/connector/callback": ["GET"],
+  "/api/catalog": ["GET", "HEAD"],
   "/api/connectors/templates": ["GET"],
   "/api/login": ["POST"],
   "/api/whoami": ["GET"],
@@ -324,6 +332,7 @@ function buildHonoApp(
   app.route("/", createOAuthRoutes());
   app.route("/", createMcpRoutes());
   app.route("/", createAuthRoutes());
+  app.route("/", createCatalogRoutes());
   app.route("/", createApiRoutes());
   app.route("/", createFilesRoutes());
   app.route("/", createAgentsRoutes());
@@ -369,7 +378,10 @@ export async function handleWorkerRequest(
   try {
     const url = new URL(request.url);
     if (url.hostname.toLowerCase() === CDN_HOSTNAME) {
-      return await handleCdnRequest(request, options?.cdn);
+      return await handleCdnRequest(request, options?.cdn, {
+        cache: options?.cache,
+        waitUntil: options?.waitUntil,
+      });
     }
     const app = buildHonoApp(authEnv, resolveAccountStub, options);
     return await app.fetch(request);
@@ -389,6 +401,7 @@ export function createMcpfsWorker(
     async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
       const assets = extractAssetsFetcher(env);
       const cdn = extractCdnBucket(env);
+      const cache = resolveDefaultEdgeCache();
       return handleWorkerRequest(
         request,
         extractAuthEnv(env),
@@ -397,6 +410,8 @@ export function createMcpfsWorker(
           resolveDirectoryStub: () => ctx.exports.DirectoryDO.getByName("global"),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),
+          waitUntil: (promise) => ctx.waitUntil(promise),
+          ...(cache ? { cache } : {}),
           ...(assets ? { assets } : {}),
           ...(cdn ? { cdn } : {}),
         },
