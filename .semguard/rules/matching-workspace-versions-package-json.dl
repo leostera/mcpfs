@@ -1,0 +1,13 @@
+% Workspace package.json manifests must stay locked to the shared workspace release version.
+%
+% package.json and packages/mcpfs-server/package.json must never drift from Cargo workspace versions.
+json:file(File),
+matchesRegex(File, "^(package\.json|packages/mcpfs-server/package\.json)$"),
+json:decl_node(Sym, Pair),
+endsWith(Sym, "#version"),
+json:parent(Str, Pair, "value", _),
+json:parent(Content, Str, _, _),
+json:node(Content, _, Line, _, _),
+json:text(Content, Version),
+workspace_version(Expected),
+Version != Expected

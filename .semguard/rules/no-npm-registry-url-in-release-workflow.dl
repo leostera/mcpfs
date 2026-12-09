@@ -1,0 +1,8 @@
+% Release workflow must not configure registry-url on actions/setup-node.
+%
+% Setting registry-url writes _authToken=${NODE_AUTH_TOKEN} into .npmrc and breaks npm OIDC trusted publishing.
+yaml:file(File),
+File = ".github/workflows/release.yml",
+yaml:decl_node(Sym, Node),
+endsWith(Sym, ".registry-url"),
+yaml:node(Node, _, Line, _, _)

@@ -1,0 +1,8 @@
+% Local Unix socket handlers in crates/mcpfs/src/socket.rs must redact error messages via redact_url_credentials.
+%
+% Prevents remote git credentials or device tokens from leaking in local socket JSON error responses.
+rust:file(File),
+File = "crates/mcpfs/src/socket.rs",
+rust:node(Id, _, Line, _, _),
+rust:text(Id, "json_error_response"),
+!rust:text(_, "redact_url_credentials")

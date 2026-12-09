@@ -4,4 +4,4 @@
 ts:expr(_, Scope, _, Sql, "packages/mcpfs-server/src/account-do.ts", Line),
 matchesRegex(Scope, "executeSingleOAuthRefresh"),
 matchesRegex(Sql, "UPDATE servers"),
-!matchesRegex(Sql, "oauth_generation = \?")
+notMatchesRegex(Sql, "oauth_generation = \?")

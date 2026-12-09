@@ -1,0 +1,12 @@
+% Workspace Cargo crates must stay locked to the shared workspace release version.
+%
+% crates/mcpfs/Cargo.toml, its mcpfs-sync-core dependency, and crates/mcpfs-sync-core/Cargo.toml must never drift.
+toml:file(File),
+matchesRegex(File, "^crates/(mcpfs|mcpfs-sync-core)/Cargo\.toml$"),
+toml:decl_node(Sym, Pair),
+matchesRegex(Sym, "#(package\.version|dependencies\.mcpfs-sync-core\.version)$"),
+toml:parent(Val, Pair, _, _),
+toml:node(Val, "string", Line, _, _),
+toml:text(Val, Version),
+workspace_version_toml(Expected),
+Version != Expected

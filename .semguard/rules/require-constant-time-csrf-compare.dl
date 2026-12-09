@@ -1,0 +1,5 @@
+% OAuth authorization consent handling must compare CSRF tokens in constant time.
+%
+% Uses constantTimeEqualStrings to prevent timing leaks when validating the OAuth CSRF cookie.
+ts:expr(_, Scope, _, "OAUTH_CSRF_COOKIE_NAME", "packages/mcpfs-server/src/routes/oauth.ts", Line),
+!ts:expr(_, Scope, "call", "constantTimeEqualStrings", "packages/mcpfs-server/src/routes/oauth.ts", _)

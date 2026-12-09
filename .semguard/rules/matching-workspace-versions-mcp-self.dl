@@ -1,0 +1,7 @@
+% Self-MCP initialize serverInfo.version must match the shared workspace release version.
+%
+% Keeps the MCP protocol serverInfo version aligned with published workspace packages.
+ts:property(_, "version", Val),
+ts:expr(Val, _, "string", Version, "packages/mcpfs-server/src/account/mcp-self.ts", Line),
+workspace_version(Expected),
+Version != Expected

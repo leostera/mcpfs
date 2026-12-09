@@ -1,0 +1,7 @@
+% Shared workspace_version in .semguard/lib/workspace.dl must use MAJOR.MINOR.0 cadence.
+%
+% Prevents bumping the single source of truth to a non-zero patch version.
+workspace_version(Version),
+notMatchesRegex(Version, "^[0-9]+\.[0-9]+\.0$");
+workspace_version_toml(TomlVersion),
+notMatchesRegex(TomlVersion, "^\"[0-9]+\.[0-9]+\.0\"$")

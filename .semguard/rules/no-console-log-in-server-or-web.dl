@@ -1,0 +1,9 @@
+% Do not use console.log or console.debug in server or web source files.
+%
+% Ad-hoc console logging risks leaking credentials or tokens into Worker logs or browser consoles.
+ts:expr(Call, _, "call", Method, File, Line),
+matchesRegex(File, "^packages/mcpfs-server/(src|web)/"),
+matchesRegex(Method, "^(log|debug)$"),
+ts:operand(Call, 0, Member),
+ts:operand(Member, 0, Receiver),
+ts:expr(Receiver, _, "name", "console", File, _)

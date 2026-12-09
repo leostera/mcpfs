@@ -1,0 +1,8 @@
+% Web session cookie authentication and cookie-authenticated logout must enforce assertCookieCsrf.
+%
+% Protects cookie-authenticated browser endpoints against cross-origin CSRF mutations.
+ts:expr(_, Scope, "call", "parseDeviceToken", "packages/mcpfs-server/src/routes/context.ts", Line),
+matchesRegex(Scope, "authenticateWebCookie"),
+!ts:expr(_, Scope, "call", "assertCookieCsrf", "packages/mcpfs-server/src/routes/context.ts", _);
+ts:expr(_, Scope, _, "SESSION_COOKIE_NAME", "packages/mcpfs-server/src/routes/auth.ts", Line),
+!ts:expr(_, Scope, "call", "assertCookieCsrf", "packages/mcpfs-server/src/routes/auth.ts", _)

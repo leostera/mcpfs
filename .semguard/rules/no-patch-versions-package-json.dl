@@ -1,0 +1,12 @@
+% package.json manifests must use MAJOR.MINOR.0 versions, never non-zero patch versions.
+%
+% mcpfs ships on a MAJOR.MINOR.0 release cadence; patch bumps like 0.3.1 are forbidden.
+json:file(File),
+endsWith(File, "package.json"),
+json:decl_node(Sym, Pair),
+endsWith(Sym, "#version"),
+json:parent(Str, Pair, "value", _),
+json:parent(Content, Str, _, _),
+json:node(Content, _, Line, _, _),
+json:text(Content, Version),
+notMatchesRegex(Version, "^[0-9]+\.[0-9]+\.0$")

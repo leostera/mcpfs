@@ -11,13 +11,19 @@ import tarfile
 import tempfile
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 
-spec = importlib.util.spec_from_file_location(
-    "npm_package", pathlib.Path(__file__).with_name("npm-package.py")
-)
-npm_package = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(npm_package)
+
+def _load_script_module(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_load_script_module("release_targets", "release_targets.py")
+npm_package = _load_script_module("npm_package", "npm-package.py")
 
 
 def release_archives(directory: pathlib.Path, version: str):

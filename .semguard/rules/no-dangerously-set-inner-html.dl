@@ -1,0 +1,7 @@
+% Never use dangerouslySetInnerHTML in packages/mcpfs-server/web/.
+%
+% Render structured React elements (such as SvgIcon) instead of raw HTML injection sinks.
+ts:identifier("dangerouslySetInnerHTML", _, File, Line),
+matchesRegex(File, "^packages/mcpfs-server/web/");
+ts:expr(_, _, _, "dangerouslySetInnerHTML", File, Line),
+matchesRegex(File, "^packages/mcpfs-server/web/")

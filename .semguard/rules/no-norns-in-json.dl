@@ -1,0 +1,7 @@
+% Never reference legacy norns or @cloudflare/norns-pool in JSON files.
+%
+% Prevents re-introducing norns dependencies or configuration entries in package.json or configs.
+json:file(File),
+json:node(Id, _, Line, _, _),
+json:text(Id, Text),
+matchesRegex(Text, "(?i)norns")

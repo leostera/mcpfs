@@ -1,0 +1,12 @@
+% Never reference legacy norns in TOML files.
+%
+% Prevents re-introducing norns dependencies or configuration entries in Cargo.toml or configs.
+toml:file(File),
+File != "semguard.toml",
+toml:node(Id, _, Line, _, _),
+toml:text(Id, Text),
+matchesRegex(Text, "(?i)norns");
+toml:file(File),
+File != "semguard.toml",
+toml:comment(_, _, Text, File, Line),
+matchesRegex(Text, "(?i)norns")

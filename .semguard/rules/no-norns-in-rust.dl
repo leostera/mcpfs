@@ -1,0 +1,10 @@
+% Never reference legacy norns in Rust files.
+%
+% Norns was removed from mcpfs; keep Rust crates free of norns identifiers, literals, and comments.
+rust:file(File),
+rust:node(Id, _, Line, _, _),
+rust:text(Id, Text),
+matchesRegex(Text, "(?i)norns");
+rust:file(File),
+rust:comment(_, _, Text, File, Line),
+matchesRegex(Text, "(?i)norns")

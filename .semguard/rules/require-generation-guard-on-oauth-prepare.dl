@@ -4,4 +4,4 @@
 ts:expr(_, Scope, _, Sql, "packages/mcpfs-server/src/account/oauth-flow.ts", Line),
 matchesRegex(Scope, "prepareOAuthForServerRow"),
 matchesRegex(Sql, "UPDATE servers"),
-!matchesRegex(Sql, "oauth_generation = \?")
+notMatchesRegex(Sql, "oauth_generation = \?")

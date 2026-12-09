@@ -1,0 +1,13 @@
+% Never reference legacy norns in YAML files.
+%
+% Prevents re-introducing norns references in workflows or workspace manifests.
+yaml:file(File),
+yaml:node(Id, _, Line, _, _),
+yaml:text(Id, Text),
+matchesRegex(Text, "(?i)norns");
+yaml:file(File),
+yaml:text_line(_, Line, Text),
+matchesRegex(Text, "(?i)norns");
+yaml:file(File),
+yaml:comment(_, _, Text, File, Line),
+matchesRegex(Text, "(?i)norns")

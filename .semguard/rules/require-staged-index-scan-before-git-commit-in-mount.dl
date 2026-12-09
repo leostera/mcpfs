@@ -1,0 +1,8 @@
+% WritableGitRepo::stage_and_commit_locked in gitrepo.rs must call scan_staged_index before git commit.
+%
+% Closes the TOCTOU window between scan_worktree and git add so concurrent writes cannot smuggle secrets or unsafe symlinks.
+rust:file(File),
+File = "crates/mcpfs/src/gitrepo.rs",
+rust:node(StageId, _, Line, _, _),
+rust:text(StageId, "stage_and_commit_locked"),
+!rust:text(_, "scan_staged_index")

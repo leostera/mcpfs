@@ -14,7 +14,7 @@
 #
 # After installing, run:
 #   mcpfs setup
-#   mcpfs add linear https://mcp.linear.app/mcp
+#   mcpfs add docs https://docs.mcp.cloudflare.com/mcp
 
 set -eu
 

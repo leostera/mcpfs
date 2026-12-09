@@ -1,0 +1,11 @@
+% Session and OAuth CSRF cookie builders must set HttpOnly and SameSite=Lax.
+%
+% Prevents client-side scripts from reading session cookies and mitigates cross-site request forgery.
+ts:function(Scope, _, _, File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/account/(web-auth|mcp-oauth-as)\.ts$"),
+matchesRegex(Scope, "#(build|clear)(Session|OAuthCsrf)Cookie$"),
+!ts:expr(_, Scope, "string", "HttpOnly", File, _);
+ts:function(Scope, _, _, File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/account/(web-auth|mcp-oauth-as)\.ts$"),
+matchesRegex(Scope, "#(build|clear)(Session|OAuthCsrf)Cookie$"),
+!ts:expr(_, Scope, "string", "SameSite=Lax", File, _)

@@ -5,4 +5,4 @@ rust:file(File),
 File = "crates/mcpfs/src/config.rs",
 rust:node(Id, _, Line, _, _),
 rust:text(Id, Name),
-matchesRegex(Name, "(save_.*token|token_file|tokens\\.json|device_token)")
+matchesRegex(Name, "(save_.*token|token_file|tokens\.json|device_token)")

@@ -1,0 +1,6 @@
+% Agent run dispatch in account/agents.ts must redact provider and MCP credentials via redactString.
+%
+% Upstream provider responses and errors must never leak provider API keys or scoped MCP bearer tokens.
+ts:expr(_, Scope, "call", "fetchWithTimeout", "packages/mcpfs-server/src/account/agents.ts", Line),
+matchesRegex(Scope, "#runAgent$"),
+!ts:expr(_, Scope, "call", "redactString", "packages/mcpfs-server/src/account/agents.ts", _)
