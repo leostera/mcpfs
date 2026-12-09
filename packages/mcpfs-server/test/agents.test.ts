@@ -569,6 +569,7 @@ describe("Agents HTTP routes, SPA fallback, CSRF Origin, and least-privilege sco
         return { ok: true, value: { content: [{ type: "text", text: "ok" }] } };
       },
       listAuditCalls: unimplemented,
+    getAuditCall: unimplemented,
       queryToolCatalog: unimplemented,
     };
   }

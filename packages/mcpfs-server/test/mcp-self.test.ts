@@ -40,6 +40,7 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     agents: unimplemented,
     invokeTool: unimplemented,
     listAuditCalls: unimplemented,
+    getAuditCall: unimplemented,
     queryToolCatalog: unimplemented,
     ...overrides,
   };

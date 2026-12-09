@@ -205,6 +205,7 @@ export function sanitizeWebReturnTo(raw: unknown): string | null {
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||
+    trimmed.startsWith("/activity/") ||
     trimmed.startsWith("/activity?") ||
     trimmed === "/settings" ||
     trimmed.startsWith("/settings?") ||

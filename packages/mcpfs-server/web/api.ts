@@ -65,15 +65,27 @@ export interface SessionsResponse {
 export interface AuditEntry {
   readonly id: string;
   readonly deviceId: string;
+  readonly deviceName?: string;
+  readonly sessionKind?: SessionKind;
+  readonly agentId?: string;
+  readonly agentName?: string;
+  readonly location?: string;
+  readonly ip?: string;
+  readonly userAgent?: string;
   readonly server: string;
   readonly tool: string;
   readonly at: string;
   readonly durationMs: number;
   readonly isError: boolean;
+  readonly errorSummary?: string;
 }
 
 export interface AuditResponse {
   readonly calls: readonly AuditEntry[];
+}
+
+export interface AuditDetailResponse {
+  readonly call: AuditEntry;
 }
 
 export interface UpsertServerResponse {
@@ -314,6 +326,20 @@ export function formatRelativeTime(iso: string | undefined): string {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+export function formatExactTimestamp(iso: string | undefined): string {
+  if (!iso) return "—";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export function summarizeUserAgent(ua: string | undefined): string | null {
   if (!ua) return null;
   const browser = /Edg\//.test(ua)
@@ -376,6 +402,7 @@ export function sanitizeNextPath(raw: string | null): string {
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||
+    trimmed.startsWith("/activity/") ||
     trimmed.startsWith("/activity?") ||
     trimmed === "/settings" ||
     trimmed.startsWith("/settings?") ||

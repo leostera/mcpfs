@@ -110,11 +110,19 @@ export type ToolCatalogResult =
 export interface AuditCallEntry {
   readonly id: string;
   readonly deviceId: string;
+  readonly deviceName?: string;
+  readonly sessionKind?: SessionKind;
+  readonly agentId?: string;
+  readonly agentName?: string;
+  readonly location?: string;
+  readonly ip?: string;
+  readonly userAgent?: string;
   readonly server: string;
   readonly tool: string;
   readonly at: string;
   readonly durationMs: number;
   readonly isError: boolean;
+  readonly errorSummary?: string;
 }
 
 export interface AuditQueryOptions {

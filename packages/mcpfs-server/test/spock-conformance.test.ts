@@ -958,18 +958,33 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     const auditJson = JSON.stringify(calls);
     expect(auditJson).not.toContain("must-never-appear-in-audit-log");
     expect(auditJson).not.toContain(FIXTURE_OAUTH_ACCESS_TOKEN);
+    const allowedAuditKeys = new Set([
+      "id",
+      "deviceId",
+      "deviceName",
+      "sessionKind",
+      "agentId",
+      "agentName",
+      "location",
+      "ip",
+      "userAgent",
+      "server",
+      "tool",
+      "at",
+      "durationMs",
+      "isError",
+      "errorSummary",
+    ]);
     for (const entry of calls) {
       expect(isRecord(entry)).toBe(true);
       if (isRecord(entry)) {
-        expect(Object.keys(entry).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual([
-          "at",
-          "deviceId",
-          "durationMs",
-          "id",
-          "isError",
-          "server",
-          "tool",
-        ]);
+        for (const key of Object.keys(entry)) {
+          expect(allowedAuditKeys.has(key), `Unexpected audit field: ${key}`).toBe(true);
+        }
+        expect(typeof entry.id === "string" && /^act_[0-9A-Za-z]{22}$/.test(entry.id)).toBe(true);
+        // Live GET /api/audit/:id round-trip against real AccountDO
+        const detail = await jsonFetch(`/api/audit/${encodeURIComponent(String(entry.id))}`);
+        expect(detail.call).toEqual(entry);
       }
     }
 

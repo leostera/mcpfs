@@ -58,6 +58,7 @@ import {
   queryEarliestSessionExpiry,
   queryToolCatalogRows,
   readAccountMetaRow,
+  getAuditCallOrThrow,
   readFailedMaintenanceAlarmNames,
   readLatestPendingOAuthServerByName,
   readOAuthFlowRow,
@@ -194,6 +195,7 @@ export type { DoResult };
 export interface RpcCallerContext {
   readonly deviceId: string;
   readonly allowedServers?: readonly string[];
+  readonly requestMeta?: SessionRequestMeta;
 }
 
 export interface OpenedOAuthFlow {
@@ -1453,6 +1455,7 @@ export class AccountDO extends DurableObject<Env> {
           input,
           deviceId,
           allowedServers: caller?.allowedServers,
+          ...(caller?.requestMeta ? { requestMeta: caller.requestMeta } : {}),
           executeUpstream,
         }),
       ),
@@ -1464,6 +1467,15 @@ export class AccountDO extends DurableObject<Env> {
     allowedServers?: readonly string[],
   ): Promise<{ calls: AuditCallEntry[] }> {
     return { calls: queryAuditCalls(this.ctx.storage.sql, query, allowedServers) };
+  }
+
+  async getAuditCall(
+    id: string,
+    allowedServers?: readonly string[],
+  ): Promise<DoResult<{ call: AuditCallEntry }>> {
+    return captureDoResult(async () =>
+      getAuditCallOrThrow(this.ctx.storage.sql, id, allowedServers),
+    );
   }
 
   async queryToolCatalog(

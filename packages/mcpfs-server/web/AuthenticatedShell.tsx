@@ -26,6 +26,20 @@ const DevicesPage = lazy(() =>
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
+const ActivityDetailPage = lazy(() =>
+  import("./pages/ActivityDetailPage").then((m) => ({ default: m.ActivityDetailPage })),
+);
+
+function extractActivityDetailId(pathname: string): string | null {
+  if (!pathname.startsWith("/activity/")) return null;
+  const raw = pathname.slice("/activity/".length).replace(/\/+$/, "");
+  if (!raw || raw.includes("/")) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
 );
@@ -147,10 +161,16 @@ export function AuthenticatedShell({
               onNotify={showToast}
               onNavigate={(to) => onNavigate(to)}
             />
-          ) : pathname === "/activity" ? (
+          ) : pathname === "/activity" || pathname === "/activity/" ? (
             <ActivityPage
               search={search}
               onNavigate={(to, opts) => onNavigate(to, opts)}
+            />
+          ) : extractActivityDetailId(pathname) !== null ? (
+            <ActivityDetailPage
+              activityId={extractActivityDetailId(pathname) ?? ""}
+              onNavigate={(to) => onNavigate(to)}
+              onNotify={showToast}
             />
           ) : pathname === "/settings" ? (
             <SettingsPage

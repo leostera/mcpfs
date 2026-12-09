@@ -246,6 +246,7 @@ function makeInMemoryFilesAccountStub(options?: {
     agents: unimplemented,
     invokeTool: unimplemented,
     listAuditCalls: unimplemented,
+    getAuditCall: unimplemented,
     queryToolCatalog: unimplemented,
   };
 

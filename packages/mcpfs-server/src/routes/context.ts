@@ -52,6 +52,7 @@ export type AccountStub = Pick<
   | "agents"
   | "invokeTool"
   | "listAuditCalls"
+  | "getAuditCall"
   | "queryToolCatalog"
 >;
 

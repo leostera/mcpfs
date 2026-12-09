@@ -117,12 +117,30 @@ export interface CallLogRow {
   [key: string]: SqlStorageValue;
   id: string;
   device_id: string;
+  device_name: string | null;
+  session_kind: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  location: string | null;
+  ip: string | null;
+  user_agent: string | null;
   server: string;
   tool: string;
   at: string;
   at_ms: number;
   duration_ms: number;
   is_error: number;
+  error_summary: string | null;
+}
+
+export interface CallLogCallerMetadata {
+  readonly deviceName: string | null;
+  readonly sessionKind: SessionKind | null;
+  readonly agentId: string | null;
+  readonly agentName: string | null;
+  readonly location: string | null;
+  readonly ip: string | null;
+  readonly userAgent: string | null;
 }
 
 export interface WorkspaceRow {
@@ -159,7 +177,7 @@ interface MinNumberRow {
   min_val: number | null;
 }
 
-export function ensureAccountSchema(sql: SqlStorage): void {
+export function ensureAccountSchema(sql: SqlExecLike): void {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS account_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -259,12 +277,20 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     CREATE TABLE IF NOT EXISTS call_log (
       id TEXT PRIMARY KEY,
       device_id TEXT NOT NULL,
+      device_name TEXT,
+      session_kind TEXT,
+      agent_id TEXT,
+      agent_name TEXT,
+      location TEXT,
+      ip TEXT,
+      user_agent TEXT,
       server TEXT NOT NULL,
       tool TEXT NOT NULL,
       at TEXT NOT NULL,
       at_ms INTEGER NOT NULL,
       duration_ms INTEGER NOT NULL,
-      is_error INTEGER NOT NULL DEFAULT 0
+      is_error INTEGER NOT NULL DEFAULT 0,
+      error_summary TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_call_log_at_ms
       ON call_log (at_ms DESC);
@@ -336,6 +362,14 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     "ALTER TABLE oauth_flows ADD COLUMN flow_id TEXT",
     "ALTER TABLE oauth_flows ADD COLUMN return_to TEXT",
     "ALTER TABLE pending_oauth_servers ADD COLUMN return_to TEXT",
+    "ALTER TABLE call_log ADD COLUMN device_name TEXT",
+    "ALTER TABLE call_log ADD COLUMN session_kind TEXT",
+    "ALTER TABLE call_log ADD COLUMN agent_id TEXT",
+    "ALTER TABLE call_log ADD COLUMN agent_name TEXT",
+    "ALTER TABLE call_log ADD COLUMN location TEXT",
+    "ALTER TABLE call_log ADD COLUMN ip TEXT",
+    "ALTER TABLE call_log ADD COLUMN user_agent TEXT",
+    "ALTER TABLE call_log ADD COLUMN error_summary TEXT",
   ];
   for (const stmt of migrations) {
     try {
@@ -1379,8 +1413,110 @@ export function writeSyncStateRow(sql: SqlExecLike, record: SyncRecord): void {
   );
 }
 
+export function normalizeSessionKind(raw: string | null | undefined): SessionKind | undefined {
+  if (!raw) return undefined;
+  if (raw === "web" || raw === "oauth" || raw === "agent" || raw === "cli") return raw;
+  if (raw === "device") return "cli";
+  return undefined;
+}
+
+const AUDIT_SELECT_SQL = `SELECT
+  c.id,
+  c.device_id,
+  COALESCE(c.device_name, s.device_name) AS device_name,
+  COALESCE(c.session_kind, s.kind) AS session_kind,
+  COALESCE(c.agent_id, a.id) AS agent_id,
+  COALESCE(c.agent_name, a.name) AS agent_name,
+  COALESCE(c.location, s.location) AS location,
+  COALESCE(c.ip, s.client_ip) AS ip,
+  COALESCE(c.user_agent, s.user_agent) AS user_agent,
+  c.server,
+  c.tool,
+  c.at,
+  c.at_ms,
+  c.duration_ms,
+  c.is_error,
+  c.error_summary
+FROM call_log c
+LEFT JOIN device_sessions s ON s.device_id = c.device_id
+LEFT JOIN agents a ON a.session_device_id = c.device_id`;
+
+function callLogRowToEntry(row: CallLogRow): AuditCallEntry {
+  const sessionKind = normalizeSessionKind(row.session_kind);
+  return {
+    id: row.id,
+    deviceId: row.device_id,
+    ...(row.device_name ? { deviceName: row.device_name } : {}),
+    ...(sessionKind ? { sessionKind } : {}),
+    ...(row.agent_id ? { agentId: row.agent_id } : {}),
+    ...(row.agent_name ? { agentName: row.agent_name } : {}),
+    ...(row.location ? { location: row.location } : {}),
+    ...(row.ip ? { ip: row.ip } : {}),
+    ...(row.user_agent ? { userAgent: row.user_agent } : {}),
+    server: row.server,
+    tool: row.tool,
+    at: row.at,
+    durationMs: row.duration_ms,
+    isError: row.is_error === 1,
+    ...(row.error_summary ? { errorSummary: row.error_summary } : {}),
+  };
+}
+
+export function readCallLogCallerMetadata(
+  sql: SqlExecLike,
+  deviceId: string,
+): CallLogCallerMetadata {
+  const rows = sql
+    .exec<{
+      [key: string]: SqlStorageValue;
+      device_name: string | null;
+      kind: string | null;
+      location: string | null;
+      client_ip: string | null;
+      user_agent: string | null;
+      agent_id: string | null;
+      agent_name: string | null;
+    }>(
+      `SELECT
+         s.device_name,
+         s.kind,
+         s.location,
+         s.client_ip,
+         s.user_agent,
+         a.id AS agent_id,
+         a.name AS agent_name
+       FROM device_sessions s
+       LEFT JOIN agents a ON a.session_device_id = s.device_id
+       WHERE s.device_id = ?
+       LIMIT 1`,
+      deviceId,
+    )
+    .toArray();
+  const row = rows[0];
+  if (!row) {
+    return {
+      deviceName: null,
+      sessionKind: null,
+      agentId: null,
+      agentName: null,
+      location: null,
+      ip: null,
+      userAgent: null,
+    };
+  }
+  return {
+    deviceName: row.device_name,
+    sessionKind: normalizeSessionKind(row.kind) ?? null,
+    agentId: row.agent_id,
+    agentName: row.agent_name,
+    location: row.location,
+    ip: row.client_ip,
+    userAgent: row.user_agent,
+  };
+}
+
 export function queryAuditCalls(
-  sql: SqlStorage,
+  sql: SqlExecLike,
   query: AuditQueryOptions,
   allowedServers?: readonly string[],
 ): AuditCallEntry[] {
@@ -1390,42 +1526,65 @@ export function queryAuditCalls(
   const clauses: string[] = [];
   const bindings: SqlStorageValue[] = [];
   if (query.beforeMs !== undefined) {
-    clauses.push("at_ms < ?");
+    clauses.push("c.at_ms < ?");
     bindings.push(query.beforeMs);
   }
   if (query.server !== undefined) {
-    clauses.push("server = ?");
+    clauses.push("c.server = ?");
     bindings.push(query.server);
   }
   if (query.deviceId !== undefined) {
-    clauses.push("device_id = ?");
+    clauses.push("c.device_id = ?");
     bindings.push(query.deviceId);
   }
   if (allowedServers !== undefined) {
     const placeholders = allowedServers.map(() => "?").join(", ");
-    clauses.push(`server IN (${placeholders})`);
+    clauses.push(`c.server IN (${placeholders})`);
     bindings.push(...allowedServers);
   }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = sql
     .exec<CallLogRow>(
-      `SELECT id, device_id, server, tool, at, at_ms, duration_ms, is_error
-       FROM call_log ${whereSql}
-       ORDER BY at_ms DESC
+      `${AUDIT_SELECT_SQL}
+       ${whereSql}
+       ORDER BY c.at_ms DESC
        LIMIT ?`,
       ...bindings,
       query.limit,
     )
     .toArray();
-  return rows.map((row) => ({
-    id: row.id,
-    deviceId: row.device_id,
-    server: row.server,
-    tool: row.tool,
-    at: row.at,
-    durationMs: row.duration_ms,
-    isError: row.is_error === 1,
-  }));
+  return rows.map(callLogRowToEntry);
+}
+
+export function readAuditCallById(sql: SqlExecLike, id: string): AuditCallEntry | null {
+  const rows = sql
+    .exec<CallLogRow>(
+      `${AUDIT_SELECT_SQL}
+       WHERE c.id = ?
+       LIMIT 1`,
+      id,
+    )
+    .toArray();
+  const row = rows[0];
+  return row ? callLogRowToEntry(row) : null;
+}
+
+export function getAuditCallOrThrow(
+  sql: SqlExecLike,
+  id: string,
+  allowedServers?: readonly string[],
+): { call: AuditCallEntry } {
+  const call = readAuditCallById(sql, id);
+  if (!call) {
+    throw new HttpError(404, `Unknown activity record "${id}"`, undefined, "activity_not_found");
+  }
+  if (allowedServers !== undefined && !allowedServers.includes(call.server)) {
+    throw new HttpError(
+      403,
+      `Device session is not allowed to view activity for server "${call.server}"`,
+    );
+  }
+  return { call };
 }
 
 export function queryEarliestSessionExpiry(sql: SqlExecLike): number | null {
@@ -1448,7 +1607,7 @@ export function queryEarliestOAuthExpiry(sql: SqlStorage): number | null {
   return typeof val === "number" ? val : null;
 }
 
-export function queryEarliestCallLogAt(sql: SqlStorage): number | null {
+export function queryEarliestCallLogAt(sql: SqlExecLike): number | null {
   const rows = sql
     .exec<MinNumberRow>("SELECT MIN(at_ms) AS min_val FROM call_log")
     .toArray();

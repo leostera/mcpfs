@@ -1,15 +1,22 @@
 import { ensureRepoWithSeed } from "../artifacts-sync";
 import { projectCodeMode } from "../projector";
+import { generateActivityId } from "../secrets";
 import {
   computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
   type AsyncMutex,
 } from "../sync-lock";
 import { McpCloudflareAccessError, McpRpcError, McpTimeoutError } from "../mcp-client";
-import { HttpError, type McpToolCallResult, type RpcCallInput } from "../types";
+import {
+  HttpError,
+  type McpToolCallResult,
+  type RpcCallInput,
+  type SessionRequestMeta,
+} from "../types";
 import {
   queryEarliestCallLogAt,
   readAccountMetaRow,
+  readCallLogCallerMetadata,
   readSyncStateRow,
   writeSyncStateRow,
   type AccountMetaRow,
@@ -73,19 +80,46 @@ export async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult
 }
 
 const CALL_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_ERROR_SUMMARY_CHARS = 160;
+const ERROR_SECRET_GUARD_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bsk-(?:proj-|ant-api\d+-|live_|test_)?[A-Za-z0-9_-]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\bmcpfs_(?:dev|tok|code|ho|flow|handoff)_[A-Za-z0-9._-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{16,}\b/i;
 const encoder = new TextEncoder();
 
+function sanitizeAuditErrorSummary(raw: string): string {
+  const collapsed = raw.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!collapsed) return "Tool call failed";
+  if (ERROR_SECRET_GUARD_RE.test(collapsed)) return "Upstream error (redacted)";
+  return collapsed.length > MAX_ERROR_SUMMARY_CHARS
+    ? `${collapsed.slice(0, MAX_ERROR_SUMMARY_CHARS - 1)}…`
+    : collapsed;
+}
+
+function summarizeAuditError(err: unknown): string {
+  if (err instanceof McpTimeoutError) return "Upstream MCP tool call timed out";
+  if (err instanceof McpCloudflareAccessError) return "Upstream server requires Cloudflare Access";
+  if (err instanceof HttpError) {
+    const label = err.errorCode ? `${err.errorCode}: ${err.message}` : err.message;
+    return sanitizeAuditErrorSummary(label);
+  }
+  if (err instanceof McpRpcError) {
+    return sanitizeAuditErrorSummary(`MCP error ${err.code}: ${err.message}`);
+  }
+  return sanitizeAuditErrorSummary(err instanceof Error ? err.message : String(err));
+}
+
 export async function runAuditedRpcCall(params: {
-  readonly sql: SqlStorage;
+  readonly sql: SqlExecLike;
   readonly auditLock: AsyncMutex;
   readonly armPruneCallLog: (atMs: number) => Promise<unknown>;
   readonly input: RpcCallInput;
   readonly deviceId: string;
   readonly allowedServers?: readonly string[];
+  readonly requestMeta?: SessionRequestMeta;
   readonly executeUpstream: () => Promise<McpToolCallResult>;
 }): Promise<McpToolCallResult> {
   const startMs = Date.now();
   let isError = false;
+  let errorSummary: string | null = null;
   try {
     if (params.allowedServers !== undefined && !params.allowedServers.includes(params.input.server)) {
       throw new HttpError(
@@ -98,12 +132,22 @@ export async function runAuditedRpcCall(params: {
     }
     const result = await params.executeUpstream();
     isError = result.isError === true;
+    if (isError) {
+      // Strictly metadata-only: never persist raw tool output blocks.
+      errorSummary = "Tool returned an error response";
+    }
     return result;
   } catch (err) {
     isError = true;
+    errorSummary = summarizeAuditError(err);
     throw err;
   } finally {
     const durationMs = Math.max(0, Date.now() - startMs);
+    const callerMeta = readCallLogCallerMetadata(params.sql, params.deviceId);
+    const location = params.requestMeta?.location ?? callerMeta.location;
+    const ip = params.requestMeta?.ip ?? callerMeta.ip;
+    const userAgent = params.requestMeta?.userAgent ?? callerMeta.userAgent;
+
     await params.auditLock.runExclusive(async () => {
       const now = Date.now();
       const prevEarliest = queryEarliestCallLogAt(params.sql);
@@ -116,16 +160,27 @@ export async function runAuditedRpcCall(params: {
         await params.armPruneCallLog(alarmAt);
       }
       params.sql.exec(
-        `INSERT INTO call_log (id, device_id, server, tool, at, at_ms, duration_ms, is_error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        crypto.randomUUID(),
+        `INSERT INTO call_log (
+           id, device_id, device_name, session_kind, agent_id, agent_name,
+           location, ip, user_agent, server, tool, at, at_ms, duration_ms, is_error, error_summary
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        generateActivityId(),
         params.deviceId,
+        callerMeta.deviceName,
+        callerMeta.sessionKind,
+        callerMeta.agentId,
+        callerMeta.agentName,
+        location,
+        ip,
+        userAgent,
         params.input.server,
         params.input.tool,
         new Date(startMs).toISOString(),
         startMs,
         durationMs,
         isError ? 1 : 0,
+        errorSummary,
       );
     });
   }

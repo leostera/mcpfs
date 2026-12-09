@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
@@ -10,19 +11,35 @@ import {
   normalizeMcpUrl,
   suggestNextConnectionAlias,
 } from "../src/account/apps-catalog";
-import { shouldRefreshSessionActivity } from "../src/account/store";
+import { runAuditedRpcCall } from "../src/account/repos";
+import {
+  ensureAccountSchema,
+  getAuditCallOrThrow,
+  queryAuditCalls,
+  readAuditCallById,
+  shouldRefreshSessionActivity,
+  type SqlExecLike,
+} from "../src/account/store";
 import {
   extractSessionRequestMeta,
   generateWebHandoffToken,
   parseWebHandoffToken,
+  sanitizeWebReturnTo,
   SESSION_COOKIE_NAME,
   summarizeClientUserAgent,
 } from "../src/account/web-auth";
 import type { AuthEmailMessage } from "../src/email-auth";
 import { handleWorkerRequest, type AccountStub, type DirectoryStub } from "../src/index";
 import { generateOAuthFlowToken, OAUTH_FLOW_COOKIE_NAME, sealFlowState } from "../src/mcp-oauth";
-import { generateDeviceToken, resolveMasterKeyMaterial, sha256Hex } from "../src/secrets";
-import { isRecord } from "../src/types";
+import {
+  ACTIVITY_ID_RE,
+  generateActivityId,
+  generateDeviceToken,
+  resolveMasterKeyMaterial,
+  sha256Hex,
+} from "../src/secrets";
+import { AsyncMutex } from "../src/sync-lock";
+import { HttpError, isRecord, type AuditCallEntry } from "../src/types";
 
 function makeStub(overrides: Partial<AccountStub>): AccountStub {
   const unimplemented = () => {
@@ -55,6 +72,7 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     agents: unimplemented,
     invokeTool: unimplemented,
     listAuditCalls: unimplemented,
+    getAuditCall: unimplemented,
     queryToolCatalog: unimplemented,
     ...overrides,
   };
@@ -1005,5 +1023,369 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(deleteAllRes.status).toBe(200);
     expect(deleteAllRes.headers.get("Set-Cookie")).toContain("Max-Age=0");
     expect(revokeAllSpy).toHaveBeenCalledWith();
+  });
+});
+
+function toSqliteParam(v: SqlStorageValue): string | number | Uint8Array | null {
+  if (v === null) return null;
+  if (typeof v === "string" || typeof v === "number") return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  return String(v);
+}
+
+function isRecordOfSqlValues(value: unknown): value is Record<string, SqlStorageValue> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function makeRealSqliteStorage(): { db: DatabaseSync; sql: SqlExecLike } {
+  const db = new DatabaseSync(":memory:");
+  const sql: SqlExecLike = {
+    exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+      query: string,
+      ...bindings: unknown[]
+    ): { toArray(): T[] } {
+      const trimmed = query.trim();
+      const isMultiStatement = trimmed.includes(";") && bindings.length === 0;
+      if (isMultiStatement && !trimmed.toUpperCase().startsWith("SELECT")) {
+        db.exec(trimmed);
+        return { toArray: () => [] };
+      }
+      const stmt = db.prepare(trimmed);
+      const params = bindings.map((b) =>
+        b === null || typeof b === "string" || typeof b === "number" || b instanceof ArrayBuffer
+          ? toSqliteParam(b)
+          : null,
+      );
+      const upper = trimmed.toUpperCase();
+      const rawRows: unknown[] =
+        upper.startsWith("SELECT") || upper.startsWith("PRAGMA")
+          ? stmt.all(...params)
+          : (stmt.run(...params), []);
+      const rows: T[] = [];
+      for (const r of rawRows) {
+        if (isRecordOfSqlValues(r)) {
+          const plain: Record<string, SqlStorageValue> = {};
+          for (const [k, v] of Object.entries(r)) {
+            plain[k] = v;
+          }
+          rows.push(Object.assign(Object.create(null), plain));
+        }
+      }
+      return { toArray: () => rows };
+    },
+  };
+  return { db, sql };
+}
+
+describe("activity IDs, metadata enrichment, backfill, and routes", () => {
+  it("generates unique Stripe-style act_<22-char base62> activity IDs", () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 200; i++) {
+      const id = generateActivityId();
+      expect(id).toMatch(ACTIVITY_ID_RE);
+      expect(id.length).toBe(26);
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+    }
+  });
+
+  it("captures enriched metadata on runAuditedRpcCall without persisting arguments, outputs, or secrets", async () => {
+    const { db, sql } = makeRealSqliteStorage();
+    ensureAccountSchema(sql);
+
+    db.prepare(
+      `INSERT INTO device_sessions
+         (device_id, device_name, kind, token_hash, location, client_ip, user_agent, created_at, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "dev-agent-1",
+      "Agent: Triage Bot",
+      "agent",
+      "hash-1",
+      "London, GB",
+      "203.0.113.10",
+      "mcpfs-cli/1.2.3",
+      "2026-04-01T00:00:00.000Z",
+      Date.now() + 60_000,
+    );
+    db.prepare(
+      `INSERT INTO agents
+         (id, name, provider, model, system_prompt, allowed_servers_json, skills_json, session_device_id, has_credentials, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "ag_triage_01",
+      "Triage Bot",
+      "openai",
+      "gpt-5",
+      "",
+      '["github"]',
+      "[]",
+      "dev-agent-1",
+      1,
+      "active",
+      "2026-04-01T00:00:00.000Z",
+      "2026-04-01T00:00:00.000Z",
+    );
+
+    const secretArg = "ghp_1234567890abcdef1234567890abcdef1234";
+    const secretOutput = "TOP_SECRET_TOOL_RESULT_PAYLOAD_9999";
+
+    await runAuditedRpcCall({
+      sql,
+      auditLock: new AsyncMutex(),
+      armPruneCallLog: async () => undefined,
+      input: {
+        server: "github",
+        tool: "list_issues",
+        arguments: { token: secretArg, repo: "leostera/mcpfs" },
+      },
+      deviceId: "dev-agent-1",
+      requestMeta: {
+        location: "San Francisco, US",
+        ip: "198.51.100.42",
+        userAgent: "macOS · Chrome",
+      },
+      executeUpstream: async () => ({
+        content: [{ type: "text", text: secretOutput }],
+        isError: false,
+      }),
+    });
+
+    await runAuditedRpcCall({
+      sql,
+      auditLock: new AsyncMutex(),
+      armPruneCallLog: async () => undefined,
+      input: { server: "github", tool: "create_issue", arguments: { body: secretArg } },
+      deviceId: "dev-agent-1",
+      executeUpstream: async () => ({
+        content: [{ type: "text", text: `leaked ${secretArg}` }],
+        isError: true,
+      }),
+    });
+
+    await expect(
+      runAuditedRpcCall({
+        sql,
+        auditLock: new AsyncMutex(),
+        armPruneCallLog: async () => undefined,
+        input: { server: "github", tool: "delete_repo", arguments: {} },
+        deviceId: "dev-agent-1",
+        executeUpstream: async () => {
+          throw new HttpError(502, `Upstream rejected Bearer ${secretArg}`);
+        },
+      }),
+    ).rejects.toThrow();
+
+    const calls = queryAuditCalls(sql, { limit: 10 });
+    expect(calls).toHaveLength(3);
+
+    const okCall = calls.find((c) => c.tool === "list_issues");
+    expect(okCall).toBeDefined();
+    expect(okCall?.id).toMatch(ACTIVITY_ID_RE);
+    expect(okCall?.deviceName).toBe("Agent: Triage Bot");
+    expect(okCall?.sessionKind).toBe("agent");
+    expect(okCall?.agentId).toBe("ag_triage_01");
+    expect(okCall?.agentName).toBe("Triage Bot");
+    expect(okCall?.location).toBe("San Francisco, US");
+    expect(okCall?.ip).toBe("198.51.100.42");
+    expect(okCall?.userAgent).toBe("macOS · Chrome");
+    expect(okCall?.isError).toBe(false);
+    expect(okCall?.errorSummary).toBeUndefined();
+
+    const detail = readAuditCallById(sql, okCall?.id ?? "");
+    expect(detail).toEqual(okCall);
+    expect(getAuditCallOrThrow(sql, okCall?.id ?? "")).toEqual({ call: okCall });
+    expect(() => getAuditCallOrThrow(sql, okCall?.id ?? "", ["linear"])).toThrow(HttpError);
+
+    const toolErrCall = calls.find((c) => c.tool === "create_issue");
+    expect(toolErrCall?.isError).toBe(true);
+    expect(toolErrCall?.errorSummary).toBe("Tool returned an error response");
+
+    const secretErrCall = calls.find((c) => c.tool === "delete_repo");
+    expect(secretErrCall?.isError).toBe(true);
+    expect(secretErrCall?.errorSummary).toBe("Upstream error (redacted)");
+
+    const rawDump = JSON.stringify(db.prepare("SELECT * FROM call_log").all());
+    expect(rawDump).not.toContain(secretArg);
+    expect(rawDump).not.toContain(secretOutput);
+    expect(rawDump).not.toContain("leostera/mcpfs");
+  });
+
+  it("migrates legacy call_log tables safely and backfills metadata via LEFT JOIN", () => {
+    const { db, sql } = makeRealSqliteStorage();
+
+    db.exec(`
+      CREATE TABLE call_log (
+        id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        server TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        at TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        is_error INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    db.prepare(
+      `INSERT INTO call_log (id, device_id, server, tool, at, at_ms, duration_ms, is_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "legacy-uuid-1234",
+      "dev-laptop-1",
+      "linear",
+      "list_issues",
+      "2026-03-01T10:00:00.000Z",
+      1772359200000,
+      42,
+      0,
+    );
+
+    ensureAccountSchema(sql);
+
+    db.prepare(
+      `INSERT INTO device_sessions
+         (device_id, device_name, kind, token_hash, location, client_ip, user_agent, created_at, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "dev-laptop-1",
+      "Leo's MacBook Pro",
+      "device",
+      "hash-laptop",
+      "London, GB",
+      "192.0.2.5",
+      "mcpfs/0.9.0",
+      "2026-03-01T09:00:00.000Z",
+      Date.now() + 60_000,
+    );
+
+    const listed = queryAuditCalls(sql, { limit: 10 });
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      id: "legacy-uuid-1234",
+      deviceId: "dev-laptop-1",
+      deviceName: "Leo's MacBook Pro",
+      sessionKind: "cli",
+      location: "London, GB",
+      ip: "192.0.2.5",
+      userAgent: "mcpfs/0.9.0",
+      server: "linear",
+      tool: "list_issues",
+    });
+
+    expect(readAuditCallById(sql, "legacy-uuid-1234")).toEqual(listed[0]);
+    expect(readAuditCallById(sql, "act_nonexistent00000000000")).toBeNull();
+  });
+
+  it("serves GET /api/audit/:id (200, 404, 403 scoped) and /activity/* SPA routes", async () => {
+    const token = generateDeviceToken("alice");
+    const actId = generateActivityId();
+    const sampleCall: AuditCallEntry = {
+      id: actId,
+      deviceId: "dev-mac",
+      deviceName: "MacBook Pro",
+      sessionKind: "cli",
+      location: "London, GB",
+      ip: "203.0.113.9",
+      userAgent: "mcpfs/1.0.0",
+      server: "github",
+      tool: "list_prs",
+      at: "2026-04-14T12:00:00.000Z",
+      durationMs: 88,
+      isError: false,
+    };
+
+    const stub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok) =>
+        tok === token
+          ? { userId: "alice", deviceId: "dev-mac", deviceName: "MacBook Pro" }
+          : null,
+      ),
+      getAuditCall: vi.fn(
+        async (
+          id: string,
+          allowedServers?: readonly string[],
+        ): ReturnType<AccountStub["getAuditCall"]> => {
+          if (id !== actId) {
+            return {
+              ok: false,
+              status: 404,
+              error: `Unknown activity record "${id}"`,
+              errorCode: "activity_not_found",
+            };
+          }
+          if (allowedServers !== undefined && !allowedServers.includes(sampleCall.server)) {
+            return {
+              ok: false,
+              status: 403,
+              error: 'Device session is not allowed to view activity for server "github"',
+            };
+          }
+          return { ok: true, value: { call: sampleCall } };
+        },
+      ),
+    });
+
+    const okRes = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/api/audit/${actId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ call: sampleCall });
+
+    const notFoundRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/audit/act_0000000000000000000000", {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(notFoundRes.status).toBe(404);
+
+    const scopedToken = generateDeviceToken("alice");
+    const scopedStub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok) =>
+        tok === scopedToken
+          ? {
+              userId: "alice",
+              deviceId: "dev-scoped",
+              deviceName: "Scoped Client",
+              allowedServers: ["linear"],
+            }
+          : null,
+      ),
+      getAuditCall: stub.getAuditCall,
+    });
+    const forbiddenRes = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/api/audit/${actId}`, {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => scopedStub,
+    );
+    expect(forbiddenRes.status).toBe(403);
+
+    const mockAssets = {
+      fetch: vi.fn(
+        async () =>
+          new Response('<!doctype html><html><body><div id="root"></div></body></html>', {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          }),
+      ),
+    };
+    const spaRes = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/activity/${actId}`),
+      {},
+      () => stub,
+      { assets: mockAssets },
+    );
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get("Content-Type")).toContain("text/html");
+    expect(spaRes.headers.get("Cache-Control")).toBe("private, no-cache");
+
+    expect(sanitizeWebReturnTo(`/activity/${actId}`)).toBe(`/activity/${actId}`);
   });
 });

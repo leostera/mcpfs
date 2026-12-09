@@ -8,6 +8,10 @@ import {
 } from "./types";
 
 export const DEVICE_TOKEN_PREFIX = "mcpfs_dev_";
+export const ACTIVITY_ID_PREFIX = "act_";
+export const ACTIVITY_ID_RE = /^act_[0-9A-Za-z]{22}$/;
+const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const BASE62_UNBIASED_LIMIT = 248; // 62 * 4
 export const MIN_REDACT_SECRET_LENGTH = 12;
 export const REDACTION_PLACEHOLDER = "[REDACTED]";
 
@@ -70,6 +74,25 @@ export function base64UrlDecode(input: string): Uint8Array<ArrayBuffer> {
   const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
   const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
   return base64Decode(normalized + pad);
+}
+
+/**
+ * Generate a Stripe-style base62 activity ID (`act_<22 base62 chars>`, ~131 bits entropy)
+ * using unbiased rejection sampling over `crypto.getRandomValues`.
+ */
+export function generateActivityId(): string {
+  const chars: string[] = [];
+  const buf = new Uint8Array(32);
+  while (chars.length < 22) {
+    crypto.getRandomValues(buf);
+    for (const byte of buf) {
+      if (byte < BASE62_UNBIASED_LIMIT) {
+        chars.push(BASE62_ALPHABET[byte % 62] ?? "0");
+        if (chars.length === 22) break;
+      }
+    }
+  }
+  return `${ACTIVITY_ID_PREFIX}${chars.join("")}`;
 }
 
 export async function sha256Hex(value: string): Promise<string> {

@@ -1,4 +1,5 @@
 import { McpRpcError } from "../mcp-client";
+import { extractSessionRequestMeta } from "./web-auth";
 import {
   HttpError,
   isRecord,
@@ -10,6 +11,7 @@ import {
   type McpToolCallResult,
   type PublicServerInfo,
   type RpcCallInput,
+  type SessionRequestMeta,
   type ServerUpsertInput,
   type ServerUpsertResult,
   type SyncRecord,
@@ -62,7 +64,11 @@ export interface McpSelfAccountStub {
     userId: string,
     input: RpcCallInput,
     selfOrigin: string,
-    caller?: { readonly deviceId?: string; readonly allowedServers?: readonly string[] },
+    caller?: {
+      readonly deviceId?: string;
+      readonly allowedServers?: readonly string[];
+      readonly requestMeta?: SessionRequestMeta;
+    },
   ): Promise<McpDoResult<McpToolCallResult>>;
 }
 
@@ -247,7 +253,13 @@ export async function handleSelfMcpRequest(
     if (rawArgs !== undefined && !isRecord(rawArgs)) {
       return jsonRpcError(id, -32602, "tools/call 'arguments' must be a JSON object");
     }
-    const result = await executeSelfTool(toolName, rawArgs ?? {}, url, auth);
+    const result = await executeSelfTool(
+      toolName,
+      rawArgs ?? {},
+      url,
+      auth,
+      extractSessionRequestMeta(request),
+    );
     return jsonRpcResult(id, result);
   }
 
@@ -291,10 +303,11 @@ async function executeSelfTool(
   args: Record<string, unknown>,
   url: URL,
   auth: McpSelfAuthContext,
+  requestMeta?: SessionRequestMeta,
 ): Promise<McpToolCallResult> {
   try {
     if (toolName === "call_tool") {
-      return await runProxyCallTool(args, url, auth);
+      return await runProxyCallTool(args, url, auth, requestMeta);
     }
     const payload = await dispatchManagementOrSearchTool(toolName, args, url, auth);
     return toJsonToolResult(payload, false);
@@ -307,6 +320,7 @@ async function runProxyCallTool(
   args: Record<string, unknown>,
   url: URL,
   auth: McpSelfAuthContext,
+  requestMeta?: SessionRequestMeta,
 ): Promise<McpToolCallResult> {
   const server = parseValidName(requireStringArg(args, "server"), "server name");
   const tool = requireStringArg(args, "tool");
@@ -314,6 +328,11 @@ async function runProxyCallTool(
   if (rawToolArgs !== undefined && !isRecord(rawToolArgs)) {
     throw new HttpError(400, "Field 'arguments' must be a JSON object");
   }
+  const hasRequestMeta =
+    requestMeta !== undefined &&
+    (requestMeta.ip !== undefined ||
+      requestMeta.location !== undefined ||
+      requestMeta.userAgent !== undefined);
   return unwrapResult(
     await auth.stub.invokeTool(
       auth.userId,
@@ -322,6 +341,7 @@ async function runProxyCallTool(
       {
         deviceId: auth.deviceId ?? "unknown",
         ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+        ...(hasRequestMeta ? { requestMeta } : {}),
       },
     ),
   );

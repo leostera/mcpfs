@@ -102,6 +102,8 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/agents\/.+$/, ["GET"]],
   [/^\/skills\/.+$/, ["GET"]],
   [/^\/workspaces\/.+$/, ["GET"]],
+  [/^\/activity\/.+$/, ["GET"]],
+  [/^\/api\/audit\/[^/]+$/, ["GET"]],
   [/^\/api\/agents\/[^/]+\/run$/, ["POST"]],
   [/^\/api\/agents\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
@@ -293,6 +295,7 @@ function buildHonoApp(
     "/devices/",
     "/activity",
     "/activity/",
+    "/activity/*",
     "/settings",
     "/settings/",
   ]) {

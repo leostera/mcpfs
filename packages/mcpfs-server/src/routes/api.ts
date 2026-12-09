@@ -171,15 +171,31 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     return Response.json(await auth.stub.listAuditCalls(query, auth.allowedServers));
   });
 
+  app.get("/api/audit/:id", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const id = decodePathParam(c.req.param("id"), "activity id");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    return Response.json(unwrapDoResult(await auth.stub.getAuditCall(id, auth.allowedServers)));
+  });
+
   app.post("/api/rpc", async (c) => {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
     const rpcInput = parseRpcCallInput(await readJsonBody(c.req.raw));
+    const requestMeta = extractSessionRequestMeta(c.req.raw);
     const result = unwrapDoResult(
       await auth.stub.invokeTool(auth.userId, rpcInput, url.origin, {
         deviceId: auth.deviceId ?? "unknown",
         ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+        requestMeta,
       }),
     );
     return Response.json(result);
