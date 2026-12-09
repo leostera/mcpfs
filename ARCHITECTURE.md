@@ -72,6 +72,7 @@
   - `/activity` & `/activity/:id` — searchable `act_<base62>` metadata-only call log (`device:`, `server:`, `tool:`, `status:error`) and compact detail page
   - `/settings` — **Settings → Providers** (encrypted Cloudflare, Claude, and OpenAI / Codex keys) and `POST /api/sessions/revoke-others`
 - **R2 Logo CDN (`src/routes/cdn.ts`):** All 409+ verified MCP server and REST connector logos are served from the `mcpfs-cdn` R2 bucket (`env.CDN`) fronted by the Cloudflare Workers Cache API.
+- **Hibernatable WebSockets Event Stream (`GET /api/events`, `src/routes/events.ts`, `src/account/mcp/ws-events-hub.ts`, `web/events-client.ts`):** Authenticated via device Bearer token or same-origin web cookie (CSWSH-guarded), accepted on `McpfsAccount` via Durable Object Hibernation API (`WebSocketRequestResponsePair("ping", "pong")` auto-response with zero idle billing). Broadcasts metadata-only `resource.changed`, `workspace.changed`, `server.changed`, `agent.changed`, `session.changed`, and `activity.recorded` events (filtered by subscribed topics and scoped `allowedServers`), drives live SPA SWR invalidation, and closes revoked session sockets immediately (`4401`).
 
 ## McpfsAccount SQLite Schema
 

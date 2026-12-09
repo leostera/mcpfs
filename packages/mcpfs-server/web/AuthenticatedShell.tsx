@@ -10,6 +10,7 @@ import {
 } from "./api";
 import { serversSwrCache } from "./cache-slots";
 import { Navbar } from "./components/Navbar";
+import { startAccountEventStream } from "./events-client";
 import { clearSwrCache } from "./swr-cache";
 
 const McpServersPage = lazy(() =>
@@ -149,6 +150,21 @@ export function AuthenticatedShell({
       void loadServers();
     }
   }, [pathname, loadServers]);
+
+  useEffect(() => {
+    return startAccountEventStream({
+      onEvent: (event) => {
+        if (event.topic === "servers" && (pathname === "/mcp_servers" || pathname === "/")) {
+          void loadServers();
+        }
+      },
+      onSessionRevoked: () => {
+        clearSwrCache();
+        setServers([]);
+        onSignedOut(`${pathname}${search}`);
+      },
+    });
+  }, [loadServers, onSignedOut, pathname, search]);
 
   const handleSyncTools = useCallback(async () => {
     setSyncing(true);

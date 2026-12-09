@@ -59,7 +59,9 @@ export type AccountStub = Pick<
   | "listAuditCalls"
   | "getAuditCall"
   | "queryToolCatalog"
->;
+> & {
+  readonly fetch?: McpfsAccount["fetch"];
+};
 
 export type DirectoryStub = Pick<
   McpfsDirectory,

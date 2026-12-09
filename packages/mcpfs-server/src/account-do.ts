@@ -48,6 +48,17 @@ import {
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
 import { executeAccountAgentAction } from "./account/agents";
+import {
+  acceptAccountEventWebSocket,
+  closeExpiredDeviceSockets,
+  closeRevokedDeviceWebSockets,
+  emitAccountEventNow,
+  emitAgentMutationEvent,
+  emitResourceFileEvents,
+  handleAccountEventWebSocketMessage,
+  WS_PING_TEXT,
+  WS_PONG_TEXT,
+} from "./account/mcp/ws-events-hub";
 import { executeAccountProviderAction } from "./account/providers";
 import {
   enrichWorkspacesWithSummaries,
@@ -112,11 +123,12 @@ import {
   type AccountMetaRow,
   type ServerRow,
   type SessionLookupRow,
-  type WorkspaceRow,
 } from "./account/store";
 import {
   captureDoResult,
+  deleteWorkspaceRepo,
   ensureAccountCoreRepos,
+  ensureWorkspaceRepo,
   runAuditedRpcCall,
   type DoResult,
 } from "./account/repos";
@@ -127,8 +139,6 @@ import {
   WEB_SESSION_TTL_SECONDS,
 } from "./account/web-auth";
 import {
-  deleteArtifactsRepo,
-  ensureRepoWithSeed,
   mintRepoToken,
   pushProjectionToArtifacts,
 } from "./artifacts-sync";
@@ -183,7 +193,6 @@ import {
 import {
   HttpError,
   parseValidName,
-  parseWorkspaceName,
   type AgentAction,
   type AgentActionResult,
   type AuditCallEntry,
@@ -216,7 +225,6 @@ import {
   type WorkspaceRepoInfo,
 } from "./types";
 
-const encoder = new TextEncoder();
 const MAX_CONFIG_CHASE_ITERATIONS = 5;
 const ARTIFACTS_TOKEN_TTL_SECONDS = 3600;
 
@@ -251,32 +259,34 @@ interface CountRow {
  * - Per-device server allowlists and concurrent RPC caps protect upstream calls.
  */
 export class McpfsAccount extends DurableObject<Env> {
-  private readonly scheduler: DurabilityScheduler;
-  private readonly locks = {
-    sync: new AsyncMutex(),
-    repoInit: new AsyncMutex(),
-    session: new AsyncMutex(),
-    audit: new AsyncMutex(),
-  };
-  private readonly rpcLimiter = new DeviceConcurrencyLimiter(MAX_CONCURRENT_RPC_PER_DEVICE);
-  private readonly refreshing = new Map<string, Promise<OAuthGrant | null>>();
-  private readonly ops: InstanceType<
-    typeof Durability<{
-      syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
-    }>
-  >;
   private readonly alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>;
+  private readonly runtime: {
+    readonly locks: {
+      readonly sync: AsyncMutex;
+      readonly repoInit: AsyncMutex;
+      readonly session: AsyncMutex;
+      readonly audit: AsyncMutex;
+    };
+    readonly scheduler: DurabilityScheduler;
+    readonly ops: InstanceType<
+      typeof Durability<{
+        syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
+      }>
+    >;
+    readonly rpcLimiter: DeviceConcurrencyLimiter;
+    readonly refreshing: Map<string, Promise<OAuthGrant | null>>;
+  };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
 
-    this.scheduler = new DurabilityScheduler({
+    const scheduler = new DurabilityScheduler({
       context: this.ctx,
       alarmConcurrency: 1,
     });
 
-    this.ops = new Durability({
-      scheduler: this.scheduler,
+    const ops = new Durability({
+      scheduler,
       channel: "account-sync",
       retries: { maxAttempts: 10 },
       methods: {
@@ -284,21 +294,42 @@ export class McpfsAccount extends DurableObject<Env> {
       },
       handlers: {
         syncServers: async (call: DurableCall<SyncServersPayload>): Promise<SyncRecord> => {
-          return this.locks.sync.runExclusive(() =>
+          return this.runtime.locks.sync.runExclusive(() =>
             this.executeSyncSerialized(call.payload.userId, call.payload.selfOrigin),
           );
         },
       },
     });
 
+    this.runtime = {
+      locks: {
+        sync: new AsyncMutex(),
+        repoInit: new AsyncMutex(),
+        session: new AsyncMutex(),
+        audit: new AsyncMutex(),
+      },
+      scheduler,
+      ops,
+      rpcLimiter: new DeviceConcurrencyLimiter(MAX_CONCURRENT_RPC_PER_DEVICE),
+      refreshing: new Map<string, Promise<OAuthGrant | null>>(),
+    };
+
     this.alarms = new DurabilityAlarms({
-      scheduler: this.scheduler,
+      scheduler,
       channel: "account-maintenance",
       retries: { maxAttempts: 50 },
       handlers: {
         pruneExpiredSessions: async () => {
-          await this.locks.session.runExclusive(async () => {
-            pruneExpiredSessionsAndPauseAgentsAtomic(this.ctx.storage, Date.now());
+          await this.runtime.locks.session.runExclusive(async () => {
+            const nowMs = Date.now();
+            const expiredRows = this.ctx.storage.sql
+              .exec<{ device_id: string }>(
+                "SELECT device_id FROM device_sessions WHERE expires_at_ms <= ?",
+                nowMs,
+              )
+              .toArray();
+            pruneExpiredSessionsAndPauseAgentsAtomic(this.ctx.storage, nowMs);
+            closeExpiredDeviceSockets(this.ctx, expiredRows);
             await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
           });
         },
@@ -341,14 +372,45 @@ export class McpfsAccount extends DurableObject<Env> {
       },
     });
 
+    if (typeof this.ctx.setWebSocketAutoResponse === "function") {
+      this.ctx.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair(WS_PING_TEXT, WS_PONG_TEXT),
+      );
+    }
+
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
-      await reconcileAccountDurability(this.ctx.storage, this.alarms, this.ops);
+      await reconcileAccountDurability(this.ctx.storage, this.alarms, this.runtime.ops);
     });
   }
 
+  override async fetch(request: Request): Promise<Response> {
+    return acceptAccountEventWebSocket({
+      ctx: this.ctx,
+      request,
+      isDeviceSessionActive: (deviceId) => {
+        const count = this.ctx.storage.sql
+          .exec<CountRow>("SELECT COUNT(*) AS count FROM device_sessions WHERE device_id = ? AND expires_at_ms > ?", deviceId, Date.now())
+          .toArray()[0]?.count;
+        return (count ?? 0) > 0;
+      },
+    });
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    handleAccountEventWebSocketMessage(ws, message);
+  }
+
+  override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try { ws.close(code, reason); } catch { /* already closed */ }
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    try { ws.close(1011, "WebSocket error"); } catch { /* already closed */ }
+  }
+
   override async alarm(info?: AlarmInvocationInfo): Promise<void> {
-    await this.scheduler.alarm(info);
+    await this.runtime.scheduler.alarm(info);
     await healFailedMaintenanceAlarms(this.ctx.storage.sql, this.alarms);
   }
 
@@ -363,13 +425,13 @@ export class McpfsAccount extends DurableObject<Env> {
     return captureDoResult(async () => {
       const validTtl = validateSessionTtlSeconds(ttlSeconds);
       const normalizedAllowed = normalizeAllowedServers(allowedServers);
-      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
+      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
 
       const deviceId = crypto.randomUUID();
       const token = generateDeviceToken(userId);
       const tokenHash = await sha256Hex(token);
 
-      return this.locks.session.runExclusive(async () => {
+      return this.runtime.locks.session.runExclusive(async () => {
         const now = Date.now();
         const expiresAtMs = now + validTtl * 1000;
         const expiresAt = new Date(expiresAtMs).toISOString();
@@ -393,6 +455,7 @@ export class McpfsAccount extends DurableObject<Env> {
           allowedServersJson: normalizedAllowed !== undefined ? JSON.stringify(normalizedAllowed) : null,
           ...(meta ? { meta } : {}),
         });
+        emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date(now).toISOString(), deviceId, effect: "created" });
 
         return {
           userId,
@@ -437,12 +500,12 @@ export class McpfsAccount extends DurableObject<Env> {
   > {
     const armPending = (atMs: number) => this.alarms.prunePendingOAuth(atMs);
     return captureDoResult(async () => {
-      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
+      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
       if (action.mode === "create") {
         const normalizedAllowed = normalizeAllowedServers(action.allowedServers);
         const rawCode = generateOAuthAuthCode(userId);
         const codeHash = await hashOAuthAuthCode(rawCode);
-        return this.locks.session.runExclusive(async () => {
+        return this.runtime.locks.session.runExclusive(async () => {
           const now = Date.now();
           const expiresAtMs = now + OAUTH_CODE_TTL_MS;
           await armPendingOAuthPruneAlarm(this.ctx.storage.sql, armPending, expiresAtMs, now);
@@ -463,7 +526,7 @@ export class McpfsAccount extends DurableObject<Env> {
       const newDeviceId = crypto.randomUUID();
       const accessToken = generateDeviceToken(userId);
       const newTokenHash = await sha256Hex(accessToken);
-      return this.locks.session.runExclusive(async () => {
+      return this.runtime.locks.session.runExclusive(async () => {
         const now = Date.now();
         const expiresIn = DEFAULT_SESSION_TTL_SECONDS;
         const newExpiresAtMs = now + expiresIn * 1000;
@@ -607,7 +670,7 @@ export class McpfsAccount extends DurableObject<Env> {
 
   async revokeSession(deviceId: string): Promise<DoResult<{ revoked: true; deviceId: string }>> {
     return captureDoResult(() =>
-      this.locks.session.runExclusive(async () => {
+      this.runtime.locks.session.runExclusive(async () => {
         const deleted = revokeSessionAndPauseAgentAtomic(
           this.ctx.storage,
           deviceId,
@@ -616,6 +679,8 @@ export class McpfsAccount extends DurableObject<Env> {
         if (!deleted) {
           throw new HttpError(404, `Unknown device session "${deviceId}"`);
         }
+        closeRevokedDeviceWebSockets(this.ctx, { kind: "device", deviceId });
+        emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date().toISOString(), deviceId, effect: "revoked" });
         try {
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
         } catch {
@@ -627,12 +692,16 @@ export class McpfsAccount extends DurableObject<Env> {
   }
 
   async revokeAllSessions(exceptDeviceId?: string): Promise<{ revoked: number }> {
-    return this.locks.session.runExclusive(async () => {
+    return this.runtime.locks.session.runExclusive(async () => {
       const revoked = revokeAllSessionsAndPauseAgentsAtomic(
         this.ctx.storage,
         new Date().toISOString(),
         exceptDeviceId,
       );
+      closeRevokedDeviceWebSockets(this.ctx, { kind: "all", exceptDeviceId });
+      if (revoked > 0) {
+        emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date().toISOString(), effect: "revoked_all" });
+      }
       try {
         if (exceptDeviceId) {
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
@@ -648,7 +717,7 @@ export class McpfsAccount extends DurableObject<Env> {
 
   async bootstrap(userId: string): Promise<DoResult<BootstrapPayload>> {
     return captureDoResult(async () => {
-      const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
+      const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
       const lastSync = readSyncStateRow(this.ctx.storage.sql);
       const servers = readPublicServers(this.ctx.storage.sql);
       const workspaceRows = readWorkspaceRows(this.ctx.storage.sql);
@@ -840,13 +909,15 @@ export class McpfsAccount extends DurableObject<Env> {
       }
 
       if (!input.sync) {
+        emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: new Date().toISOString(), server: name, effect: "upserted" });
         return { server: requirePublicServerInfo(this.ctx.storage.sql, name) };
       }
 
       try {
-        const sync = await this.locks.sync.runExclusive(() =>
+        const sync = await this.runtime.locks.sync.runExclusive(() =>
           this.executeSyncSerialized(userId, selfOrigin),
         );
+        emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: new Date().toISOString(), server: name, effect: "upserted" });
         return { server: requirePublicServerInfo(this.ctx.storage.sql, name), sync };
       } catch (err) {
         if (err instanceof McpAuthRequiredError) {
@@ -893,9 +964,10 @@ export class McpfsAccount extends DurableObject<Env> {
         // Previously armed earlier alarm still fires and self-cleans safely.
       }
 
-      const sync = await this.locks.sync.runExclusive(() =>
+      const sync = await this.runtime.locks.sync.runExclusive(() =>
         this.executeSyncSerialized(userId, selfOrigin),
       );
+      emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: new Date().toISOString(), server: name, effect: "deleted" });
       return { deleted: true as const, sync };
     });
   }
@@ -1304,7 +1376,7 @@ export class McpfsAccount extends DurableObject<Env> {
       const preCommitMeta = readAccountMetaRow(this.ctx.storage.sql);
       if (preCommitMeta) {
         await scheduleFollowupSyncOp(
-          this.ops,
+          this.runtime.ops,
           userId,
           preCommitMeta.user_slug,
           preCommitMeta.config_version + 1,
@@ -1355,7 +1427,7 @@ export class McpfsAccount extends DurableObject<Env> {
         toolsCount = findServerToolCount(discovered, flow.server_name);
       };
       try {
-        await this.locks.sync.runExclusive(() =>
+        await this.runtime.locks.sync.runExclusive(() =>
           this.executeSyncSerialized(userId, params.selfOrigin, 0, captureToolCount),
         );
       } catch {
@@ -1364,7 +1436,7 @@ export class McpfsAccount extends DurableObject<Env> {
         const postCommitMeta = readAccountMetaRow(this.ctx.storage.sql);
         if (postCommitMeta) {
           await scheduleFollowupSyncOp(
-            this.ops,
+            this.runtime.ops,
             userId,
             postCommitMeta.user_slug,
             postCommitMeta.config_version,
@@ -1386,6 +1458,7 @@ export class McpfsAccount extends DurableObject<Env> {
         );
       }
 
+      emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: new Date().toISOString(), server: flow.server_name, effect: "oauth_updated" });
       return {
         serverName: flow.server_name,
         serverUrl: oauthConfig.url,
@@ -1399,7 +1472,7 @@ export class McpfsAccount extends DurableObject<Env> {
 
   async syncNow(userId: string, selfOrigin: string): Promise<DoResult<SyncRecord>> {
     return captureDoResult(() =>
-      this.locks.sync.runExclusive(() => this.executeSyncSerialized(userId, selfOrigin)),
+      this.runtime.locks.sync.runExclusive(() => this.executeSyncSerialized(userId, selfOrigin)),
     );
   }
 
@@ -1413,7 +1486,7 @@ export class McpfsAccount extends DurableObject<Env> {
       const opId =
         idempotencyKey ?? `sync:${meta.user_slug}:v${meta.config_version}:${crypto.randomUUID()}`;
       try {
-        await this.ops.syncServers({
+        await this.runtime.ops.syncServers({
           id: opId,
           payload: { userId, selfOrigin, configVersion: meta.config_version },
         });
@@ -1431,7 +1504,7 @@ export class McpfsAccount extends DurableObject<Env> {
   }
 
   async getSyncOperation(opId: string): Promise<DurableOperationResult<SyncRecord>> {
-    return this.ops.syncServers.getResult(opId);
+    return this.runtime.ops.syncServers.getResult(opId);
   }
 
   async listWorkspaces(userId: string): Promise<DoResult<WorkspaceRepoInfo[]>> {
@@ -1465,86 +1538,29 @@ export class McpfsAccount extends DurableObject<Env> {
     rawName: string,
   ): Promise<DoResult<WorkspaceRepoInfo & { created: boolean }>> {
     return captureDoResult(async () => {
-      const name = parseWorkspaceName(rawName);
-      const meta = await ensureAccountMetaRow(this.ctx.storage.sql, userId);
-
-      const existingRows = this.ctx.storage.sql
-        .exec<WorkspaceRow>(
-          "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
-          name,
-        )
-        .toArray();
-      const existing = existingRows[0];
-      if (existing) {
-        const minted = await mintRepoToken(
-          this.env.ARTIFACTS,
-          existing.repo,
-          "write",
-          ARTIFACTS_TOKEN_TTL_SECONDS,
-        );
-        return {
-          name: existing.name,
-          repo: existing.repo,
-          remote: minted.remote,
-          token: minted.token,
-          expiresAt: minted.expiresAt,
-          created: false,
-        };
-      }
-
-      const repoName = `u-${meta.user_slug}-ws-${name}`;
-      const seeded = await ensureRepoWithSeed({
+      const result = await ensureWorkspaceRepo({
+        sql: this.ctx.storage.sql,
         artifacts: this.env.ARTIFACTS,
-        repoName,
-        description: `mcpfs workspace "${name}" for ${userId}`,
-        seedFiles: [{ path: ".gitkeep", content: encoder.encode(""), executable: false }],
-        commitMessage: `mcpfs: initialize workspace ${name}`,
+        userId,
+        rawName,
+        tokenTtlSeconds: ARTIFACTS_TOKEN_TTL_SECONDS,
+        ensureMeta: ensureAccountMetaRow,
       });
-
-      this.ctx.storage.sql.exec(
-        `INSERT INTO workspaces (name, repo, remote, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET remote = excluded.remote`,
-        name,
-        repoName,
-        seeded.remote,
-        new Date().toISOString(),
-      );
-
-      const minted = await mintRepoToken(
-        this.env.ARTIFACTS,
-        repoName,
-        "write",
-        ARTIFACTS_TOKEN_TTL_SECONDS,
-      );
-
-      return {
-        name,
-        repo: repoName,
-        remote: minted.remote,
-        token: minted.token,
-        expiresAt: minted.expiresAt,
-        created: seeded.created,
-      };
+      if (result.created) {
+        emitAccountEventNow(this.ctx, { type: "workspace.changed", topic: "workspaces", at: new Date().toISOString(), workspace: result.name, effect: "created" });
+      }
+      return result;
     });
   }
 
   async deleteWorkspace(rawName: string): Promise<DoResult<{ deleted: true }>> {
     return captureDoResult(async () => {
-      const name = parseWorkspaceName(rawName);
-      const rows = this.ctx.storage.sql
-        .exec<WorkspaceRow>(
-          "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
-          name,
-        )
-        .toArray();
-      const existing = rows[0];
-      if (!existing) {
-        throw new HttpError(404, `Unknown workspace "${name}"`);
-      }
-
-      await deleteArtifactsRepo(this.env.ARTIFACTS, existing.repo);
-      this.ctx.storage.sql.exec("DELETE FROM workspaces WHERE name = ?", name);
+      const { name } = await deleteWorkspaceRepo({
+        sql: this.ctx.storage.sql,
+        artifacts: this.env.ARTIFACTS,
+        rawName,
+      });
+      emitAccountEventNow(this.ctx, { type: "workspace.changed", topic: "workspaces", at: new Date().toISOString(), workspace: name, effect: "deleted" });
       return { deleted: true as const };
     });
   }
@@ -1554,26 +1570,34 @@ export class McpfsAccount extends DurableObject<Env> {
     action: RepoFileAction,
     selfOrigin: string,
   ): Promise<DoResult<RepoFileActionResult>> {
-    return captureDoResult(() =>
+    const res = await captureDoResult(() =>
       executeAccountRepoFileAction({
         storage: this.ctx.storage,
         env: this.env,
-        repoInitLock: this.locks.repoInit,
-        repoWriteLock: this.locks.sync,
+        repoInitLock: this.runtime.locks.repoInit,
+        repoWriteLock: this.runtime.locks.sync,
         userId,
         action,
         selfOrigin,
       }),
     );
+    if (res.ok) {
+      emitResourceFileEvents(this.ctx, action, res.value);
+    }
+    return res;
   }
 
   async agents(userId: string, action: AgentAction, selfOrigin: string): Promise<DoResult<AgentActionResult>> {
     const reschedule = () => rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions").catch(ignoreError);
-    return captureDoResult(() => executeAccountAgentAction({
-      storage: this.ctx.storage, env: this.env, sessionLock: this.locks.session,
+    const res = await captureDoResult(() => executeAccountAgentAction({
+      storage: this.ctx.storage, env: this.env, sessionLock: this.runtime.locks.session,
       armPruneSessions: (atMs) => this.alarms.pruneExpiredSessions(atMs),
       rescheduleSessionsAlarm: reschedule, userId, action, selfOrigin,
     }));
+    if (res.ok) {
+      emitAgentMutationEvent(this.ctx, action);
+    }
+    return res;
   }
 
   async providers(userId: string, action: ProviderAction, selfOrigin: string): Promise<DoResult<ProviderActionResult>> {
@@ -1591,11 +1615,11 @@ export class McpfsAccount extends DurableObject<Env> {
     const deviceId = caller?.deviceId ?? "unknown";
     const executeUpstream = () => this.executeUpstreamToolCall(userId, input, selfOrigin);
     const armPruneCallLog = (atMs: number) => this.alarms.pruneCallLog(atMs);
-    return captureDoResult(() =>
-      this.rpcLimiter.run(deviceId, () =>
+    const res = await captureDoResult(() =>
+      this.runtime.rpcLimiter.run(deviceId, () =>
         runAuditedRpcCall({
           sql: this.ctx.storage.sql,
-          auditLock: this.locks.audit,
+          auditLock: this.runtime.locks.audit,
           armPruneCallLog,
           input,
           deviceId,
@@ -1605,6 +1629,8 @@ export class McpfsAccount extends DurableObject<Env> {
         }),
       ),
     );
+    emitAccountEventNow(this.ctx, { type: "activity.recorded", topic: "activity", at: new Date().toISOString(), server: input.server, tool: input.tool, status: res.ok ? "ok" : "error" });
+    return res;
   }
 
   async listAuditCalls(
@@ -1842,7 +1868,7 @@ export class McpfsAccount extends DurableObject<Env> {
 
     const generation = row.oauth_generation;
     const dedupeKey = `${row.name}#${generation}`;
-    const inFlight = this.refreshing.get(dedupeKey);
+    const inFlight = this.runtime.refreshing.get(dedupeKey);
     if (inFlight) return inFlight;
 
     const attempt = executeSingleOAuthRefresh({
@@ -1860,11 +1886,11 @@ export class McpfsAccount extends DurableObject<Env> {
       masterKey,
       selfOrigin,
     });
-    this.refreshing.set(dedupeKey, attempt);
+    this.runtime.refreshing.set(dedupeKey, attempt);
     try {
       return await attempt;
     } finally {
-      this.refreshing.delete(dedupeKey);
+      this.runtime.refreshing.delete(dedupeKey);
     }
   }
 
@@ -1874,7 +1900,7 @@ export class McpfsAccount extends DurableObject<Env> {
     chase = 0,
     onDiscovered?: (servers: readonly DiscoveredServer[]) => void,
   ): Promise<SyncRecord> {
-    const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
+    const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
     const version = metaBefore?.config_version ?? 0;
 
@@ -1913,7 +1939,7 @@ export class McpfsAccount extends DurableObject<Env> {
       if (chase + 1 < MAX_CONFIG_CHASE_ITERATIONS) {
         return this.executeSyncSerialized(userId, selfOrigin, chase + 1, onDiscovered);
       }
-      await scheduleFollowupSyncOp(this.ops, userId, prePushMeta.user_slug, prePushMeta.config_version, selfOrigin);
+      await scheduleFollowupSyncOp(this.runtime.ops, userId, prePushMeta.user_slug, prePushMeta.config_version, selfOrigin);
       throw new HttpError(
         409,
         "Account server configuration changed repeatedly during sync; follow-up sync scheduled",
@@ -1952,7 +1978,7 @@ export class McpfsAccount extends DurableObject<Env> {
     const postPushMeta = readAccountMetaRow(this.ctx.storage.sql);
     if (postPushMeta && postPushMeta.config_version > version) {
       await scheduleFollowupSyncOp(
-        this.ops,
+        this.runtime.ops,
         userId,
         postPushMeta.user_slug,
         postPushMeta.config_version,
@@ -1960,6 +1986,7 @@ export class McpfsAccount extends DurableObject<Env> {
       );
     }
 
+    emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: record.syncedAt, effect: "synced" });
     return record;
   }
 

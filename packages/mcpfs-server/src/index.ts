@@ -35,6 +35,7 @@ import {
 import { servePublicCachedResponse } from "./routes/edge-cache";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
+import { createEventsRoutes } from "./routes/events";
 import { createFilesRoutes } from "./routes/files";
 import { createProvidersRoutes } from "./routes/providers";
 import {
@@ -116,6 +117,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/catalog": ["GET", "HEAD"],
   "/api/connectors/templates": ["GET"],
   "/api/login": ["POST"],
+  "/api/events": ["GET"],
   "/api/whoami": ["GET"],
   "/api/bootstrap": ["GET"],
   "/api/audit": ["GET"],
@@ -429,6 +431,7 @@ function buildHonoApp(
   app.route("/", createAuthRoutes());
   app.route("/", createCatalogRoutes());
   app.route("/", createApiRoutes());
+  app.route("/", createEventsRoutes());
   app.route("/", createFilesRoutes());
   app.route("/", createAgentsRoutes());
   app.route("/", createProvidersRoutes());

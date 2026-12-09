@@ -1,4 +1,4 @@
-import { ensureRepoWithSeed } from "../artifacts-sync";
+import { deleteArtifactsRepo, ensureRepoWithSeed, mintRepoToken } from "../artifacts-sync";
 import { projectCodeMode } from "../projection/projector";
 import { generateActivityId } from "../secrets";
 import {
@@ -9,9 +9,11 @@ import {
 import { McpCloudflareAccessError, McpRpcError, McpTimeoutError } from "../mcp-client";
 import {
   HttpError,
+  parseWorkspaceName,
   type McpToolCallResult,
   type RpcCallInput,
   type SessionRequestMeta,
+  type WorkspaceRepoInfo,
 } from "../types";
 import {
   queryEarliestCallLogAt,
@@ -21,6 +23,7 @@ import {
   writeSyncStateRow,
   type AccountMetaRow,
   type SqlExecLike,
+  type WorkspaceRow,
 } from "./store";
 
 export type DoResult<T> =
@@ -290,4 +293,80 @@ export async function ensureAccountCoreRepos(
       skillsRemote: skillsSeeded.remote,
     };
   });
+}
+
+export async function ensureWorkspaceRepo(params: {
+  readonly sql: SqlStorage;
+  readonly artifacts: Env["ARTIFACTS"];
+  readonly userId: string;
+  readonly rawName: string;
+  readonly tokenTtlSeconds: number;
+  readonly ensureMeta: (sql: SqlExecLike, userId: string) => Promise<AccountMetaRow>;
+}): Promise<WorkspaceRepoInfo & { created: boolean }> {
+  const name = parseWorkspaceName(params.rawName);
+  const meta = await params.ensureMeta(params.sql, params.userId);
+  const existing = params.sql
+    .exec<WorkspaceRow>(
+      "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
+      name,
+    )
+    .toArray()[0];
+  if (existing) {
+    const minted = await mintRepoToken(params.artifacts, existing.repo, "write", params.tokenTtlSeconds);
+    return {
+      name: existing.name,
+      repo: existing.repo,
+      remote: minted.remote,
+      token: minted.token,
+      expiresAt: minted.expiresAt,
+      created: false,
+    };
+  }
+
+  const repoName = `u-${meta.user_slug}-ws-${name}`;
+  const seeded = await ensureRepoWithSeed({
+    artifacts: params.artifacts,
+    repoName,
+    description: `mcpfs workspace "${name}" for ${params.userId}`,
+    seedFiles: [{ path: ".gitkeep", content: encoder.encode(""), executable: false }],
+    commitMessage: `mcpfs: initialize workspace ${name}`,
+  });
+  params.sql.exec(
+    `INSERT INTO workspaces (name, repo, remote, created_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET remote = excluded.remote`,
+    name,
+    repoName,
+    seeded.remote,
+    new Date().toISOString(),
+  );
+  const minted = await mintRepoToken(params.artifacts, repoName, "write", params.tokenTtlSeconds);
+  return {
+    name,
+    repo: repoName,
+    remote: minted.remote,
+    token: minted.token,
+    expiresAt: minted.expiresAt,
+    created: seeded.created,
+  };
+}
+
+export async function deleteWorkspaceRepo(params: {
+  readonly sql: SqlStorage;
+  readonly artifacts: Env["ARTIFACTS"];
+  readonly rawName: string;
+}): Promise<{ readonly name: string }> {
+  const name = parseWorkspaceName(params.rawName);
+  const existing = params.sql
+    .exec<WorkspaceRow>(
+      "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
+      name,
+    )
+    .toArray()[0];
+  if (!existing) {
+    throw new HttpError(404, `Unknown workspace "${name}"`);
+  }
+  await deleteArtifactsRepo(params.artifacts, existing.repo);
+  params.sql.exec("DELETE FROM workspaces WHERE name = ?", name);
+  return { name };
 }
