@@ -391,12 +391,14 @@ impl StdinLineReader {
         let handle = std::thread::spawn(move || {
             let mut reader = io::BufReader::new(io::stdin());
             while !stop_thread.load(Ordering::Acquire) {
-                match poll_stdin_ready(50) {
-                    Ok(false) => continue,
-                    Ok(true) => {}
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
+                if reader.buffer().is_empty() {
+                    match poll_stdin_ready(50) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
                     }
                 }
                 if stop_thread.load(Ordering::Acquire) {

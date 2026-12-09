@@ -1398,3 +1398,164 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         "mcpfs sync must never claim already up to date when daemon refresh failed:\n{fail_combined}"
     );
 }
+
+#[tokio::test]
+async fn cli_setup_reuses_valid_session_unless_reauth_and_daemon_lifecycle_subcommands_work() {
+    let srv = start_mock_auth_server(MockUserMode::ExistingUser).await;
+    let bin = env!("CARGO_BIN_EXE_mcpfs");
+    let xdg = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let cfg_dir = xdg.path().join("mcpfs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_vec(&CliConfig {
+            worker_url: srv.base_url.clone(),
+            account_url: Some(format!("{}/u/alice", srv.base_url)),
+            user_id: Some("alice".into()),
+            device_id: Some("dev_alice".into()),
+            device_name: Some("test-mac".into()),
+            mount_point: Some("/Volumes/mcpfs".into()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. `mcpfs setup` with valid saved session skips email re-login and installs skill
+    let xdg_path = xdg.path().to_path_buf();
+    let home_path = home.path().to_path_buf();
+    let srv_url = srv.base_url.clone();
+    let reuse_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["setup", "--server", &srv_url, "--no-mount", "--no-launchagent"])
+            .env("HOME", &home_path)
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let reuse_stdout = String::from_utf8_lossy(&reuse_out.stdout);
+    assert!(
+        reuse_out.status.success(),
+        "setup reuse failed: {}",
+        String::from_utf8_lossy(&reuse_out.stderr)
+    );
+    assert!(
+        reuse_stdout.contains("Already signed in as alice"),
+        "expected reuse message:\n{reuse_stdout}"
+    );
+    assert!(
+        home.path().join(".agents/skills/mcpfs/SKILL.md").exists(),
+        "setup reuse must still install bundled agent skill"
+    );
+    {
+        let paths = srv.seen_paths.lock().unwrap();
+        assert!(paths.iter().any(|p| p == "GET /api/whoami"));
+        assert!(
+            !paths.iter().any(|p| p == "POST /api/auth/start"),
+            "valid saved session must NOT trigger email re-login: {paths:?}"
+        );
+    }
+
+    // 2. `mcpfs setup --reauth` forces email sign-in even with valid saved session
+    let xdg_path = xdg.path().to_path_buf();
+    let home_path = home.path().to_path_buf();
+    let srv_url = srv.base_url.clone();
+    let reauth_out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(bin)
+            .args([
+                "setup",
+                "--reauth",
+                "--server",
+                &srv_url,
+                "--no-mount",
+                "--no-launchagent",
+                "--no-skill",
+            ])
+            .env("HOME", &home_path)
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN_STORE", "memory")
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "alice@example.com").unwrap();
+            writeln!(stdin, "424242").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        reauth_out.status.success(),
+        "setup --reauth failed: {}",
+        String::from_utf8_lossy(&reauth_out.stderr)
+    );
+    assert!(
+        srv.seen_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "POST /api/auth/start"),
+        "--reauth must trigger fresh email sign-in"
+    );
+
+    // 3. Daemon lifecycle subcommands (`start`, `stop`, `restart`, `daemon start|stop|restart|status|logs|run`)
+    let empty_xdg = TempDir::new().unwrap();
+    for args in [
+        &["stop"][..],
+        &["daemon", "stop"][..],
+        &["daemon", "status"][..],
+        &["daemon", "run", "--help"][..],
+        &["start", "--help"][..],
+        &["restart", "--help"][..],
+        &["daemon", "start", "--help"][..],
+        &["daemon", "restart", "--help"][..],
+        &["daemon", "logs", "--help"][..],
+    ] {
+        let out = Command::new(bin)
+            .args(args)
+            .env("XDG_CONFIG_HOME", empty_xdg.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "command `mcpfs {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `mcpfs start` / `mcpfs daemon restart` without saved config must fail cleanly with setup guidance
+    for args in [
+        &["start"][..],
+        &["restart"][..],
+        &["daemon", "start"][..],
+        &["daemon", "restart"][..],
+    ] {
+        let out = Command::new(bin)
+            .args(args)
+            .env("XDG_CONFIG_HOME", empty_xdg.path())
+            .env("MCPFS_TOKEN_STORE", "memory")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "`mcpfs {}` without config should fail cleanly",
+            args.join(" ")
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("mcpfs setup"),
+            "`mcpfs {}` should guide user to mcpfs setup, got:\n{stderr}",
+            args.join(" ")
+        );
+    }
+}

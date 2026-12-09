@@ -1,0 +1,524 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+
+use mcpfs::config::{
+    CliConfig, DaemonRecord, daemon_log_path, default_mount_point, default_socket_path,
+    is_daemon_alive, launch_agent_path, load_config, load_daemon_record, remove_daemon_record,
+    render_launch_agent_plist, save_config, servers_cache_dir, worktrees_root_dir,
+};
+use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
+use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
+use mcpfs::keychain::{default_token_store, token_account_for_config};
+use mcpfs::socket::{SocketClient, is_daemon_unavailable};
+use mcpfs::ui::CliUi;
+
+#[derive(Args)]
+pub(crate) struct DaemonCmdArgs {
+    #[command(subcommand)]
+    pub action: Option<DaemonAction>,
+    #[command(flatten)]
+    pub run: DaemonRunArgs,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DaemonAction {
+    /// Start the background mount service using your saved credentials
+    Start {
+        /// Directory to mount your tools at
+        #[arg(long, alias = "mount")]
+        mountpoint: Option<PathBuf>,
+    },
+    /// Unmount and stop the background service
+    Stop,
+    /// Restart the background mount service
+    Restart {
+        /// Directory to mount your tools at
+        #[arg(long, alias = "mount")]
+        mountpoint: Option<PathBuf>,
+    },
+    /// Show background service status
+    Status,
+    /// Show background service logs
+    Logs,
+    /// Run the mount service in the foreground
+    Run(Box<DaemonRunArgs>),
+}
+
+#[derive(Args)]
+pub(crate) struct DaemonRunArgs {
+    #[arg(long, alias = "mount")]
+    pub mountpoint: Option<PathBuf>,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub worker_url: Option<String>,
+    #[arg(long)]
+    pub user_id: Option<String>,
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub worktrees_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 5)]
+    pub refresh_secs: u64,
+    #[arg(long, default_value_t = 750)]
+    pub debounce_ms: u64,
+    #[arg(long)]
+    pub background: bool,
+    #[arg(long)]
+    pub foreground: bool,
+    #[arg(long, hide = true)]
+    pub ready_fd: Option<i32>,
+    #[arg(long)]
+    pub log_path: Option<PathBuf>,
+}
+
+pub(crate) enum DaemonRefreshOutcome {
+    NotRunning,
+    Refreshed(String),
+    Failed(anyhow::Error),
+}
+
+struct SavedDaemonTarget {
+    cfg: CliConfig,
+    mount_point: PathBuf,
+}
+
+pub(crate) async fn cmd_daemon(args: DaemonCmdArgs) -> Result<()> {
+    match args.action {
+        Some(DaemonAction::Start { mountpoint }) => cmd_daemon_start(mountpoint).await,
+        Some(DaemonAction::Stop) => cmd_daemon_stop().await,
+        Some(DaemonAction::Restart { mountpoint }) => cmd_daemon_restart(mountpoint).await,
+        Some(DaemonAction::Status) => cmd_status().await,
+        Some(DaemonAction::Logs) => cmd_logs(),
+        Some(DaemonAction::Run(run_args)) => cmd_daemon_run(*run_args).await,
+        None => cmd_daemon_run(args.run).await,
+    }
+}
+
+async fn cmd_daemon_run(args: DaemonRunArgs) -> Result<()> {
+    let target = match args.mountpoint {
+        Some(p) => p,
+        None => match load_config()
+            .ok()
+            .and_then(|c| c.mount_point.map(PathBuf::from))
+        {
+            Some(p) => p,
+            None => default_mount_point()?,
+        },
+    };
+    let opts = DaemonOptions {
+        worker_url: args.worker_url,
+        user_id: args.user_id,
+        mount_point: target.clone(),
+        socket_path: args.socket,
+        cache_dir: args.cache_dir,
+        worktrees_dir: args.worktrees_dir,
+        refresh_interval: Duration::from_secs(args.refresh_secs),
+        debounce: Duration::from_millis(args.debounce_ms),
+        ready_fd: args.ready_fd,
+        log_path: args.log_path.or_else(|| daemon_log_path().ok()),
+    };
+    if args.background {
+        spawn_background_daemon(&opts)?;
+        println!("✓ Mounted {}", target.display());
+        Ok(())
+    } else {
+        run_daemon(opts).await
+    }
+}
+
+fn load_saved_daemon_config(mountpoint: Option<PathBuf>) -> Result<SavedDaemonTarget> {
+    let mut cfg = load_config().context("not signed in — run `mcpfs setup` first")?;
+    let account = token_account_for_config(Some(&cfg));
+    default_token_store()
+        .load(&account)
+        .context("missing saved credentials — run `mcpfs setup` first")?;
+    let target = match mountpoint {
+        Some(p) => {
+            cfg.mount_point = Some(p.to_string_lossy().to_string());
+            save_config(cfg.clone())?;
+            p
+        }
+        None => cfg
+            .mount_point
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or(default_mount_point()?),
+    };
+    Ok(SavedDaemonTarget {
+        cfg,
+        mount_point: target,
+    })
+}
+
+pub(crate) async fn cmd_daemon_start(mountpoint: Option<PathBuf>) -> Result<()> {
+    let ui = CliUi::detect();
+    ui.intro("mcpfs start");
+    let saved = load_saved_daemon_config(mountpoint)?;
+    ensure_mountpoint_dir(&saved.mount_point)?;
+    let spinner = ui.spinner(&format!("Mounting {}...", saved.mount_point.display()));
+    if let Err(err) = ensure_daemon_running(&saved.cfg).await {
+        spinner.stop_error(&format!("Could not mount {}", saved.mount_point.display()));
+        ui.outro_cancel("Start failed");
+        return Err(err);
+    }
+    spinner.stop_success(&format!("Mounted {}", saved.mount_point.display()));
+    ui.outro("Service running");
+    Ok(())
+}
+
+pub(crate) async fn cmd_daemon_stop() -> Result<()> {
+    let ui = CliUi::detect();
+    ui.intro("mcpfs stop");
+    let Ok(rec) = load_daemon_record() else {
+        ui.info("Mount service is not running.");
+        ui.outro("Stopped");
+        return Ok(());
+    };
+    stop_running_daemon_quiet(&rec).await?;
+    ui.success(&format!("Unmounted {}", rec.mount_point));
+    ui.outro("Stopped");
+    Ok(())
+}
+
+pub(crate) async fn cmd_daemon_restart(mountpoint: Option<PathBuf>) -> Result<()> {
+    let ui = CliUi::detect();
+    ui.intro("mcpfs restart");
+    let saved = load_saved_daemon_config(mountpoint)?;
+    if let Ok(rec) = load_daemon_record() {
+        let _ = stop_running_daemon_quiet(&rec).await;
+    }
+    ensure_mountpoint_dir(&saved.mount_point)?;
+    let spinner = ui.spinner(&format!("Restarting {}...", saved.mount_point.display()));
+    let opts = daemon_options_for_config(&saved.cfg, saved.mount_point.clone())?;
+    if let Err(err) = spawn_background_daemon(&opts) {
+        spinner.stop_error(&format!("Could not mount {}", saved.mount_point.display()));
+        ui.outro_cancel("Restart failed");
+        return Err(err);
+    }
+    spinner.stop_success(&format!("Mounted {}", saved.mount_point.display()));
+    ui.outro("Service running");
+    Ok(())
+}
+
+pub(crate) async fn cmd_status() -> Result<()> {
+    let cfg = load_config().ok();
+    let sock_path = default_socket_path()?;
+    if let Ok(st) = SocketClient::new(sock_path).status().await {
+        println!("status:     mounted");
+        let user = st
+            .user_id
+            .as_deref()
+            .or_else(|| cfg.as_ref().and_then(|c| c.user_id.as_deref()))
+            .unwrap_or("-");
+        if let Some(account_url) = cfg.as_ref().and_then(|c| c.account_url.as_deref()) {
+            println!("account:    {user} ({account_url})");
+        } else {
+            println!("account:    {user}");
+            println!("server:     {}", st.worker_url);
+        }
+        println!("mount:      {}", st.mount_point);
+        if st.workspaces.is_empty() {
+            println!("workspaces: (none)");
+        } else {
+            println!("workspaces: {}", st.workspaces.join(", "));
+        }
+        return Ok(());
+    }
+
+    if let Ok(rec) = load_daemon_record()
+        && is_daemon_alive(&rec)
+    {
+        println!("status:     starting");
+        println!("mount:      {}", rec.mount_point);
+        return Ok(());
+    }
+
+    match cfg {
+        Some(cfg) => {
+            println!("status:     not mounted");
+            let user = cfg.user_id.as_deref().unwrap_or("-");
+            if let Some(account_url) = &cfg.account_url {
+                println!("account:    {user} ({account_url})");
+            } else {
+                println!("account:    {user}");
+                println!("server:     {}", cfg.worker_url);
+            }
+            println!(
+                "mount:      {}",
+                cfg.mount_point.as_deref().unwrap_or("(default)")
+            );
+            println!("Run `mcpfs start` to mount your folder.");
+        }
+        None => {
+            println!("status:     not set up");
+            println!("Run `mcpfs setup` to sign in and mount your tools.");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_logs() -> Result<()> {
+    let path = daemon_log_path()?;
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("read service log {}", path.display()))?;
+    print!("{text}");
+    Ok(())
+}
+
+pub(crate) fn install_launch_agent(target: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let log_path = daemon_log_path()?;
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let plist_path = launch_agent_path()?;
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let plist = render_launch_agent_plist(&exe, target, &log_path);
+    fs::write(&plist_path, plist)?;
+    Ok(())
+}
+
+pub(crate) fn ensure_mountpoint_dir(target: &Path) -> Result<()> {
+    if fs::create_dir_all(target).is_ok() {
+        return Ok(());
+    }
+    if !cfg!(target_os = "macos") {
+        bail!(
+            "cannot create {} (use a user-writable directory or pass --mountpoint ~/mcpfs)",
+            target.display()
+        );
+    }
+    // SAFETY: getuid/getgid are always-safe POSIX syscalls with no pointer arguments.
+    let uid = unsafe { libc::getuid() }.to_string();
+    // SAFETY: getgid is an always-safe POSIX syscall with no pointer arguments.
+    let gid = unsafe { libc::getgid() }.to_string();
+    println!(
+        "Creating {} (requires administrator privileges once)...",
+        target.display()
+    );
+    let status = Command::new("sudo")
+        .args(["install", "-d", "-o", &uid, "-g", &gid, "-m", "755"])
+        .arg(target)
+        .status()
+        .context("run sudo install")?;
+    if !status.success() {
+        bail!(
+            "failed to create {} — run manually: sudo install -d -o {uid} -g {gid} {}",
+            target.display(),
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+fn daemon_options_for_config(cfg: &CliConfig, target_mount: PathBuf) -> Result<DaemonOptions> {
+    Ok(DaemonOptions {
+        worker_url: Some(cfg.worker_url.clone()),
+        user_id: cfg.user_id.clone(),
+        mount_point: target_mount,
+        socket_path: Some(default_socket_path()?),
+        cache_dir: Some(servers_cache_dir()?),
+        worktrees_dir: Some(worktrees_root_dir()?),
+        refresh_interval: Duration::from_secs(5),
+        debounce: DEFAULT_WRITE_DEBOUNCE,
+        ready_fd: None,
+        log_path: Some(daemon_log_path()?),
+    })
+}
+
+pub(crate) async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
+    let target_mount = cfg
+        .mount_point
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or(default_mount_point()?);
+
+    if let Ok(existing) = load_daemon_record()
+        && is_daemon_alive(&existing)
+    {
+        if existing.mount_point == target_mount.to_string_lossy()
+            && existing.worker_url == cfg.worker_url
+            && existing.user_id == cfg.user_id
+        {
+            let sc = SocketClient::new(PathBuf::from(&existing.socket_path));
+            if sc.refresh().await.is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = stop_running_daemon_quiet(&existing).await;
+    }
+
+    let opts = daemon_options_for_config(cfg, target_mount)?;
+    spawn_background_daemon(&opts)
+}
+
+pub(crate) async fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> {
+    if is_daemon_alive(rec) {
+        // SAFETY: rec.pid was just verified by is_daemon_alive to be our mcpfs daemon process.
+        unsafe {
+            libc::kill(rec.pid as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && is_daemon_alive(rec) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if is_daemon_alive(rec) {
+            // SAFETY: rec.pid is still verified as our mcpfs daemon process after SIGTERM grace period.
+            unsafe {
+                libc::kill(rec.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+    if !rec.mount_point.is_empty() {
+        unmount_volume(Path::new(&rec.mount_point));
+    }
+    if !rec.socket_path.is_empty() {
+        let _ = fs::remove_file(&rec.socket_path);
+    }
+    remove_daemon_record();
+    Ok(())
+}
+
+pub(crate) async fn notify_daemon_refresh() -> DaemonRefreshOutcome {
+    let Ok(sock_path) = default_socket_path() else {
+        return DaemonRefreshOutcome::NotRunning;
+    };
+    if !sock_path.exists() {
+        return DaemonRefreshOutcome::NotRunning;
+    }
+    match SocketClient::new(sock_path).refresh().await {
+        Ok(st) => DaemonRefreshOutcome::Refreshed(st.mount_point),
+        Err(err) if is_daemon_unavailable(&err) => DaemonRefreshOutcome::NotRunning,
+        Err(err) => DaemonRefreshOutcome::Failed(err),
+    }
+}
+
+fn build_daemon_args(opts: &DaemonOptions, ready_fd: i32) -> Vec<String> {
+    let mut args = vec![
+        "daemon".to_string(),
+        "--foreground".to_string(),
+        "--mountpoint".to_string(),
+        opts.mount_point.to_string_lossy().to_string(),
+        "--refresh-secs".to_string(),
+        opts.refresh_interval.as_secs().to_string(),
+        "--debounce-ms".to_string(),
+        opts.debounce.as_millis().to_string(),
+        "--ready-fd".to_string(),
+        ready_fd.to_string(),
+    ];
+    if let Some(url) = &opts.worker_url {
+        args.push("--worker-url".to_string());
+        args.push(url.clone());
+    }
+    if let Some(uid) = &opts.user_id {
+        args.push("--user-id".to_string());
+        args.push(uid.clone());
+    }
+    if let Some(sock) = &opts.socket_path {
+        args.push("--socket".to_string());
+        args.push(sock.to_string_lossy().to_string());
+    }
+    if let Some(cache) = &opts.cache_dir {
+        args.push("--cache-dir".to_string());
+        args.push(cache.to_string_lossy().to_string());
+    }
+    if let Some(wt) = &opts.worktrees_dir {
+        args.push("--worktrees-dir".to_string());
+        args.push(wt.to_string_lossy().to_string());
+    }
+    if let Some(log) = &opts.log_path {
+        args.push("--log-path".to_string());
+        args.push(log.to_string_lossy().to_string());
+    }
+    args
+}
+
+fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
+    let log_path = match &opts.log_path {
+        Some(p) => p.clone(),
+        None => daemon_log_path()?,
+    };
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("open log {}", log_path.display()))?;
+    let log_err = log_file.try_clone()?;
+
+    // Create a pipe so the child can signal READY synchronously without blind sleeps.
+    let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid 2-element i32 array passed to POSIX pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        bail!("failed to create ready pipe");
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    // SAFETY: read_fd and write_fd were just returned by a successful pipe(2) call.
+    unsafe {
+        libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(write_fd, libc::F_SETFD, 0);
+    }
+
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let mut opts_with_log = opts.clone();
+    opts_with_log.log_path = Some(log_path.clone());
+    let args = build_daemon_args(&opts_with_log, write_fd);
+
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir("/")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    // SAFETY: setsid(2) is async-signal-safe and detaches the child daemon from the controlling TTY.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().context("start background mount service")?;
+    // SAFETY: write_fd is owned by the parent and no longer needed after spawn.
+    unsafe {
+        libc::close(write_fd);
+    }
+
+    // SAFETY: read_fd is a valid, exclusively owned pipe file descriptor transferred into File.
+    let reader_file = unsafe { fs::File::from_raw_fd(read_fd) };
+    let _ = reader_file.as_raw_fd();
+    let mut reader = BufReader::new(reader_file);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap_or(0);
+    if n == 0 || !line.starts_with("READY ") {
+        let _ = child.try_wait();
+        let tail = read_last_lines(&log_path, 20);
+        bail!("background mount service exited before becoming ready:\n{tail}");
+    }
+
+    Ok(())
+}
+
+fn read_last_lines(path: &Path, count: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].join("\n")
+}
