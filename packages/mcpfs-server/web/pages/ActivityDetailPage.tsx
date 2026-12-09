@@ -172,18 +172,7 @@ export function ActivityDetailPage({
           ) : null}
 
           <div className="settings-card">
-            <div className="settings-card-head">
-              <h2 className="settings-card-title">Details</h2>
-            </div>
-
             <dl className="activity-meta-list">
-              <div className="activity-meta-row">
-                <dt className="activity-meta-label">Activity ID</dt>
-                <dd className="activity-meta-value">
-                  <code className="mono activity-code-break">{entry.id}</code>
-                </dd>
-              </div>
-
               <div className="activity-meta-row">
                 <dt className="activity-meta-label">Server</dt>
                 <dd className="activity-meta-value">
@@ -228,7 +217,7 @@ export function ActivityDetailPage({
                       className="activity-inline-link"
                       onClick={(e) => handleNavClick(e, agentHref)}
                     >
-                      <BotIcon size={14} aria-hidden="true" />
+                      <BotIcon size={13} aria-hidden="true" />
                       <span>{entry.agentName ?? entry.agentId}</span>
                       <ArrowUpRightIcon size={13} aria-hidden="true" />
                     </a>
@@ -238,7 +227,7 @@ export function ActivityDetailPage({
 
               {kindMeta && KindIcon ? (
                 <div className="activity-meta-row">
-                  <dt className="activity-meta-label">Session type</dt>
+                  <dt className="activity-meta-label">Session</dt>
                   <dd className="activity-meta-value">
                     <span className={`kind-badge kind-${entry.sessionKind}`}>
                       <KindIcon size={12} aria-hidden="true" style={{ marginRight: 4 }} />
@@ -250,9 +239,10 @@ export function ActivityDetailPage({
 
               {hasLocationOrIp ? (
                 <div className="activity-meta-row">
-                  <dt className="activity-meta-label">Location &amp; IP</dt>
+                  <dt className="activity-meta-label">Location</dt>
                   <dd className="activity-meta-value activity-location-value">
                     {entry.location ? <span>{entry.location}</span> : null}
+                    {entry.location && entry.ip ? <span aria-hidden="true">·</span> : null}
                     {entry.ip ? <code className="mono">{entry.ip}</code> : null}
                   </dd>
                 </div>
@@ -260,7 +250,7 @@ export function ActivityDetailPage({
 
               {hasUserAgent ? (
                 <div className="activity-meta-row">
-                  <dt className="activity-meta-label">Client / User-Agent</dt>
+                  <dt className="activity-meta-label">Client</dt>
                   <dd className="activity-meta-value">
                     {uaSummary ? (
                       <span title={entry.userAgent}>{uaSummary}</span>
@@ -272,10 +262,18 @@ export function ActivityDetailPage({
               ) : null}
 
               <div className="activity-meta-row">
-                <dt className="activity-meta-label">Recorded at</dt>
-                <dd className="activity-meta-value activity-timestamp-value">
-                  <span>{formatExactTimestamp(entry.at)}</span>
-                  <code className="mono activity-iso">{entry.at}</code>
+                <dt className="activity-meta-label">Recorded</dt>
+                <dd className="activity-meta-value">
+                  <time dateTime={entry.at} title={entry.at}>
+                    {formatExactTimestamp(entry.at)}
+                  </time>
+                </dd>
+              </div>
+
+              <div className="activity-meta-row">
+                <dt className="activity-meta-label">ID</dt>
+                <dd className="activity-meta-value">
+                  <code className="mono activity-code-break">{entry.id}</code>
                 </dd>
               </div>
             </dl>
