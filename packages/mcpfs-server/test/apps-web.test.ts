@@ -29,6 +29,7 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     login: unimplemented,
     verifyDeviceToken: unimplemented,
     listSessions: unimplemented,
+    mcpOAuthCode: unimplemented,
     webHandoff: unimplemented,
     revokeSession: unimplemented,
     revokeAllSessions: unimplemented,
@@ -62,6 +63,8 @@ function makeDirectoryStub(overrides: Partial<DirectoryStub>): DirectoryStub {
     createChallenge: unimplemented,
     verifyChallenge: unimplemented,
     claimUsername: unimplemented,
+    registerOAuthClient: unimplemented,
+    getOAuthClient: unimplemented,
     ...overrides,
   };
 }

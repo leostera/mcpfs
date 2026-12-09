@@ -21,14 +21,22 @@ import {
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
 import {
+  generateOAuthAuthCode,
+  hashOAuthAuthCode,
+  OAUTH_CODE_TTL_MS,
+} from "./account/mcp-oauth-as";
+import {
   allocateNextOAuthGeneration,
   bumpAccountConfigVersion,
+  consumeAndExchangeOAuthCodeAtomic,
   consumeWebHandoffRow,
   decryptStoredOAuthClient,
   decryptStoredOAuthGrant,
   deleteServerRowAtomic,
+  ensureAccountMetaRow,
   ensureAccountSchema,
   insertDeviceSessionAtomic,
+  insertOAuthAuthCodeRow,
   insertWebHandoffRow,
   markServerNeedsSignInRow,
   normalizeAllowedServers,
@@ -70,7 +78,12 @@ import {
   type SessionLookupRow,
   type WorkspaceRow,
 } from "./account/store";
-import { ensureAccountCoreRepos, runAuditedRpcCall } from "./account/repos";
+import {
+  captureDoResult,
+  ensureAccountCoreRepos,
+  runAuditedRpcCall,
+  type DoResult,
+} from "./account/repos";
 import {
   buildWebHandoffUrl,
   generateWebHandoffToken,
@@ -165,17 +178,7 @@ const encoder = new TextEncoder();
 const MAX_CONFIG_CHASE_ITERATIONS = 5;
 const ARTIFACTS_TOKEN_TTL_SECONDS = 3600;
 
-export type DoResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | {
-      readonly ok: false;
-      readonly status: number;
-      readonly error: string;
-      readonly code?: number;
-      readonly errorCode?: string;
-      readonly extra?: Record<string, unknown>;
-      readonly details?: unknown;
-    };
+export type { DoResult };
 
 export interface RpcCallerContext {
   readonly deviceId: string;
@@ -370,6 +373,86 @@ export class AccountDO extends DurableObject<Env> {
 
   async listSessions(): Promise<{ sessions: PublicSessionInfo[] }> {
     return { sessions: readPublicSessions(this.ctx.storage.sql, Date.now()) };
+  }
+
+  async mcpOAuthCode(
+    userId: string,
+    action:
+      | {
+          readonly mode: "create";
+          readonly clientId: string;
+          readonly clientName: string;
+          readonly redirectUri: string;
+          readonly codeChallenge: string;
+          readonly allowedServers?: readonly string[];
+        }
+      | {
+          readonly mode: "exchange";
+          readonly codeHash: string;
+          readonly clientId: string;
+          readonly redirectUri: string;
+          readonly computedChallenge: string;
+        },
+  ): Promise<
+    DoResult<
+      | { readonly code: string; readonly expiresAt: string }
+      | { readonly accessToken: string; readonly expiresIn: number; readonly deviceId: string }
+    >
+  > {
+    const armPending = (atMs: number) => this.alarms.prunePendingOAuth(atMs);
+    return captureDoResult(async () => {
+      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
+      if (action.mode === "create") {
+        const normalizedAllowed = normalizeAllowedServers(action.allowedServers);
+        const rawCode = generateOAuthAuthCode(userId);
+        const codeHash = await hashOAuthAuthCode(rawCode);
+        return this.sessionLock.runExclusive(async () => {
+          const now = Date.now();
+          const expiresAtMs = now + OAUTH_CODE_TTL_MS;
+          await armPendingOAuthPruneAlarm(this.ctx.storage.sql, armPending, expiresAtMs, now);
+          insertOAuthAuthCodeRow(this.ctx.storage.sql, {
+            codeHash,
+            clientId: action.clientId,
+            clientName: action.clientName,
+            redirectUri: action.redirectUri,
+            codeChallenge: action.codeChallenge,
+            allowedServersJson: normalizedAllowed !== undefined ? JSON.stringify(normalizedAllowed) : null,
+            createdAtMs: now,
+            expiresAtMs,
+          });
+          return { code: rawCode, expiresAt: new Date(expiresAtMs).toISOString() };
+        });
+      }
+
+      const newDeviceId = crypto.randomUUID();
+      const accessToken = generateDeviceToken(userId);
+      const newTokenHash = await sha256Hex(accessToken);
+      return this.sessionLock.runExclusive(async () => {
+        const now = Date.now();
+        const expiresIn = DEFAULT_SESSION_TTL_SECONDS;
+        const newExpiresAtMs = now + expiresIn * 1000;
+        const prevEarliest = queryEarliestSessionExpiry(this.ctx.storage.sql);
+        const alarmAt = computeNextPruneAlarmTime(computeEarliestPruneTarget(prevEarliest, newExpiresAtMs), now);
+        if (alarmAt !== null) {
+          await this.alarms.pruneExpiredSessions(alarmAt);
+        }
+        const exchanged = consumeAndExchangeOAuthCodeAtomic(this.ctx.storage, {
+          codeHash: action.codeHash,
+          clientId: action.clientId,
+          redirectUri: action.redirectUri,
+          computedChallenge: action.computedChallenge,
+          nowMs: now,
+          newDeviceId,
+          newTokenHash,
+          newCreatedAt: new Date(now).toISOString(),
+          newExpiresAtMs,
+        });
+        if (!exchanged.ok) {
+          throw new HttpError(400, exchanged.reason, undefined, "invalid_grant");
+        }
+        return { accessToken, expiresIn, deviceId: newDeviceId };
+      });
+    });
   }
 
   async webHandoff(
@@ -1278,9 +1361,19 @@ export class AccountDO extends DurableObject<Env> {
     caller?: RpcCallerContext,
   ): Promise<DoResult<McpToolCallResult>> {
     const deviceId = caller?.deviceId ?? "unknown";
+    const executeUpstream = () => this.executeUpstreamToolCall(userId, input, selfOrigin);
+    const armPruneCallLog = (atMs: number) => this.alarms.pruneCallLog(atMs);
     return captureDoResult(() =>
       this.rpcLimiter.run(deviceId, () =>
-        this.runAuditedToolCall(userId, input, selfOrigin, deviceId, caller?.allowedServers),
+        runAuditedRpcCall({
+          sql: this.ctx.storage.sql,
+          auditLock: this.auditLock,
+          armPruneCallLog,
+          input,
+          deviceId,
+          allowedServers: caller?.allowedServers,
+          executeUpstream,
+        }),
       ),
     );
   }
@@ -1360,24 +1453,6 @@ export class AccountDO extends DurableObject<Env> {
 
       const catalogRows = queryToolCatalogRows(this.ctx.storage.sql, allowedServers);
       return searchToolCatalogRows(catalogRows, query.query, query.limit);
-    });
-  }
-
-  private async runAuditedToolCall(
-    userId: string,
-    input: RpcCallInput,
-    selfOrigin: string,
-    deviceId: string,
-    allowedServers?: readonly string[],
-  ): Promise<McpToolCallResult> {
-    return runAuditedRpcCall({
-      sql: this.ctx.storage.sql,
-      auditLock: this.auditLock,
-      armPruneCallLog: (atMs) => this.alarms.pruneCallLog(atMs),
-      input,
-      deviceId,
-      allowedServers,
-      executeUpstream: () => this.executeUpstreamToolCall(userId, input, selfOrigin),
     });
   }
 
@@ -1883,37 +1958,6 @@ async function rescheduleAccountAlarms(
   }
 }
 
-async function ensureAccountMetaRow(
-  sql: SqlStorage,
-  userId: string,
-  selfOrigin?: string,
-): Promise<AccountMetaRow> {
-  const existing = readAccountMetaRow(sql);
-  if (existing) {
-    if (selfOrigin && existing.self_origin !== selfOrigin) {
-      sql.exec("UPDATE account_meta SET self_origin = ? WHERE id = 1", selfOrigin);
-      return { ...existing, self_origin: selfOrigin };
-    }
-    return existing;
-  }
-
-  const userSlug = await computeUserSlug(userId);
-  sql.exec(
-    `INSERT INTO account_meta (id, user_id, user_slug, config_version, self_origin, created_at)
-     VALUES (1, ?, ?, 0, ?, ?)
-     ON CONFLICT(id) DO NOTHING`,
-    userId,
-    userSlug,
-    selfOrigin ?? null,
-    new Date().toISOString(),
-  );
-  const created = readAccountMetaRow(sql);
-  if (!created) {
-    throw new HttpError(500, "Failed to initialize account metadata");
-  }
-  return created;
-}
-
 async function scheduleFollowupSyncOp(
   ops: InstanceType<
     typeof Durability<{
@@ -1940,48 +1984,6 @@ async function scheduleFollowupSyncOp(
   }
 }
 
-async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult<T>> {
-  try {
-    return { ok: true, value: await fn() };
-  } catch (err) {
-    if (err instanceof HttpError) {
-      return {
-        ok: false,
-        status: err.status,
-        error: err.message,
-        ...(err.details !== undefined ? { details: err.details } : {}),
-        ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
-        ...(err.extra !== undefined ? { extra: err.extra } : {}),
-      };
-    }
-    if (err instanceof McpCloudflareAccessError) {
-      return {
-        ok: false,
-        status: err.status,
-        error: err.message,
-        errorCode: err.errorCode,
-        extra: { url: err.url },
-      };
-    }
-    if (err instanceof McpTimeoutError) {
-      return {
-        ok: false,
-        status: err.status,
-        error: err.message,
-        errorCode: "upstream_timeout",
-      };
-    }
-    if (err instanceof McpRpcError) {
-      return {
-        ok: false,
-        status: 502,
-        error: err.message,
-        code: err.code,
-      };
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: 500, error: message };
-  }
-}
+
 
 

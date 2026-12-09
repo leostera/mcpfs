@@ -4,7 +4,8 @@ import {
   type OAuthClient,
   type OAuthGrant,
 } from "../mcp-oauth";
-import { decryptJsonEnvelope } from "../secrets";
+import { computeUserSlug, decryptJsonEnvelope } from "../secrets";
+import { constantTimeEqualStrings } from "./mcp-oauth-as";
 import {
   HttpError,
   isRecord,
@@ -198,6 +199,18 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     );
     CREATE INDEX IF NOT EXISTS idx_web_handoffs_expires
       ON web_handoffs (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+      code_hash TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      client_name TEXT NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      code_challenge TEXT NOT NULL,
+      allowed_servers_json TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_expires
+      ON oauth_auth_codes (expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_device_sessions_expires
       ON device_sessions (expires_at_ms);
     CREATE TABLE IF NOT EXISTS oauth_flows (
@@ -531,6 +544,144 @@ export function insertWebHandoffRow(
   );
 }
 
+export async function ensureAccountMetaRow(
+  sql: SqlStorage,
+  userId: string,
+  selfOrigin?: string,
+): Promise<AccountMetaRow> {
+  const existing = readAccountMetaRow(sql);
+  if (existing) {
+    if (selfOrigin && existing.self_origin !== selfOrigin) {
+      sql.exec("UPDATE account_meta SET self_origin = ? WHERE id = 1", selfOrigin);
+      return { ...existing, self_origin: selfOrigin };
+    }
+    return existing;
+  }
+
+  const userSlug = await computeUserSlug(userId);
+  sql.exec(
+    `INSERT INTO account_meta (id, user_id, user_slug, config_version, self_origin, created_at)
+     VALUES (1, ?, ?, 0, ?, ?)
+     ON CONFLICT(id) DO NOTHING`,
+    userId,
+    userSlug,
+    selfOrigin ?? null,
+    new Date().toISOString(),
+  );
+  const created = readAccountMetaRow(sql);
+  if (!created) {
+    throw new HttpError(500, "Failed to initialize account metadata");
+  }
+  return created;
+}
+
+export interface OAuthAuthCodeRow {
+  [key: string]: SqlStorageValue;
+  code_hash: string;
+  client_id: string;
+  client_name: string;
+  redirect_uri: string;
+  code_challenge: string;
+  allowed_servers_json: string | null;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
+export function insertOAuthAuthCodeRow(
+  sql: SqlStorage,
+  row: {
+    readonly codeHash: string;
+    readonly clientId: string;
+    readonly clientName: string;
+    readonly redirectUri: string;
+    readonly codeChallenge: string;
+    readonly allowedServersJson: string | null;
+    readonly createdAtMs: number;
+    readonly expiresAtMs: number;
+  },
+): void {
+  sql.exec(
+    `INSERT INTO oauth_auth_codes (
+       code_hash, client_id, client_name, redirect_uri, code_challenge,
+       allowed_servers_json, created_at_ms, expires_at_ms
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.codeHash,
+    row.clientId,
+    row.clientName,
+    row.redirectUri,
+    row.codeChallenge,
+    row.allowedServersJson,
+    row.createdAtMs,
+    row.expiresAtMs,
+  );
+}
+
+export function consumeAndExchangeOAuthCodeAtomic(
+  storage: DurableObjectStorage,
+  input: {
+    readonly codeHash: string;
+    readonly clientId: string;
+    readonly redirectUri: string;
+    readonly computedChallenge: string;
+    readonly nowMs: number;
+    readonly newDeviceId: string;
+    readonly newTokenHash: string;
+    readonly newCreatedAt: string;
+    readonly newExpiresAtMs: number;
+  },
+):
+  | { readonly ok: true; readonly clientName: string; readonly allowedServers?: readonly string[] }
+  | { readonly ok: false; readonly reason: string } {
+  return storage.transactionSync(() => {
+    const rows = storage.sql
+      .exec<OAuthAuthCodeRow>(
+        `DELETE FROM oauth_auth_codes
+         WHERE code_hash = ? AND expires_at_ms > ?
+         RETURNING code_hash, client_id, client_name, redirect_uri, code_challenge,
+                   allowed_servers_json, created_at_ms, expires_at_ms`,
+        input.codeHash,
+        input.nowMs,
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) {
+      return { ok: false as const, reason: "Authorization code is invalid, expired, or already used" };
+    }
+    if (row.client_id !== input.clientId) {
+      return { ok: false as const, reason: "Authorization code does not match client_id" };
+    }
+    if (row.redirect_uri !== input.redirectUri) {
+      return { ok: false as const, reason: "Authorization code does not match redirect_uri" };
+    }
+    if (!constantTimeEqualStrings(input.computedChallenge, row.code_challenge)) {
+      return { ok: false as const, reason: "Invalid PKCE code_verifier" };
+    }
+
+    storage.sql.exec(
+      `DELETE FROM device_sessions
+       WHERE kind != 'web' AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,
+      row.client_name,
+    );
+    storage.sql.exec(
+      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
+       VALUES (?, ?, 'device', ?, ?, ?, ?)`,
+      input.newDeviceId,
+      row.client_name,
+      input.newTokenHash,
+      input.newCreatedAt,
+      input.newExpiresAtMs,
+      row.allowed_servers_json,
+    );
+    const allowedServers = parseStoredAllowedServers(row.allowed_servers_json);
+    return {
+      ok: true as const,
+      clientName: row.client_name,
+      ...(allowedServers !== undefined ? { allowedServers } : {}),
+    };
+  });
+}
+
 export function consumeWebHandoffRow(sql: SqlStorage, tokenHash: string, nowMs: number): boolean {
   const rows = sql
     .exec<{ [key: string]: SqlStorageValue; token_hash: string }>(
@@ -739,6 +890,9 @@ export function queryEarliestPendingOAuthExpiry(sql: SqlStorage): number | null 
     sql
       .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM web_handoffs")
       .toArray()[0]?.min_val,
+    sql
+      .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM oauth_auth_codes")
+      .toArray()[0]?.min_val,
   ].filter((v): v is number => typeof v === "number");
   if (candidates.length === 0) return null;
   return Math.min(...candidates);
@@ -748,6 +902,7 @@ export function pruneExpiredPendingOAuthRows(sql: SqlStorage, nowMs: number): vo
   sql.exec("DELETE FROM pending_oauth_servers WHERE expires_at_ms <= ?", nowMs);
   sql.exec("DELETE FROM oauth_flows WHERE expires_at_ms <= ?", nowMs);
   sql.exec("DELETE FROM web_handoffs WHERE expires_at_ms <= ?", nowMs);
+  sql.exec("DELETE FROM oauth_auth_codes WHERE expires_at_ms <= ?", nowMs);
 }
 
 export function replaceToolCatalogAtomic(

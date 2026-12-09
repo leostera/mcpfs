@@ -17,6 +17,7 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     login: unimplemented,
     verifyDeviceToken: unimplemented,
     listSessions: unimplemented,
+    mcpOAuthCode: unimplemented,
     webHandoff: unimplemented,
     revokeSession: unimplemented,
     revokeAllSessions: unimplemented,

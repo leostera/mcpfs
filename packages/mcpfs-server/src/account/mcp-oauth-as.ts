@@ -1,0 +1,722 @@
+import {
+  escapeHtml,
+  parseNormalizedEmail,
+} from "../email-auth";
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from "../secrets";
+import { HttpError, isRecord, type PublicServerInfo } from "../types";
+import { sanitizeWebReturnTo } from "./web-auth";
+
+export const OAUTH_CODE_TTL_MS = 5 * 60_000;
+export const OAUTH_CLIENT_TTL_MS = 90 * 24 * 60 * 60_000;
+export const OAUTH_CSRF_COOKIE_NAME = "mcpfs_oauth_csrf";
+
+const OAUTH_CODE_PREFIX = "mcpfs_code_";
+const OAUTH_CODE_SECRET_BYTES = 32;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const PKCE_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+
+export interface RegisteredOAuthClient {
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly redirectUris: readonly string[];
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface ParsedOAuthAuthCode {
+  readonly userId: string;
+  readonly fullCode: string;
+}
+
+export interface OAuthAuthorizeParams {
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly codeChallenge: string;
+  readonly codeChallengeMethod: "S256";
+  readonly state: string | null;
+  readonly scope: string;
+}
+
+export interface OAuthTokenInput {
+  readonly grantType: string;
+  readonly code: string;
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly codeVerifier: string;
+}
+
+export function buildMcpCorsHeaders(): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers":
+      "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+    "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+export function handleMcpCorsPreflight(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: buildMcpCorsHeaders(),
+  });
+}
+
+export function withMcpCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(buildMcpCorsHeaders())) {
+    if (!headers.has(k)) {
+      headers.set(k, v);
+    }
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export function buildMcpWwwAuthenticateHeader(origin: string): string {
+  return `Bearer realm="mcpfs", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`;
+}
+
+export function handleProtectedResourceMetadata(url: URL): Response {
+  return Response.json(
+    {
+      resource: `${url.origin}/mcp`,
+      authorization_servers: [url.origin],
+      bearer_methods_supported: ["header"],
+      scopes_supported: ["mcp"],
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, max-age=300",
+        ...buildMcpCorsHeaders(),
+      },
+    },
+  );
+}
+
+export function handleAuthorizationServerMetadata(url: URL): Response {
+  return Response.json(
+    {
+      issuer: url.origin,
+      authorization_endpoint: `${url.origin}/oauth/authorize`,
+      token_endpoint: `${url.origin}/oauth/token`,
+      registration_endpoint: `${url.origin}/oauth/register`,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+      scopes_supported: ["mcp"],
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, max-age=300",
+        ...buildMcpCorsHeaders(),
+      },
+    },
+  );
+}
+
+export function validateOAuthRedirectUri(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Each redirect_uri must be a string", undefined, "invalid_redirect_uri");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\s\r\n\0]/.test(trimmed)) {
+    throw new HttpError(400, "Invalid redirect_uri format", undefined, "invalid_redirect_uri");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HttpError(400, "Malformed redirect_uri URL", undefined, "invalid_redirect_uri");
+  }
+  if (parsed.hash !== "") {
+    throw new HttpError(
+      400,
+      "redirect_uri must not contain a fragment component",
+      undefined,
+      "invalid_redirect_uri",
+    );
+  }
+  const proto = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase();
+  if (proto === "https:") {
+    if (!host) {
+      throw new HttpError(400, "redirect_uri requires a hostname", undefined, "invalid_redirect_uri");
+    }
+    return trimmed;
+  }
+  if (proto === "http:" && (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1")) {
+    return trimmed;
+  }
+  throw new HttpError(
+    400,
+    "redirect_uri must use https:// (or http://localhost / http://127.0.0.1)",
+    undefined,
+    "invalid_redirect_uri",
+  );
+}
+
+export function parseOAuthRegisterInput(rawBody: unknown): {
+  readonly clientName: string;
+  readonly redirectUris: readonly string[];
+} {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Registration payload must be a JSON object", undefined, "invalid_client_metadata");
+  }
+  const rawUris = rawBody.redirect_uris;
+  if (!Array.isArray(rawUris) || rawUris.length === 0 || rawUris.length > 20) {
+    throw new HttpError(
+      400,
+      "Field 'redirect_uris' must be a non-empty array of up to 20 URIs",
+      undefined,
+      "invalid_redirect_uri",
+    );
+  }
+  const seen = new Set<string>();
+  const redirectUris: string[] = [];
+  for (const item of rawUris) {
+    const uri = validateOAuthRedirectUri(item);
+    if (!seen.has(uri)) {
+      seen.add(uri);
+      redirectUris.push(uri);
+    }
+  }
+  const rawName = rawBody.client_name;
+  let clientName = "";
+  if (typeof rawName === "string") {
+    clientName = rawName.trim().replace(/[\r\n\0]/g, "").slice(0, 80);
+  }
+  if (!clientName) {
+    try {
+      clientName = new URL(redirectUris[0] ?? "").hostname || "MCP Client";
+    } catch {
+      clientName = "MCP Client";
+    }
+  }
+  return { clientName, redirectUris };
+}
+
+export function generateOAuthClientId(): string {
+  const bytes = new Uint8Array(18);
+  crypto.getRandomValues(bytes);
+  return `mcpfs_client_${base64UrlEncode(bytes)}`;
+}
+
+export function generateOAuthAuthCode(userId: string): string {
+  const userPart = base64UrlEncode(encoder.encode(userId));
+  const secretBytes = new Uint8Array(OAUTH_CODE_SECRET_BYTES);
+  crypto.getRandomValues(secretBytes);
+  return `${OAUTH_CODE_PREFIX}${userPart}.${base64UrlEncode(secretBytes)}`;
+}
+
+export function parseOAuthAuthCode(raw: string): ParsedOAuthAuthCode | null {
+  if (!raw.startsWith(OAUTH_CODE_PREFIX)) return null;
+  const body = raw.slice(OAUTH_CODE_PREFIX.length);
+  const dot = body.indexOf(".");
+  if (dot <= 0 || dot === body.length - 1 || body.indexOf(".", dot + 1) !== -1) {
+    return null;
+  }
+  const userPart = body.slice(0, dot);
+  const secretPart = body.slice(dot + 1);
+  if (!BASE64URL_RE.test(userPart) || !BASE64URL_RE.test(secretPart) || secretPart.length < 32) {
+    return null;
+  }
+  try {
+    const userBytes = base64UrlDecode(userPart);
+    if (userBytes.length === 0) return null;
+    const userId = decoder.decode(userBytes).trim();
+    if (!userId) return null;
+    return { userId, fullCode: raw };
+  } catch {
+    return null;
+  }
+}
+
+export async function computePkceS256(codeVerifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(codeVerifier));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+export function constantTimeEqualStrings(a: string, b: string): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function parseAuthorizeParams(params: URLSearchParams): OAuthAuthorizeParams {
+  const responseType = params.get("response_type")?.trim() ?? "";
+  if (responseType !== "code") {
+    throw new HttpError(400, "Unsupported response_type (expected 'code')", undefined, "unsupported_response_type");
+  }
+  const clientId = params.get("client_id")?.trim() ?? "";
+  if (!clientId || clientId.length > 128) {
+    throw new HttpError(400, "Missing or invalid client_id", undefined, "invalid_request");
+  }
+  const redirectUri = params.get("redirect_uri")?.trim() ?? "";
+  if (!redirectUri) {
+    throw new HttpError(400, "Missing redirect_uri", undefined, "invalid_request");
+  }
+  const codeChallenge = params.get("code_challenge")?.trim() ?? "";
+  if (!BASE64URL_RE.test(codeChallenge) || codeChallenge.length < 43 || codeChallenge.length > 128) {
+    throw new HttpError(400, "Missing or invalid code_challenge", undefined, "invalid_request");
+  }
+  const codeChallengeMethod = params.get("code_challenge_method")?.trim() ?? "";
+  if (codeChallengeMethod !== "S256") {
+    throw new HttpError(
+      400,
+      "PKCE code_challenge_method must be 'S256'",
+      undefined,
+      "invalid_request",
+    );
+  }
+  const rawState = params.get("state");
+  const state = rawState !== null && rawState.length > 0 && rawState.length <= 512 ? rawState : null;
+  const scope = params.get("scope")?.trim() || "mcp";
+  return {
+    clientId,
+    redirectUri,
+    codeChallenge,
+    codeChallengeMethod: "S256",
+    state,
+    scope,
+  };
+}
+
+export async function parseTokenRequestBody(request: Request): Promise<OAuthTokenInput> {
+  const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
+  let grantType = "";
+  let code = "";
+  let clientId = "";
+  let redirectUri = "";
+  let codeVerifier = "";
+
+  if (contentType.includes("application/json")) {
+    let raw: unknown;
+    try {
+      raw = await request.json();
+    } catch {
+      throw new HttpError(400, "Invalid JSON token request body", undefined, "invalid_request");
+    }
+    if (!isRecord(raw)) {
+      throw new HttpError(400, "Token request body must be an object", undefined, "invalid_request");
+    }
+    grantType = typeof raw.grant_type === "string" ? raw.grant_type.trim() : "";
+    code = typeof raw.code === "string" ? raw.code.trim() : "";
+    clientId = typeof raw.client_id === "string" ? raw.client_id.trim() : "";
+    redirectUri = typeof raw.redirect_uri === "string" ? raw.redirect_uri.trim() : "";
+    codeVerifier = typeof raw.code_verifier === "string" ? raw.code_verifier.trim() : "";
+  } else {
+    const text = await request.text();
+    const form = new URLSearchParams(text);
+    grantType = form.get("grant_type")?.trim() ?? "";
+    code = form.get("code")?.trim() ?? "";
+    clientId = form.get("client_id")?.trim() ?? "";
+    redirectUri = form.get("redirect_uri")?.trim() ?? "";
+    codeVerifier = form.get("code_verifier")?.trim() ?? "";
+  }
+
+  if (grantType !== "authorization_code") {
+    throw new HttpError(
+      400,
+      "Unsupported grant_type (expected 'authorization_code')",
+      undefined,
+      "unsupported_grant_type",
+    );
+  }
+  if (!code || !clientId || !redirectUri) {
+    throw new HttpError(
+      400,
+      "Fields 'code', 'client_id', and 'redirect_uri' are required",
+      undefined,
+      "invalid_request",
+    );
+  }
+  if (!PKCE_RE.test(codeVerifier)) {
+    throw new HttpError(
+      400,
+      "Field 'code_verifier' is required and must be 43..128 unreserved characters",
+      undefined,
+      "invalid_grant",
+    );
+  }
+  return { grantType, code, clientId, redirectUri, codeVerifier };
+}
+
+export function buildOAuthCsrfCookie(token: string, isHttps: boolean): string {
+  const parts = [
+    `${OAUTH_CSRF_COOKIE_NAME}=${token}`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/oauth/authorize",
+    "Max-Age=600",
+  ];
+  if (isHttps) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function clearOAuthCsrfCookie(isHttps: boolean): string {
+  const parts = [
+    `${OAUTH_CSRF_COOKIE_NAME}=`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/oauth/authorize",
+    "Max-Age=0",
+  ];
+  if (isHttps) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function generateOAuthCsrfToken(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export function oauthJsonError(
+  status: number,
+  error: string,
+  description: string,
+): Response {
+  return Response.json(
+    { error, error_description: description },
+    {
+      status,
+      headers: {
+        "Cache-Control": "no-store",
+        Pragma: "no-cache",
+        ...buildMcpCorsHeaders(),
+      },
+    },
+  );
+}
+
+export function buildAuthorizeRedirectUrl(
+  redirectUri: string,
+  params: Record<string, string | null | undefined>,
+): string {
+  const target = new URL(redirectUri);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== null && value !== undefined && value.length > 0) {
+      target.searchParams.set(key, value);
+    }
+  }
+  return target.toString();
+}
+
+export function renderOAuthErrorHtml(title: string, message: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeHtml(title)} · mcpfs</title>
+<style>${OAUTH_UI_CSS}</style>
+</head>
+<body>
+<main class="wrap">
+  <section class="card">
+    <div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>
+    <h1>${escapeHtml(title)}</h1>
+    <p class="desc">${escapeHtml(message)}</p>
+    <p class="hint">Close this tab and retry connecting from your MCP client.</p>
+  </section>
+</main>
+</body>
+</html>`;
+}
+
+export function renderOAuthConsentHtml(opts: {
+  readonly username: string;
+  readonly client: RegisteredOAuthClient;
+  readonly params: OAuthAuthorizeParams;
+  readonly servers: readonly PublicServerInfo[];
+  readonly csrfToken: string;
+}): string {
+  let redirectHost = opts.params.redirectUri;
+  try {
+    redirectHost = new URL(opts.params.redirectUri).host;
+  } catch {
+    // keep raw string
+  }
+
+  const serverItems = opts.servers
+    .map(
+      (srv) => `<label class="srv-item">
+        <input type="checkbox" name="server" value="${escapeHtml(srv.name)}" checked />
+        <span class="mono">${escapeHtml(srv.name)}</span>
+        <span class="srv-meta">${typeof srv.toolsCount === "number" ? `${srv.toolsCount} tools` : srv.status ?? "ready"}</span>
+      </label>`,
+    )
+    .join("");
+
+  const scopeSelectorHtml =
+    opts.servers.length > 0
+      ? `<fieldset class="scope-box">
+          <legend>Server access</legend>
+          <label class="radio-row">
+            <input type="radio" name="scope_mode" value="all" checked id="scope-all" />
+            <span>All servers (including future apps)</span>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="scope_mode" value="selected" id="scope-selected" />
+            <span>Only selected servers</span>
+          </label>
+          <div class="srv-list" id="srv-list" hidden>${serverItems}</div>
+        </fieldset>`
+      : `<input type="hidden" name="scope_mode" value="all" />`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Authorize ${escapeHtml(opts.client.clientName)} · mcpfs</title>
+<style>${OAUTH_UI_CSS}</style>
+</head>
+<body>
+<main class="wrap">
+  <section class="card">
+    <div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>
+    <h1>Allow ${escapeHtml(opts.client.clientName)} to connect?</h1>
+    <p class="desc">
+      <strong>${escapeHtml(opts.client.clientName)}</strong> (<span class="mono">${escapeHtml(redirectHost)}</span>)
+      wants to access MCP tools for <strong>@${escapeHtml(opts.username)}</strong>.
+    </p>
+    <p class="hint">This client will appear under <strong>Devices</strong> in <span class="mono">/apps</span> and can be revoked in one click at any time.</p>
+    <form method="POST" action="/oauth/authorize" id="consent-form">
+      <input type="hidden" name="csrf" value="${escapeHtml(opts.csrfToken)}" />
+      <input type="hidden" name="response_type" value="code" />
+      <input type="hidden" name="client_id" value="${escapeHtml(opts.params.clientId)}" />
+      <input type="hidden" name="redirect_uri" value="${escapeHtml(opts.params.redirectUri)}" />
+      <input type="hidden" name="code_challenge" value="${escapeHtml(opts.params.codeChallenge)}" />
+      <input type="hidden" name="code_challenge_method" value="S256" />
+      <input type="hidden" name="scope" value="${escapeHtml(opts.params.scope)}" />
+      ${opts.params.state !== null ? `<input type="hidden" name="state" value="${escapeHtml(opts.params.state)}" />` : ""}
+      ${scopeSelectorHtml}
+      <div class="actions">
+        <button class="btn" type="submit" name="decision" value="deny">Deny</button>
+        <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+      </div>
+    </form>
+  </section>
+</main>
+<script>
+(function(){
+  var all = document.getElementById("scope-all");
+  var sel = document.getElementById("scope-selected");
+  var list = document.getElementById("srv-list");
+  if (!all || !sel || !list) return;
+  function sync(){ list.hidden = !sel.checked; }
+  all.addEventListener("change", sync);
+  sel.addEventListener("change", sync);
+  sync();
+})();
+</script>
+</body>
+</html>`;
+}
+
+export function renderOAuthSignInHtml(opts: {
+  readonly client: RegisteredOAuthClient;
+  readonly returnTo: string;
+  readonly tenantSubdomain: string | null;
+}): string {
+  const safeReturn = sanitizeWebReturnTo(opts.returnTo) ?? "/apps";
+  const payload = JSON.stringify({
+    clientName: opts.client.clientName,
+    returnTo: safeReturn,
+    tenant: opts.tenantSubdomain,
+  })
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sign in to authorize ${escapeHtml(opts.client.clientName)} · mcpfs</title>
+<style>${OAUTH_UI_CSS}</style>
+</head>
+<body>
+<main class="wrap">
+  <section class="card" id="signin-root"></section>
+</main>
+<script id="oauth-signin-boot" type="application/json">${payload}</script>
+<script>
+(function(){
+  var boot = JSON.parse(document.getElementById("oauth-signin-boot").textContent || "{}");
+  var root = document.getElementById("signin-root");
+  var st = { step: "email", email: "", code: "", claimToken: "", username: "", devCode: null, err: null, busy: false };
+  function esc(v){ return String(v||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+  async function post(path, body){
+    var res = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "mcpfs-web" },
+      body: JSON.stringify(body)
+    });
+    var data = {};
+    try { data = await res.json(); } catch {}
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+  function render(){
+    var errHtml = st.err ? '<div class="alert err">' + esc(st.err) + '</div>' : '';
+    var header = '<div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>';
+    if (st.step === "email") {
+      root.innerHTML = header
+        + '<h1>Sign in to authorize ' + esc(boot.clientName) + '</h1>'
+        + '<p class="desc">Sign in to your mcpfs account' + (boot.tenant ? ' (<strong>@' + esc(boot.tenant) + '</strong>)' : '') + ' to review and approve this connection.</p>'
+        + errHtml
+        + '<form id="f-email"><div class="field"><label for="i-email">Email address</label>'
+        + '<input id="i-email" type="email" required autocomplete="email" placeholder="you@example.com" value="' + esc(st.email) + '" /></div>'
+        + '<button class="btn btn-primary full" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Sending code…" : "Continue with email") + '</button></form>';
+      document.getElementById("f-email").addEventListener("submit", async function(ev){
+        ev.preventDefault();
+        st.email = document.getElementById("i-email").value.trim();
+        st.busy = true; st.err = null; render();
+        try {
+          var r = await post("/api/auth/start", { email: st.email, web: true, returnTo: boot.returnTo });
+          st.devCode = r.devCode || null;
+          st.step = "code";
+        } catch (e) { st.err = e.message; }
+        st.busy = false; render();
+      });
+    } else if (st.step === "code") {
+      root.innerHTML = header
+        + '<h1>Enter your 6-digit code</h1>'
+        + '<p class="desc">We sent a sign-in link and code to <strong>' + esc(st.email) + '</strong>.</p>'
+        + (st.devCode ? '<div class="alert ok">Local dev code: <code class="mono">' + esc(st.devCode) + '</code></div>' : '')
+        + errHtml
+        + '<form id="f-code"><div class="field"><label for="i-code">6-digit code</label>'
+        + '<input id="i-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="123456" value="' + esc(st.code) + '" /></div>'
+        + '<div class="actions"><button class="btn" type="button" id="b-back">Back</button>'
+        + '<button class="btn btn-primary" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Verifying…" : "Verify &amp; continue") + '</button></div></form>';
+      document.getElementById("b-back").addEventListener("click", function(){ st.step = "email"; st.err = null; render(); });
+      document.getElementById("f-code").addEventListener("submit", async function(ev){
+        ev.preventDefault();
+        st.code = document.getElementById("i-code").value.trim();
+        st.busy = true; st.err = null; render();
+        try {
+          var r = await post("/api/auth/complete", { email: st.email, code: st.code, web: true, returnTo: boot.returnTo });
+          if (r.status === "needs_username") {
+            st.claimToken = r.claimToken; st.username = r.suggestedUsername || ""; st.step = "claim";
+          } else {
+            window.location.assign(r.redirectUrl || boot.returnTo || "/apps");
+            return;
+          }
+        } catch (e) { st.err = e.message; }
+        st.busy = false; render();
+      });
+    } else {
+      root.innerHTML = header
+        + '<h1>Pick your username</h1>'
+        + '<p class="desc">Finish creating your mcpfs account to authorize <strong>' + esc(boot.clientName) + '</strong>.</p>'
+        + errHtml
+        + '<form id="f-claim"><div class="field"><label for="i-user">Username</label>'
+        + '<input id="i-user" type="text" required minlength="2" maxlength="32" value="' + esc(st.username) + '" /></div>'
+        + '<button class="btn btn-primary full" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Creating…" : "Create account &amp; continue") + '</button></form>';
+      document.getElementById("f-claim").addEventListener("submit", async function(ev){
+        ev.preventDefault();
+        st.username = document.getElementById("i-user").value.trim();
+        st.busy = true; st.err = null; render();
+        try {
+          var r = await post("/api/auth/complete", { claimToken: st.claimToken, username: st.username, web: true, returnTo: boot.returnTo });
+          window.location.assign(r.redirectUrl || boot.returnTo || "/apps");
+          return;
+        } catch (e) { st.err = e.message; }
+        st.busy = false; render();
+      });
+    }
+  }
+  render();
+})();
+</script>
+</body>
+</html>`;
+}
+
+export async function hashOAuthAuthCode(rawCode: string): Promise<string> {
+  return sha256Hex(`mcpfs:oauth-code:v1:${rawCode}`);
+}
+
+export function normalizeSafeEmailForOAuth(raw: string): string {
+  return parseNormalizedEmail(raw);
+}
+
+const OAUTH_UI_CSS = `
+:root {
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --ink: #09090b;
+  --ink-2: #52525b;
+  --ink-3: #71717a;
+  --hair: rgba(9, 9, 11, 0.12);
+  --primary: #09090b;
+  --primary-ink: #ffffff;
+  --ok-bg: rgba(22, 163, 74, 0.1);
+  --ok: #15803d;
+  --err-bg: rgba(220, 38, 38, 0.1);
+  --err: #b91c1c;
+  color-scheme: light;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #09090b;
+    --surface: #111114;
+    --ink: #fafafa;
+    --ink-2: #a1a1aa;
+    --ink-3: #71717a;
+    --hair: rgba(255, 255, 255, 0.12);
+    --primary: #fafafa;
+    --primary-ink: #09090b;
+    --ok-bg: rgba(34, 197, 94, 0.14);
+    --ok: #4ade80;
+    --err-bg: rgba(239, 68, 68, 0.15);
+    --err: #f87171;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
+.wrap { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+.card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--hair); border-radius: 14px; padding: 26px; }
+.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.02em; }
+.brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--primary); color: var(--primary-ink); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+h1 { margin: 14px 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
+.desc { margin: 0 0 12px; font-size: 13.5px; color: var(--ink-2); line-height: 1.5; }
+.hint { margin: 0 0 16px; font-size: 12.5px; color: var(--ink-3); line-height: 1.45; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.92em; }
+.field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+.field label { font-size: 12px; font-weight: 500; color: var(--ink-2); }
+.field input { height: 36px; padding: 0 10px; border: 1px solid var(--hair); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13.5px; }
+.scope-box { border: 1px solid var(--hair); border-radius: 10px; padding: 12px; margin: 0 0 16px; }
+.scope-box legend { font-size: 12px; font-weight: 600; color: var(--ink-2); padding: 0 4px; }
+.radio-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 4px 0; cursor: pointer; }
+.srv-list { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; }
+.srv-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
+.srv-meta { margin-left: auto; font-size: 11.5px; color: var(--ink-3); }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.btn { height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--hair); background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
+.btn.full { width: 100%; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.alert { padding: 9px 12px; border-radius: 8px; font-size: 12.5px; margin-bottom: 14px; }
+.alert.err { background: var(--err-bg); color: var(--err); }
+.alert.ok { background: var(--ok-bg); color: var(--ok); }
+`;

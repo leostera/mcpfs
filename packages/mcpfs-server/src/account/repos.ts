@@ -5,6 +5,7 @@ import {
   computeNextPruneAlarmTime,
   type AsyncMutex,
 } from "../sync-lock";
+import { McpCloudflareAccessError, McpRpcError, McpTimeoutError } from "../mcp-client";
 import { HttpError, type McpToolCallResult, type RpcCallInput } from "../types";
 import {
   queryEarliestCallLogAt,
@@ -13,6 +14,62 @@ import {
   writeSyncStateRow,
   type AccountMetaRow,
 } from "./store";
+
+export type DoResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly code?: number;
+      readonly errorCode?: string;
+      readonly details?: unknown;
+      readonly extra?: Record<string, unknown>;
+    };
+
+export async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult<T>> {
+  try {
+    return { ok: true, value: await fn() };
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return {
+        ok: false,
+        status: err.status,
+        error: err.message,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+        ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
+        ...(err.extra !== undefined ? { extra: err.extra } : {}),
+      };
+    }
+    if (err instanceof McpCloudflareAccessError) {
+      return {
+        ok: false,
+        status: err.status,
+        error: err.message,
+        errorCode: err.errorCode,
+        extra: { url: err.url },
+      };
+    }
+    if (err instanceof McpTimeoutError) {
+      return {
+        ok: false,
+        status: err.status,
+        error: err.message,
+        errorCode: "upstream_timeout",
+      };
+    }
+    if (err instanceof McpRpcError) {
+      return {
+        ok: false,
+        status: 502,
+        error: err.message,
+        code: err.code,
+      };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 500, error: message };
+  }
+}
 
 const CALL_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const encoder = new TextEncoder();

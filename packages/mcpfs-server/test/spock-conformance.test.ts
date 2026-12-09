@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
 import { findSpockBinary } from "vitest-spock/node";
+import { computePkceS256 } from "../src/account/mcp-oauth-as";
 import { FIXTURE_EXPECTED_SECRET, FIXTURE_OAUTH_ACCESS_TOKEN } from "../src/fixture-mcp";
 import { isRecord } from "../src/types";
 
@@ -1325,6 +1326,201 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     await jsonFetch(`/api/sessions/${encodeURIComponent(studioId)}`, {
       method: "DELETE",
       headers: bearerHeaders(studioToken),
+    });
+  });
+
+  test("completes full MCP OAuth 2.1 flow (RFC 9728 + RFC 8414 + RFC 7591 + PKCE S256) and invokes POST /mcp", async () => {
+    // 1. Unauthenticated POST /mcp -> 401 with WWW-Authenticate resource_metadata
+    const unauthMcp = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    expect(unauthMcp.status).toBe(401);
+    expect(unauthMcp.headers.get("www-authenticate")).toContain("oauth-protected-resource/mcp");
+    const prmRes = await fetch(`${BASE_URL}/.well-known/oauth-protected-resource/mcp`);
+    expect(prmRes.status).toBe(200);
+    const asRes = await fetch(`${BASE_URL}/.well-known/oauth-authorization-server`);
+    expect(asRes.status).toBe(200);
+
+    // 2. Dynamic Client Registration (RFC 7591)
+    const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    const regRes = await fetch(`${BASE_URL}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "ChatGPT",
+        redirect_uris: [redirectUri],
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const regRaw: unknown = await regRes.json();
+    if (!isRecord(regRaw)) throw new Error("Expected registration object");
+    const clientId = requireString(regRaw, "client_id");
+
+    // 3. Establish an authenticated web session cookie for the owner account
+    const cliLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "oauth-as-owner" }),
+    });
+    const cliToken = requireString(cliLogin, "token");
+    const cliDeviceId = requireString(cliLogin, "deviceId");
+    const handoff = await jsonFetch("/api/auth/web-handoff", {
+      method: "POST",
+      headers: bearerHeaders(cliToken),
+    });
+    const redeem = await fetch(requireString(handoff, "webLoginUrl"), { redirect: "manual" });
+    const webCookie = (redeem.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    const mintAuthCode = async (verifier: string, state: string): Promise<string> => {
+      const challenge = await computePkceS256(verifier);
+      const authUrl = `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(state)}`;
+      const getConsent = await fetch(authUrl, { headers: { Cookie: webCookie } });
+      expect(getConsent.status).toBe(200);
+      const csrfCookie = (getConsent.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const csrfVal = csrfCookie.split("=")[1] ?? "";
+      const postApprove = await fetch(`${BASE_URL}/oauth/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: BASE_URL,
+          Cookie: `${webCookie}; ${csrfCookie}`,
+        },
+        body: new URLSearchParams({
+          csrf: csrfVal,
+          decision: "approve",
+          scope_mode: "all",
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          state,
+        }).toString(),
+      });
+      expect(postApprove.status).toBe(302);
+      const loc = new URL(postApprove.headers.get("location") ?? "");
+      expect(loc.searchParams.get("state")).toBe(state);
+      return loc.searchParams.get("code") ?? "";
+    };
+
+    // 4. Wrong PKCE code_verifier -> 400 invalid_grant
+    const badPkceCode = await mintAuthCode("good-verifier-1234567890-abcdefghijklmnopqrstuvwxyz", "st-bad-pkce");
+    const badPkceRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: badPkceCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: "wrong-verifier-1234567890-abcdefghijklmnopqrstuvwxyz",
+      }).toString(),
+    });
+    expect(badPkceRes.status).toBe(400);
+    expect(await badPkceRes.json()).toMatchObject({ error: "invalid_grant" });
+
+    // 5. Mismatched redirect_uri -> 400 invalid_grant
+    const badUriVerifier = "uri-verifier-1234567890-abcdefghijklmnopqrstuvwxyz-123";
+    const badUriCode = await mintAuthCode(badUriVerifier, "st-bad-uri");
+    const badUriRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "authorization_code",
+        code: badUriCode,
+        client_id: clientId,
+        redirect_uri: "https://other.example.com/cb",
+        code_verifier: badUriVerifier,
+      }),
+    });
+    expect(badUriRes.status).toBe(400);
+    expect(await badUriRes.json()).toMatchObject({ error: "invalid_grant" });
+
+    // 6. Valid PKCE S256 exchange -> 200 with Bearer access_token
+    const validVerifier = "valid-verifier-1234567890-abcdefghijklmnopqrstuvwxyz-99";
+    const validCode = await mintAuthCode(validVerifier, "st-valid");
+    const tokenRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: validCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: validVerifier,
+      }).toString(),
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokenRaw: unknown = await tokenRes.json();
+    if (!isRecord(tokenRaw)) throw new Error("Expected token object");
+    const accessToken = requireString(tokenRaw, "access_token");
+    expect(tokenRaw.token_type).toBe("Bearer");
+
+    // 7. Replaying the same authorization code fails with 400 invalid_grant
+    const replayRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: validCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: validVerifier,
+      }).toString(),
+    });
+    expect(replayRes.status).toBe(400);
+    expect(await replayRes.json()).toMatchObject({ error: "invalid_grant" });
+
+    // 8. Use the minted OAuth access_token to call POST /mcp!
+    const mcpInit = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "ChatGPT", version: "1.0" } },
+      }),
+    });
+    expect(mcpInit.status).toBe(200);
+    expect(mcpInit.headers.get("Access-Control-Allow-Origin")).toBe("*");
+
+    // 9. Connected client appears in Devices (/api/sessions) as "ChatGPT" and 1-click revoke kills access_token!
+    const sessRes = await jsonFetch("/api/sessions", { headers: { Cookie: webCookie } });
+    const sessions = Array.isArray(sessRes.sessions) ? sessRes.sessions : [];
+    const chatGptSession = sessions.find((s) => isRecord(s) && s.deviceName === "ChatGPT");
+    expect(chatGptSession).toBeTruthy();
+    const chatGptId = isRecord(chatGptSession) ? requireString(chatGptSession, "deviceId") : "";
+
+    await jsonFetch(`/api/sessions/${encodeURIComponent(chatGptId)}`, {
+      method: "DELETE",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+
+    const afterRevokeMcp = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    expect(afterRevokeMcp.status).toBe(401);
+
+    // Cleanup
+    await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(cliDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(cliToken),
     });
   });
 });

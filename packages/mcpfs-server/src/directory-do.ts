@@ -2,6 +2,12 @@ import { DurableObject } from "cloudflare:workers";
 import { DurabilityAlarms, DurabilityScheduler } from "durability";
 import type { DoResult } from "./account-do";
 import {
+  generateOAuthClientId,
+  OAUTH_CLIENT_TTL_MS,
+  parseOAuthRegisterInput,
+  type RegisteredOAuthClient,
+} from "./account/mcp-oauth-as";
+import {
   AUTH_CODE_TTL_MS,
   AUTH_CODE_TTL_SECONDS,
   CLAIM_TOKEN_TTL_MS,
@@ -47,6 +53,15 @@ interface ClaimRow {
   [key: string]: SqlStorageValue;
   claim_hash: string;
   email: string;
+  expires_at_ms: number;
+}
+
+interface OAuthClientRow {
+  [key: string]: SqlStorageValue;
+  client_id: string;
+  client_name: string;
+  redirect_uris_json: string;
+  created_at_ms: number;
   expires_at_ms: number;
 }
 
@@ -119,6 +134,7 @@ export class DirectoryDO extends DurableObject<Env> {
       if (physicalAlarm === null || physicalAlarm < now - 60_000) {
         this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE expires_at_ms <= ?", now);
         this.ctx.storage.sql.exec("DELETE FROM username_claims WHERE expires_at_ms <= ?", now);
+        this.ctx.storage.sql.exec("DELETE FROM oauth_clients WHERE expires_at_ms <= ?", now);
         if (physicalAlarm !== null && physicalAlarm < now - 60_000) {
           await this.ctx.storage.deleteAlarm();
         }
@@ -160,6 +176,15 @@ export class DirectoryDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_username_claims_expires
         ON username_claims (expires_at_ms);
+      CREATE TABLE IF NOT EXISTS oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        client_name TEXT NOT NULL,
+        redirect_uris_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_oauth_clients_expires
+        ON oauth_clients (expires_at_ms);
     `);
   }
 
@@ -444,19 +469,84 @@ export class DirectoryDO extends DurableObject<Env> {
     return `${prefix.slice(0, 27)}-${digits}`;
   }
 
-  private earliestPendingExpiry(): number | null {
-    const chRows = this.ctx.storage.sql
-      .exec<MinExpiryRow>("SELECT MIN(expires_at_ms) AS min_exp FROM auth_challenges")
-      .toArray();
-    const clRows = this.ctx.storage.sql
-      .exec<MinExpiryRow>("SELECT MIN(expires_at_ms) AS min_exp FROM username_claims")
-      .toArray();
+  async registerOAuthClient(rawInput: unknown): Promise<DoResult<RegisteredOAuthClient>> {
+    return captureDoResult(() =>
+      this.authLock.runExclusive(async () => {
+        const parsed = parseOAuthRegisterInput(rawInput);
+        const now = Date.now();
+        const expiresAtMs = now + OAUTH_CLIENT_TTL_MS;
+        const clientId = generateOAuthClientId();
 
-    const chExp = typeof chRows[0]?.min_exp === "number" ? chRows[0].min_exp : null;
-    const clExp = typeof clRows[0]?.min_exp === "number" ? clRows[0].min_exp : null;
-    if (chExp === null) return clExp;
-    if (clExp === null) return chExp;
-    return Math.min(chExp, clExp);
+        await this.armPruneAlarmFor(expiresAtMs, now);
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at_ms, expires_at_ms)
+           VALUES (?, ?, ?, ?, ?)`,
+          clientId,
+          parsed.clientName,
+          JSON.stringify(parsed.redirectUris),
+          now,
+          expiresAtMs,
+        );
+
+        return {
+          clientId,
+          clientName: parsed.clientName,
+          redirectUris: parsed.redirectUris,
+          createdAtMs: now,
+          expiresAtMs,
+        };
+      }),
+    );
+  }
+
+  async getOAuthClient(clientId: string): Promise<RegisteredOAuthClient | null> {
+    const trimmed = clientId.trim();
+    if (!trimmed) return null;
+    const now = Date.now();
+    const rows = this.ctx.storage.sql
+      .exec<OAuthClientRow>(
+        `SELECT client_id, client_name, redirect_uris_json, created_at_ms, expires_at_ms
+         FROM oauth_clients
+         WHERE client_id = ? AND expires_at_ms > ?`,
+        trimmed,
+        now,
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) return null;
+    let redirectUris: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(row.redirect_uris_json);
+      if (Array.isArray(parsed)) {
+        redirectUris = parsed.filter((u): u is string => typeof u === "string");
+      }
+    } catch {
+      return null;
+    }
+    return {
+      clientId: row.client_id,
+      clientName: row.client_name,
+      redirectUris,
+      createdAtMs: row.created_at_ms,
+      expiresAtMs: row.expires_at_ms,
+    };
+  }
+
+  private earliestPendingExpiry(): number | null {
+    const candidates = [
+      this.ctx.storage.sql
+        .exec<MinExpiryRow>("SELECT MIN(expires_at_ms) AS min_exp FROM auth_challenges")
+        .toArray()[0]?.min_exp,
+      this.ctx.storage.sql
+        .exec<MinExpiryRow>("SELECT MIN(expires_at_ms) AS min_exp FROM username_claims")
+        .toArray()[0]?.min_exp,
+      this.ctx.storage.sql
+        .exec<MinExpiryRow>("SELECT MIN(expires_at_ms) AS min_exp FROM oauth_clients")
+        .toArray()[0]?.min_exp,
+    ].filter((v): v is number => typeof v === "number");
+    if (candidates.length === 0) return null;
+    return Math.min(...candidates);
   }
 
   private async armPruneAlarmFor(newExpiryMs: number, nowMs: number): Promise<void> {
@@ -491,6 +581,7 @@ export class DirectoryDO extends DurableObject<Env> {
       const now = Date.now();
       this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE expires_at_ms <= ?", now);
       this.ctx.storage.sql.exec("DELETE FROM username_claims WHERE expires_at_ms <= ?", now);
+      this.ctx.storage.sql.exec("DELETE FROM oauth_clients WHERE expires_at_ms <= ?", now);
       await this.reschedulePruneAlarm();
     });
   }

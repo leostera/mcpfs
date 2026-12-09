@@ -1,4 +1,27 @@
 import { renderAppsHtml } from "./account/apps-ui";
+import {
+  buildAuthorizeRedirectUrl,
+  buildMcpCorsHeaders,
+  buildMcpWwwAuthenticateHeader,
+  buildOAuthCsrfCookie,
+  clearOAuthCsrfCookie,
+  computePkceS256,
+  constantTimeEqualStrings,
+  generateOAuthCsrfToken,
+  handleAuthorizationServerMetadata,
+  handleMcpCorsPreflight,
+  handleProtectedResourceMetadata,
+  hashOAuthAuthCode,
+  OAUTH_CSRF_COOKIE_NAME,
+  oauthJsonError,
+  parseAuthorizeParams,
+  parseOAuthAuthCode,
+  parseTokenRequestBody,
+  renderOAuthConsentHtml,
+  renderOAuthErrorHtml,
+  renderOAuthSignInHtml,
+  withMcpCors,
+} from "./account/mcp-oauth-as";
 import { handleSelfMcpRequest } from "./account/mcp-self";
 import {
   assertCookieCsrf,
@@ -74,6 +97,7 @@ export type AccountStub = Pick<
   | "login"
   | "verifyDeviceToken"
   | "listSessions"
+  | "mcpOAuthCode"
   | "webHandoff"
   | "revokeSession"
   | "revokeAllSessions"
@@ -99,7 +123,11 @@ export type AccountStub = Pick<
 
 export type DirectoryStub = Pick<
   DirectoryDO,
-  "createChallenge" | "verifyChallenge" | "claimUsername"
+  | "createChallenge"
+  | "verifyChallenge"
+  | "claimUsername"
+  | "registerOAuthClient"
+  | "getOAuthClient"
 >;
 
 export type AccountStubResolver = (userId: string) => AccountStub;
@@ -151,7 +179,27 @@ export async function handleWorkerRequest(
       return Response.json({ ok: true, service: "mcpfs" });
     }
 
-    if (url.pathname === "/mcp" && request.method === "POST") {
+    if (
+      request.method === "OPTIONS" &&
+      (url.pathname === "/mcp" ||
+        url.pathname.startsWith("/.well-known/") ||
+        url.pathname.startsWith("/oauth/"))
+    ) {
+      return handleMcpCorsPreflight();
+    }
+
+    const oauthAsResp = await tryHandleMcpOAuthAsRoutes(
+      request,
+      url,
+      resolveAccountStub,
+      options,
+    );
+    if (oauthAsResp) return oauthAsResp;
+
+    if (
+      url.pathname === "/mcp" &&
+      (request.method === "POST" || request.method === "GET" || request.method === "DELETE")
+    ) {
       return await handleMcpEndpoint(request, url, resolveAccountStub);
     }
 
@@ -674,10 +722,11 @@ async function handleAuthStart(
   const directory = requireDirectoryStub(options);
   const challenge = unwrapDoResult(await directory.createChallenge(input.email));
 
+  const safeReturnTo = sanitizeWebReturnTo(input.returnTo);
   const magicLink = input.callbackUrl
     ? buildMagicLinkUrl(url.origin, challenge.code, input.callbackUrl, input.state)
     : input.web
-      ? buildWebMagicLinkUrl(url.origin, challenge.email, challenge.code)
+      ? buildWebMagicLinkUrl(url.origin, challenge.email, challenge.code, safeReturnTo)
       : undefined;
   const fromAddr = authEnv.MCPFS_EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
   const message = buildSignInEmail({
@@ -738,6 +787,7 @@ async function handleAuthClick(
     const email = parseNormalizedEmail(rawEmail);
     const directory = requireDirectoryStub(options);
     const verified = unwrapDoResult(await directory.verifyChallenge(email, code));
+    const safeReturnTo = sanitizeWebReturnTo(url.searchParams.get("return_to"));
     if (verified.status === "needs_username") {
       const qs = new URLSearchParams({
         claim: verified.claimToken,
@@ -752,7 +802,7 @@ async function handleAuthClick(
         },
       });
     }
-    return redirectOrSetWebSession(url, resolveAccountStub, verified.username);
+    return redirectOrSetWebSession(url, resolveAccountStub, verified.username, safeReturnTo);
   }
 
   return new Response(renderAuthClickHtml(code), {
@@ -928,10 +978,19 @@ async function redirectOrSetWebSession(
   url: URL,
   resolveAccountStub: AccountStubResolver,
   username: string,
+  returnTo?: string | null,
 ): Promise<Response> {
   const stub = resolveAccountStub(username);
   const tenant = extractTenantSubdomain(url.hostname);
-  if (isPublicDomainHost(url.hostname) && tenant !== username) {
+  const safeReturnTo = sanitizeWebReturnTo(returnTo) ?? "/apps";
+  const isOAuthReturn = safeReturnTo.startsWith("/oauth/authorize?");
+  if (isOAuthReturn && tenant !== null && tenant !== username) {
+    throw new HttpError(
+      403,
+      `Signed in as "@${username}", which does not match account subdomain "${tenant}"`,
+    );
+  }
+  if (!isOAuthReturn && isPublicDomainHost(url.hostname) && tenant !== username) {
     const handoff = unwrapDoResult(
       await stub.webHandoff(username, {
         mode: "create",
@@ -958,7 +1017,7 @@ async function redirectOrSetWebSession(
   return new Response(null, {
     status: 302,
     headers: {
-      Location: "/apps",
+      Location: safeReturnTo,
       "Set-Cookie": buildSessionCookie(session.token, isHttps),
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
@@ -970,10 +1029,19 @@ async function finishWebAuthComplete(
   url: URL,
   resolveAccountStub: AccountStubResolver,
   username: string,
+  returnTo?: string | null,
 ): Promise<Response> {
   const stub = resolveAccountStub(username);
   const tenant = extractTenantSubdomain(url.hostname);
-  if (isPublicDomainHost(url.hostname) && tenant !== username) {
+  const safeReturnTo = sanitizeWebReturnTo(returnTo) ?? "/apps";
+  const isOAuthReturn = safeReturnTo.startsWith("/oauth/authorize?");
+  if (isOAuthReturn && tenant !== null && tenant !== username) {
+    throw new HttpError(
+      403,
+      `Signed in as "@${username}", which does not match account subdomain "${tenant}"`,
+    );
+  }
+  if (!isOAuthReturn && isPublicDomainHost(url.hostname) && tenant !== username) {
     const handoff = unwrapDoResult(
       await stub.webHandoff(username, {
         mode: "create",
@@ -997,7 +1065,7 @@ async function finishWebAuthComplete(
     {
       status: "authenticated",
       username,
-      redirectUrl: "/apps",
+      redirectUrl: safeReturnTo,
     },
     {
       headers: {
@@ -1030,7 +1098,7 @@ async function handleAuthComplete(
     }
 
     if (input.web) {
-      return finishWebAuthComplete(url, resolveAccountStub, verified.username);
+      return finishWebAuthComplete(url, resolveAccountStub, verified.username, input.returnTo);
     }
 
     const stub = resolveAccountStub(verified.username);
@@ -1052,7 +1120,7 @@ async function handleAuthComplete(
 
   const claimed = unwrapDoResult(await directory.claimUsername(input.claimToken, input.username));
   if (input.web) {
-    return finishWebAuthComplete(url, resolveAccountStub, claimed.username);
+    return finishWebAuthComplete(url, resolveAccountStub, claimed.username, input.returnTo);
   }
 
   const stub = resolveAccountStub(claimed.username);
@@ -1200,7 +1268,15 @@ function parseServerPathParam(rawName: string | undefined): string {
 const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/": ["GET"],
   "/health": ["GET"],
-  "/mcp": ["POST"],
+  "/mcp": ["GET", "POST", "DELETE", "OPTIONS"],
+  "/.well-known/oauth-protected-resource": ["GET", "OPTIONS"],
+  "/.well-known/oauth-protected-resource/mcp": ["GET", "OPTIONS"],
+  "/.well-known/oauth-authorization-server": ["GET", "OPTIONS"],
+  "/.well-known/oauth-authorization-server/mcp": ["GET", "OPTIONS"],
+  "/.well-known/openid-configuration": ["GET", "OPTIONS"],
+  "/oauth/register": ["POST", "OPTIONS"],
+  "/oauth/authorize": ["GET", "POST", "OPTIONS"],
+  "/oauth/token": ["POST", "OPTIONS"],
   "/apps": ["GET"],
   "/apps/": ["GET"],
   "/api/auth/start": ["POST"],
@@ -1245,6 +1321,330 @@ function resolveAllowedMethodsForPath(pathname: string): readonly string[] | nul
 const DEFAULT_DOCS_DOMAIN = "mcpfs.leostera.dev";
 const EXAMPLE_MCP_DOMAIN = "mcp.linear.app";
 
+async function tryHandleMcpOAuthAsRoutes(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  options?: WorkerRuntimeOptions,
+): Promise<Response | null> {
+  if (
+    request.method === "GET" &&
+    (url.pathname === "/.well-known/oauth-protected-resource" ||
+      url.pathname === "/.well-known/oauth-protected-resource/mcp")
+  ) {
+    return handleProtectedResourceMetadata(url);
+  }
+  if (
+    request.method === "GET" &&
+    (url.pathname === "/.well-known/oauth-authorization-server" ||
+      url.pathname === "/.well-known/oauth-authorization-server/mcp" ||
+      url.pathname === "/.well-known/openid-configuration")
+  ) {
+    return handleAuthorizationServerMetadata(url);
+  }
+  if (url.pathname === "/oauth/register" && request.method === "POST") {
+    return handleOAuthClientRegister(request, options);
+  }
+  if (url.pathname === "/oauth/authorize" && request.method === "GET") {
+    return handleOAuthAuthorizeGet(request, url, resolveAccountStub, options);
+  }
+  if (url.pathname === "/oauth/authorize" && request.method === "POST") {
+    return handleOAuthAuthorizePost(request, url, resolveAccountStub, options);
+  }
+  if (url.pathname === "/oauth/token" && request.method === "POST") {
+    return handleOAuthTokenExchange(request, url, resolveAccountStub);
+  }
+  return null;
+}
+
+async function handleOAuthClientRegister(
+  request: Request,
+  options?: WorkerRuntimeOptions,
+): Promise<Response> {
+  try {
+    const body = await readJsonBody(request);
+    const directory = requireDirectoryStub(options);
+    const registered = unwrapDoResult(await directory.registerOAuthClient(body));
+    return Response.json(
+      {
+        client_id: registered.clientId,
+        client_name: registered.clientName,
+        redirect_uris: registered.redirectUris,
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+      },
+      {
+        status: 201,
+        headers: {
+          "Cache-Control": "no-store",
+          ...buildMcpCorsHeaders(),
+        },
+      },
+    );
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return oauthJsonError(err.status, err.errorCode ?? "invalid_client_metadata", err.message);
+    }
+    throw err;
+  }
+}
+
+async function readAuthenticatedWebCookie(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<AuthenticatedContext | null> {
+  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  if (!cookieToken || !isDeviceTokenFormat(cookieToken)) return null;
+  const parsed = parseDeviceToken(cookieToken);
+  if (!parsed) return null;
+  const tenant = extractTenantSubdomain(url.hostname);
+  if (tenant !== null && tenant !== parsed.userId) return null;
+  const stub = resolveAccountStub(parsed.userId);
+  const verified = await stub.verifyDeviceToken(parsed.fullToken);
+  if (!verified || verified.allowedServers !== undefined) return null;
+  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  return {
+    userId: verified.userId,
+    authMode: "web-cookie",
+    deviceId: verified.deviceId,
+    stub,
+  };
+}
+
+function renderOAuthPage(status: number, html: string, extraHeaders?: Record<string, string>): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy":
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+      ...(extraHeaders ?? {}),
+    },
+  });
+}
+
+async function handleOAuthAuthorizeGet(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  options?: WorkerRuntimeOptions,
+): Promise<Response> {
+  let params;
+  try {
+    params = parseAuthorizeParams(url.searchParams);
+  } catch (err) {
+    const msg = err instanceof HttpError ? err.message : "Invalid authorization request";
+    return renderOAuthPage(400, renderOAuthErrorHtml("Invalid authorization request", msg));
+  }
+
+  const directory = requireDirectoryStub(options);
+  const client = await directory.getOAuthClient(params.clientId);
+  if (!client || !client.redirectUris.includes(params.redirectUri)) {
+    return renderOAuthPage(
+      400,
+      renderOAuthErrorHtml(
+        "Unregistered MCP client",
+        "The client_id or redirect_uri is not registered. Please retry from your MCP client.",
+      ),
+    );
+  }
+
+  const auth = await readAuthenticatedWebCookie(request, url, resolveAccountStub);
+  if (!auth) {
+    const html = renderOAuthSignInHtml({
+      client,
+      returnTo: `${url.pathname}${url.search}`,
+      tenantSubdomain: extractTenantSubdomain(url.hostname),
+    });
+    return renderOAuthPage(200, html);
+  }
+
+  const { servers } = await auth.stub.listServers();
+  const csrfToken = generateOAuthCsrfToken();
+  const isHttps = url.protocol === "https:";
+  const html = renderOAuthConsentHtml({
+    username: auth.userId,
+    client,
+    params,
+    servers,
+    csrfToken,
+  });
+  return renderOAuthPage(200, html, {
+    "Set-Cookie": buildOAuthCsrfCookie(csrfToken, isHttps),
+  });
+}
+
+async function handleOAuthAuthorizePost(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  options?: WorkerRuntimeOptions,
+): Promise<Response> {
+  const origin = request.headers.get("Origin")?.trim();
+  if (origin && origin !== url.origin) {
+    return renderOAuthPage(403, renderOAuthErrorHtml("Forbidden", "Cross-origin consent submission blocked."));
+  }
+
+  const form = new URLSearchParams(await request.text());
+  const formCsrf = form.get("csrf")?.trim() ?? "";
+  const cookieCsrf = readCookieValue(request.headers.get("Cookie"), OAUTH_CSRF_COOKIE_NAME) ?? "";
+  if (!formCsrf || !cookieCsrf || !constantTimeEqualStrings(formCsrf, cookieCsrf)) {
+    return renderOAuthPage(
+      403,
+      renderOAuthErrorHtml("Session expired", "Consent CSRF check failed. Go back and retry."),
+    );
+  }
+
+  let params;
+  try {
+    params = parseAuthorizeParams(form);
+  } catch (err) {
+    const msg = err instanceof HttpError ? err.message : "Invalid authorization parameters";
+    return renderOAuthPage(400, renderOAuthErrorHtml("Invalid request", msg));
+  }
+
+  const directory = requireDirectoryStub(options);
+  const client = await directory.getOAuthClient(params.clientId);
+  if (!client || !client.redirectUris.includes(params.redirectUri)) {
+    return renderOAuthPage(
+      400,
+      renderOAuthErrorHtml("Unregistered client", "The client_id or redirect_uri is not registered."),
+    );
+  }
+
+  const auth = await readAuthenticatedWebCookie(request, url, resolveAccountStub);
+  if (!auth) {
+    return renderOAuthPage(
+      401,
+      renderOAuthErrorHtml("Sign in required", "Your browser session expired. Please sign in again."),
+    );
+  }
+
+  const isHttps = url.protocol === "https:";
+  const clearCsrf = clearOAuthCsrfCookie(isHttps);
+  const decision = form.get("decision")?.trim() ?? "deny";
+
+  if (decision !== "approve") {
+    const target = buildAuthorizeRedirectUrl(params.redirectUri, {
+      error: "access_denied",
+      error_description: "User denied access",
+      state: params.state,
+    });
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: target,
+        "Set-Cookie": clearCsrf,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
+  const scopeMode = form.get("scope_mode")?.trim() ?? "all";
+  let allowedServers: readonly string[] | undefined;
+  if (scopeMode === "selected") {
+    const chosen = form
+      .getAll("server")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (chosen.length === 0) {
+      return renderOAuthPage(
+        400,
+        renderOAuthErrorHtml("Select at least one server", "Pick at least one server or choose All servers."),
+      );
+    }
+    allowedServers = chosen;
+  }
+
+  const minted = unwrapDoResult(
+    await auth.stub.mcpOAuthCode(auth.userId, {
+      mode: "create",
+      clientId: client.clientId,
+      clientName: client.clientName,
+      redirectUri: params.redirectUri,
+      codeChallenge: params.codeChallenge,
+      ...(allowedServers !== undefined ? { allowedServers } : {}),
+    }),
+  );
+  if (!("code" in minted)) {
+    throw new HttpError(500, "Unexpected OAuth authorization code result");
+  }
+
+  const target = buildAuthorizeRedirectUrl(params.redirectUri, {
+    code: minted.code,
+    state: params.state,
+  });
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: target,
+      "Set-Cookie": clearCsrf,
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+async function handleOAuthTokenExchange(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  try {
+    const input = await parseTokenRequestBody(request);
+    const parsedCode = parseOAuthAuthCode(input.code);
+    if (!parsedCode) {
+      return oauthJsonError(400, "invalid_grant", "Authorization code is invalid, expired, or already used");
+    }
+    const tenant = extractTenantSubdomain(url.hostname);
+    if (tenant !== null && tenant !== parsedCode.userId) {
+      return oauthJsonError(400, "invalid_grant", "Authorization code does not belong to this account");
+    }
+    const [codeHash, computedChallenge] = await Promise.all([
+      hashOAuthAuthCode(parsedCode.fullCode),
+      computePkceS256(input.codeVerifier),
+    ]);
+    const stub = resolveAccountStub(parsedCode.userId);
+    const exchanged = unwrapDoResult(
+      await stub.mcpOAuthCode(parsedCode.userId, {
+        mode: "exchange",
+        codeHash,
+        clientId: input.clientId,
+        redirectUri: input.redirectUri,
+        computedChallenge,
+      }),
+    );
+    if (!("accessToken" in exchanged)) {
+      return oauthJsonError(500, "server_error", "Unexpected OAuth token exchange result");
+    }
+    return Response.json(
+      {
+        access_token: exchanged.accessToken,
+        token_type: "Bearer",
+        expires_in: exchanged.expiresIn,
+        scope: "mcp",
+      },
+      {
+        status: 200,
+        headers: {
+          "Cache-Control": "no-store",
+          Pragma: "no-cache",
+          ...buildMcpCorsHeaders(),
+        },
+      },
+    );
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return oauthJsonError(err.status, err.errorCode ?? "invalid_grant", err.message);
+    }
+    throw err;
+  }
+}
+
 async function handleMcpEndpoint(
   request: Request,
   url: URL,
@@ -1252,14 +1652,26 @@ async function handleMcpEndpoint(
 ): Promise<Response> {
   try {
     const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
-    return handleSelfMcpRequest(request, url, auth);
+    if (request.method !== "POST") {
+      return Response.json(
+        { error: "Method Not Allowed", allow: ["POST"] },
+        {
+          status: 405,
+          headers: { Allow: "POST", ...buildMcpCorsHeaders() },
+        },
+      );
+    }
+    return withMcpCors(await handleSelfMcpRequest(request, url, auth));
   } catch (err) {
     if (err instanceof HttpError && err.status === 401) {
       return Response.json(
         { error: err.message },
         {
           status: 401,
-          headers: { "WWW-Authenticate": 'Bearer realm="mcpfs"' },
+          headers: {
+            "WWW-Authenticate": buildMcpWwwAuthenticateHeader(url.origin),
+            ...buildMcpCorsHeaders(),
+          },
         },
       );
     }

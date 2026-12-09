@@ -120,5 +120,13 @@ export function sanitizeWebReturnTo(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (trimmed === "/apps") return "/apps";
+  if (
+    trimmed.startsWith("/oauth/authorize?") &&
+    trimmed.length <= 4096 &&
+    !trimmed.startsWith("//") &&
+    !/[\r\n\0\\]/.test(trimmed)
+  ) {
+    return trimmed;
+  }
   return null;
 }
