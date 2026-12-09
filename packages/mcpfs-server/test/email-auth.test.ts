@@ -6,7 +6,9 @@ vi.mock("cloudflare:workers", () => ({
 
 import {
   buildSignInEmail,
+  DEFAULT_EMAIL_FROM,
   deriveBaseUsername,
+  extractTenantSubdomain,
   generateSixDigitCode,
   parseAuthCode,
   parseAuthCompleteInput,
@@ -14,6 +16,7 @@ import {
   parseLoopbackCallbackUrl,
   parseNormalizedEmail,
   parseUsername,
+  resolveAccountUrl,
   timingSafeEqualHex,
   type AuthEmailMessage,
 } from "../src/email-auth";
@@ -34,6 +37,10 @@ function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
     listServers: unimplemented,
     upsertServer: unimplemented,
     deleteServer: unimplemented,
+    setServerOAuthClient: unimplemented,
+    prepareServerSignIn: unimplemented,
+    openOAuthFlow: unimplemented,
+    completeOAuthFlow: unimplemented,
     syncNow: unimplemented,
     enqueueSync: unimplemented,
     getSyncOperation: unimplemented,
@@ -41,6 +48,7 @@ function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
     ensureWorkspace: unimplemented,
     deleteWorkspace: unimplemented,
     invokeTool: unimplemented,
+    listAuditCalls: unimplemented,
     ...overrides,
   };
 }
@@ -500,5 +508,63 @@ describe("Worker email auth endpoints and /api/* O(1) device-token routing", () 
     }
 
     expect(routed).toEqual(["alice", "alice", "alice", "bob"]);
+  });
+
+  it("uses login@mcpfs.xyz default sender and returns https://<username>.mcpfs.xyz accountUrl on mcpfs.xyz hosts", async () => {
+    expect(DEFAULT_EMAIL_FROM).toBe("login@mcpfs.xyz");
+    expect(resolveAccountUrl(new URL("https://mcpfs.xyz/api/auth/complete"), "alice")).toBe(
+      "https://alice.mcpfs.xyz",
+    );
+    expect(resolveAccountUrl(new URL("https://api.mcpfs.xyz/api/auth/complete"), "alice")).toBe(
+      "https://alice.mcpfs.xyz",
+    );
+    expect(resolveAccountUrl(new URL("http://127.0.0.1:8787/api/auth/complete"), "alice")).toBe(
+      "http://127.0.0.1:8787/u/alice",
+    );
+    expect(extractTenantSubdomain("alice.mcpfs.xyz")).toBe("alice");
+    expect(extractTenantSubdomain("api.mcpfs.xyz")).toBeNull();
+    expect(extractTenantSubdomain("mcpfs.xyz")).toBeNull();
+    expect(extractTenantSubdomain("127.0.0.1")).toBeNull();
+    expect(() => parseUsername("api")).toThrow(HttpError);
+    expect(() => parseUsername("www")).toThrow(HttpError);
+
+    const aliceToken = generateDeviceToken("alice");
+    const aliceStub = makeAccountStub({
+      login: vi.fn(async (uid: string, deviceName: string) => ({
+        ok: true as const,
+        value: {
+          userId: uid,
+          deviceId: "d-alice",
+          deviceName,
+          token: aliceToken,
+          expiresAt: "2030-01-01T00:00:00Z",
+        },
+      })),
+      listServers: vi.fn(async () => ({ servers: [], lastSync: null })),
+    });
+    const dir = makeDirectoryStub({
+      verifyChallenge: vi.fn(async () => ({
+        ok: true as const,
+        value: { status: "existing_user" as const, email: "alice@example.com", username: "alice" },
+      })),
+    });
+
+    const res = await handleWorkerRequest(
+      new Request("https://api.mcpfs.xyz/api/auth/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "alice@example.com", code: "123456" }),
+      }),
+      {},
+      () => aliceStub,
+      { resolveDirectoryStub: () => dir },
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      status: "authenticated",
+      username: "alice",
+      accountUrl: "https://alice.mcpfs.xyz",
+      apiBase: "https://api.mcpfs.xyz/api",
+    });
   });
 });

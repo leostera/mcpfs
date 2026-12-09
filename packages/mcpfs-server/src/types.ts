@@ -5,11 +5,40 @@ export interface ServerUpsertInput {
   readonly sync: boolean;
 }
 
+export type ServerConnectionStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
+
 export interface PublicServerInfo {
   readonly name: string;
   readonly url: string;
   readonly hasHeaders: boolean;
   readonly updatedAt: string;
+  readonly status?: ServerConnectionStatus;
+  readonly oauthGeneration?: number;
+  readonly hasOAuth?: boolean;
+  readonly lastError?: string | null;
+  readonly signInUrl?: string | null;
+}
+
+export interface OAuthClientInput {
+  readonly clientId: string;
+  readonly clientSecret?: string;
+}
+
+export interface AuditCallEntry {
+  readonly id: string;
+  readonly deviceId: string;
+  readonly server: string;
+  readonly tool: string;
+  readonly at: string;
+  readonly durationMs: number;
+  readonly isError: boolean;
+}
+
+export interface AuditQueryOptions {
+  readonly limit: number;
+  readonly beforeMs?: number;
+  readonly server?: string;
+  readonly deviceId?: string;
 }
 
 export interface UpstreamServerConfig {
@@ -123,12 +152,14 @@ export interface DeviceSessionLogin {
   readonly deviceName: string;
   readonly token: string;
   readonly expiresAt: string;
+  readonly allowedServers?: readonly string[];
 }
 
 export interface VerifiedDeviceSession {
   readonly deviceId: string;
   readonly deviceName: string;
   readonly userId: string;
+  readonly allowedServers?: readonly string[];
 }
 
 export interface RpcCallInput {
@@ -241,7 +272,31 @@ export function parseRpcCallInput(rawBody: unknown): RpcCallInput {
   };
 }
 
-export function parseLoginInput(rawBody: unknown): { deviceName: string; ttlSeconds?: number } {
+export function parseOptionalAllowedServers(raw: unknown): readonly string[] | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new HttpError(400, "Field 'allowedServers' must be an array of server names");
+  }
+  if (raw.length > 128) {
+    throw new HttpError(400, "Field 'allowedServers' may list at most 128 servers");
+  }
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new HttpError(400, "Each entry in 'allowedServers' must be a server name string");
+    }
+    unique.add(parseValidName(item.trim(), "allowed server name"));
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function parseLoginInput(rawBody: unknown): {
+  deviceName: string;
+  ttlSeconds?: number;
+  allowedServers?: readonly string[];
+} {
   if (rawBody === undefined || rawBody === null) {
     return { deviceName: "default" };
   }
@@ -266,7 +321,86 @@ export function parseLoginInput(rawBody: unknown): { deviceName: string; ttlSeco
     }
     ttlSeconds = rawBody.ttlSeconds;
   }
-  return { deviceName, ...(ttlSeconds !== undefined ? { ttlSeconds } : {}) };
+  const allowedServers = parseOptionalAllowedServers(rawBody.allowedServers);
+  return {
+    deviceName,
+    ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+    ...(allowedServers !== undefined ? { allowedServers } : {}),
+  };
+}
+
+export function parseOAuthClientInput(rawBody: unknown): OAuthClientInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  if (typeof rawBody.clientId !== "string") {
+    throw new HttpError(400, "Field 'clientId' must be a non-empty string");
+  }
+  const clientId = rawBody.clientId.trim();
+  if (clientId.length === 0 || clientId.length > 512 || /[\r\n\0]/.test(clientId)) {
+    throw new HttpError(400, "Field 'clientId' must be 1..512 printable characters");
+  }
+  let clientSecret: string | undefined;
+  if (rawBody.clientSecret !== undefined && rawBody.clientSecret !== null) {
+    if (typeof rawBody.clientSecret !== "string") {
+      throw new HttpError(400, "Field 'clientSecret' must be a string");
+    }
+    const trimmed = rawBody.clientSecret.trim();
+    if (trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) {
+      throw new HttpError(400, "Field 'clientSecret' is malformed");
+    }
+    if (trimmed.length > 0) {
+      clientSecret = trimmed;
+    }
+  }
+  return {
+    clientId,
+    ...(clientSecret !== undefined ? { clientSecret } : {}),
+  };
+}
+
+export function parseAuditQuery(params: URLSearchParams): AuditQueryOptions {
+  const rawLimit = params.get("limit");
+  let limit = 50;
+  if (rawLimit !== null && rawLimit !== "") {
+    const parsed = Number.parseInt(rawLimit, 10);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+      throw new HttpError(400, "Query param 'limit' must be an integer between 1 and 200");
+    }
+    limit = parsed;
+  }
+
+  let beforeMs: number | undefined;
+  const rawBefore = params.get("before");
+  if (rawBefore !== null && rawBefore !== "") {
+    const numeric = Number(rawBefore);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      beforeMs = Math.floor(numeric);
+    } else {
+      const parsedDate = Date.parse(rawBefore);
+      if (Number.isNaN(parsedDate)) {
+        throw new HttpError(400, "Query param 'before' must be an ISO timestamp or epoch ms");
+      }
+      beforeMs = parsedDate;
+    }
+  }
+
+  const rawServer = params.get("server");
+  const server =
+    rawServer !== null && rawServer.trim() !== ""
+      ? parseValidName(rawServer.trim(), "server name")
+      : undefined;
+
+  const rawDeviceId = params.get("deviceId");
+  const deviceId =
+    rawDeviceId !== null && rawDeviceId.trim() !== "" ? rawDeviceId.trim() : undefined;
+
+  return {
+    limit,
+    ...(beforeMs !== undefined ? { beforeMs } : {}),
+    ...(server !== undefined ? { server } : {}),
+    ...(deviceId !== undefined ? { deviceId } : {}),
+  };
 }
 
 export class HttpError extends Error {
@@ -274,6 +408,8 @@ export class HttpError extends Error {
     public readonly status: number,
     message: string,
     public readonly details?: unknown,
+    public readonly errorCode?: string,
+    public readonly extra?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "HttpError";

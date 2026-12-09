@@ -1,0 +1,7 @@
+% OAuth token refresh writebacks in AccountDO must guard against stale generations.
+%
+% Every UPDATE servers inside executeSingleOAuthRefresh must include oauth_generation = ?.
+ts:expr(_, Scope, _, Sql, "packages/mcpfs-server/src/account-do.ts", Line),
+matchesRegex(Scope, "executeSingleOAuthRefresh"),
+matchesRegex(Sql, "UPDATE servers"),
+!matchesRegex(Sql, "oauth_generation = \?")

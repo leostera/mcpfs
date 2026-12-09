@@ -1,0 +1,6 @@
+% Audit call_log inserts in AccountDO must remain strictly metadata-only.
+%
+% Never persist RPC arguments, tool results, or headers into call_log.
+ts:expr(_, _, _, Sql, "packages/mcpfs-server/src/account-do.ts", Line),
+matchesRegex(Sql, "INSERT INTO call_log"),
+matchesRegex(Sql, "(arguments|result|headers|payload)")

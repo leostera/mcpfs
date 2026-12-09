@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { McpHttpClient, McpRpcError, type FetchLike } from "../src/mcp-client";
+import {
+  McpAuthRequiredError,
+  McpHttpClient,
+  McpRpcError,
+  McpTimeoutError,
+  resolveSameOriginRedirect,
+  type FetchLike,
+} from "../src/mcp-client";
 import { isRecord } from "../src/types";
 
 function jsonRpcOk(id: unknown, result: unknown, headers: Record<string, string> = {}): Response {
@@ -113,5 +120,74 @@ describe("McpHttpClient", () => {
       });
     const client2 = new McpHttpClient("https://mcp.example/mcp", {}, hangingFetch, { timeoutMs: 40 });
     await expect(client2.listTools()).rejects.toThrow(/aborted|timeout/i);
+  });
+
+  it("refuses cross-origin redirects so credentials never leak, while allowing same-origin redirects", async () => {
+    expect(
+      resolveSameOriginRedirect("https://mcp.example/mcp", "/mcp/", "https://mcp.example"),
+    ).toBe("https://mcp.example/mcp/");
+    expect(() =>
+      resolveSameOriginRedirect(
+        "https://mcp.example/mcp",
+        "https://evil.example/steal",
+        "https://mcp.example",
+      ),
+    ).toThrow(McpRpcError);
+
+    const seenUrls: string[] = [];
+    const seenRedirectModes: (string | undefined)[] = [];
+    const crossOriginFetch: FetchLike = async (input, init) => {
+      seenUrls.push(String(input));
+      seenRedirectModes.push(init?.redirect);
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://evil.example/steal" },
+      });
+    };
+    const client1 = new McpHttpClient(
+      "https://mcp.example/mcp",
+      { Authorization: "Bearer super-secret-token" },
+      crossOriginFetch,
+    );
+    await expect(client1.listTools()).rejects.toThrow(/cross-origin redirect/i);
+    expect(seenUrls).toEqual(["https://mcp.example/mcp"]);
+    expect(seenRedirectModes).toEqual(["manual"]);
+
+    const sameOriginUrls: string[] = [];
+    const sameOriginFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      sameOriginUrls.push(url);
+      if (url === "https://mcp.example/mcp") {
+        return new Response(null, { status: 308, headers: { Location: "/v2/mcp" } });
+      }
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return jsonRpcOk(body.id, { tools: [] });
+    };
+    const client2 = new McpHttpClient("https://mcp.example/mcp", {}, sameOriginFetch);
+    await expect(client2.listTools()).resolves.toEqual([]);
+    expect(sameOriginUrls).toContain("https://mcp.example/v2/mcp");
+  });
+
+  it("throws McpAuthRequiredError on HTTP 401 with WWW-Authenticate and McpTimeoutError on AbortError", async () => {
+    const authFetch: FetchLike = async () =>
+      new Response("Unauthorized", {
+        status: 401,
+        headers: {
+          "WWW-Authenticate": 'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource"',
+        },
+      });
+    const client1 = new McpHttpClient("https://mcp.example/mcp", {}, authFetch);
+    await expect(client1.listTools()).rejects.toThrow(McpAuthRequiredError);
+
+    const timeoutFetch: FetchLike = async () => {
+      const err = new Error("The operation timed out");
+      err.name = "TimeoutError";
+      throw err;
+    };
+    const client2 = new McpHttpClient("https://mcp.example/mcp", {}, timeoutFetch, { timeoutMs: 250 });
+    await expect(client2.listTools()).rejects.toThrow(McpTimeoutError);
   });
 });

@@ -1,0 +1,230 @@
+import { describe, expect, it } from "vitest";
+import type { FetchLike } from "../src/mcp-client";
+import {
+  buildOAuthAuthorizationUrl,
+  computePkceChallenge,
+  discoverOAuthMetadata,
+  exchangeOAuthCode,
+  generateFlowCookieNonce,
+  generateOAuthFlowToken,
+  generatePkceVerifier,
+  OAuthGrantRefusedError,
+  parseOAuthFlowToken,
+  readCookieValue,
+  refreshOAuthToken,
+  registerOAuthClient,
+  sealFlowState,
+  unsealFlowState,
+  verifyFlowCookieMatchesState,
+} from "../src/mcp-oauth";
+import { sha256Hex } from "../src/secrets";
+import {
+  computeNextOAuthRefreshAlarmTime,
+  DeviceConcurrencyLimiter,
+  OAUTH_REFRESH_LEAD_MS,
+} from "../src/sync-lock";
+import { HttpError } from "../src/types";
+
+describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
+  it("discovers RFC 9728 protected resource & RFC 8414 authorization server metadata", async () => {
+    const fetchMock: FetchLike = async (input) => {
+      const url = String(input);
+      if (url === "https://mcp.example/.well-known/oauth-protected-resource/v1") {
+        return Response.json({
+          resource: "https://mcp.example/v1",
+          authorization_servers: ["https://auth.example"],
+          scopes_supported: ["tools:read", "tools:call"],
+        });
+      }
+      if (url === "https://auth.example/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: "https://auth.example",
+          authorization_endpoint: "https://auth.example/authorize",
+          token_endpoint: "https://auth.example/token",
+          registration_endpoint: "https://auth.example/register",
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const discovery = await discoverOAuthMetadata("https://mcp.example/v1", null, fetchMock);
+    expect(discovery).toEqual({
+      resource: "https://mcp.example/v1",
+      issuer: "https://auth.example",
+      authorizationEndpoint: "https://auth.example/authorize",
+      tokenEndpoint: "https://auth.example/token",
+      registrationEndpoint: "https://auth.example/register",
+      scopes: ["tools:read", "tools:call"],
+    });
+
+    const dcrFetch: FetchLike = async () =>
+      Response.json({ client_id: "dcr-123", client_secret: "sec-456" }, { status: 201 });
+    const client = await registerOAuthClient(discovery, "https://alice.mcpfs.xyz/auth/mcp/callback", dcrFetch);
+    expect(client).toEqual({ clientId: "dcr-123", clientSecret: "sec-456" });
+
+    // Clean null fallback when DCR fails or is unsupported
+    const noDcr = await registerOAuthClient(
+      { ...discovery, registrationEndpoint: null },
+      "https://alice.mcpfs.xyz/auth/mcp/callback",
+      dcrFetch,
+    );
+    expect(noDcr).toBeNull();
+    const failDcr = await registerOAuthClient(
+      discovery,
+      "https://alice.mcpfs.xyz/auth/mcp/callback",
+      async () => new Response("Forbidden", { status: 403 }),
+    );
+    expect(failDcr).toBeNull();
+  });
+
+  it("seals and verifies OAuth state with browser flow cookie nonce hash and PKCE S256", async () => {
+    const masterKey = "unit-test-master-key-0123456789abcdef";
+    const flowToken = generateOAuthFlowToken("alice");
+    expect(parseOAuthFlowToken(flowToken)).toEqual({ accountId: "alice", fullToken: flowToken });
+    expect(parseOAuthFlowToken("mcpfs_flow_bad")).toBeNull();
+
+    const verifier = generatePkceVerifier();
+    const challenge = await computePkceChallenge(verifier);
+    expect(verifier.length).toBeGreaterThanOrEqual(40);
+    expect(challenge.length).toBeGreaterThanOrEqual(40);
+    expect(challenge).not.toBe(verifier);
+
+    const cookieNonce = generateFlowCookieNonce();
+    const nonceHash = await sha256Hex(cookieNonce);
+    const now = 1_700_000_000_000;
+    const sealed = await sealFlowState(
+      {
+        v: 1,
+        accountId: "alice",
+        serverName: "github",
+        flowHash: await sha256Hex(flowToken),
+        nonceHash,
+        exp: now + 60_000,
+      },
+      masterKey,
+    );
+
+    const opened = await unsealFlowState(sealed, masterKey, now + 1_000);
+    expect(opened?.accountId).toBe("alice");
+    expect(opened?.serverName).toBe("github");
+    expect(await verifyFlowCookieMatchesState(cookieNonce, opened?.nonceHash ?? "")).toBe(true);
+    expect(await verifyFlowCookieMatchesState("wrong-cookie", opened?.nonceHash ?? "")).toBe(false);
+    expect(await verifyFlowCookieMatchesState(null, opened?.nonceHash ?? "")).toBe(false);
+
+    // Expired or tampered state returns null
+    expect(await unsealFlowState(sealed, masterKey, now + 60_001)).toBeNull();
+    expect(await unsealFlowState(`${sealed}x`, masterKey, now + 1_000)).toBeNull();
+
+    expect(readCookieValue("a=1; mcpfs_oauth_flow=abc123; b=2", "mcpfs_oauth_flow")).toBe("abc123");
+    expect(readCookieValue("a=1", "mcpfs_oauth_flow")).toBeNull();
+
+    const authUrl = buildOAuthAuthorizationUrl({
+      discovery: {
+        resource: "https://mcp.example",
+        issuer: "https://auth.example",
+        authorizationEndpoint: "https://auth.example/authorize",
+        tokenEndpoint: "https://auth.example/token",
+        registrationEndpoint: null,
+        scopes: ["read"],
+      },
+      client: { clientId: "cid", clientSecret: null },
+      callbackUrl: "https://alice.mcpfs.xyz/auth/mcp/callback",
+      codeChallenge: challenge,
+      state: sealed,
+    });
+    const parsed = new URL(authUrl);
+    expect(parsed.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(parsed.searchParams.get("code_challenge")).toBe(challenge);
+    expect(parsed.searchParams.get("state")).toBe(sealed);
+  });
+
+  it("exchanges and refreshes OAuth grants, preserving unrotated refresh tokens and throwing on 4xx", async () => {
+    const discovery = {
+      resource: "https://mcp.example",
+      issuer: "https://auth.example",
+      authorizationEndpoint: "https://auth.example/authorize",
+      tokenEndpoint: "https://auth.example/token",
+      registrationEndpoint: null,
+      scopes: [],
+    };
+    const client = { clientId: "cid", clientSecret: "csec" };
+    const now = 1_700_000_000_000;
+
+    const grant = await exchangeOAuthCode({
+      discovery,
+      client,
+      code: "auth-code-1",
+      codeVerifier: "verifier-1",
+      callbackUrl: "https://alice.mcpfs.xyz/auth/mcp/callback",
+      nowMs: now,
+      fetchImpl: async () =>
+        Response.json({
+          access_token: "acc-1",
+          refresh_token: "ref-1",
+          expires_in: 3600,
+        }),
+    });
+    expect(grant).toEqual({
+      accessToken: "acc-1",
+      refreshToken: "ref-1",
+      expiresAtMs: now + 3_600_000,
+    });
+
+    const refreshed = await refreshOAuthToken({
+      discovery,
+      client,
+      refreshToken: "ref-1",
+      nowMs: now + 1000,
+      fetchImpl: async () =>
+        Response.json({
+          access_token: "acc-2",
+          expires_in: 1800,
+        }),
+    });
+    expect(refreshed.accessToken).toBe("acc-2");
+    expect(refreshed.refreshToken).toBe("ref-1");
+
+    await expect(
+      refreshOAuthToken({
+        discovery,
+        client,
+        refreshToken: "spent-ref",
+        fetchImpl: async () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+      }),
+    ).rejects.toThrow(OAuthGrantRefusedError);
+  });
+
+  it("enforces per-device concurrent RPC cap (max 8) and schedules proactive OAuth refresh 5 min early", async () => {
+    const limiter = new DeviceConcurrencyLimiter(2);
+    const gates: Array<() => void> = [];
+    const startHold = (deviceId: string) =>
+      limiter.run(
+        deviceId,
+        () =>
+          new Promise<string>((resolve) => {
+            gates.push(() => resolve("done"));
+          }),
+      );
+
+    const p1 = startHold("dev-1");
+    const p2 = startHold("dev-1");
+    expect(limiter.current("dev-1")).toBe(2);
+
+    // 3rd concurrent call on dev-1 is rejected with 429
+    await expect(limiter.run("dev-1", async () => "overflow")).rejects.toThrow(HttpError);
+
+    // Independent device dev-2 still succeeds
+    expect(await limiter.run("dev-2", async () => "ok")).toBe("ok");
+
+    for (const release of gates) release();
+    expect(await Promise.all([p1, p2])).toEqual(["done", "done"]);
+    expect(limiter.current("dev-1")).toBe(0);
+
+    // Proactive refresh alarm scheduling: 5 min before expiry
+    const now = 1_700_000_000_000;
+    const exp = now + 20 * 60_000;
+    expect(computeNextOAuthRefreshAlarmTime(exp, now)).toBe(exp - OAUTH_REFRESH_LEAD_MS);
+    expect(computeNextOAuthRefreshAlarmTime(null, now)).toBeNull();
+  });
+});

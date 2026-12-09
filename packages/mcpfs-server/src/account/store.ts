@@ -1,0 +1,475 @@
+import {
+  parseDecryptedOAuthClient,
+  parseDecryptedOAuthGrant,
+  type OAuthClient,
+  type OAuthGrant,
+} from "../mcp-oauth";
+import { decryptJsonEnvelope } from "../secrets";
+import {
+  HttpError,
+  parseValidName,
+  type AuditCallEntry,
+  type AuditQueryOptions,
+  type PublicServerInfo,
+  type ServerConnectionStatus,
+  type SyncRecord,
+} from "../types";
+
+export interface AccountMetaRow {
+  [key: string]: SqlStorageValue;
+  user_id: string;
+  user_slug: string;
+  config_version: number;
+  servers_repo: string | null;
+  servers_remote: string | null;
+  skills_repo: string | null;
+  skills_remote: string | null;
+  self_origin: string | null;
+  created_at: string;
+}
+
+export interface ServerRow {
+  [key: string]: SqlStorageValue;
+  name: string;
+  url: string;
+  headers_enc: string | null;
+  has_headers: number;
+  updated_at: string;
+  status: string;
+  last_error: string | null;
+  oauth_discovery_json: string | null;
+  oauth_client_enc: string | null;
+  oauth_grant_enc: string | null;
+  oauth_generation: number;
+  oauth_expires_at_ms: number | null;
+}
+
+export interface SessionLookupRow {
+  [key: string]: SqlStorageValue;
+  device_id: string;
+  device_name: string;
+  allowed_servers_json: string | null;
+}
+
+export interface OAuthFlowRow {
+  [key: string]: SqlStorageValue;
+  flow_hash: string;
+  server_name: string;
+  code_verifier: string;
+  cookie_nonce_hash: string | null;
+  opened: number;
+  redeemed: number;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
+export interface CallLogRow {
+  [key: string]: SqlStorageValue;
+  id: string;
+  device_id: string;
+  server: string;
+  tool: string;
+  at: string;
+  at_ms: number;
+  duration_ms: number;
+  is_error: number;
+}
+
+export interface WorkspaceRow {
+  [key: string]: SqlStorageValue;
+  name: string;
+  repo: string;
+  remote: string;
+  created_at: string;
+}
+
+interface SyncStateRow {
+  [key: string]: SqlStorageValue;
+  repo: string;
+  remote: string;
+  commit_sha: string;
+  config_version: number;
+  changed: number;
+  synced_at: string;
+  summary_json: string;
+}
+
+interface MinNumberRow {
+  [key: string]: SqlStorageValue;
+  min_val: number | null;
+}
+
+export function ensureAccountSchema(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS account_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      user_id TEXT NOT NULL,
+      user_slug TEXT NOT NULL,
+      config_version INTEGER NOT NULL DEFAULT 0,
+      servers_repo TEXT,
+      servers_remote TEXT,
+      skills_repo TEXT,
+      skills_remote TEXT,
+      self_origin TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS servers (
+      name TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      headers_enc TEXT,
+      has_headers INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ready',
+      last_error TEXT,
+      oauth_discovery_json TEXT,
+      oauth_client_enc TEXT,
+      oauth_grant_enc TEXT,
+      oauth_generation INTEGER NOT NULL DEFAULT 0,
+      oauth_expires_at_ms INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS device_sessions (
+      device_id TEXT PRIMARY KEY,
+      device_name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      allowed_servers_json TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_device_sessions_expires
+      ON device_sessions (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS oauth_flows (
+      flow_hash TEXT PRIMARY KEY,
+      server_name TEXT NOT NULL,
+      code_verifier TEXT NOT NULL,
+      cookie_nonce_hash TEXT,
+      opened INTEGER NOT NULL DEFAULT 0,
+      redeemed INTEGER NOT NULL DEFAULT 0,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_oauth_flows_expires
+      ON oauth_flows (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS call_log (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      server TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      at TEXT NOT NULL,
+      at_ms INTEGER NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      is_error INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_call_log_at_ms
+      ON call_log (at_ms DESC);
+    CREATE TABLE IF NOT EXISTS workspaces (
+      name TEXT PRIMARY KEY,
+      repo TEXT NOT NULL UNIQUE,
+      remote TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sync_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      repo TEXT NOT NULL,
+      remote TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      config_version INTEGER NOT NULL,
+      changed INTEGER NOT NULL,
+      synced_at TEXT NOT NULL,
+      summary_json TEXT NOT NULL
+    );
+  `);
+
+  const migrations = [
+    "ALTER TABLE account_meta ADD COLUMN self_origin TEXT",
+    "ALTER TABLE servers ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'",
+    "ALTER TABLE servers ADD COLUMN last_error TEXT",
+    "ALTER TABLE servers ADD COLUMN oauth_discovery_json TEXT",
+    "ALTER TABLE servers ADD COLUMN oauth_client_enc TEXT",
+    "ALTER TABLE servers ADD COLUMN oauth_grant_enc TEXT",
+    "ALTER TABLE servers ADD COLUMN oauth_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE servers ADD COLUMN oauth_expires_at_ms INTEGER",
+    "ALTER TABLE device_sessions ADD COLUMN allowed_servers_json TEXT",
+  ];
+  for (const stmt of migrations) {
+    try {
+      sql.exec(stmt);
+    } catch {
+      // Column already exists.
+    }
+  }
+}
+
+export function readAccountMetaRow(sql: SqlStorage): AccountMetaRow | null {
+  const rows = sql
+    .exec<AccountMetaRow>(
+      `SELECT user_id, user_slug, config_version, servers_repo, servers_remote,
+              skills_repo, skills_remote, self_origin, created_at
+       FROM account_meta WHERE id = 1`,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function bumpAccountConfigVersion(sql: SqlStorage): number {
+  sql.exec("UPDATE account_meta SET config_version = config_version + 1 WHERE id = 1");
+  return readAccountMetaRow(sql)?.config_version ?? 0;
+}
+
+export function readServerRows(sql: SqlStorage): ServerRow[] {
+  return sql
+    .exec<ServerRow>(
+      `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
+              oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+              oauth_generation, oauth_expires_at_ms
+       FROM servers ORDER BY name ASC`,
+    )
+    .toArray();
+}
+
+export function readServerRow(sql: SqlStorage, name: string): ServerRow | null {
+  const rows = sql
+    .exec<ServerRow>(
+      `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
+              oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+              oauth_generation, oauth_expires_at_ms
+       FROM servers WHERE name = ?`,
+      name,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRow | null {
+  const rows = sql
+    .exec<OAuthFlowRow>(
+      `SELECT flow_hash, server_name, code_verifier, cookie_nonce_hash,
+              opened, redeemed, created_at_ms, expires_at_ms
+       FROM oauth_flows WHERE flow_hash = ?`,
+      flowHash,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function readWorkspaceRows(sql: SqlStorage): WorkspaceRow[] {
+  return sql
+    .exec<WorkspaceRow>(
+      "SELECT name, repo, remote, created_at FROM workspaces ORDER BY created_at ASC",
+    )
+    .toArray();
+}
+
+export function readSyncStateRow(sql: SqlStorage): SyncRecord | null {
+  const rows = sql
+    .exec<SyncStateRow>(
+      `SELECT repo, remote, commit_sha, config_version, changed, synced_at, summary_json
+       FROM sync_state WHERE id = 1`,
+    )
+    .toArray();
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    repo: row.repo,
+    remote: row.remote,
+    commit: row.commit_sha,
+    configVersion: row.config_version,
+    changed: row.changed === 1,
+    syncedAt: row.synced_at,
+    summary: JSON.parse(row.summary_json),
+  };
+}
+
+export function writeSyncStateRow(sql: SqlStorage, record: SyncRecord): void {
+  sql.exec(
+    `INSERT INTO sync_state (id, repo, remote, commit_sha, config_version, changed, synced_at, summary_json)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       repo = excluded.repo,
+       remote = excluded.remote,
+       commit_sha = excluded.commit_sha,
+       config_version = excluded.config_version,
+       changed = excluded.changed,
+       synced_at = excluded.synced_at,
+       summary_json = excluded.summary_json`,
+    record.repo,
+    record.remote,
+    record.commit,
+    record.configVersion,
+    record.changed ? 1 : 0,
+    record.syncedAt,
+    JSON.stringify(record.summary),
+  );
+}
+
+export function queryAuditCalls(sql: SqlStorage, query: AuditQueryOptions): AuditCallEntry[] {
+  const clauses: string[] = [];
+  const bindings: SqlStorageValue[] = [];
+  if (query.beforeMs !== undefined) {
+    clauses.push("at_ms < ?");
+    bindings.push(query.beforeMs);
+  }
+  if (query.server !== undefined) {
+    clauses.push("server = ?");
+    bindings.push(query.server);
+  }
+  if (query.deviceId !== undefined) {
+    clauses.push("device_id = ?");
+    bindings.push(query.deviceId);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = sql
+    .exec<CallLogRow>(
+      `SELECT id, device_id, server, tool, at, at_ms, duration_ms, is_error
+       FROM call_log ${whereSql}
+       ORDER BY at_ms DESC
+       LIMIT ?`,
+      ...bindings,
+      query.limit,
+    )
+    .toArray();
+  return rows.map((row) => ({
+    id: row.id,
+    deviceId: row.device_id,
+    server: row.server,
+    tool: row.tool,
+    at: row.at,
+    durationMs: row.duration_ms,
+    isError: row.is_error === 1,
+  }));
+}
+
+export function queryEarliestSessionExpiry(sql: SqlStorage): number | null {
+  const rows = sql
+    .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM device_sessions")
+    .toArray();
+  const val = rows[0]?.min_val;
+  return typeof val === "number" ? val : null;
+}
+
+export function queryEarliestOAuthExpiry(sql: SqlStorage): number | null {
+  const rows = sql
+    .exec<MinNumberRow>(
+      `SELECT MIN(oauth_expires_at_ms) AS min_val
+       FROM servers
+       WHERE status = 'ready' AND oauth_grant_enc IS NOT NULL AND oauth_expires_at_ms IS NOT NULL`,
+    )
+    .toArray();
+  const val = rows[0]?.min_val;
+  return typeof val === "number" ? val : null;
+}
+
+export function queryEarliestCallLogAt(sql: SqlStorage): number | null {
+  const rows = sql
+    .exec<MinNumberRow>("SELECT MIN(at_ms) AS min_val FROM call_log")
+    .toArray();
+  const val = rows[0]?.min_val;
+  return typeof val === "number" ? val : null;
+}
+
+export function parseServerStatus(raw: string): ServerConnectionStatus {
+  if (raw === "needs_sign_in" || raw === "needs_client" || raw === "error") {
+    return raw;
+  }
+  return "ready";
+}
+
+export function toPublicServerInfo(row: ServerRow): PublicServerInfo {
+  return {
+    name: row.name,
+    url: row.url,
+    hasHeaders: row.has_headers === 1,
+    updatedAt: row.updated_at,
+    status: parseServerStatus(row.status),
+    oauthGeneration: row.oauth_generation,
+    hasOAuth: Boolean(row.oauth_grant_enc),
+    ...(row.last_error !== null ? { lastError: row.last_error } : {}),
+  };
+}
+
+export function requirePublicServerInfo(sql: SqlStorage, name: string): PublicServerInfo {
+  const row = readServerRow(sql, name);
+  if (!row) {
+    throw new HttpError(404, `Unknown MCP server "${name}"`);
+  }
+  return toPublicServerInfo(row);
+}
+
+export function readPublicServers(sql: SqlStorage): PublicServerInfo[] {
+  return readServerRows(sql).map(toPublicServerInfo);
+}
+
+export function markServerNeedsSignInRow(
+  sql: SqlStorage,
+  serverName: string,
+  generation: number,
+  reason: string,
+): void {
+  // Guarded by oauth_generation so a stale failure never clobbers a newer sign-in.
+  sql.exec(
+    `UPDATE servers
+     SET oauth_grant_enc = NULL,
+         oauth_expires_at_ms = NULL,
+         status = 'needs_sign_in',
+         last_error = ?,
+         updated_at = ?
+     WHERE name = ? AND oauth_generation = ?`,
+    reason,
+    new Date().toISOString(),
+    serverName,
+    generation,
+  );
+}
+
+export function normalizeAllowedServers(
+  raw: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  const unique = new Set<string>();
+  for (const name of raw) {
+    unique.add(parseValidName(name, "allowed server name"));
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function parseStoredAllowedServers(rawJson: string | null): readonly string[] | undefined {
+  if (rawJson === null) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return undefined;
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return undefined;
+  }
+}
+
+export async function decryptStoredOAuthClient(
+  userId: string,
+  serverName: string,
+  envelopeJson: string,
+  masterKey: string,
+): Promise<OAuthClient | null> {
+  const raw = await decryptJsonEnvelope({
+    envelopeJson,
+    purpose: "oauth-client",
+    accountId: userId,
+    serverName,
+    masterKeyMaterial: masterKey,
+  });
+  return parseDecryptedOAuthClient(raw);
+}
+
+export async function decryptStoredOAuthGrant(
+  userId: string,
+  serverName: string,
+  envelopeJson: string,
+  masterKey: string,
+): Promise<OAuthGrant | null> {
+  const raw = await decryptJsonEnvelope({
+    envelopeJson,
+    purpose: "oauth-grant",
+    accountId: userId,
+    serverName,
+    masterKeyMaterial: masterKey,
+  });
+  return parseDecryptedOAuthGrant(raw);
+}

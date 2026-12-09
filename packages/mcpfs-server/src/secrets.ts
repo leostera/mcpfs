@@ -196,13 +196,14 @@ async function deriveKek(masterKeyMaterial: string, accountId: string): Promise<
  * Generates a unique random 256-bit DEK per record, wraps it with a per-account
  * HKDF-derived KEK, and binds AAD to `(accountId, serverName)`.
  */
-export async function encryptHeaders(params: {
-  headers: Record<string, string>;
+export async function encryptJsonEnvelope(params: {
+  payload: unknown;
+  purpose: string;
   accountId: string;
   serverName: string;
   masterKeyMaterial: string;
 }): Promise<string> {
-  const { headers, accountId, serverName, masterKeyMaterial } = params;
+  const { payload, purpose, accountId, serverName, masterKeyMaterial } = params;
   const kek = await deriveKek(masterKeyMaterial, accountId);
 
   const rawDek = new Uint8Array(32);
@@ -227,8 +228,8 @@ export async function encryptHeaders(params: {
     ["encrypt"],
   );
 
-  const dataAad = toArrayBufferView(encoder.encode(`headers:${accountId}:${serverName}`));
-  const plaintext = toArrayBufferView(encoder.encode(JSON.stringify(headers)));
+  const dataAad = toArrayBufferView(encoder.encode(`${purpose}:${accountId}:${serverName}`));
+  const plaintext = toArrayBufferView(encoder.encode(JSON.stringify(payload)));
   const ctBuf = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: dataAad },
     dekKey,
@@ -246,16 +247,14 @@ export async function encryptHeaders(params: {
   return JSON.stringify(envelope);
 }
 
-/**
- * Decrypt an AES-256-GCM envelope stored in AccountDO SQLite.
- */
-export async function decryptHeaders(params: {
+export async function decryptJsonEnvelope(params: {
   envelopeJson: string;
+  purpose: string;
   accountId: string;
   serverName: string;
   masterKeyMaterial: string;
-}): Promise<Record<string, string>> {
-  const { envelopeJson, accountId, serverName, masterKeyMaterial } = params;
+}): Promise<unknown> {
+  const { envelopeJson, purpose, accountId, serverName, masterKeyMaterial } = params;
   let parsed: unknown;
   try {
     parsed = JSON.parse(envelopeJson);
@@ -276,7 +275,7 @@ export async function decryptHeaders(params: {
 
   const kek = await deriveKek(masterKeyMaterial, accountId);
   const dekAad = toArrayBufferView(encoder.encode(`dek:${accountId}:${serverName}`));
-  const dataAad = toArrayBufferView(encoder.encode(`headers:${accountId}:${serverName}`));
+  const dataAad = toArrayBufferView(encoder.encode(`${purpose}:${accountId}:${serverName}`));
 
   let rawDekBuf: ArrayBuffer;
   try {
@@ -286,7 +285,10 @@ export async function decryptHeaders(params: {
       base64Decode(parsed.wrappedDek),
     );
   } catch {
-    throw new HttpError(500, "Failed to unwrap stored credential key (master key mismatch or tampering)");
+    throw new HttpError(
+      500,
+      "Failed to unwrap stored credential key (master key mismatch or tampering)",
+    );
   }
 
   const dekKey = await crypto.subtle.importKey(
@@ -305,10 +307,43 @@ export async function decryptHeaders(params: {
       base64Decode(parsed.ct),
     );
   } catch {
-    throw new HttpError(500, "Failed to decrypt stored server headers");
+    throw new HttpError(500, `Failed to decrypt stored ${purpose} envelope`);
   }
 
-  const decoded: unknown = JSON.parse(decoder.decode(new Uint8Array(plaintextBuf)));
+  return JSON.parse(decoder.decode(new Uint8Array(plaintextBuf)));
+}
+
+export async function encryptHeaders(params: {
+  headers: Record<string, string>;
+  accountId: string;
+  serverName: string;
+  masterKeyMaterial: string;
+}): Promise<string> {
+  return encryptJsonEnvelope({
+    payload: params.headers,
+    purpose: "headers",
+    accountId: params.accountId,
+    serverName: params.serverName,
+    masterKeyMaterial: params.masterKeyMaterial,
+  });
+}
+
+/**
+ * Decrypt an AES-256-GCM envelope stored in AccountDO SQLite.
+ */
+export async function decryptHeaders(params: {
+  envelopeJson: string;
+  accountId: string;
+  serverName: string;
+  masterKeyMaterial: string;
+}): Promise<Record<string, string>> {
+  const decoded = await decryptJsonEnvelope({
+    envelopeJson: params.envelopeJson,
+    purpose: "headers",
+    accountId: params.accountId,
+    serverName: params.serverName,
+    masterKeyMaterial: params.masterKeyMaterial,
+  });
   if (!isRecord(decoded)) {
     throw new HttpError(500, "Decrypted server headers are not an object");
   }
@@ -322,6 +357,56 @@ export async function decryptHeaders(params: {
 }
 
 /**
+ * Seal a short-lived OAuth state payload with AES-256-GCM derived from the
+ * master key, encoded as URL-safe base64 `<iv>.<ciphertext>`.
+ */
+export async function sealOAuthState(
+  payload: Record<string, unknown>,
+  masterKeyMaterial: string,
+): Promise<string> {
+  const key = await deriveKek(masterKeyMaterial, "oauth-state");
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const aad = toArrayBufferView(encoder.encode("mcpfs:oauth-state:v1"));
+  const plaintext = toArrayBufferView(encoder.encode(JSON.stringify(payload)));
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad },
+    key,
+    plaintext,
+  );
+  return `${base64UrlEncode(iv)}.${base64UrlEncode(new Uint8Array(ctBuf))}`;
+}
+
+export async function unsealOAuthState(
+  sealed: string,
+  masterKeyMaterial: string,
+): Promise<Record<string, unknown> | null> {
+  if (!sealed || sealed.length > 4096) return null;
+  const parts = sealed.split(".");
+  if (parts.length !== 2) return null;
+  const [ivPart, ctPart] = parts;
+  if (!ivPart || !ctPart || !BASE64URL_RE.test(ivPart) || !BASE64URL_RE.test(ctPart)) {
+    return null;
+  }
+  try {
+    const key = await deriveKek(masterKeyMaterial, "oauth-state");
+    const iv = base64UrlDecode(ivPart);
+    if (iv.byteLength !== 12) return null;
+    const ct = base64UrlDecode(ctPart);
+    const aad = toArrayBufferView(encoder.encode("mcpfs:oauth-state:v1"));
+    const ptBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad },
+      key,
+      ct,
+    );
+    const decoded: unknown = JSON.parse(decoder.decode(new Uint8Array(ptBuf)));
+    return isRecord(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Varlock-style secret pattern collector.
  *
  * Enforces Varlock's >= 12 char minimum rule to prevent collision-driven
@@ -331,21 +416,31 @@ export async function decryptHeaders(params: {
  */
 export function collectRedactionPatterns(
   headerMaps: readonly (Record<string, string> | undefined)[],
+  extraSecrets: readonly (string | null | undefined)[] = [],
 ): string[] {
   const baseSecrets = new Set<string>();
+
+  const addCandidate = (rawVal: string): void => {
+    const trimmed = rawVal.trim();
+    if (trimmed.length >= MIN_REDACT_SECRET_LENGTH) {
+      baseSecrets.add(trimmed);
+    }
+    const schemeMatch = AUTH_SCHEME_RE.exec(trimmed);
+    const inner = schemeMatch?.[1]?.trim();
+    if (inner && inner.length >= MIN_REDACT_SECRET_LENGTH) {
+      baseSecrets.add(inner);
+    }
+  };
 
   for (const map of headerMaps) {
     if (!map) continue;
     for (const rawVal of Object.values(map)) {
-      const trimmed = rawVal.trim();
-      if (trimmed.length >= MIN_REDACT_SECRET_LENGTH) {
-        baseSecrets.add(trimmed);
-      }
-      const schemeMatch = AUTH_SCHEME_RE.exec(trimmed);
-      const inner = schemeMatch?.[1]?.trim();
-      if (inner && inner.length >= MIN_REDACT_SECRET_LENGTH) {
-        baseSecrets.add(inner);
-      }
+      addCandidate(rawVal);
+    }
+  }
+  for (const extra of extraSecrets) {
+    if (typeof extra === "string" && extra.length > 0) {
+      addCandidate(extra);
     }
   }
 

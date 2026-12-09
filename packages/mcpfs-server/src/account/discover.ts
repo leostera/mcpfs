@@ -1,7 +1,27 @@
-import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth";
-import { handleFixtureMcp } from "./fixture-mcp";
-import { McpHttpClient, type FetchLike } from "./mcp-client";
-import type { DiscoveredServer, UpstreamServerConfig } from "./types";
+import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth";
+import { handleFixtureMcp, handleFixtureOAuth } from "../fixture-mcp";
+import { McpHttpClient, type FetchLike } from "../mcp-client";
+import type { DiscoveredServer, UpstreamServerConfig } from "../types";
+
+export function createOAuthFetch(
+  selfOrigin: string,
+  authEnv: ControlPlaneAuthEnv = {},
+): FetchLike {
+  const selfUrl = new URL(selfOrigin);
+  const fixtureOn = isFixtureEnabled(selfUrl, authEnv);
+  return (input, init) => {
+    const reqUrl = new URL(typeof input === "string" || input instanceof URL ? input.toString() : input.url);
+    if (
+      fixtureOn &&
+      reqUrl.origin === selfUrl.origin &&
+      (reqUrl.pathname.startsWith("/_fixture/oauth/") ||
+        reqUrl.pathname.startsWith("/.well-known/oauth-authorization-server/_fixture/oauth"))
+    ) {
+      return handleFixtureOAuth(new Request(input, init));
+    }
+    return fetch(input, init);
+  };
+}
 
 export function createUpstreamClient(
   server: UpstreamServerConfig,

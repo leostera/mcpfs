@@ -1,15 +1,31 @@
 import { base64UrlEncode, sha256Hex } from "./secrets";
-import { HttpError, isRecord } from "./types";
+import { HttpError, isRecord, parseOptionalAllowedServers } from "./types";
 
 export const AUTH_CODE_TTL_SECONDS = 600;
 export const AUTH_CODE_TTL_MS = AUTH_CODE_TTL_SECONDS * 1000;
 export const CLAIM_TOKEN_TTL_MS = 600_000;
 export const MAX_VERIFY_ATTEMPTS = 5;
 export const SEND_COOLDOWN_MS = 30_000;
-export const DEFAULT_EMAIL_FROM = "noreply@mcpfs.dev";
+export const DEFAULT_PUBLIC_DOMAIN = "mcpfs.xyz";
+export const DEFAULT_EMAIL_FROM = "login@mcpfs.xyz";
 
 export const VALID_USERNAME_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 export const VALID_CODE_RE = /^\d{6}$/;
+
+const SHARED_PUBLIC_SUBDOMAINS = new Set(["api", "www"]);
+const RESERVED_USERNAMES = new Set([
+  "api",
+  "www",
+  "auth",
+  "app",
+  "admin",
+  "mail",
+  "login",
+  "status",
+  "docs",
+  "cdn",
+  "static",
+]);
 
 const EMAIL_LOCAL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
 const EMAIL_DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -28,12 +44,14 @@ export type AuthCompleteInput =
       readonly email: string;
       readonly code: string;
       readonly deviceName: string;
+      readonly allowedServers?: readonly string[];
     }
   | {
       readonly step: "claim_username";
       readonly claimToken: string;
       readonly username: string;
       readonly deviceName: string;
+      readonly allowedServers?: readonly string[];
     };
 
 export interface AuthEmailMessage {
@@ -111,7 +129,59 @@ export function parseUsername(raw: unknown): string {
       "Invalid username: must be 3-32 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
     );
   }
+  if (RESERVED_USERNAMES.has(raw)) {
+    throw new HttpError(400, `Username "${raw}" is reserved`);
+  }
   return raw;
+}
+
+export function isPublicDomainHost(
+  hostname: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
+): boolean {
+  const lower = hostname.toLowerCase();
+  const domain = publicDomain.toLowerCase();
+  return lower === domain || lower.endsWith(`.${domain}`);
+}
+
+/**
+ * Compute the user-facing account URL returned on sign-in completion.
+ * On `mcpfs.xyz` or `*.mcpfs.xyz`, returns `https://<username>.mcpfs.xyz`;
+ * on loopback / local dev, returns `<origin>/u/<username>`.
+ */
+export function resolveAccountUrl(
+  url: URL,
+  username: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
+): string {
+  if (isPublicDomainHost(url.hostname, publicDomain)) {
+    return `https://${username}.${publicDomain}`;
+  }
+  return `${url.origin}/u/${username}`;
+}
+
+/**
+ * Extract the tenant username from `<sub>.mcpfs.xyz`.
+ * Returns `null` on apex `mcpfs.xyz`, shared hosts (`api.mcpfs.xyz`, `www.mcpfs.xyz`),
+ * or non-public hosts (e.g. loopback local dev). Throws 403 on nested multi-label subdomains.
+ */
+export function extractTenantSubdomain(
+  hostname: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
+): string | null {
+  const lower = hostname.toLowerCase();
+  const suffix = `.${publicDomain.toLowerCase()}`;
+  if (!lower.endsWith(suffix)) {
+    return null;
+  }
+  const sub = lower.slice(0, -suffix.length);
+  if (sub.length === 0 || sub.includes(".")) {
+    throw new HttpError(403, "Forbidden: invalid tenant subdomain");
+  }
+  if (SHARED_PUBLIC_SUBDOMAINS.has(sub)) {
+    return null;
+  }
+  return sub;
 }
 
 /**
@@ -255,6 +325,7 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
   }
 
   const deviceName = parseOptionalDeviceName(rawBody.deviceName);
+  const allowedServers = parseOptionalAllowedServers(rawBody.allowedServers);
   const hasClaimFields = rawBody.claimToken !== undefined || rawBody.username !== undefined;
   const hasCodeFields = rawBody.email !== undefined || rawBody.code !== undefined;
 
@@ -279,6 +350,7 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
       claimToken,
       username,
       deviceName,
+      ...(allowedServers !== undefined ? { allowedServers } : {}),
     };
   }
 
@@ -289,6 +361,7 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
     email,
     code,
     deviceName,
+    ...(allowedServers !== undefined ? { allowedServers } : {}),
   };
 }
 

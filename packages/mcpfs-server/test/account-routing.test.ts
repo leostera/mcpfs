@@ -5,7 +5,8 @@ vi.mock("cloudflare:workers", () => ({
 }));
 
 import { handleWorkerRequest, type AccountStub } from "../src/index";
-import { generateDeviceToken } from "../src/secrets";
+import { generateOAuthFlowToken, OAUTH_FLOW_COOKIE_NAME, sealFlowState } from "../src/mcp-oauth";
+import { generateDeviceToken, resolveMasterKeyMaterial, sha256Hex } from "../src/secrets";
 import { isRecord } from "../src/types";
 
 function makeStub(overrides: Partial<AccountStub>): AccountStub {
@@ -21,6 +22,10 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     listServers: unimplemented,
     upsertServer: unimplemented,
     deleteServer: unimplemented,
+    setServerOAuthClient: unimplemented,
+    prepareServerSignIn: unimplemented,
+    openOAuthFlow: unimplemented,
+    completeOAuthFlow: unimplemented,
     syncNow: unimplemented,
     enqueueSync: unimplemented,
     getSyncOperation: unimplemented,
@@ -28,6 +33,7 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     ensureWorkspace: unimplemented,
     deleteWorkspace: unimplemented,
     invokeTool: unimplemented,
+    listAuditCalls: unimplemented,
     ...overrides,
   };
 }
@@ -195,5 +201,166 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
     );
     expect(revokeRes.status).toBe(200);
     expect(await revokeRes.json()).toEqual({ revoked: 3 });
+  });
+
+  it("enforces subdomain tenant guard on <sub>.mcpfs.xyz (403 mismatch, 200 match, 200 on api.mcpfs.xyz)", async () => {
+    const aliceToken = generateDeviceToken("alice");
+    const bobToken = generateDeviceToken("bob");
+    const aliceStub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok: string) =>
+        tok === aliceToken ? { deviceId: "d-a", deviceName: "mac", userId: "alice" } : null,
+      ),
+      listAuditCalls: vi.fn(async () => ({ calls: [] })),
+    });
+    const bobStub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok: string) =>
+        tok === bobToken ? { deviceId: "d-b", deviceName: "linux", userId: "bob" } : null,
+      ),
+    });
+    const { resolve } = makeResolver(
+      new Map([
+        ["alice", aliceStub],
+        ["bob", bobStub],
+      ]),
+    );
+
+    const sameSub = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/whoami", {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolve,
+    );
+    expect(sameSub.status).toBe(200);
+
+    const mismatchSub = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/whoami", {
+        headers: { Authorization: `Bearer ${bobToken}` },
+      }),
+      {},
+      resolve,
+    );
+    expect(mismatchSub.status).toBe(403);
+
+    const nestedSub = await handleWorkerRequest(
+      new Request("https://foo.alice.mcpfs.xyz/api/whoami", {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolve,
+    );
+    expect(nestedSub.status).toBe(403);
+
+    const sharedApiHost = await handleWorkerRequest(
+      new Request("https://api.mcpfs.xyz/api/audit?limit=10", {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolve,
+    );
+    expect(sharedApiHost.status).toBe(200);
+    expect(await sharedApiHost.json()).toEqual({ calls: [] });
+  });
+
+  it("blocks OAuth callback CSRF on cookie mismatch (403) and returns structured 401 needs_sign_in on RPC", async () => {
+    const aliceToken = generateDeviceToken("alice");
+    const flowToken = generateOAuthFlowToken("alice");
+    const masterKey = resolveMasterKeyMaterial("test-master-key-1234567890", "alice.mcpfs.xyz");
+    const goodNonce = "good-browser-cookie-nonce-1234567890";
+    const state = await sealFlowState(
+      {
+        v: 1,
+        accountId: "alice",
+        serverName: "github",
+        flowHash: await sha256Hex(flowToken),
+        nonceHash: await sha256Hex(goodNonce),
+        exp: Date.now() + 60_000,
+      },
+      masterKey,
+    );
+
+    const aliceStub = makeStub({
+      verifyDeviceToken: vi.fn(async () => ({ deviceId: "d-a", deviceName: "mac", userId: "alice" })),
+      openOAuthFlow: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          authorizeUrl: "https://provider.example/authorize?state=sealed",
+          cookieNonce: goodNonce,
+          serverName: "github",
+        },
+      })),
+      completeOAuthFlow: vi.fn(async () => ({
+        ok: true as const,
+        value: { serverName: "github", generation: 1 },
+      })),
+      invokeTool: vi.fn(async () => ({
+        ok: false as const,
+        status: 401,
+        error: 'MCP server "github" requires sign-in',
+        errorCode: "needs_sign_in",
+        extra: { server: "github", signInUrl: "https://alice.mcpfs.xyz/auth/mcp/start?flow=tok" },
+      })),
+    });
+    const { resolve } = makeResolver(new Map([["alice", aliceStub]]));
+
+    // 1. /auth/mcp/start sets HttpOnly flow cookie and redirects 302
+    const startRes = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/auth/mcp/start?flow=${encodeURIComponent(flowToken)}`),
+      { MCPFS_MASTER_KEY: masterKey },
+      resolve,
+    );
+    expect(startRes.status).toBe(302);
+    expect(startRes.headers.get("Set-Cookie")).toContain(`${OAUTH_FLOW_COOKIE_NAME}=${goodNonce}`);
+    expect(startRes.headers.get("Set-Cookie")).toContain("HttpOnly");
+
+    // 2. Callback without cookie -> 403 CSRF blocked
+    const noCookieCb = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/auth/mcp/callback?code=abc&state=${encodeURIComponent(state)}`),
+      { MCPFS_MASTER_KEY: masterKey },
+      resolve,
+    );
+    expect(noCookieCb.status).toBe(403);
+
+    // 3. Callback with wrong cookie -> 403 CSRF blocked
+    const wrongCookieCb = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/auth/mcp/callback?code=abc&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: `${OAUTH_FLOW_COOKIE_NAME}=attacker-nonce` },
+      }),
+      { MCPFS_MASTER_KEY: masterKey },
+      resolve,
+    );
+    expect(wrongCookieCb.status).toBe(403);
+
+    // 4. Callback with matching cookie -> 200 and clears cookie
+    const okCb = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/auth/mcp/callback?code=abc&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: `${OAUTH_FLOW_COOKIE_NAME}=${goodNonce}` },
+      }),
+      { MCPFS_MASTER_KEY: masterKey },
+      resolve,
+    );
+    expect(okCb.status).toBe(200);
+    expect(okCb.headers.get("Set-Cookie")).toContain("Max-Age=0");
+
+    // 5. Structured 401 needs_sign_in on /api/rpc
+    const rpcRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/rpc", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${aliceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ server: "github", tool: "list_issues", arguments: {} }),
+      }),
+      {},
+      resolve,
+    );
+    expect(rpcRes.status).toBe(401);
+    expect(await rpcRes.json()).toEqual({
+      error: 'MCP server "github" requires sign-in',
+      code: "needs_sign_in",
+      server: "github",
+      signInUrl: "https://alice.mcpfs.xyz/auth/mcp/start?flow=tok",
+    });
   });
 });

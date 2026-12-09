@@ -27,12 +27,41 @@ export interface McpHttpClientOptions {
   readonly timeoutMs?: number;
 }
 
-const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const MAX_PAGINATION_DEPTH = 50;
+const MAX_SAME_ORIGIN_REDIRECTS = 5;
+
+/**
+ * Validate an upstream redirect target against the server's allowed origin.
+ * Credentials (Authorization / decrypted headers) are NEVER forwarded to another origin.
+ */
+export function resolveSameOriginRedirect(
+  currentUrl: string,
+  location: string | null,
+  allowedOrigin: string,
+): string {
+  if (!location || location.trim().length === 0) {
+    throw new McpRpcError(-32000, "Upstream MCP redirect missing Location header");
+  }
+  let nextUrl: URL;
+  try {
+    nextUrl = new URL(location, currentUrl);
+  } catch {
+    throw new McpRpcError(-32000, "Upstream MCP redirect has malformed Location URL");
+  }
+  if (nextUrl.origin !== allowedOrigin) {
+    throw new McpRpcError(
+      -32000,
+      `Refused cross-origin redirect from ${allowedOrigin} to ${nextUrl.origin}; credentials are never forwarded across origins`,
+    );
+  }
+  return nextUrl.toString();
+}
 
 /**
  * Streamable HTTP MCP client supporting JSON and SSE responses,
- * deduplicated session initialization, request timeouts, and cycle-safe pagination.
+ * deduplicated session initialization, no-credential-redirect same-origin enforcement,
+ * hard request timeouts, and cycle-safe pagination.
  */
 export class McpHttpClient {
   private sessionId: string | null = null;
@@ -40,6 +69,7 @@ export class McpHttpClient {
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private readonly timeoutMs: number;
+  private readonly allowedOrigin: string;
 
   constructor(
     private readonly url: string,
@@ -48,6 +78,7 @@ export class McpHttpClient {
     options: McpHttpClientOptions = {},
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    this.allowedOrigin = new URL(url).origin;
   }
 
   async initialize(): Promise<void> {
@@ -158,23 +189,66 @@ export class McpHttpClient {
     return this.collectPages(method, field, parser, nextCursor, depth + 1, acc, seenCursors);
   }
 
+  private async fetchSameOrigin(body: string): Promise<Response> {
+    return this.fetchSameOriginStep(this.url, body, Date.now() + this.timeoutMs, 0);
+  }
+
+  private async fetchSameOriginStep(
+    currentUrl: string,
+    body: string,
+    deadlineMs: number,
+    redirects: number,
+  ): Promise<Response> {
+    const remainingMs = Math.max(1, deadlineMs - Date.now());
+    let response: Response;
+    try {
+      response = await this.fetchImpl(currentUrl, {
+        method: "POST",
+        headers: this.buildHeaders(),
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(remainingMs),
+      });
+    } catch (err) {
+      if (isTimeoutError(err)) {
+        throw new McpTimeoutError(this.timeoutMs);
+      }
+      throw err;
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      if (redirects >= MAX_SAME_ORIGIN_REDIRECTS) {
+        throw new McpRpcError(-32000, "Upstream MCP server exceeded maximum redirects");
+      }
+      const nextUrl = resolveSameOriginRedirect(
+        currentUrl,
+        response.headers.get("Location"),
+        this.allowedOrigin,
+      );
+      return this.fetchSameOriginStep(nextUrl, body, deadlineMs, redirects + 1);
+    }
+
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => {});
+      throw new McpAuthRequiredError(response.headers.get("WWW-Authenticate"));
+    }
+
+    return response;
+  }
+
   private async notify(method: string, params: Record<string, unknown>): Promise<void> {
-    await this.fetchImpl(this.url, {
-      method: "POST",
-      headers: this.buildHeaders(),
-      body: JSON.stringify({ jsonrpc: "2.0", method, params }),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    const response = await this.fetchSameOrigin(
+      JSON.stringify({ jsonrpc: "2.0", method, params }),
+    );
+    await response.body?.cancel().catch(() => {});
   }
 
   private async rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
     const id = this.nextId++;
-    const response = await this.fetchImpl(this.url, {
-      method: "POST",
-      headers: this.buildHeaders(),
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    const response = await this.fetchSameOrigin(
+      JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    );
 
     const sid = response.headers.get("mcp-session-id");
     if (sid) this.sessionId = sid;
@@ -212,6 +286,24 @@ export class McpHttpClient {
   }
 }
 
+export class McpAuthRequiredError extends Error {
+  public readonly status = 401;
+
+  constructor(public readonly wwwAuthenticate: string | null) {
+    super("Upstream MCP server requires authentication (HTTP 401)");
+    this.name = "McpAuthRequiredError";
+  }
+}
+
+export class McpTimeoutError extends Error {
+  public readonly status = 504;
+
+  constructor(public readonly timeoutMs: number) {
+    super(`Upstream MCP request timed out after ${timeoutMs}ms`);
+    this.name = "McpTimeoutError";
+  }
+}
+
 export class McpRpcError extends Error {
   constructor(
     public readonly code: number,
@@ -221,6 +313,11 @@ export class McpRpcError extends Error {
     super(message);
     this.name = "McpRpcError";
   }
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === "TimeoutError" || err.name === "AbortError";
 }
 
 function isMethodNotFound(err: unknown): boolean {

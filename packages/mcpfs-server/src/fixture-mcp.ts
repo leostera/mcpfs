@@ -2,6 +2,8 @@ import { base64Encode } from "./secrets";
 import { isRecord, type McpTool } from "./types";
 
 const EXPECTED_SECRET = "fixture-upstream-secret-do-not-leak";
+export const FIXTURE_OAUTH_ACCESS_TOKEN = "fixture-oauth-access-token-secret-v1";
+export const FIXTURE_OAUTH_REFRESH_TOKEN = "fixture-oauth-refresh-token-secret-v1";
 const encoder = new TextEncoder();
 
 function getTools(version: string): McpTool[] {
@@ -64,13 +66,27 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
 
   const url = new URL(request.url);
   const version = url.searchParams.get("v") ?? "1";
-  const requireAuth = url.searchParams.get("auth") === "required";
+  const authMode = url.searchParams.get("auth") ?? "";
   const authHeader = request.headers.get("Authorization") ?? "";
 
-  if (requireAuth && authHeader !== `Bearer ${EXPECTED_SECRET}`) {
+  if (authMode === "required" && authHeader !== `Bearer ${EXPECTED_SECRET}`) {
     return Response.json(
       { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized upstream call" } },
       { status: 401 },
+    );
+  }
+
+  if (authMode === "oauth" && authHeader !== `Bearer ${FIXTURE_OAUTH_ACCESS_TOKEN}`) {
+    const noDcr = url.searchParams.get("no_dcr") === "1";
+    const metaUrl = `${url.origin}/_fixture/oauth/resource-metadata${noDcr ? "?no_dcr=1" : ""}`;
+    return Response.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32001, message: "OAuth sign-in required" } },
+      {
+        status: 401,
+        headers: {
+          "WWW-Authenticate": `Bearer resource_metadata="${metaUrl}"`,
+        },
+      },
     );
   }
 
@@ -157,6 +173,83 @@ export async function handleFixtureMcp(request: Request): Promise<Response> {
     default:
       return err(-32601, `Method not found: ${method}`);
   }
+}
+
+/**
+ * Built-in OAuth 2.1 fixture endpoints (only reachable when fixture mode is enabled)
+ * for end-to-end testing of RFC 9728/8414 discovery, RFC 7591 DCR, PKCE S256,
+ * sealed flow cookies, and token refresh against real `cf dev`.
+ */
+export async function handleFixtureOAuth(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const noDcr = url.searchParams.get("no_dcr") === "1";
+
+  if (url.pathname === "/_fixture/oauth/resource-metadata" && request.method === "GET") {
+    return Response.json({
+      resource: `${url.origin}/_fixture/mcp?auth=oauth`,
+      authorization_servers: [`${url.origin}/_fixture/oauth${noDcr ? "/no-dcr" : ""}`],
+      scopes_supported: ["mcp:read", "mcp:write"],
+    });
+  }
+
+  if (
+    (url.pathname === "/.well-known/oauth-authorization-server/_fixture/oauth" ||
+      url.pathname === "/.well-known/oauth-authorization-server/_fixture/oauth/no-dcr") &&
+    request.method === "GET"
+  ) {
+    const disableDcr = url.pathname.endsWith("/no-dcr");
+    return Response.json({
+      issuer: `${url.origin}/_fixture/oauth`,
+      authorization_endpoint: `${url.origin}/_fixture/oauth/authorize`,
+      token_endpoint: `${url.origin}/_fixture/oauth/token`,
+      ...(disableDcr ? {} : { registration_endpoint: `${url.origin}/_fixture/oauth/register` }),
+      response_types_supported: ["code"],
+      code_challenge_methods_supported: ["S256"],
+    });
+  }
+
+  if (url.pathname === "/_fixture/oauth/register" && request.method === "POST") {
+    const raw: unknown = await request.json().catch(() => ({}));
+    const body = isRecord(raw) ? raw : {};
+    return Response.json(
+      {
+        client_id: "fixture-dcr-client-1",
+        client_name: typeof body.client_name === "string" ? body.client_name : "mcpfs",
+      },
+      { status: 201 },
+    );
+  }
+
+  if (url.pathname === "/_fixture/oauth/token" && request.method === "POST") {
+    const rawText = await request.text();
+    const form = new URLSearchParams(rawText);
+    const grantType = form.get("grant_type") ?? "";
+    if (grantType === "authorization_code") {
+      if (form.get("code") === "bad-code") {
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      return Response.json({
+        access_token: FIXTURE_OAUTH_ACCESS_TOKEN,
+        token_type: "Bearer",
+        expires_in: 3600,
+        refresh_token: FIXTURE_OAUTH_REFRESH_TOKEN,
+      });
+    }
+    if (grantType === "refresh_token") {
+      if (form.get("refresh_token") !== FIXTURE_OAUTH_REFRESH_TOKEN) {
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      return Response.json({
+        access_token: FIXTURE_OAUTH_ACCESS_TOKEN,
+        token_type: "Bearer",
+        expires_in: 3600,
+        refresh_token: FIXTURE_OAUTH_REFRESH_TOKEN,
+      });
+    }
+    return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+  }
+
+  return new Response("Not Found", { status: 404 });
 }
 
 export const FIXTURE_EXPECTED_SECRET = EXPECTED_SECRET;

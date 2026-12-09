@@ -1,0 +1,5 @@
+% Upstream MCP fetches in mcp-client.ts must guard redirects with resolveSameOriginRedirect.
+%
+% Decrypted Authorization and secret headers must never be forwarded across origins.
+ts:expr(_, Scope, "call", "fetchImpl", "packages/mcpfs-server/src/mcp-client.ts", Line),
+!ts:expr(_, Scope, "call", "resolveSameOriginRedirect", "packages/mcpfs-server/src/mcp-client.ts", _)

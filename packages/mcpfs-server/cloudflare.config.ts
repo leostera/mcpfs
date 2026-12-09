@@ -1,23 +1,28 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
-export default defineConfig({
-  worker: {
-    name: "mcpfs",
-    entrypoint,
-    compatibilityDate: "2026-12-08",
-    compatibilityFlags: ["nodejs_compat"],
-    workersDev: false,
-    previewUrls: false,
-    env: {
-      ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
-      ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "AccountDO" }),
-      DIRECTORY: bindings.durableObject({ worker: "mcpfs", exportName: "DirectoryDO" }),
-      EMAIL: bindings.sendEmail(),
+export default defineConfig(({ mode }) => {
+  const local = mode === "development" || mode === "test";
+  return {
+    accountId: "0f436d2aabf1f872be90b8dd9d5715e6",
+    worker: {
+      name: "mcpfs",
+      entrypoint,
+      compatibilityDate: "2026-12-08",
+      compatibilityFlags: ["nodejs_compat"],
+      workersDev: false,
+      previewUrls: false,
+      triggers: local ? [] : [triggers.fetch({ pattern: "*.mcpfs.xyz/*", zone: "mcpfs.xyz" })],
+      env: {
+        ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
+        ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "AccountDO" }),
+        DIRECTORY: bindings.durableObject({ worker: "mcpfs", exportName: "DirectoryDO" }),
+        EMAIL: bindings.sendEmail(),
+      },
+      exports: {
+        AccountDO: exports.durableObject({ storage: "sqlite" }),
+        DirectoryDO: exports.durableObject({ storage: "sqlite" }),
+      },
     },
-    exports: {
-      AccountDO: exports.durableObject({ storage: "sqlite" }),
-      DirectoryDO: exports.durableObject({ storage: "sqlite" }),
-    },
-  },
+  };
 });

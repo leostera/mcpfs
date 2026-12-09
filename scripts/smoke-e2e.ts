@@ -439,6 +439,54 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
     });
     assert.equal(removedPrefix.status, 404, "Removed /u/:username/api/* prefix must return 404");
 
+    console.log("11) Testing upstream MCP OAuth 2.1 DCR, sealed flow cookie CSRF guard, device allowlist & /api/audit...");
+    const oauthAdd = await jsonFetch("/api/servers/oauth-demo", {
+      method: "POST",
+      headers: authHeaders(aliceToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=oauth`,
+        sync: true,
+      }),
+    });
+    const oauthSignInUrl = requireStr(oauthAdd, "signInUrl");
+    const oauthStart = await fetch(oauthSignInUrl, {
+      redirect: "manual",
+      headers: { Connection: "close" },
+    });
+    assert.equal(oauthStart.status, 302);
+    const oauthCookie = (oauthStart.headers.get("Set-Cookie") ?? "").split(";")[0] ?? "";
+    assert.ok(oauthCookie.startsWith("mcpfs_oauth_flow="));
+    const oauthState = new URL(oauthStart.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    assert.ok(oauthState.length > 20);
+
+    const csrfBlocked = await rawFetch(
+      `/auth/mcp/callback?code=smoke-code&state=${encodeURIComponent(oauthState)}`,
+    );
+    assert.equal(csrfBlocked.status, 403, "OAuth callback without matching flow cookie must fail 403");
+
+    const oauthDone = await rawFetch(
+      `/auth/mcp/callback?code=smoke-code&state=${encodeURIComponent(oauthState)}`,
+      { headers: { Cookie: oauthCookie } },
+    );
+    assert.equal(oauthDone.status, 200);
+
+    const oauthRpc = await jsonFetch("/api/rpc", {
+      method: "POST",
+      headers: authHeaders(aliceToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        server: "oauth-demo",
+        tool: "echo",
+        arguments: { message: "oauth-works" },
+      }),
+    });
+    assert.ok(JSON.stringify(oauthRpc).includes("oauth-works"));
+
+    const auditRes = await jsonFetch("/api/audit?server=oauth-demo", {
+      headers: authHeaders(aliceToken),
+    });
+    assert.ok(Array.isArray(auditRes.calls) && auditRes.calls.length >= 1);
+    assert.ok(!JSON.stringify(auditRes.calls).includes("oauth-works"), "Audit log must be metadata-only");
+
     console.log("\nALL V2 E2E CHECKS PASSED!");
   } catch (err) {
     console.error("--- cf dev logs ---\n" + server.getLogs());

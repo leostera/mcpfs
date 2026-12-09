@@ -1,0 +1,266 @@
+// Formal specification of mcpfs v2 upstream MCP OAuth 2.1, no-credential-redirect,
+// per-device server allowlist scoping, and metadata-only audit logging:
+// 1. Monotonic OAuth grant generation: every completed sign-in increments
+//    oauth_generation; an in-flight refresh for generation g may only land if
+//    oauth_generation == g (never overwriting a newer sign-in).
+// 2. Sealed state + browser flow cookie CSRF guard: /auth/mcp/callback rejects
+//    any callback without a matching browser flow cookie nonce hash.
+// 3. No-credential-redirect guard: upstream MCP fetches use redirect: "manual"
+//    and refuse to forward credentials to any different origin.
+// 4. Per-device server allowlist & metadata-only audit log: scoped device
+//    sessions receive 403 on disallowed servers, and call_log records metadata
+//    only (zero arguments or results).
+
+const MAX_GEN: Int;
+const GUARD_REFRESH_GENERATION: Bool;
+const VERIFY_FLOW_COOKIE: Bool;
+const REFUSE_CROSS_ORIGIN_REDIRECT: Bool;
+const ENFORCE_SERVER_ALLOWLIST: Bool;
+
+type Gen = 0..=MAX_GEN;
+type ConnStatus = | NeedsClient | NeedsSignIn | Ready
+type FlowState = | NoFlow | Opened | Redeemed
+type RefreshState = | Idle | InFlight(Gen)
+type DeviceScope = | ServerAOnly | AllServers
+
+struct State {
+    status: ConnStatus,
+    oauth_generation: Gen,
+    active_grant_gen: Gen,
+    flow: FlowState,
+    refresh: RefreshState,
+    device_scope: DeviceScope,
+    csrf_bypass: Bool,
+    redirect_leak: Bool,
+    scope_bypass: Bool,
+    audit_entries: 0..=4,
+    audit_has_payload: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: NeedsClient,
+            oauth_generation: 0,
+            active_grant_gen: 0,
+            flow: NoFlow,
+            refresh: Idle,
+            device_scope: ServerAOnly,
+            csrf_bypass: false,
+            redirect_leak: false,
+            scope_bypass: false,
+            audit_entries: 0,
+            audit_has_payload: false,
+        }
+    }
+
+    // Dynamic Client Registration succeeds or manual client saved via POST /api/servers/:name/oauth-client.
+    action register_client(self) -> State {
+        require self.status == NeedsClient;
+        Self {
+            ..self,
+            status: NeedsSignIn,
+        }
+    }
+
+    // Browser hits GET /auth/mcp/start?flow=... -> sets HttpOnly flow cookie and seals state.
+    action open_oauth_flow(self) -> State {
+        require self.status != NeedsClient;
+        require self.flow != Opened;
+        require self.oauth_generation < MAX_GEN;
+        Self {
+            ..self,
+            flow: Opened,
+        }
+    }
+
+    // Attacker replays callback URL in another browser without matching flow cookie.
+    action callback_csrf_mismatch(self) -> State {
+        require self.flow == Opened;
+        if VERIFY_FLOW_COOKIE {
+            Self { ..self }
+        } else {
+            let next_gen = self.oauth_generation + 1;
+            Self {
+                ..self,
+                status: Ready,
+                oauth_generation: next_gen,
+                active_grant_gen: next_gen,
+                flow: Redeemed,
+                csrf_bypass: true,
+            }
+        }
+    }
+
+    // Legitimate browser returns to GET /auth/mcp/callback with matching flow cookie.
+    action complete_oauth_flow(self) -> State {
+        require self.flow == Opened;
+        require self.oauth_generation < MAX_GEN;
+        let next_gen = self.oauth_generation + 1;
+        Self {
+            ..self,
+            status: Ready,
+            oauth_generation: next_gen,
+            active_grant_gen: next_gen,
+            flow: Redeemed,
+        }
+    }
+
+    // Proactive refresh alarm starts renewing the current grant generation.
+    action begin_refresh(self) -> State {
+        require self.status == Ready;
+        require self.refresh == Idle;
+        Self {
+            ..self,
+            refresh: InFlight(self.oauth_generation),
+        }
+    }
+
+    // Refresh finishes and attempts to write back its renewed grant for generation g.
+    action finish_refresh(self) -> State {
+        require let InFlight(g) = self.refresh;
+        if GUARD_REFRESH_GENERATION {
+            if g == self.oauth_generation {
+                Self {
+                    ..self,
+                    active_grant_gen: g,
+                    refresh: Idle,
+                }
+            } else {
+                // Stale refresh discarded because a newer sign-in already advanced oauth_generation.
+                Self {
+                    ..self,
+                    refresh: Idle,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                active_grant_gen: g,
+                refresh: Idle,
+            }
+        }
+    }
+
+    // Upstream MCP server attempts a cross-origin 302 redirect while credentials are attached.
+    action upstream_cross_origin_redirect(self) -> State {
+        require self.status == Ready;
+        if REFUSE_CROSS_ORIGIN_REDIRECT {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                redirect_leak: true,
+            }
+        }
+    }
+
+    // Device invokes /api/rpc on allowed server A; records metadata-only audit entry.
+    action rpc_allowed_server(self) -> State {
+        require self.status == Ready;
+        let next_audit = if self.audit_entries < 4 { self.audit_entries + 1 } else { 4 };
+        Self {
+            ..self,
+            audit_entries: next_audit,
+        }
+    }
+
+    // Scoped device (ServerAOnly) attempts /api/rpc on disallowed server B.
+    action rpc_disallowed_server(self) -> State {
+        require self.device_scope == ServerAOnly;
+        let next_audit = if self.audit_entries < 4 { self.audit_entries + 1 } else { 4 };
+        if ENFORCE_SERVER_ALLOWLIST {
+            Self {
+                ..self,
+                audit_entries: next_audit,
+            }
+        } else {
+            Self {
+                ..self,
+                audit_entries: next_audit,
+                scope_bypass: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.register_client(),
+            self.open_oauth_flow(),
+            self.callback_csrf_mismatch(),
+            self.complete_oauth_flow(),
+            self.begin_refresh(),
+            self.finish_refresh(),
+            self.upstream_cross_origin_redirect(),
+            self.rpc_allowed_server(),
+            self.rpc_disallowed_server(),
+        }
+    }
+
+    fn no_stale_refresh_overwrite(self) -> Bool {
+        self.status != Ready || self.active_grant_gen == self.oauth_generation
+    }
+
+    fn no_csrf_grant(self) -> Bool {
+        !self.csrf_bypass
+    }
+
+    fn no_credential_redirect_leak(self) -> Bool {
+        !self.redirect_leak
+    }
+
+    fn device_scope_enforced(self) -> Bool {
+        !self.scope_bypass
+    }
+
+    fn audit_metadata_only(self) -> Bool {
+        !self.audit_has_payload
+    }
+
+    fn generation_monotonic(self, next: State) -> Bool {
+        next.oauth_generation >= self.oauth_generation
+    }
+}
+
+model safe {
+    const MAX_GEN = 2;
+    const GUARD_REFRESH_GENERATION = true;
+    const VERIFY_FLOW_COOKIE = true;
+    const REFUSE_CROSS_ORIGIN_REDIRECT = true;
+    const ENFORCE_SERVER_ALLOWLIST = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_stale_refresh_overwrite,
+        State::no_csrf_grant,
+        State::no_credential_redirect_leak,
+        State::device_scope_enforced,
+        State::audit_metadata_only,
+    ];
+    step_properties = [State::generation_monotonic];
+    deadlock = false;
+}
+
+model bug_stale_refresh_overwrite {
+    ..safe;
+    const GUARD_REFRESH_GENERATION = false;
+    expect = invariant(State::no_stale_refresh_overwrite);
+}
+
+model bug_csrf_cookie_skipped {
+    ..safe;
+    const VERIFY_FLOW_COOKIE = false;
+    expect = invariant(State::no_csrf_grant);
+}
+
+model bug_cross_origin_redirect_leak {
+    ..safe;
+    const REFUSE_CROSS_ORIGIN_REDIRECT = false;
+    expect = invariant(State::no_credential_redirect_leak);
+}
+
+model bug_allowlist_bypass {
+    ..safe;
+    const ENFORCE_SERVER_ALLOWLIST = false;
+    expect = invariant(State::device_scope_enforced);
+}

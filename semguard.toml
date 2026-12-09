@@ -28,5 +28,10 @@ deny = [
   "require-socket-chmod-0600-in-mount",
   "require-redaction-on-rpc-tool-call",
   "no-unverified-device-token-routing",
+  "require-manual-redirect-in-mcp-client",
+  "no-payload-columns-in-call-log",
+  "require-cookie-verification-on-oauth-callback",
+  "require-generation-guard-on-oauth-refresh",
+  "require-subdomain-guard-on-device-auth",
 ]
 off = []

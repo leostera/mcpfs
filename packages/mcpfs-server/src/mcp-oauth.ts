@@ -1,0 +1,649 @@
+import { timingSafeEqualHex } from "./email-auth";
+import type { FetchLike } from "./mcp-client";
+import {
+  base64UrlDecode,
+  base64UrlEncode,
+  sealOAuthState,
+  sha256Hex,
+  unsealOAuthState,
+} from "./secrets";
+import { HttpError, isRecord } from "./types";
+
+export const OAUTH_FLOW_COOKIE_NAME = "mcpfs_oauth_flow";
+export const OAUTH_FLOW_TOKEN_PREFIX = "mcpfs_flow_";
+export const OAUTH_FLOW_TTL_MS = 10 * 60 * 1000;
+export const OAUTH_HTTP_TIMEOUT_MS = 15_000;
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+
+export interface OAuthDiscovery {
+  readonly resource: string;
+  readonly issuer: string;
+  readonly authorizationEndpoint: string;
+  readonly tokenEndpoint: string;
+  readonly registrationEndpoint: string | null;
+  readonly scopes: readonly string[];
+}
+
+export interface OAuthClient {
+  readonly clientId: string;
+  readonly clientSecret: string | null;
+}
+
+export interface OAuthGrant {
+  readonly accessToken: string;
+  readonly refreshToken: string | null;
+  readonly expiresAtMs: number | null;
+}
+
+export interface SealedOAuthStatePayload {
+  readonly v: 1;
+  readonly accountId: string;
+  readonly serverName: string;
+  readonly flowHash: string;
+  readonly nonceHash: string;
+  readonly exp: number;
+}
+
+export interface ParsedFlowToken {
+  readonly accountId: string;
+  readonly fullToken: string;
+}
+
+export class OAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OAuthError";
+  }
+}
+
+export class OAuthGrantRefusedError extends OAuthError {
+  constructor(message: string) {
+    super(message);
+    this.name = "OAuthGrantRefusedError";
+  }
+}
+
+export function generateOAuthFlowToken(accountId: string): string {
+  if (!accountId || accountId.length > 256 || /[\r\n\0]/.test(accountId)) {
+    throw new HttpError(400, "Invalid accountId for OAuth flow token");
+  }
+  const userPart = base64UrlEncode(encoder.encode(accountId));
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  return `${OAUTH_FLOW_TOKEN_PREFIX}${userPart}.${base64UrlEncode(randomBytes)}`;
+}
+
+export function parseOAuthFlowToken(token: string): ParsedFlowToken | null {
+  if (!token.startsWith(OAUTH_FLOW_TOKEN_PREFIX)) return null;
+  const rest = token.slice(OAUTH_FLOW_TOKEN_PREFIX.length);
+  const parts = rest.split(".");
+  if (parts.length !== 2) return null;
+  const [userPart, secretPart] = parts;
+  if (!userPart || !secretPart) return null;
+  if (!BASE64URL_RE.test(userPart) || !BASE64URL_RE.test(secretPart)) return null;
+
+  try {
+    const secretBytes = base64UrlDecode(secretPart);
+    if (secretBytes.byteLength !== 32) return null;
+    const accountId = decoder.decode(base64UrlDecode(userPart));
+    if (!accountId || accountId.length > 256 || /[\r\n\0]/.test(accountId)) {
+      return null;
+    }
+    return { accountId, fullToken: token };
+  } catch {
+    return null;
+  }
+}
+
+export function generateFlowCookieNonce(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export function generatePkceVerifier(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export async function computePkceChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(verifier));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+export function buildOAuthFlowCookie(nonce: string, isHttps: boolean): string {
+  const maxAge = Math.floor(OAUTH_FLOW_TTL_MS / 1000);
+  const secure = isHttps ? "; Secure" : "";
+  return `${OAUTH_FLOW_COOKIE_NAME}=${nonce}; HttpOnly; Path=/auth/mcp; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
+export function clearOAuthFlowCookie(isHttps: boolean): string {
+  const secure = isHttps ? "; Secure" : "";
+  return `${OAUTH_FLOW_COOKIE_NAME}=; HttpOnly; Path=/auth/mcp; SameSite=Lax; Max-Age=0${secure}`;
+}
+
+export function readCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      return part.slice(eqIdx + 1).trim();
+    }
+  }
+  return null;
+}
+
+export async function sealFlowState(
+  payload: SealedOAuthStatePayload,
+  masterKeyMaterial: string,
+): Promise<string> {
+  return sealOAuthState(
+    {
+      v: payload.v,
+      accountId: payload.accountId,
+      serverName: payload.serverName,
+      flowHash: payload.flowHash,
+      nonceHash: payload.nonceHash,
+      exp: payload.exp,
+    },
+    masterKeyMaterial,
+  );
+}
+
+export async function unsealFlowState(
+  sealed: string,
+  masterKeyMaterial: string,
+  nowMs = Date.now(),
+): Promise<SealedOAuthStatePayload | null> {
+  const decoded = await unsealOAuthState(sealed, masterKeyMaterial);
+  if (!decoded) return null;
+  if (
+    decoded.v !== 1 ||
+    typeof decoded.accountId !== "string" ||
+    typeof decoded.serverName !== "string" ||
+    typeof decoded.flowHash !== "string" ||
+    typeof decoded.nonceHash !== "string" ||
+    typeof decoded.exp !== "number"
+  ) {
+    return null;
+  }
+  if (decoded.exp <= nowMs) {
+    return null;
+  }
+  return {
+    v: 1,
+    accountId: decoded.accountId,
+    serverName: decoded.serverName,
+    flowHash: decoded.flowHash,
+    nonceHash: decoded.nonceHash,
+    exp: decoded.exp,
+  };
+}
+
+export async function verifyFlowCookieMatchesState(
+  cookieNonce: string | null,
+  expectedNonceHash: string,
+): Promise<boolean> {
+  if (!cookieNonce || cookieNonce.length === 0) return false;
+  const computed = await sha256Hex(cookieNonce);
+  return timingSafeEqualHex(computed, expectedNonceHash);
+}
+
+export function buildOAuthCallbackUrl(origin: string): string {
+  return `${origin}/auth/mcp/callback`;
+}
+
+export function buildOAuthStartUrl(origin: string, flowToken: string): string {
+  return `${origin}/auth/mcp/start?flow=${encodeURIComponent(flowToken)}`;
+}
+
+/**
+ * Discover OAuth 2.1 metadata for a remote MCP server:
+ * 1. RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
+ * 2. RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
+ */
+export async function discoverOAuthMetadata(
+  serverUrl: string,
+  wwwAuthenticate: string | null,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<OAuthDiscovery> {
+  const target = new URL(serverUrl);
+  const resourceMeta = await fetchProtectedResourceMetadata(target, wwwAuthenticate, fetchImpl);
+
+  const resource = resourceMeta.resource ?? serverUrl;
+  const authServerBase = resourceMeta.authorizationServer ?? target.origin;
+  const asMeta = await fetchAuthServerMetadata(authServerBase, fetchImpl);
+
+  const authEndpoint = validateHttpUrl(asMeta.authorization_endpoint, "authorization_endpoint");
+  const tokenEndpoint = validateHttpUrl(asMeta.token_endpoint, "token_endpoint");
+  const regEndpoint =
+    typeof asMeta.registration_endpoint === "string"
+      ? validateHttpUrl(asMeta.registration_endpoint, "registration_endpoint")
+      : null;
+
+  if (
+    Array.isArray(asMeta.code_challenge_methods_supported) &&
+    !asMeta.code_challenge_methods_supported.includes("S256")
+  ) {
+    throw new OAuthError("Authorization server does not support PKCE S256");
+  }
+
+  return {
+    resource,
+    issuer: typeof asMeta.issuer === "string" ? asMeta.issuer : new URL(tokenEndpoint).origin,
+    authorizationEndpoint: authEndpoint,
+    tokenEndpoint,
+    registrationEndpoint: regEndpoint,
+    scopes: resourceMeta.scopes,
+  };
+}
+
+/**
+ * Attempt RFC 7591 Dynamic Client Registration.
+ * Returns `null` when the server does not advertise a registration endpoint
+ * or rejects registration so callers can transition cleanly to `needs_client`.
+ */
+export async function registerOAuthClient(
+  discovery: OAuthDiscovery,
+  callbackUrl: string,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<OAuthClient | null> {
+  if (!discovery.registrationEndpoint) {
+    return null;
+  }
+  let res: Response;
+  try {
+    res = await fetchImpl(discovery.registrationEndpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        client_name: "mcpfs",
+        redirect_uris: [callbackUrl],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+    });
+  } catch {
+    return null;
+  }
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    return null;
+  }
+
+  if (!isRecord(parsed) || typeof parsed.client_id !== "string" || parsed.client_id.length === 0) {
+    return null;
+  }
+  const clientSecret =
+    typeof parsed.client_secret === "string" && parsed.client_secret.length > 0
+      ? parsed.client_secret
+      : null;
+  return { clientId: parsed.client_id, clientSecret };
+}
+
+export function buildOAuthAuthorizationUrl(params: {
+  readonly discovery: OAuthDiscovery;
+  readonly client: OAuthClient;
+  readonly callbackUrl: string;
+  readonly codeChallenge: string;
+  readonly state: string;
+}): string {
+  const url = new URL(params.discovery.authorizationEndpoint);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", params.client.clientId);
+  url.searchParams.set("redirect_uri", params.callbackUrl);
+  url.searchParams.set("code_challenge", params.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("state", params.state);
+  url.searchParams.set("resource", params.discovery.resource);
+  if (params.discovery.scopes.length > 0) {
+    url.searchParams.set("scope", params.discovery.scopes.join(" "));
+  }
+  return url.toString();
+}
+
+export async function exchangeOAuthCode(params: {
+  readonly discovery: OAuthDiscovery;
+  readonly client: OAuthClient;
+  readonly code: string;
+  readonly codeVerifier: string;
+  readonly callbackUrl: string;
+  readonly fetchImpl?: FetchLike;
+  readonly nowMs?: number;
+}): Promise<OAuthGrant> {
+  const form = new URLSearchParams();
+  form.set("grant_type", "authorization_code");
+  form.set("code", params.code);
+  form.set("redirect_uri", params.callbackUrl);
+  form.set("client_id", params.client.clientId);
+  form.set("code_verifier", params.codeVerifier);
+  form.set("resource", params.discovery.resource);
+  if (params.client.clientSecret) {
+    form.set("client_secret", params.client.clientSecret);
+  }
+  return requestTokenEndpoint({
+    tokenEndpoint: params.discovery.tokenEndpoint,
+    form,
+    previousRefreshToken: null,
+    fetchImpl: params.fetchImpl,
+    nowMs: params.nowMs,
+  });
+}
+
+export async function refreshOAuthToken(params: {
+  readonly discovery: OAuthDiscovery;
+  readonly client: OAuthClient;
+  readonly refreshToken: string;
+  readonly fetchImpl?: FetchLike;
+  readonly nowMs?: number;
+}): Promise<OAuthGrant> {
+  const form = new URLSearchParams();
+  form.set("grant_type", "refresh_token");
+  form.set("refresh_token", params.refreshToken);
+  form.set("client_id", params.client.clientId);
+  form.set("resource", params.discovery.resource);
+  if (params.client.clientSecret) {
+    form.set("client_secret", params.client.clientSecret);
+  }
+  return requestTokenEndpoint({
+    tokenEndpoint: params.discovery.tokenEndpoint,
+    form,
+    previousRefreshToken: params.refreshToken,
+    fetchImpl: params.fetchImpl,
+    nowMs: params.nowMs,
+  });
+}
+
+export function parseStoredDiscovery(rawJson: string | null): OAuthDiscovery | null {
+  if (!rawJson) return null;
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.resource !== "string" ||
+      typeof parsed.issuer !== "string" ||
+      typeof parsed.authorizationEndpoint !== "string" ||
+      typeof parsed.tokenEndpoint !== "string"
+    ) {
+      return null;
+    }
+    const scopes = Array.isArray(parsed.scopes)
+      ? parsed.scopes.filter((s): s is string => typeof s === "string")
+      : [];
+    return {
+      resource: parsed.resource,
+      issuer: parsed.issuer,
+      authorizationEndpoint: parsed.authorizationEndpoint,
+      tokenEndpoint: parsed.tokenEndpoint,
+      registrationEndpoint:
+        typeof parsed.registrationEndpoint === "string" ? parsed.registrationEndpoint : null,
+      scopes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseDecryptedOAuthClient(raw: unknown): OAuthClient | null {
+  if (!isRecord(raw) || typeof raw.clientId !== "string" || raw.clientId.length === 0) {
+    return null;
+  }
+  return {
+    clientId: raw.clientId,
+    clientSecret: typeof raw.clientSecret === "string" ? raw.clientSecret : null,
+  };
+}
+
+export function parseDecryptedOAuthGrant(raw: unknown): OAuthGrant | null {
+  if (!isRecord(raw) || typeof raw.accessToken !== "string" || raw.accessToken.length === 0) {
+    return null;
+  }
+  return {
+    accessToken: raw.accessToken,
+    refreshToken: typeof raw.refreshToken === "string" ? raw.refreshToken : null,
+    expiresAtMs: typeof raw.expiresAtMs === "number" ? raw.expiresAtMs : null,
+  };
+}
+
+export function renderOAuthResultHtml(params: {
+  readonly ok: boolean;
+  readonly title: string;
+  readonly message: string;
+}): string {
+  const safeTitle = escapeHtml(params.title);
+  const safeMessage = escapeHtml(params.message);
+  const accent = params.ok ? "#059669" : "#dc2626";
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${safeTitle} — mcpfs</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f9fafb; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      main { max-width: 440px; margin: 16px; padding: 32px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
+      h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; color: ${accent}; }
+      p { margin: 0; color: #4b5563; font-size: 14px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>${safeTitle}</h1>
+      <p>${safeMessage}</p>
+    </main>
+  </body>
+</html>`;
+}
+
+async function fetchProtectedResourceMetadata(
+  target: URL,
+  wwwAuthenticate: string | null,
+  fetchImpl: FetchLike,
+): Promise<{
+  readonly resource: string | null;
+  readonly authorizationServer: string | null;
+  readonly scopes: readonly string[];
+}> {
+  const candidates: string[] = [];
+  const hinted = /resource_metadata="([^"]+)"/.exec(wwwAuthenticate ?? "")?.[1];
+  if (hinted) {
+    try {
+      const resolved = new URL(hinted, target);
+      if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+        candidates.push(resolved.toString());
+      }
+    } catch {
+      // Ignore malformed hint and fall back to well-known paths.
+    }
+  }
+  const cleanPath = target.pathname.replace(/\/+$/, "");
+  if (cleanPath && cleanPath !== "/") {
+    candidates.push(`${target.origin}/.well-known/oauth-protected-resource${cleanPath}`);
+  }
+  candidates.push(`${target.origin}/.well-known/oauth-protected-resource`);
+
+  const doc = await fetchFirstMatchingJson(candidates, 0, () => true, fetchImpl);
+  if (!doc) {
+    return { resource: null, authorizationServer: null, scopes: [] };
+  }
+  const authServers = Array.isArray(doc.authorization_servers)
+    ? doc.authorization_servers.filter((s): s is string => typeof s === "string")
+    : [];
+  const scopes = Array.isArray(doc.scopes_supported)
+    ? doc.scopes_supported.filter((s): s is string => typeof s === "string")
+    : [];
+  return {
+    resource: typeof doc.resource === "string" ? doc.resource : null,
+    authorizationServer: authServers[0] ?? null,
+    scopes,
+  };
+}
+
+async function fetchAuthServerMetadata(
+  authServerBase: string,
+  fetchImpl: FetchLike,
+): Promise<Record<string, unknown>> {
+  const baseUrl = new URL(authServerBase);
+  const pathSuffix = baseUrl.pathname.replace(/\/+$/, "");
+  const candidates = [
+    ...(pathSuffix && pathSuffix !== "/"
+      ? [
+          `${baseUrl.origin}/.well-known/oauth-authorization-server${pathSuffix}`,
+          `${baseUrl.origin}/.well-known/openid-configuration${pathSuffix}`,
+        ]
+      : []),
+    `${baseUrl.origin}/.well-known/oauth-authorization-server`,
+    `${baseUrl.origin}/.well-known/openid-configuration`,
+  ];
+
+  const doc = await fetchFirstMatchingJson(
+    candidates,
+    0,
+    (candidate) =>
+      typeof candidate.authorization_endpoint === "string" &&
+      typeof candidate.token_endpoint === "string",
+    fetchImpl,
+  );
+  if (!doc) {
+    throw new OAuthError("Upstream MCP server publishes no usable OAuth authorization server metadata");
+  }
+  return doc;
+}
+
+async function fetchFirstMatchingJson(
+  urls: readonly string[],
+  index: number,
+  predicate: (doc: Record<string, unknown>) => boolean,
+  fetchImpl: FetchLike,
+): Promise<Record<string, unknown> | null> {
+  const url = urls[index];
+  if (!url) return null;
+  const doc = await fetchJsonNoRedirect(url, fetchImpl);
+  if (doc && predicate(doc)) {
+    return doc;
+  }
+  return fetchFirstMatchingJson(urls, index + 1, predicate, fetchImpl);
+}
+
+async function fetchJsonNoRedirect(
+  url: string,
+  fetchImpl: FetchLike,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const parsed: unknown = await res.json();
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function requestTokenEndpoint(params: {
+  readonly tokenEndpoint: string;
+  readonly form: URLSearchParams;
+  readonly previousRefreshToken: string | null;
+  readonly fetchImpl?: FetchLike;
+  readonly nowMs?: number;
+}): Promise<OAuthGrant> {
+  const fetcher = params.fetchImpl ?? ((input, init) => fetch(input, init));
+  const nowMs = params.nowMs ?? Date.now();
+  const res = await fetcher(params.tokenEndpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: params.form.toString(),
+    redirect: "manual",
+    signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+  });
+
+  if (res.status >= 400 && res.status < 500) {
+    await res.body?.cancel().catch(() => {});
+    throw new OAuthGrantRefusedError(`OAuth token endpoint refused request (HTTP ${res.status})`);
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new OAuthError(`OAuth token endpoint failed (HTTP ${res.status})`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    throw new OAuthError("OAuth token endpoint returned malformed JSON");
+  }
+
+  if (!isRecord(parsed) || typeof parsed.access_token !== "string" || parsed.access_token.length === 0) {
+    throw new OAuthError("OAuth token endpoint response missing access_token");
+  }
+
+  const refreshToken =
+    typeof parsed.refresh_token === "string" && parsed.refresh_token.length > 0
+      ? parsed.refresh_token
+      : params.previousRefreshToken;
+  const expiresAtMs =
+    typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) && parsed.expires_in > 0
+      ? nowMs + Math.floor(parsed.expires_in * 1000)
+      : null;
+
+  return {
+    accessToken: parsed.access_token,
+    refreshToken,
+    expiresAtMs,
+  };
+}
+
+function validateHttpUrl(raw: unknown, field: string): string {
+  if (typeof raw !== "string") {
+    throw new OAuthError(`OAuth metadata missing valid ${field}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new OAuthError(`OAuth metadata has invalid URL for ${field}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new OAuthError(`OAuth metadata ${field} must use http or https`);
+  }
+  return parsed.toString();
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}

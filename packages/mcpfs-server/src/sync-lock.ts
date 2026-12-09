@@ -2,6 +2,45 @@ import { HttpError } from "./types";
 
 export const DEFAULT_SESSION_TTL_SECONDS = 30 * 86_400; // 30 days
 export const MAX_SESSION_TTL_SECONDS = 90 * 86_400; // 90 days
+export const CALL_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const OAUTH_REFRESH_LEAD_MS = 5 * 60 * 1000; // 5 minutes
+export const MAX_CONCURRENT_RPC_PER_DEVICE = 8;
+
+/**
+ * Per-device concurrent in-flight RPC limiter.
+ * Rejects calls exceeding `maxConcurrent` with HTTP 429 and always releases
+ * the slot in `finally`.
+ */
+export class DeviceConcurrencyLimiter {
+  private readonly inflight = new Map<string, number>();
+
+  constructor(private readonly maxConcurrent = MAX_CONCURRENT_RPC_PER_DEVICE) {}
+
+  current(deviceId: string): number {
+    return this.inflight.get(deviceId) ?? 0;
+  }
+
+  async run<T>(deviceId: string, fn: () => Promise<T>): Promise<T> {
+    const active = this.inflight.get(deviceId) ?? 0;
+    if (active >= this.maxConcurrent) {
+      throw new HttpError(
+        429,
+        `Too many concurrent RPC calls for device (limit: ${this.maxConcurrent})`,
+      );
+    }
+    this.inflight.set(deviceId, active + 1);
+    try {
+      return await fn();
+    } finally {
+      const remaining = (this.inflight.get(deviceId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.inflight.delete(deviceId);
+      } else {
+        this.inflight.set(deviceId, remaining);
+      }
+    }
+  }
+}
 
 /**
  * In-memory FIFO async mutex for serializing non-overlapping Durable Object
@@ -70,4 +109,17 @@ export function computeNextPruneAlarmTime(
 ): number | null {
   if (earliestExpiryMs === null) return null;
   return Math.max(nowMs + 1_000, earliestExpiryMs + graceMs);
+}
+
+/**
+ * Compute when to proactively refresh the earliest expiring OAuth grant
+ * (5 minutes before expiry, clamped to at least 1s from now).
+ */
+export function computeNextOAuthRefreshAlarmTime(
+  earliestExpiresAtMs: number | null,
+  nowMs: number,
+  leadMs = OAUTH_REFRESH_LEAD_MS,
+): number | null {
+  if (earliestExpiresAtMs === null) return null;
+  return Math.max(nowMs + 1_000, earliestExpiresAtMs - leadMs);
 }

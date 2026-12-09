@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
 import { findSpockBinary } from "vitest-spock/node";
-import { FIXTURE_EXPECTED_SECRET } from "../src/fixture-mcp";
+import { FIXTURE_EXPECTED_SECRET, FIXTURE_OAUTH_ACCESS_TOKEN } from "../src/fixture-mcp";
 import { isRecord } from "../src/types";
 
 const PORT = 8793;
@@ -726,5 +726,153 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     });
 
     await expect(trace).toConformTo("specs/email_auth_claim.spock", { model: "safe" });
+  });
+
+  test("real AccountDO OAuth 2.1, sealed flow cookie CSRF, device allowlist & metadata-only audit conform to specs/mcp_oauth_and_audit.spock", async () => {
+    const trace = createTrace({
+      status: "NeedsClient",
+      oauth_generation: 0,
+      active_grant_gen: 0,
+      flow: "NoFlow",
+      refresh: "Idle",
+      device_scope: "ServerAOnly",
+      csrf_bypass: false,
+      redirect_leak: false,
+      scope_bypass: false,
+      audit_entries: 0,
+      audit_has_payload: false,
+    });
+
+    // 1. Register an OAuth-protected MCP server without DCR -> transitions to needs_client
+    const addRes = await jsonFetch("/api/servers/oauth-srv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=oauth&no_dcr=1`,
+        sync: true,
+      }),
+    });
+    expect(isRecord(addRes.server) && addRes.server.status).toBe("needs_client");
+
+    // 2. Save manual OAuth client -> needs_sign_in + signInUrl
+    const clientRes = await jsonFetch("/api/servers/oauth-srv/oauth-client", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: "manual-client-1", clientSecret: "manual-secret-123456" }),
+    });
+    expect(isRecord(clientRes.server) && clientRes.server.status).toBe("needs_sign_in");
+    const signInUrl = requireString(clientRes, "signInUrl");
+    trace.step("register_client", { status: "NeedsSignIn" });
+
+    // 3. Open GET /auth/mcp/start?flow=... -> 302 redirect + HttpOnly mcpfs_oauth_flow cookie
+    const startRes = await fetch(signInUrl, {
+      redirect: "manual",
+      headers: { Connection: "close" },
+    });
+    expect(startRes.status).toBe(302);
+    const authorizeLocation = startRes.headers.get("Location") ?? "";
+    const setCookie = startRes.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toContain("mcpfs_oauth_flow=");
+    const cookiePair = setCookie.split(";")[0] ?? "";
+    const state = new URL(authorizeLocation).searchParams.get("state") ?? "";
+    expect(state.length).toBeGreaterThan(20);
+    trace.step("open_oauth_flow", { flow: "Opened" });
+
+    // 4. Login CSRF attack: callback without browser flow cookie -> 403
+    const csrfRes = await rawFetch(
+      `/auth/mcp/callback?code=code-ok-1&state=${encodeURIComponent(state)}`,
+    );
+    expect(csrfRes.status).toBe(403);
+    trace.step("callback_csrf_mismatch", { csrf_bypass: csrfRes.status === 200 });
+
+    // 5. Legitimate callback with matching browser flow cookie -> 200, generation = 1, ready
+    const cbRes = await rawFetch(
+      `/auth/mcp/callback?code=code-ok-1&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: cookiePair } },
+    );
+    expect(cbRes.status).toBe(200);
+    const serversAfter = await jsonFetch("/api/servers");
+    const srvList = Array.isArray(serversAfter.servers) ? serversAfter.servers : [];
+    const oauthSrv = srvList.find((s) => isRecord(s) && s.name === "oauth-srv");
+    expect(isRecord(oauthSrv) && oauthSrv.status).toBe("ready");
+    expect(isRecord(oauthSrv) && oauthSrv.oauthGeneration).toBe(1);
+    expect(isRecord(oauthSrv) && oauthSrv.hasOAuth).toBe(true);
+    trace.step("complete_oauth_flow", {
+      status: "Ready",
+      oauth_generation: 1,
+      active_grant_gen: 1,
+      flow: "Redeemed",
+    });
+
+    // 6. Scoped device session: allowedServers = ["oauth-srv"]
+    const scopedLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        deviceName: "scoped-sandbox",
+        allowedServers: ["oauth-srv"],
+      }),
+    });
+    const scopedToken = requireString(scopedLogin, "token");
+    const scopedDeviceId = requireString(scopedLogin, "deviceId");
+
+    // 7. Allowed RPC succeeds AND Varlock redacts the OAuth access token
+    const rpcOk = await jsonFetch("/api/rpc", {
+      method: "POST",
+      headers: bearerHeaders(scopedToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        server: "oauth-srv",
+        tool: "reflect_auth",
+        arguments: { secretInput: "must-never-appear-in-audit-log" },
+      }),
+    });
+    const rpcText = JSON.stringify(rpcOk);
+    expect(rpcText).not.toContain(FIXTURE_OAUTH_ACCESS_TOKEN);
+    expect(rpcText).toContain("[REDACTED]");
+    trace.step("rpc_allowed_server", { audit_entries: 1 });
+
+    // 8. Disallowed server returns 403 Forbidden
+    const rpcDenied = await rawFetch("/api/rpc", {
+      method: "POST",
+      headers: bearerHeaders(scopedToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        server: "other-srv",
+        tool: "echo",
+        arguments: { message: "blocked" },
+      }),
+    });
+    expect(rpcDenied.status).toBe(403);
+    trace.step("rpc_disallowed_server", {
+      scope_bypass: rpcDenied.status === 200,
+      audit_entries: 2,
+    });
+
+    // 9. GET /api/audit returns metadata-only records (zero arguments/results)
+    const audit = await jsonFetch(`/api/audit?deviceId=${encodeURIComponent(scopedDeviceId)}`);
+    const calls = Array.isArray(audit.calls) ? audit.calls : [];
+    expect(calls).toHaveLength(2);
+    const auditJson = JSON.stringify(calls);
+    expect(auditJson).not.toContain("must-never-appear-in-audit-log");
+    expect(auditJson).not.toContain(FIXTURE_OAUTH_ACCESS_TOKEN);
+    for (const entry of calls) {
+      expect(isRecord(entry)).toBe(true);
+      if (isRecord(entry)) {
+        expect(Object.keys(entry).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual([
+          "at",
+          "deviceId",
+          "durationMs",
+          "id",
+          "isError",
+          "server",
+          "tool",
+        ]);
+      }
+    }
+
+    // Cleanup
+    await jsonFetch("/api/servers/oauth-srv", { method: "DELETE" });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(scopedDeviceId)}`, { method: "DELETE" });
+
+    await expect(trace).toConformTo("specs/mcp_oauth_and_audit.spock", { model: "safe" });
   });
 });
