@@ -432,6 +432,15 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(authedHtml).toContain("<ui-drawer");
     expect(authedHtml).toContain("<ui-dialog");
     expect(authedHtml).toContain("<ui-collapsible");
+    expect(authedHtml).toContain("<ui-menu");
+    expect(authedHtml).toContain("<ui-menu-separator>");
+    expect(authedHtml).toContain("Onboard your agent");
+    expect(authedHtml).toContain("npx mcpfs-cli setup");
+    expect(authedHtml).toContain("Add custom MCP");
+    expect(authedHtml).toContain("Sync tools");
+    expect(authedHtml).not.toContain('id="sync-all-btn"');
+    expect(authedHtml).not.toContain('id="open-custom-btn"');
+    expect(authedHtml).not.toContain('id="sign-out-btn"');
     expect(authedHtml).toContain("--ease-smooth-out");
     expect(authedHtml).toContain("prefers-reduced-motion");
     expect(authedHtml).toContain("https://alice.mcpfs.xyz/mcp");

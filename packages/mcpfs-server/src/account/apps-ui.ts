@@ -186,10 +186,21 @@ code, .mono {
   max-width: 1180px;
   margin: 0 auto;
   padding: 10px 20px;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 12px;
+}
+.topbar-left { justify-self: start; display: inline-flex; align-items: center; min-width: 0; }
+.topbar-center { justify-self: center; display: inline-flex; align-items: center; }
+.topbar-right { justify-self: end; display: inline-flex; align-items: center; }
+@media (max-width: 560px) {
+  .topbar-inner {
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
 }
 .brand {
   display: inline-flex;
@@ -212,31 +223,177 @@ code, .mono {
   font-size: 12px;
   font-weight: 700;
 }
-.brand-sep { color: var(--hair-strong); font-weight: 400; }
-.user-handle {
-  font-size: 13px;
-  color: var(--ink-2);
-  font-weight: 500;
-}
-
-/* Endpoint pill with transitions.dev copy icon morph */
-.endpoint-pill {
+.onboard-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 4px 3px 10px;
-  border-radius: 8px;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--hair-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-smooth-out),
+              border-color var(--duration-quick) var(--ease-smooth-out),
+              transform var(--duration-micro) var(--ease-smooth-out);
+}
+.onboard-pill:hover { background: var(--surface-hover); border-color: var(--ink-3); }
+.onboard-pill:active { transform: scale(var(--scale-small)); }
+.onboard-pill svg { width: 14px; height: 14px; color: var(--ink-2); flex-shrink: 0; }
+
+/* Account dropdown menu (ui-menu + transitions-polish spring) */
+.account-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-smooth-out),
+              border-color var(--duration-quick) var(--ease-smooth-out),
+              transform var(--duration-micro) var(--ease-smooth-out);
+}
+.account-trigger:hover,
+.account-trigger[data-open] {
+  background: var(--surface-hover);
+  border-color: var(--hair);
+}
+.account-trigger:active { transform: scale(var(--scale-small)); }
+.account-trigger svg {
+  width: 13px;
+  height: 13px;
+  color: var(--ink-3);
+  transition: transform var(--duration-fast) var(--ease-smooth-out);
+}
+.account-trigger[data-open] svg { transform: rotate(180deg); }
+
+ui-menu-content {
+  min-width: 204px;
+  padding: 5px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hair-strong);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-float);
+  transform-origin: var(--transform-origin, top right);
+  transition: opacity var(--duration-fast) var(--ease-smooth-out),
+              transform var(--duration-fast) var(--ease-smooth-out);
+}
+ui-menu-content[hidden] { display: none; }
+ui-menu-content[data-starting-style] {
+  opacity: 0;
+  transform: scale(0.95) translateY(-4px);
+}
+ui-menu-content[data-ending-style] {
+  transition-duration: var(--duration-quick);
+  opacity: 0;
+  transform: scale(0.97) translateY(-2px);
+}
+ui-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: background var(--duration-micro) var(--ease-smooth-out);
+}
+ui-menu-item[data-highlighted] { background: var(--surface-hover); }
+ui-menu-item[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+ui-menu-item.menu-item-danger { color: var(--err); }
+ui-menu-item.menu-item-danger[data-highlighted] { background: var(--err-soft); }
+ui-menu-separator {
+  display: block;
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--hair);
+}
+.menu-meta {
+  font-size: 11px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Onboard your agent copy box (with transitions.dev copy icon morph) */
+.onboard-tabs-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px solid var(--hair);
-  min-width: 0;
-  max-width: 100%;
+  position: relative;
 }
-.endpoint-url {
-  font-size: 12px;
+.onboard-tabs-list ui-tabs-tab button {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+  transition: color var(--duration-quick) var(--ease-smooth-out),
+              background var(--duration-quick) var(--ease-smooth-out);
+}
+.onboard-tabs-list ui-tabs-tab button[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.onboard-panel-desc {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.onboard-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--hair-strong);
+}
+.onboard-copy-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.onboard-panel-foot {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.45;
 }
 .copy-btn {
   display: inline-flex;
@@ -1537,22 +1694,46 @@ const APPS_CLIENT_JS = `
     }
   }
 
-  let copyResetTimer = null;
-  async function copyMcpUrl() {
-    if (!state.mcpUrl) return;
-    const btn = document.getElementById("copy-mcp-btn");
-    const label = document.getElementById("copy-mcp-label");
+  const copyTimers = {};
+  async function copyTextWithFeedback(textVal, btnId, labelId, fallbackLabel) {
+    if (!textVal) return;
+    const btn = btnId ? document.getElementById(btnId) : null;
+    const label = labelId ? document.getElementById(labelId) : null;
     try {
-      await navigator.clipboard.writeText(state.mcpUrl);
+      await navigator.clipboard.writeText(textVal);
       if (btn) btn.setAttribute("data-copied", "true");
       if (label) label.textContent = "Copied";
-      if (copyResetTimer) clearTimeout(copyResetTimer);
-      copyResetTimer = setTimeout(function() {
-        if (btn) btn.removeAttribute("data-copied");
-        if (label) label.textContent = "Copy";
-      }, 1800);
+      if (btnId && copyTimers[btnId]) clearTimeout(copyTimers[btnId]);
+      if (btnId) {
+        copyTimers[btnId] = setTimeout(function() {
+          if (btn) btn.removeAttribute("data-copied");
+          if (label) label.textContent = "Copy";
+        }, 1800);
+      } else {
+        showToast("ok", "Copied " + fallbackLabel + ".");
+      }
     } catch {
-      showToast("ok", "MCP URL: " + state.mcpUrl);
+      showToast("ok", fallbackLabel + ": " + textVal);
+    }
+  }
+
+  function copyMcpUrl() {
+    return copyTextWithFeedback(state.mcpUrl, "copy-onboard-mcp", "copy-onboard-mcp-label", "MCP URL");
+  }
+
+  function copyCliSetup() {
+    return copyTextWithFeedback("npx mcpfs-cli setup", "copy-onboard-cli", "copy-onboard-cli-label", "CLI setup");
+  }
+
+  function selectMainTab(tabValue) {
+    state.view = tabValue;
+    syncUrlQuery();
+    const tabs = document.getElementById("main-tabs");
+    if (!tabs) return;
+    if (tabs.api && typeof tabs.api.select === "function") {
+      tabs.api.select(tabValue);
+    } else {
+      tabs.setAttribute("value", tabValue);
     }
   }
 
@@ -1683,25 +1864,31 @@ const APPS_CLIENT_JS = `
     if (state.shellMounted) return;
     state.shellMounted = true;
 
+    const onboardGlyph = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>';
     root.innerHTML =
       '<header class="topbar"><div class="topbar-inner">'
+      + '<div class="topbar-left">'
       + '<a class="brand" href="/apps"><span class="brand-mark">m</span><span>mcpfs</span></a>'
-      + '<span class="brand-sep" aria-hidden="true">/</span>'
-      + '<span class="user-handle">@' + esc(state.username) + '</span>'
-      + (state.mcpUrl
-          ? '<div class="endpoint-pill" title="Paste into Claude, Grokbot, or Managed Agents">'
-            + '<span class="endpoint-url mono">' + esc(state.mcpUrl) + '</span>'
-            + '<button type="button" class="copy-btn" id="copy-mcp-btn" aria-label="Copy MCP endpoint URL">'
-            + '<span class="copy-icon-slot">' + COPY_SVG + CHECK_SVG + '</span>'
-            + '<span id="copy-mcp-label">Copy</span>'
-            + '</button></div>'
-          : '')
-      + '<div class="spacer"></div>'
-      + '<div class="actions">'
-      + '<button type="button" class="btn btn-sm" id="sync-all-btn">Sync</button>'
-      + '<button type="button" class="btn btn-primary btn-sm" id="open-custom-btn">+ Custom MCP</button>'
-      + '<button type="button" class="btn btn-ghost btn-sm" id="sign-out-btn">Sign out</button>'
-      + '</div></div></header>'
+      + '</div>'
+      + '<div class="topbar-center">'
+      + '<button type="button" class="onboard-pill" id="open-onboard-btn">' + onboardGlyph + '<span>Onboard your agent</span></button>'
+      + '</div>'
+      + '<div class="topbar-right">'
+      + '<ui-menu id="account-menu">'
+      + '<ui-menu-trigger>'
+      + '<button type="button" class="account-trigger" aria-label="Account menu"><span>@' + esc(state.username) + '</span>' + CHEV_SVG + '</button>'
+      + '</ui-menu-trigger>'
+      + '<ui-menu-content side="bottom" align="end" side-offset="6" hidden>'
+      + '<ui-menu-item value="devices"><span>Devices</span><span class="menu-meta" id="menu-count-devices"></span></ui-menu-item>'
+      + '<ui-menu-item value="activity"><span>Activity</span></ui-menu-item>'
+      + '<ui-menu-item value="custom"><span>Add custom MCP…</span></ui-menu-item>'
+      + '<ui-menu-item value="sync" id="menu-sync-item"><span>Sync tools</span></ui-menu-item>'
+      + '<ui-menu-separator></ui-menu-separator>'
+      + '<ui-menu-item value="signout" class="menu-item-danger"><span>Sign out</span></ui-menu-item>'
+      + '</ui-menu-content>'
+      + '</ui-menu>'
+      + '</div>'
+      + '</div></header>'
 
       + '<div class="shell">'
       + '<ui-tabs id="main-tabs" default-value="' + esc(state.view) + '">'
@@ -1755,6 +1942,44 @@ const APPS_CLIENT_JS = `
       + '</ui-drawer-content>'
       + '</ui-drawer>'
 
+      /* Persistent ui-dialog for Onboard your agent */
+      + '<ui-dialog id="onboard-dialog">'
+      + '<ui-dialog-backdrop hidden></ui-dialog-backdrop>'
+      + '<ui-dialog-content initial-focus="#copy-onboard-mcp" hidden>'
+      + '<div class="dialog-head">'
+      + '<div><ui-dialog-title>Onboard your agent</ui-dialog-title>'
+      + '<ui-dialog-description>Connect remote or local agents to your personal mcpfs space.</ui-dialog-description></div>'
+      + '<ui-dialog-close><button type="button" class="btn btn-ghost btn-sm" aria-label="Close">Esc</button></ui-dialog-close>'
+      + '</div>'
+      + '<ui-tabs default-value="remote">'
+      + '<ui-tabs-list class="onboard-tabs-list" aria-label="Agent onboarding options">'
+      + '<ui-tabs-tab value="remote"><button type="button">Remote / Hosted</button></ui-tabs-tab>'
+      + '<ui-tabs-tab value="local"><button type="button">Local coding agents</button></ui-tabs-tab>'
+      + '</ui-tabs-list>'
+      + '<ui-tabs-panel value="remote" keep-mounted>'
+      + '<p class="onboard-panel-desc">For <strong>ChatGPT</strong>, <strong>Claude</strong>, <strong>Cursor</strong>, <strong>Grokbot</strong>, and <strong>Managed Agents</strong>:</p>'
+      + '<div class="onboard-copy-row">'
+      + '<code class="onboard-copy-code mono">' + esc(state.mcpUrl || (boot.origin + "/mcp")) + '</code>'
+      + '<button type="button" class="copy-btn" id="copy-onboard-mcp" aria-label="Copy MCP endpoint URL">'
+      + '<span class="copy-icon-slot">' + COPY_SVG + CHECK_SVG + '</span>'
+      + '<span id="copy-onboard-mcp-label">Copy</span>'
+      + '</button></div>'
+      + '<p class="onboard-panel-foot">Paste this MCP URL into your agent client — you&#39;ll be prompted to sign in automatically via OAuth 2.1.</p>'
+      + '</ui-tabs-panel>'
+      + '<ui-tabs-panel value="local" keep-mounted hidden>'
+      + '<p class="onboard-panel-desc">For <strong>Pi</strong>, <strong>Claude Code</strong>, and <strong>Codex</strong>:</p>'
+      + '<div class="onboard-copy-row">'
+      + '<code class="onboard-copy-code mono">npx mcpfs-cli setup</code>'
+      + '<button type="button" class="copy-btn" id="copy-onboard-cli" aria-label="Copy CLI setup command">'
+      + '<span class="copy-icon-slot">' + COPY_SVG + CHECK_SVG + '</span>'
+      + '<span id="copy-onboard-cli-label">Copy</span>'
+      + '</button></div>'
+      + '<p class="onboard-panel-foot">Mounts <code class="mono">/Volumes/mcpfs/</code> and installs the mcpfs agent skill on your machine.</p>'
+      + '</ui-tabs-panel>'
+      + '</ui-tabs>'
+      + '</ui-dialog-content>'
+      + '</ui-dialog>'
+
       /* Persistent ui-dialog for Add Custom MCP */
       + '<ui-dialog id="custom-dialog">'
       + '<ui-dialog-backdrop hidden></ui-dialog-backdrop>'
@@ -1789,11 +2014,25 @@ const APPS_CLIENT_JS = `
   }
 
   function bindShellListeners() {
-    const copyBtn = document.getElementById("copy-mcp-btn");
-    if (copyBtn) copyBtn.addEventListener("click", copyMcpUrl);
-    document.getElementById("sync-all-btn").addEventListener("click", syncAll);
-    document.getElementById("open-custom-btn").addEventListener("click", function() { openCustomDialog(); });
-    document.getElementById("sign-out-btn").addEventListener("click", signOut);
+    document.getElementById("open-onboard-btn").addEventListener("click", function() {
+      setOverlayOpen("onboard-dialog", true);
+    });
+    const copyMcpBtn = document.getElementById("copy-onboard-mcp");
+    if (copyMcpBtn) copyMcpBtn.addEventListener("click", copyMcpUrl);
+    const copyCliBtn = document.getElementById("copy-onboard-cli");
+    if (copyCliBtn) copyCliBtn.addEventListener("click", copyCliSetup);
+
+    const accountMenu = document.getElementById("account-menu");
+    if (accountMenu) {
+      accountMenu.addEventListener("action", function(ev) {
+        const value = ev.detail && ev.detail.value;
+        if (value === "devices") selectMainTab("devices");
+        else if (value === "activity") selectMainTab("activity");
+        else if (value === "custom") openCustomDialog();
+        else if (value === "sync") syncAll();
+        else if (value === "signout") signOut();
+      });
+    }
     document.getElementById("refresh-activity-btn").addEventListener("click", loadAll);
 
     const tabs = document.getElementById("main-tabs");
@@ -1846,14 +2085,19 @@ const APPS_CLIENT_JS = `
 
   function updateAllSlots() {
     if (!state.shellMounted) return;
-    const syncBtn = document.getElementById("sync-all-btn");
-    if (syncBtn) syncBtn.disabled = state.busy;
+    const syncItem = document.getElementById("menu-sync-item");
+    if (syncItem) {
+      if (state.busy) syncItem.setAttribute("aria-disabled", "true");
+      else syncItem.removeAttribute("aria-disabled");
+    }
     const appsCount = document.getElementById("tab-count-apps");
     const devCount = document.getElementById("tab-count-devices");
     const actCount = document.getElementById("tab-count-activity");
+    const menuDevCount = document.getElementById("menu-count-devices");
     if (appsCount) appsCount.textContent = String(state.servers.length);
     if (devCount) devCount.textContent = String(state.sessions.length);
     if (actCount) actCount.textContent = String(state.audit.length);
+    if (menuDevCount) menuDevCount.textContent = String(state.sessions.length);
     updateAppsSlots();
     updateDevicesSlot();
     updateActivitySlot();
