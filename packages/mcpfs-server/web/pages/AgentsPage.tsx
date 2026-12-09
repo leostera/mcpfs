@@ -71,6 +71,7 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   const [servers, setServers] = useState<readonly ServerInfo[]>([]);
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
+  const [createDepsLoaded, setCreateDepsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ProviderFilter>("all");
@@ -86,24 +87,12 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [agentsRes, serversRes, skillsRes, workspacesRes] = await Promise.all([
+      const [agentsRes, serversRes] = await Promise.all([
         apiRequest<AgentsListResponse>("GET", "/api/agents"),
         apiRequest<ServersListResponse>("GET", "/api/servers").catch(() => ({ servers: [] })),
-        apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => ({
-          repo: "",
-          commit: null,
-          skills: [],
-          files: [],
-          commits: [],
-        })),
-        apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({
-          workspaces: [],
-        })),
       ]);
       setAgents(agentsRes.agents);
       setServers(serversRes.servers);
-      setSkills(skillsRes.skills);
-      setWorkspaces(workspacesRes.workspaces);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
@@ -118,6 +107,30 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!createOpen || createDepsLoaded) return;
+    let active = true;
+    const emptySkills: SkillsListResponse = {
+      repo: "",
+      commit: null,
+      skills: [],
+      files: [],
+      commits: [],
+    };
+    Promise.all([
+      apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => emptySkills),
+      apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({ workspaces: [] })),
+    ]).then(([skillsRes, workspacesRes]) => {
+      if (!active) return;
+      setSkills(skillsRes.skills);
+      setWorkspaces(workspacesRes.workspaces);
+      setCreateDepsLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [createOpen, createDepsLoaded]);
 
   useEffect(() => {
     if (!copiedToken) return;
