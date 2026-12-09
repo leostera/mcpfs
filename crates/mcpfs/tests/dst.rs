@@ -852,3 +852,263 @@ async fn dst_concurrent_vfs_truncate_rename_unlink_readdir_and_flush() {
     assert!(!tree.contains("f1.txt"), "unlinked f1.txt still in tree: {tree}");
     assert!(!tree.contains("f2.txt"), "renamed f2.txt still in tree: {tree}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_request() {
+    use mcpfs::auth_flow::{McpAuthPollConfig, McpAuthPollOutcome, poll_mcp_auth_status};
+    use mcpfs::client::{ApiHttpError, McpAuthFlowState, McpAuthStatusResponse};
+
+    // 1. Transient 502 + 503 + 429 -> Pending -> Ready
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = attempts.clone();
+    let cfg = McpAuthPollConfig {
+        poll_interval: Duration::from_millis(200),
+        timeout: Duration::from_secs(10),
+    };
+    let outcome = poll_mcp_auth_status(
+        cfg,
+        move || {
+            let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 => Err(anyhow::Error::new(ApiHttpError {
+                        status: 502,
+                        message: "bad gateway".into(),
+                        code: None,
+                        sign_in_url: None,
+                        flow_id: None,
+                    })),
+                    1 => Err(anyhow::Error::new(ApiHttpError {
+                        status: 429,
+                        message: "rate limited".into(),
+                        code: None,
+                        sign_in_url: None,
+                        flow_id: None,
+                    })),
+                    2 => Ok(McpAuthStatusResponse {
+                        flow_state: McpAuthFlowState::Pending,
+                        server: None,
+                        error: None,
+                        message: None,
+                    }),
+                    _ => Ok(McpAuthStatusResponse {
+                        flow_state: McpAuthFlowState::Ready,
+                        server: None,
+                        error: None,
+                        message: None,
+                    }),
+                }
+            }
+        },
+        std::future::pending::<()>(),
+    )
+    .await;
+    assert_eq!(outcome, McpAuthPollOutcome::Ready);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+    // 2. Terminal Failed returns immediately without sleeping until timeout.
+    let failed_out = poll_mcp_auth_status(
+        cfg,
+        || async {
+            Ok(McpAuthStatusResponse {
+                flow_state: McpAuthFlowState::Failed,
+                server: None,
+                error: Some("access_denied".into()),
+                message: None,
+            })
+        },
+        std::future::pending::<()>(),
+    )
+    .await;
+    assert_eq!(
+        failed_out,
+        McpAuthPollOutcome::Failed("access_denied".to_string())
+    );
+
+    // 3. Terminal 410 Gone aborts polling immediately.
+    let gone_out = poll_mcp_auth_status(
+        cfg,
+        || async {
+            Err(anyhow::Error::new(ApiHttpError {
+                status: 410,
+                message: "flow expired".into(),
+                code: None,
+                sign_in_url: None,
+                flow_id: None,
+            }))
+        },
+        std::future::pending::<()>(),
+    )
+    .await;
+    assert_eq!(
+        gone_out,
+        McpAuthPollOutcome::TerminalHttp("flow expired".to_string())
+    );
+
+    // 4. Stalled HTTP poll call (60s) is interrupted immediately by timeout (500ms)!
+    let start = tokio::time::Instant::now();
+    let timed_out = poll_mcp_auth_status(
+        McpAuthPollConfig {
+            poll_interval: Duration::from_millis(100),
+            timeout: Duration::from_millis(500),
+        },
+        || async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(McpAuthStatusResponse {
+                flow_state: McpAuthFlowState::Pending,
+                server: None,
+                error: None,
+                message: None,
+            })
+        },
+        std::future::pending::<()>(),
+    )
+    .await;
+    assert_eq!(timed_out, McpAuthPollOutcome::TimedOut);
+    assert_eq!(start.elapsed(), Duration::from_millis(500));
+
+    // 5. Stalled HTTP poll call (60s) is interrupted immediately by Ctrl+C cancel (100ms)!
+    let start_cancel = tokio::time::Instant::now();
+    let cancelled = poll_mcp_auth_status(
+        cfg,
+        || async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(McpAuthStatusResponse {
+                flow_state: McpAuthFlowState::Pending,
+                server: None,
+                error: None,
+                message: None,
+            })
+        },
+        tokio::time::sleep(Duration::from_millis(100)),
+    )
+    .await;
+    assert_eq!(cancelled, McpAuthPollOutcome::Cancelled);
+    assert_eq!(start_cancel.elapsed(), Duration::from_millis(100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dst_concurrent_nfs_readdir_create_remove_rename_stress() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        Default::default(),
+    ));
+    let wt_dir = tmp.path().join("wt/skills");
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_millis(250),
+    })
+    .await
+    .unwrap();
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_millis(250),
+        None,
+    ));
+    let vfs = Arc::new(UnifiedVolumeFS::new(
+        servers_repo,
+        skills_repo.clone(),
+        ws_reg,
+    ));
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    // Seed baseline files.
+    for i in 0..8u32 {
+        let name = format!("seed-{i}.txt");
+        let (fid, _) = vfs
+            .create(skills_id, &name.as_bytes()[..].into(), empty_sattr())
+            .await
+            .unwrap();
+        vfs.write(fid, 0, format!("seed-{i}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    // Mutator task: interleaved creates, writes, truncates, renames, and unlinks.
+    let vfs_mut = vfs.clone();
+    let mutator = tokio::spawn(async move {
+        for round in 0..12u32 {
+            let tmp_name = format!("dyn-{round}.tmp");
+            let final_name = format!("dyn-{round}.txt");
+            let (fid, _) = vfs_mut
+                .create(skills_id, &tmp_name.as_bytes()[..].into(), empty_sattr())
+                .await
+                .unwrap();
+            vfs_mut
+                .write(fid, 0, format!("round-{round}-payload\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            vfs_mut
+                .rename(
+                    skills_id,
+                    &tmp_name.as_bytes()[..].into(),
+                    skills_id,
+                    &final_name.as_bytes()[..].into(),
+                )
+                .await
+                .unwrap();
+            if round >= 3 {
+                let old_name = format!("dyn-{}.txt", round - 3);
+                let _ = vfs_mut
+                    .remove(skills_id, &old_name.as_bytes()[..].into())
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    // Concurrent readdir sweeper: page size 2 across live mutations MUST always terminate
+    // cleanly with strictly increasing fileids (zero duplicates, zero infinite loops).
+    let vfs_rd = vfs.clone();
+    let sweeper = tokio::spawn(async move {
+        for _ in 0..15 {
+            let mut cookie = 0u64;
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut finished = false;
+            for _ in 0..40 {
+                let pg = vfs_rd.readdir(skills_id, cookie, 2).await.unwrap();
+                for e in &pg.entries {
+                    assert!(e.fileid > cookie, "readdir fileid must strictly advance");
+                    assert!(seen_ids.insert(e.fileid), "duplicate fileid in single readdir sweep");
+                    cookie = e.fileid;
+                }
+                if pg.end {
+                    finished = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(finished, "readdir sweep did not terminate under concurrent mutations");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    mutator.await.unwrap();
+    sweeper.await.unwrap();
+
+    skills_repo.close().await.unwrap();
+    let pushed_tree = run_git_sync(&skills_bare, &["ls-tree", "--name-only", "refs/heads/main"]);
+    for surviving in ["seed-0.txt", "dyn-9.txt", "dyn-10.txt", "dyn-11.txt"] {
+        assert!(
+            pushed_tree.contains(surviving),
+            "expected {surviving} in pushed tree:\n{pushed_tree}"
+        );
+    }
+    assert!(
+        !pushed_tree.contains("dyn-0.txt"),
+        "deleted dyn-0.txt should not remain in pushed tree:\n{pushed_tree}"
+    );
+}

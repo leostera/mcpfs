@@ -175,7 +175,21 @@ impl ReadOnlyGitRepo {
         };
 
         repo.init_clone().await?;
-        repo.reload_snapshot().await?;
+        if let Err(err) = repo.reload_snapshot().await {
+            if is_corrupt_repo_error(&err) {
+                tracing::warn!(
+                    "corrupt servers cache detected during open, rebuilding: {}",
+                    redact_url_credentials(&format!("{err:#}"))
+                );
+                {
+                    let _guard = repo.git_lock.lock().await;
+                    repo.rebuild_clean_clone_locked().await?;
+                }
+                repo.reload_snapshot().await?;
+            } else {
+                return Err(err);
+            }
+        }
         Ok(repo)
     }
 
@@ -216,20 +230,55 @@ impl ReadOnlyGitRepo {
         let auth_remote = self.auth_remote.read().expect("remote lock").clone();
 
         if self.cache_dir.join("HEAD").exists() {
-            if self
-                .git_output(&["remote", "set-url", "origin", &auth_remote])
-                .await
-                .is_ok()
-            {
-                match self.fetch_locked().await {
-                    Ok(()) => return Ok(()),
-                    Err(e) if is_unborn_branch_error(&e) => return Ok(()),
-                    Err(_) => {}
-                }
+            cleanup_stale_git_locks(&self.cache_dir).await;
+            if self.try_reuse_existing_cache_locked(&auth_remote).await {
+                return Ok(());
             }
-            tokio::fs::remove_dir_all(&self.cache_dir).await?;
+            tracing::warn!(
+                "rebuilding corrupt or unreadable servers cache at {}",
+                self.cache_dir.display()
+            );
         }
 
+        self.rebuild_clean_clone_locked().await
+    }
+
+    async fn try_reuse_existing_cache_locked(&self, auth_remote: &str) -> bool {
+        let is_bare = self
+            .git_output(&["rev-parse", "--is-bare-repository"])
+            .await
+            .map(|b| String::from_utf8_lossy(&b).trim() == "true")
+            .unwrap_or(false);
+        if !is_bare {
+            return false;
+        }
+        if self
+            .git_output(&["remote", "set-url", "origin", auth_remote])
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        match self.fetch_locked().await {
+            Ok(()) => {}
+            Err(e) if is_unborn_branch_error(&e) => return true,
+            Err(_) => return false,
+        }
+        let ref_name = format!("refs/heads/{}", self.branch);
+        match self.git_output(&["rev-parse", "--verify", &ref_name]).await {
+            Ok(bytes) => {
+                let head = String::from_utf8_lossy(&bytes).trim().to_string();
+                self.git_output(&["cat-file", "-t", &head]).await.is_ok()
+            }
+            Err(_) => true,
+        }
+    }
+
+    async fn rebuild_clean_clone_locked(&self) -> Result<()> {
+        let auth_remote = self.auth_remote.read().expect("remote lock").clone();
+        if self.cache_dir.exists() {
+            tokio::fs::remove_dir_all(&self.cache_dir).await?;
+        }
         tokio::fs::create_dir_all(&self.cache_dir).await?;
         let init_branch = format!("--initial-branch={}", self.branch);
         run_git(
@@ -269,12 +318,35 @@ impl ReadOnlyGitRepo {
             self.handle_fetch_error(err).await?;
         }
 
-        self.reload_snapshot().await
+        if let Err(err) = self.reload_snapshot().await {
+            if is_corrupt_repo_error(&err) {
+                tracing::warn!(
+                    "corrupt servers cache detected during reload, rebuilding: {}",
+                    redact_url_credentials(&format!("{err:#}"))
+                );
+                {
+                    let _guard = self.git_lock.lock().await;
+                    self.rebuild_clean_clone_locked().await?;
+                }
+                self.reload_snapshot().await?;
+            } else {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     async fn handle_fetch_error(&self, err: anyhow::Error) -> Result<()> {
         if is_unborn_branch_error(&err) {
             return Ok(());
+        }
+        if is_corrupt_repo_error(&err) {
+            tracing::warn!(
+                "corrupt servers cache detected during fetch, rebuilding: {}",
+                redact_url_credentials(&format!("{err:#}"))
+            );
+            let _guard = self.git_lock.lock().await;
+            return self.rebuild_clean_clone_locked().await;
         }
         if !is_git_auth_error(&err) {
             return Err(err);
@@ -500,7 +572,12 @@ impl WritableGitRepo {
                 run_git(Some(&self.dir), &["remote", "add", "origin", &auth_remote]).await?;
             }
         } else {
-            cleanup_stale_git_locks(&self.dir.join(".git")).await;
+            let git_dir = self.dir.join(".git");
+            cleanup_stale_git_locks(&git_dir).await;
+            if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+                tracing::warn!("aborting interrupted git rebase in {}", self.dir.display());
+                let _ = run_git(Some(&self.dir), &["rebase", "--abort"]).await;
+            }
             if !auth_remote.is_empty()
                 && run_git(
                     Some(&self.dir),
@@ -1253,7 +1330,24 @@ pub fn is_git_auth_error(err: &anyhow::Error) -> bool {
         || msg.contains("403")
         || msg.contains("authentication failed")
         || msg.contains("could not read username")
+        || msg.contains("terminal prompts disabled")
         || msg.contains("unauthorized")
+}
+
+pub fn is_corrupt_repo_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not a git repository")
+        || msg.contains("bad object")
+        || msg.contains("corrupt")
+        || msg.contains("invalid object")
+        || msg.contains("invalid ref")
+        || msg.contains("bad ref")
+        || msg.contains("broken link")
+        || msg.contains("unable to read")
+        || msg.contains("bad config")
+        || msg.contains("does not point to a valid object")
+        || msg.contains("missing object")
+        || msg.contains("loose object")
 }
 
 pub fn is_unborn_branch_error(err: &anyhow::Error) -> bool {

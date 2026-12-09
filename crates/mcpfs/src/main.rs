@@ -18,17 +18,19 @@ use cli_daemon::{
     install_launch_agent, notify_daemon_refresh, stop_running_daemon_quiet,
 };
 use mcpfs::auth_flow::{
-    CallbackHandoff, LoopbackAuthListener, StdinLineReader, wait_for_auth_code,
+    CallbackHandoff, LoopbackAuthListener, McpAuthPollConfig, McpAuthPollOutcome, StdinLineReader,
+    poll_mcp_auth_status, wait_for_auth_code,
 };
 use mcpfs::client::{
     AddServerRequest, ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse,
-    AuthServerEntry, LoginAuth, McpAuthFlowState, SyncMode, SyncPolicy, UsernameClaimCompletion,
+    AuthServerEntry, LoginAuth, SyncMode, SyncPolicy, UsernameClaimCompletion,
     WorkspaceProvisioner, fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
     CliConfig, DEFAULT_SERVER_URL, ResourceKind, ServerOrigin, dashboard_url_for_config,
     default_account_url, default_mount_point, default_socket_path, is_daemon_alive, load_config,
-    load_daemon_record, remove_config, resolve_server_url, save_config, validate_name,
+    load_daemon_record, redact_url_credentials, remove_config, resolve_server_url, save_config,
+    validate_name,
 };
 use mcpfs::create_worker::{CreateWorkerInput, run_create_worker};
 use mcpfs::keychain::{
@@ -1092,63 +1094,39 @@ async fn poll_mcp_auth_flow(
     timeout: Duration,
 ) -> Result<()> {
     let spinner = ui.spinner("Waiting for sign-in...");
-    let poll_interval = mcp_auth_poll_interval();
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
-
-    loop {
-        match client.mcp_auth_status(flow_id).await {
-            Ok(status) => match status.flow_state {
-                McpAuthFlowState::Ready => {
-                    spinner.clear();
-                    return Ok(());
-                }
-                McpAuthFlowState::Pending => {}
-                McpAuthFlowState::Expired => {
-                    spinner.stop_error("Sign-in timed out");
-                    ui.outro_cancel(&format!(
-                        "Run `mcpfs add {name} {mcp_url}` to try again"
-                    ));
-                    bail!(
-                        "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
-                    );
-                }
-                McpAuthFlowState::Failed => {
-                    let detail = status.error_detail().unwrap_or("authorization failed");
-                    spinner.stop_error(&format!("Sign-in failed: {detail}"));
-                    ui.outro_cancel(&format!("{name} was not added"));
-                    bail!("sign-in failed for {name}: {detail}");
-                }
-            },
-            Err(err) => {
-                if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
-                    && matches!(http_err.status, 400 | 401 | 403 | 404 | 410)
-                {
-                    spinner.stop_error("Sign-in expired");
-                    ui.outro_cancel(&format!("{name} was not added"));
-                    bail!(
-                        "sign-in expired or failed for {name}: {}",
-                        http_err.message
-                    );
-                }
-                tracing::debug!("transient error polling auth status for {name}: {err:#}");
-            }
+    let config = McpAuthPollConfig {
+        poll_interval: mcp_auth_poll_interval(),
+        timeout,
+    };
+    let cancel = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    match poll_mcp_auth_status(config, || client.mcp_auth_status(flow_id), cancel).await {
+        McpAuthPollOutcome::Ready => {
+            spinner.clear();
+            Ok(())
         }
-
-        tokio::select! {
-            () = &mut deadline => {
-                spinner.stop_error("Sign-in timed out");
-                ui.outro_cancel(&format!("Run `mcpfs add {name} {mcp_url}` to try again"));
-                bail!(
-                    "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
-                );
-            }
-            _ = tokio::signal::ctrl_c() => {
-                spinner.cancel("Sign-in cancelled");
-                ui.outro_cancel(&format!("{name} was not added"));
-                bail!("sign-in cancelled — {name} was not added");
-            }
-            () = tokio::time::sleep(poll_interval) => {}
+        McpAuthPollOutcome::Expired | McpAuthPollOutcome::TimedOut => {
+            spinner.stop_error("Sign-in timed out");
+            ui.outro_cancel(&format!("Run `mcpfs add {name} {mcp_url}` to try again"));
+            bail!(
+                "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
+            );
+        }
+        McpAuthPollOutcome::Failed(detail) => {
+            spinner.stop_error(&format!("Sign-in failed: {detail}"));
+            ui.outro_cancel(&format!("{name} was not added"));
+            bail!("sign-in failed for {name}: {detail}");
+        }
+        McpAuthPollOutcome::TerminalHttp(msg) => {
+            spinner.stop_error("Sign-in expired");
+            ui.outro_cancel(&format!("{name} was not added"));
+            bail!("sign-in expired or failed for {name}: {msg}");
+        }
+        McpAuthPollOutcome::Cancelled => {
+            spinner.cancel("Sign-in cancelled");
+            ui.outro_cancel(&format!("{name} was not added"));
+            bail!("sign-in cancelled — {name} was not added");
         }
     }
 }
@@ -1193,7 +1171,10 @@ async fn handle_pending_server_sign_in(
         }
         DaemonRefreshOutcome::Failed(err) => {
             ui.success(&format!("Added {} ({})", pending.name, pending.mcp_url));
-            ui.warning(&format!("Local mount refresh failed: {err:#}"));
+            ui.warning(&format!(
+                "Local mount refresh failed: {}",
+                redact_url_credentials(&format!("{err:#}"))
+            ));
         }
     }
     ui.outro("Server ready");
@@ -1215,7 +1196,10 @@ async fn print_server_added(ui: CliUi, name: &str, url: &str, has_headers: bool,
             }
             DaemonRefreshOutcome::Failed(err) => {
                 ui.success(&format!("Added {name} ({url}){auth_tag}"));
-                ui.warning(&format!("Local mount refresh failed: {err:#}"));
+                ui.warning(&format!(
+                    "Local mount refresh failed: {}",
+                    redact_url_credentials(&format!("{err:#}"))
+                ));
             }
         }
     }
@@ -1361,6 +1345,7 @@ async fn submit_add_server(
 
 async fn cmd_add(args: AddCmdArgs) -> Result<()> {
     validate_name(ResourceKind::Server, &args.name)?;
+    let _ = mcp_origin_from_url(&args.mcp_url)?;
     let ui = CliUi::detect();
     ui.intro("mcpfs add");
 
@@ -1391,9 +1376,15 @@ async fn cmd_remove(name: &str) -> Result<()> {
     let ui = CliUi::detect();
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
-    let _ = client.remove_server(name).await?;
+    let res = client.remove_server(name).await?;
+    if !res.deleted {
+        bail!("server {name:?} not found");
+    }
     if let DaemonRefreshOutcome::Failed(err) = notify_daemon_refresh().await {
-        ui.warning(&format!("Local mount refresh failed: {err:#}"));
+        ui.warning(&format!(
+            "Local mount refresh failed: {}",
+            redact_url_credentials(&format!("{err:#}"))
+        ));
     }
     ui.success(&format!("Removed {name}"));
     Ok(())
@@ -1489,7 +1480,8 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
             Ok(())
         }
         DaemonRefreshOutcome::Failed(err) => {
-            spinner.stop_error(&format!("Local mount refresh failed: {err:#}"));
+            let safe = redact_url_credentials(&format!("{err:#}"));
+            spinner.stop_error(&format!("Local mount refresh failed: {safe}"));
             ui.outro_cancel("Sync incomplete");
             Err(err)
         }

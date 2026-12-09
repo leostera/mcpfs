@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use url::Url;
 
+use crate::config::redact_url_credentials;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeader {
     pub name: String,
@@ -116,13 +118,17 @@ pub fn has_cf_access_headers(headers: &BTreeMap<String, String>) -> bool {
     })
 }
 
-/// Extracts `scheme://host[:port]` from an MCP endpoint URL for `cloudflared access`.
+/// Extracts `http(s)://host[:port]` from an MCP endpoint URL for `cloudflared access`.
 pub fn mcp_origin_from_url(raw_url: &str) -> Result<String> {
+    let safe_raw = redact_url_credentials(raw_url.trim());
     let parsed = Url::parse(raw_url.trim())
-        .with_context(|| format!("invalid MCP server URL {raw_url:?}"))?;
+        .with_context(|| format!("invalid MCP server URL {safe_raw:?}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("invalid MCP server URL {safe_raw:?}: scheme must be http or https");
+    }
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("MCP server URL {raw_url:?} is missing a host"))?;
+        .ok_or_else(|| anyhow::anyhow!("MCP server URL {safe_raw:?} is missing a host"))?;
     let origin = match parsed.port() {
         Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
         None => format!("{}://{host}", parsed.scheme()),

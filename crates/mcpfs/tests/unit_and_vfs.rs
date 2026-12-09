@@ -1481,3 +1481,272 @@ fn round2_daemon_lifecycle_lock_spaces_cmdline_and_log_redaction() {
         );
     }
 }
+
+#[tokio::test]
+async fn round3_corrupt_cache_repo_and_interrupted_rebase_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("servers-remote.git");
+    init_bare_repo(&remote);
+    let seed_wt = tmp.path().join("seed-v1");
+    assert!(
+        Command::new("git")
+            .args(["clone", &remote.to_string_lossy(), &seed_wt.to_string_lossy()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = Command::new("git")
+        .current_dir(&seed_wt)
+        .args(["config", "user.email", "t@local"])
+        .status();
+    let _ = Command::new("git")
+        .current_dir(&seed_wt)
+        .args(["config", "user.name", "t"])
+        .status();
+    std::fs::write(seed_wt.join("client.ts"), "export const V = 1;\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&seed_wt)
+            .args(["add", "-A"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&seed_wt)
+            .args(["commit", "-m", "v1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&seed_wt)
+            .args(["push", "origin", "HEAD:main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 1. Partial/corrupt cache dir WITH existing origin config and NO HEAD file must rebuild cleanly!
+    let cache1 = tmp.path().join("cache-no-head.git");
+    std::fs::create_dir_all(&cache1).unwrap();
+    std::fs::write(
+        cache1.join("config"),
+        "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = https://broken.invalid/repo.git\n",
+    )
+    .unwrap();
+    let repo1 = ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+        remote: remote.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        cache_dir: cache1.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(repo1.snapshot().files.contains_key("client.ts"));
+
+    // 2. Corrupt refs/heads/main + stale HEAD.lock during open must self-heal!
+    let cache2 = tmp.path().join("cache-bad-ref.git");
+    let _seed = ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+        remote: remote.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        cache_dir: cache2.clone(),
+    })
+    .await
+    .unwrap();
+    std::fs::write(cache2.join("refs/heads/main"), "not-a-valid-sha\n").unwrap();
+    std::fs::write(cache2.join("HEAD.lock"), "stale").unwrap();
+    let repo2 = ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+        remote: remote.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        cache_dir: cache2.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(repo2.snapshot().files.contains_key("client.ts"));
+
+    // 3. Runtime cache corruption between fetches: fetch() MUST detect corruption, rebuild, and load v2!
+    let work = tmp.path().join("push-v2");
+    let clone_ok = Command::new("git")
+        .args(["clone", &remote.to_string_lossy(), &work.to_string_lossy()])
+        .status()
+        .unwrap();
+    assert!(clone_ok.success());
+    let _ = Command::new("git")
+        .current_dir(&work)
+        .args(["config", "user.email", "t@local"])
+        .status();
+    let _ = Command::new("git")
+        .current_dir(&work)
+        .args(["config", "user.name", "t"])
+        .status();
+    std::fs::write(work.join("client.ts"), "export const V = 2;\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["add", "-A"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["commit", "-m", "v2"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["push", "origin", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Corrupt live cache2's HEAD and config so git fetch fails with "not a git repository".
+    std::fs::write(cache2.join("HEAD"), "corrupted-head-bytes\n").unwrap();
+    std::fs::write(cache2.join("config"), "<<<invalid git config>>>").unwrap();
+    repo2.fetch().await.unwrap();
+    let entry = repo2.snapshot().files.get("client.ts").unwrap().clone();
+    let blob = repo2.read_blob(&entry.oid).await.unwrap();
+    assert_eq!(blob, b"export const V = 2;\n");
+
+    // 4. WritableGitRepo recovers cleanly when a prior crash left `.git/rebase-merge`.
+    let skills_bare = tmp.path().join("skills-rebase.git");
+    init_bare_repo(&skills_bare);
+    let wt = tmp.path().join("wt-rebase");
+    let w1 = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    std::fs::write(wt.join("a.txt"), "v1\n").unwrap();
+    w1.mark_dirty();
+    w1.close().await.unwrap();
+
+    // Simulate leftover rebase-merge directory.
+    std::fs::create_dir_all(wt.join(".git/rebase-merge")).unwrap();
+    let w2 = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    std::fs::write(wt.join("b.txt"), "after-rebase-recovery\n").unwrap();
+    w2.mark_dirty();
+    w2.close().await.unwrap();
+    let out = run_git(Some(&skills_bare), &["show", "refs/heads/main:b.txt"])
+        .await
+        .unwrap();
+    assert_eq!(out, b"after-rebase-recovery\n");
+}
+
+#[test]
+fn round3_cloudflared_origin_validation_and_missing_binary_handling() {
+    use mcpfs::client::{
+        CloudflaredBinary, fetch_cloudflared_access_token_with_bin, run_cloudflared_login_with_bin,
+    };
+    use mcpfs::secrets_input::mcp_origin_from_url;
+
+    // 1. Strict scheme validation & credential redaction in mcp_origin_from_url.
+    assert_eq!(
+        mcp_origin_from_url("https://mcp.example.com:8443/v1/mcp?token=secret").unwrap(),
+        "https://mcp.example.com:8443"
+    );
+    assert!(mcp_origin_from_url("ftp://evil.example/mcp").is_err());
+    assert!(mcp_origin_from_url("file:///etc/passwd").is_err());
+    assert!(mcp_origin_from_url("javascript:alert(1)").is_err());
+    let bad_cred_err = mcp_origin_from_url("ftp://user:supersecret@evil.example/mcp")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !bad_cred_err.contains("supersecret"),
+        "origin validation error leaked password: {bad_cred_err}"
+    );
+
+    // 2. Rejects flag-like or non-http origins before invoking cloudflared.
+    assert!(
+        fetch_cloudflared_access_token_with_bin(CloudflaredBinary("cloudflared"), "--evil-flag")
+            .is_err()
+    );
+    assert!(
+        run_cloudflared_login_with_bin(CloudflaredBinary("cloudflared"), "ftp://bad.example")
+            .is_err()
+    );
+
+    // 3. Missing cloudflared binary yields actionable guidance.
+    let missing_err = fetch_cloudflared_access_token_with_bin(
+        CloudflaredBinary("/nonexistent/cloudflared-missing-bin"),
+        "https://app.example.com/mcp",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        missing_err.contains("not found in PATH") && missing_err.contains("Service Token"),
+        "expected actionable missing-binary error, got: {missing_err}"
+    );
+    let missing_login_err = run_cloudflared_login_with_bin(
+        CloudflaredBinary("/nonexistent/cloudflared-missing-bin"),
+        "https://app.example.com/mcp",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(missing_login_err.contains("not found in PATH"));
+
+    // 4. Subprocess failure redacts stderr tokens; empty stdout fails cleanly; valid stdout succeeds.
+    let tmp = TempDir::new().unwrap();
+    let fail_script = tmp.path().join("cf-fail.sh");
+    std::fs::write(
+        &fail_script,
+        "#!/bin/sh\necho 'failed auth Bearer secret_cf_tok_123456' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err_msg = fetch_cloudflared_access_token_with_bin(
+        CloudflaredBinary(fail_script.to_str().unwrap()),
+        "https://app.example.com",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !err_msg.contains("secret_cf_tok_123456"),
+        "cloudflared stderr token leaked: {err_msg}"
+    );
+
+    let empty_script = tmp.path().join("cf-empty.sh");
+    std::fs::write(&empty_script, "#!/bin/sh\nprintf '   \\n'\n").unwrap();
+    std::fs::set_permissions(&empty_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        fetch_cloudflared_access_token_with_bin(
+            CloudflaredBinary(empty_script.to_str().unwrap()),
+            "https://app.example.com"
+        )
+        .is_err()
+    );
+
+    let ok_script = tmp.path().join("cf-ok.sh");
+    std::fs::write(&ok_script, "#!/bin/sh\necho 'eyJvalid.cf.jwt'\n").unwrap();
+    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tok = fetch_cloudflared_access_token_with_bin(
+        CloudflaredBinary(ok_script.to_str().unwrap()),
+        "https://app.example.com/path",
+    )
+    .unwrap();
+    assert_eq!(tok, "eyJvalid.cf.jwt");
+}

@@ -185,6 +185,17 @@ pub struct DaemonLifecycleLock {
     _file: File,
 }
 
+impl Drop for DaemonLifecycleLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent fork() in another
+        // thread (between fork and exec) cannot keep the flock held after drop.
+        // SAFETY: self._file is a valid open file descriptor for the lifetime of Self.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl DaemonLifecycleLock {
     pub fn acquire() -> Result<Self> {
         Self::acquire_at(&daemon_lock_path()?)
@@ -337,14 +348,21 @@ pub fn remove_config() -> Result<()> {
 }
 
 pub fn save_daemon_record(rec: &DaemonRecord) -> Result<()> {
+    save_daemon_record_at(&daemon_record_path()?, rec)
+}
+
+pub fn save_daemon_record_at(path: &Path, rec: &DaemonRecord) -> Result<()> {
     let mut data = serde_json::to_vec_pretty(rec)?;
     data.push(b'\n');
-    write_private_file(&daemon_record_path()?, &data)
+    write_private_file(path, &data)
 }
 
 pub fn load_daemon_record() -> Result<DaemonRecord> {
-    let path = daemon_record_path()?;
-    let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    load_daemon_record_at(&daemon_record_path()?)
+}
+
+pub fn load_daemon_record_at(path: &Path) -> Result<DaemonRecord> {
+    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let rec: DaemonRecord = serde_json::from_slice(&data)?;
     Ok(rec)
 }
@@ -365,7 +383,11 @@ pub fn remove_daemon_record_if_pid(expected_pid: u32) -> bool {
     let Ok(path) = daemon_record_path() else {
         return false;
     };
-    match fs::read(&path) {
+    remove_daemon_record_if_pid_at(&path, expected_pid)
+}
+
+pub fn remove_daemon_record_if_pid_at(path: &Path, expected_pid: u32) -> bool {
+    match fs::read(path) {
         Ok(data) => match serde_json::from_slice::<DaemonRecord>(&data) {
             Ok(rec) if rec.pid != expected_pid => return false,
             Ok(_) | Err(_) => {}
@@ -373,7 +395,7 @@ pub fn remove_daemon_record_if_pid(expected_pid: u32) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(_) => return false,
     }
-    match fs::remove_file(&path) {
+    match fs::remove_file(path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {

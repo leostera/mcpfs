@@ -829,3 +829,236 @@ async fn runtime_trace_vfs_client_lifecycle_conforms_to_spec() {
 
     trace.assert_conforms(ROUND2_SPEC_PATH, Some("safe"));
 }
+
+#[tokio::test]
+async fn runtime_trace_daemon_lifecycle_flock_pid_reuse_crash_recovery_and_secret_pull() {
+    use mcpfs::config::{
+        DaemonLifecycleLock, DaemonRecord, load_daemon_record_at, matches_daemon_command,
+        remove_daemon_record_if_pid_at, save_daemon_record_at,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let wt_dir = tmp.path().join("wt/skills");
+    let sock_path = tmp.path().join("mcpfsd.sock");
+    let rec_path = tmp.path().join("daemon.json");
+    let lock_path = tmp.path().join("daemon.lock");
+
+    // Trace A: Crash -> PID-reuse rejection -> flock stale recovery -> secret block ->
+    // remediation -> dirty-preserving pull -> graceful handoff to Daemon B
+    let trace_a = init_daemon_lifecycle_trace();
+
+    let lock1 = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    let sock_a_crash = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(StubRpc),
+        Arc::new(StubControl),
+    )
+    .await
+    .unwrap();
+    let rec_a_crashed = DaemonRecord {
+        pid: 11_111,
+        port: 20_001,
+        mount_point: "/tmp/spock-mount".into(),
+        socket_path: sock_path.to_string_lossy().to_string(),
+        worker_url: "http://127.0.0.1:8787".into(),
+        user_id: Some("spock".into()),
+        started_at: "2026-01-01T00:00:00Z".into(),
+        log_path: String::new(),
+    };
+    save_daemon_record_at(&rec_path, &rec_a_crashed).unwrap();
+    drop(lock1);
+    trace_a.step(
+        "start_a",
+        (),
+        json!({ "daemon_a": "Running", "pid_owner": "DaemonA", "socket_owner": "DaemonA" }),
+    );
+
+    // Simulate SIGKILL crash: drop listener without calling close(), leaving stale socket & PID record.
+    drop(sock_a_crash);
+    trace_a.step(
+        "crash_a",
+        (),
+        json!({ "daemon_a": "Crashed", "pull_phase": "PullIdle" }),
+    );
+
+    // Recycled PID running an unrelated process MUST NOT match our daemon command.
+    assert!(!matches_daemon_command(
+        "/usr/bin/python3 -m http.server",
+        &rec_a_crashed
+    ));
+    assert!(!matches_daemon_command(
+        "grep mcpfs daemon --mountpoint /tmp/spock-mount",
+        &rec_a_crashed
+    ));
+
+    // Recover stale PID record + orphan socket under DaemonLifecycleLock.
+    let lock_rec = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    assert!(remove_daemon_record_if_pid_at(&rec_path, rec_a_crashed.pid));
+    let _ = std::fs::remove_file(&sock_path);
+    drop(lock_rec);
+    trace_a.step(
+        "recover_stale_a",
+        (),
+        json!({ "daemon_a": "Stopped", "pid_owner": "Nobody", "socket_owner": "Nobody" }),
+    );
+
+    // Fresh Daemon A starts, exercises secret-block -> clean remediation -> pull_if_clean ->
+    // graceful shutdown while Daemon B takes over PID + socket under flock.
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+
+    let lock2 = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    let mut sock_a = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(StubRpc),
+        Arc::new(StubControl),
+    )
+    .await
+    .unwrap();
+    let rec_a = DaemonRecord {
+        pid: 22_222,
+        ..rec_a_crashed.clone()
+    };
+    save_daemon_record_at(&rec_path, &rec_a).unwrap();
+    drop(lock2);
+    trace_a.step(
+        "start_a",
+        (),
+        json!({ "daemon_a": "Running", "pid_owner": "DaemonA", "socket_owner": "DaemonA" }),
+    );
+
+    // Write a secret -> flush MUST refuse commit!
+    let leaked = format!("token = \"{}{}\"\n", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+    std::fs::write(wt_dir.join("note.txt"), leaked).unwrap();
+    skills_repo.mark_dirty();
+    trace_a.step("write_secret", (), json!({ "dirty_gen": 1, "tainted": true }));
+    assert!(skills_repo.flush_now().await.is_err());
+    trace_a.step("flush_secret_blocked", (), json!({ "flushed_gen": 0, "secret_pushed": false }));
+
+    // Remediate secret -> flush succeeds!
+    std::fs::write(wt_dir.join("note.txt"), "clean-v1\n").unwrap();
+    skills_repo.mark_dirty();
+    trace_a.step("write_clean", (), json!({ "dirty_gen": 2, "tainted": false }));
+    skills_repo.flush_now().await.unwrap();
+    trace_a.step("flush_clean", (), json!({ "flushed_gen": 2 }));
+
+    // Begin pull, interleave a new local dirty write, verify pull_if_clean preserves local edit!
+    trace_a.step("pull_begin_fetch", (), json!({ "pull_phase": "Fetching" }));
+    std::fs::write(wt_dir.join("note.txt"), "clean-v2-local\n").unwrap();
+    skills_repo.mark_dirty();
+    trace_a.step("write_clean", (), json!({ "dirty_gen": 3, "tainted": false }));
+    skills_repo.pull_if_clean().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("note.txt")).unwrap(),
+        "clean-v2-local\n"
+    );
+    trace_a.step(
+        "pull_finish_merge",
+        (),
+        json!({ "pull_phase": "PullIdle", "dirty_write_clobbered": false }),
+    );
+
+    // Daemon A begins shutdown; Daemon B starts under flock and claims PID + socket inode.
+    trace_a.step("begin_shutdown_a", (), json!({ "daemon_a": "Draining" }));
+    let lock3 = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    let mut sock_b = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(StubRpc),
+        Arc::new(StubControl),
+    )
+    .await
+    .unwrap();
+    let rec_b = DaemonRecord {
+        pid: 33_333,
+        ..rec_a.clone()
+    };
+    save_daemon_record_at(&rec_path, &rec_b).unwrap();
+    drop(lock3);
+    trace_a.step(
+        "start_b",
+        (),
+        json!({ "daemon_b": "Running", "pid_owner": "DaemonB", "socket_owner": "DaemonB" }),
+    );
+
+    // Daemon A finishes drain & cleanup: MUST preserve Daemon B's PID record & socket inode!
+    skills_repo.close().await.unwrap();
+    sock_a.close();
+    assert!(
+        !remove_daemon_record_if_pid_at(&rec_path, rec_a.pid),
+        "exiting Daemon A must not remove Daemon B's daemon.json"
+    );
+    assert_eq!(load_daemon_record_at(&rec_path).unwrap().pid, rec_b.pid);
+    assert!(sock_path.exists());
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:note.txt"]),
+        "clean-v2-local\n"
+    );
+    trace_a.step(
+        "finish_shutdown_a",
+        (),
+        json!({
+            "daemon_a": "Stopped",
+            "pid_owner": "DaemonB",
+            "socket_owner": "DaemonB",
+            "flushed_gen": 3,
+            "live_daemon_clobbered": false,
+            "dropped_clean_write_on_shutdown": false,
+        }),
+    );
+    sock_b.close();
+    trace_a.assert_conforms(DAEMON_SPEC_PATH, Some("safe"));
+
+    // Trace B: Token expiry -> auth error -> empty refresh abort -> valid refresh -> pull
+    let trace_b = init_daemon_lifecycle_trace();
+    trace_b.step(
+        "start_a",
+        (),
+        json!({ "daemon_a": "Running", "pid_owner": "DaemonA", "socket_owner": "DaemonA" }),
+    );
+    trace_b.step("pull_begin_fetch", (), json!({ "pull_phase": "Fetching" }));
+    trace_b.step("token_expire", (), json!({ "token_valid": false }));
+    trace_b.step("pull_auth_error", (), json!({ "pull_phase": "AuthRefreshing" }));
+    trace_b.step("refresh_token_empty_abort", (), json!({ "pull_phase": "PullIdle" }));
+    trace_b.step("refresh_token_ok", (), json!({ "token_valid": true }));
+    trace_b.step("pull_begin_fetch", (), json!({ "pull_phase": "Fetching" }));
+    trace_b.step("pull_finish_merge", (), json!({ "pull_phase": "PullIdle" }));
+    trace_b.assert_conforms(DAEMON_SPEC_PATH, Some("safe"));
+
+    // Negative control: spock_trace MUST reject clobbering live Daemon B on shutdown
+    let bad = init_daemon_lifecycle_trace();
+    bad.step(
+        "start_a",
+        (),
+        json!({ "daemon_a": "Running", "pid_owner": "DaemonA", "socket_owner": "DaemonA" }),
+    );
+    bad.step("begin_shutdown_a", (), json!({ "daemon_a": "Draining" }));
+    bad.step(
+        "start_b",
+        (),
+        json!({ "daemon_b": "Running", "pid_owner": "DaemonB", "socket_owner": "DaemonB" }),
+    );
+    bad.step(
+        "finish_shutdown_a",
+        (),
+        json!({
+            "daemon_a": "Stopped",
+            "pid_owner": "Nobody",
+            "socket_owner": "Nobody",
+            "live_daemon_clobbered": true,
+        }),
+    );
+    assert!(
+        spock_trace::check_str(DAEMON_SPEC_PATH, Some("safe"), &bad.text()).is_err(),
+        "spock_trace must reject illegal live-daemon clobber"
+    );
+}

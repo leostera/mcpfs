@@ -1,10 +1,13 @@
 use std::convert::Infallible;
 use std::fmt::{self, Write as _};
+use std::future::Future;
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use crate::client::{ApiHttpError, McpAuthFlowState, McpAuthStatusResponse};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -404,11 +407,15 @@ fn spawn_callback_connection(args: CallbackConnArgs) {
                         conn_done,
                     },
                 };
+                // Mark as winner BEFORE sending on `tx` so `_cancel_guard` dropping
+                // in `wait_for_callback` after receiving from `tx` can never race and
+                // cancel the winning connection before its handoff response flushes.
+                won_flag.store(true, Ordering::Release);
                 if tx.send(captured).is_err() {
+                    won_flag.store(false, Ordering::Release);
                     return Ok(html_response(StatusCode::GONE, INVALID_HTML));
                 }
-                won_flag.store(true, Ordering::Release);
-                won_sig.notify_waiters();
+                won_sig.notify_one();
                 let resp = match tokio::time::timeout(HANDOFF_WAIT_TIMEOUT, reply_rx).await {
                     Ok(Ok(CallbackReply::Redirect(url))) => redirect_response(&url),
                     Ok(Ok(CallbackReply::SuccessHtml)) | Ok(Err(_)) | Err(_) => {
@@ -429,6 +436,7 @@ fn spawn_callback_connection(args: CallbackConnArgs) {
         tokio::pin!(header_deadline);
 
         let continue_for_handoff = tokio::select! {
+            biased;
             _ = &mut conn => false,
             () = won_notify.notified() => true,
             () = cancel_idle.notified(), if !captured_won.load(Ordering::Acquire) => false,
@@ -662,4 +670,77 @@ fn poll_stdin_ready(timeout_ms: i32) -> io::Result<bool> {
         return Err(err);
     }
     Ok(rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAuthPollOutcome {
+    Ready,
+    Expired,
+    Failed(String),
+    TerminalHttp(String),
+    TimedOut,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct McpAuthPollConfig {
+    pub poll_interval: Duration,
+    pub timeout: Duration,
+}
+
+/// Polls `/api/auth/mcp/status` until terminal state, timeout, or cancellation.
+/// Races BOTH the HTTP poll call AND the inter-poll sleep against `deadline` and
+/// `cancel` so a stalled upstream never delays Ctrl+C or deadline expiration.
+pub async fn poll_mcp_auth_status<PollFn, PollFut, CancelFut>(
+    config: McpAuthPollConfig,
+    mut poll_fn: PollFn,
+    cancel: CancelFut,
+) -> McpAuthPollOutcome
+where
+    PollFn: FnMut() -> PollFut,
+    PollFut: Future<Output = Result<McpAuthStatusResponse>>,
+    CancelFut: Future<Output = ()>,
+{
+    let deadline = tokio::time::sleep(config.timeout);
+    tokio::pin!(deadline);
+    tokio::pin!(cancel);
+
+    loop {
+        let poll_res = tokio::select! {
+            biased;
+            () = &mut cancel => return McpAuthPollOutcome::Cancelled,
+            () = &mut deadline => return McpAuthPollOutcome::TimedOut,
+            res = poll_fn() => res,
+        };
+
+        match poll_res {
+            Ok(status) => match status.flow_state {
+                McpAuthFlowState::Ready => return McpAuthPollOutcome::Ready,
+                McpAuthFlowState::Pending => {}
+                McpAuthFlowState::Expired => return McpAuthPollOutcome::Expired,
+                McpAuthFlowState::Failed => {
+                    let detail = status
+                        .error_detail()
+                        .unwrap_or("authorization failed")
+                        .to_string();
+                    return McpAuthPollOutcome::Failed(detail);
+                }
+            },
+            Err(err) => {
+                if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
+                    && matches!(http_err.status, 400 | 401 | 403 | 404 | 410)
+                {
+                    return McpAuthPollOutcome::TerminalHttp(http_err.message.clone());
+                }
+                tracing::debug!("transient error polling auth status: {err:#}");
+            }
+        }
+
+        tokio::select! {
+            biased;
+            () = &mut cancel => return McpAuthPollOutcome::Cancelled,
+            () = &mut deadline => return McpAuthPollOutcome::TimedOut,
+            () = tokio::time::sleep(config.poll_interval) => {}
+        }
+    }
 }

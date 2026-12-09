@@ -1864,3 +1864,218 @@ async fn round2_loopback_listener_timeout_cleans_idle_conns_and_late_callback_re
     assert!(http.get(&url2).send().await.is_err());
     drop(tx);
 }
+
+#[tokio::test]
+async fn round3_cli_add_multi_account_aliases_rm_not_found_and_oauth_polling() {
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::collections::BTreeMap;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let servers: Arc<std::sync::Mutex<BTreeMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let servers_srv = servers.clone();
+    let polls_srv = poll_calls.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let srvs = servers_srv.clone();
+            let polls = polls_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let srvs = srvs.clone();
+                    let polls = polls.clone();
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let query = req.uri().query().unwrap_or("").to_string();
+
+                        if method == Method::POST && path.starts_with("/api/servers/") {
+                            let name = path.trim_start_matches("/api/servers/").to_string();
+                            if name == "oauth-srv" {
+                                let body = serde_json::json!({
+                                    "status": "pending_auth",
+                                    "flowId": "flow_round3",
+                                    "signInUrl": "/auth/mcp/start?flow=flow_round3",
+                                    "expiresInSeconds": 10,
+                                })
+                                .to_string();
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::ACCEPTED)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(bytes::Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            srvs.lock()
+                                .unwrap()
+                                .insert(name.clone(), "https://mcp.cloudflare.com/mcp".into());
+                            let body = serde_json::json!({
+                                "server": {
+                                    "name": name,
+                                    "url": "https://mcp.cloudflare.com/mcp",
+                                    "hasHeaders": false,
+                                },
+                                "sync": { "changed": true },
+                            })
+                            .to_string();
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(bytes::Bytes::from(body)))
+                                .unwrap());
+                        }
+
+                        if method == Method::GET && path == "/api/auth/mcp/status" {
+                            assert!(query.contains("flow=flow_round3"));
+                            let n = polls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Full::new(bytes::Bytes::from("transient 503")))
+                                    .unwrap());
+                            }
+                            if n == 1 {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(bytes::Bytes::from(r#"{"status":"pending"}"#)))
+                                    .unwrap());
+                            }
+                            srvs.lock()
+                                .unwrap()
+                                .insert("oauth-srv".into(), "https://oauth.example.com/mcp".into());
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(bytes::Bytes::from(r#"{"status":"ready"}"#)))
+                                .unwrap());
+                        }
+
+                        if method == Method::DELETE && path.starts_with("/api/servers/") {
+                            let name = path.trim_start_matches("/api/servers/");
+                            let deleted = srvs.lock().unwrap().remove(name).is_some();
+                            let body = serde_json::json!({ "deleted": deleted }).to_string();
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(bytes::Bytes::from(body)))
+                                .unwrap());
+                        }
+
+                        if method == Method::GET && path == "/api/servers" {
+                            let list: Vec<_> = srvs
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(n, u)| serde_json::json!({ "name": n, "url": u }))
+                                .collect();
+                            let body = serde_json::json!({ "servers": list }).to_string();
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(bytes::Bytes::from(body)))
+                                .unwrap());
+                        }
+
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(bytes::Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("xdg/mcpfs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let worker_url = format!("http://{addr}");
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::json!({
+            "workerUrl": worker_url,
+            "userId": "alice",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| {
+        let bin = env!("CARGO_BIN_EXE_mcpfs");
+        let tmp_path = tmp.path().to_path_buf();
+        let args_owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(bin)
+                .args(&args_owned)
+                .env("XDG_CONFIG_HOME", tmp_path.join("xdg"))
+                .env("MCPFS_SOCKET", tmp_path.join("nonexistent.sock"))
+                .env("MCPFS_TOKEN", "mcpfs_dev_test.secret1234567890")
+                .env("MCPFS_NO_BROWSER", "1")
+                .env("MCPFS_AUTH_POLL_MS", "20")
+                .output()
+                .expect("run mcpfs")
+        })
+    };
+
+    // 1. Invalid scheme rejected upfront before hitting server.
+    let bad_url = run_cli(&["add", "bad", "ftp://evil.example/mcp"])
+        .await
+        .unwrap();
+    assert!(!bad_url.status.success());
+
+    // 2. Multi-account server aliases (`cf` and `cf-work`) both add cleanly.
+    let add_cf = run_cli(&["add", "cf", "https://mcp.cloudflare.com/mcp"])
+        .await
+        .unwrap();
+    assert!(
+        add_cf.status.success(),
+        "add cf failed: {}",
+        String::from_utf8_lossy(&add_cf.stderr)
+    );
+    let add_cf_work = run_cli(&["add", "cf-work", "https://mcp.cloudflare.com/mcp"])
+        .await
+        .unwrap();
+    assert!(add_cf_work.status.success());
+
+    // 3. OAuth polling recovers from transient 503 -> pending -> ready!
+    let add_oauth = run_cli(&["add", "oauth-srv", "https://oauth.example.com/mcp"])
+        .await
+        .unwrap();
+    assert!(
+        add_oauth.status.success(),
+        "oauth add failed: {}",
+        String::from_utf8_lossy(&add_oauth.stderr)
+    );
+    assert!(poll_calls.load(Ordering::SeqCst) >= 3);
+
+    // 4. `mcpfs ls` lists both aliases and oauth-srv.
+    let ls_out = run_cli(&["ls"]).await.unwrap();
+    assert!(ls_out.status.success());
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_stdout.contains("cf ") && ls_stdout.contains("cf-work") && ls_stdout.contains("oauth-srv"));
+
+    // 5. `mcpfs rm cf-work` succeeds, leaving `cf` intact; `mcpfs rm ghost` fails cleanly when deleted=false!
+    let rm_ok = run_cli(&["rm", "cf-work"]).await.unwrap();
+    assert!(rm_ok.status.success());
+    let rm_missing = run_cli(&["rm", "ghost"]).await.unwrap();
+    assert!(
+        !rm_missing.status.success(),
+        "expected non-zero exit when server returns deleted=false"
+    );
+    assert!(String::from_utf8_lossy(&rm_missing.stderr).contains("not found"));
+}
