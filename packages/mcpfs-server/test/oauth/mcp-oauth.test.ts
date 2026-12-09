@@ -14,6 +14,7 @@ import {
   readCookieValue,
   refreshOAuthToken,
   registerOAuthClient,
+  renderOAuthResultHtml,
   sealFlowState,
   unsealFlowState,
   verifyFlowCookieMatchesState,
@@ -320,5 +321,33 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
     expect(refused).toBeNull();
     expect(executedSql400.some((q) => q.includes("needs_sign_in"))).toBe(true);
     expect(reschedule400).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders centered connected server logo from cdn.mcpfs.xyz and falls back safely for untrusted URLs", () => {
+    const curatedHtml = renderOAuthResultHtml({
+      ok: true,
+      title: "Linear connected",
+      message: "24 tools ready across your devices and agents.",
+      serverLogo: {
+        label: "Linear",
+        logoUrl: "https://cdn.mcpfs.xyz/logos/linear.png",
+        color: "#5E6AD2",
+      },
+    });
+    expect(curatedHtml).toContain("body-centered");
+    expect(curatedHtml).toContain('src="https://cdn.mcpfs.xyz/logos/linear.png"');
+    expect(curatedHtml).toContain('aria-label="Linear"');
+
+    const untrustedHtml = renderOAuthResultHtml({
+      ok: true,
+      title: "Custom connected",
+      message: "Ready across your devices and agents.",
+      serverLogo: {
+        label: "Custom",
+        logoUrl: "https://evil.example/tracker.png",
+      },
+    });
+    expect(untrustedHtml).not.toContain("evil.example");
+    expect(untrustedHtml).toContain("<span>CU</span>");
   });
 });

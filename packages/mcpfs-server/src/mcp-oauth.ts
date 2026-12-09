@@ -425,15 +425,46 @@ export function parseDecryptedOAuthGrant(raw: unknown): OAuthGrant | null {
   };
 }
 
+const SAFE_CDN_LOGO_URL_RE = /^https:\/\/cdn\.mcpfs\.xyz\/logos\/[a-z0-9][a-z0-9._-]{0,127}\.(?:png|svg|webp|jpg|ico)$/;
+const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export interface OAuthResultServerLogo {
+  readonly label: string;
+  readonly logoUrl?: string;
+  readonly color?: string;
+  readonly iconSvg?: string;
+}
+
+function renderOAuthServerLogoHtml(logo: OAuthResultServerLogo): string {
+  const safeLabel = escapeHtml(logo.label);
+  if (logo.logoUrl && SAFE_CDN_LOGO_URL_RE.test(logo.logoUrl)) {
+    return `<div class="hero"><div class="server-logo server-logo-img" role="img" aria-label="${safeLabel}"><img src="${escapeHtml(logo.logoUrl)}" width="40" height="40" alt="" /></div></div>`;
+  }
+  const bgStyle =
+    logo.color && SAFE_HEX_COLOR_RE.test(logo.color)
+      ? ` style="background:${logo.color};color:#ffffff;border-color:transparent"`
+      : "";
+  const trimmedSvg = logo.iconSvg?.trim() ?? "";
+  if (trimmedSvg.startsWith("<svg ") && trimmedSvg.endsWith("</svg>")) {
+    return `<div class="hero"><div class="server-logo server-logo-badge" role="img" aria-label="${safeLabel}"${bgStyle}>${trimmedSvg}</div></div>`;
+  }
+  const monogram = escapeHtml(logo.label.trim().slice(0, 2).toUpperCase() || "MC");
+  return `<div class="hero"><div class="server-logo server-logo-badge" role="img" aria-label="${safeLabel}"${bgStyle}><span>${monogram}</span></div></div>`;
+}
+
 export function renderOAuthResultHtml(params: {
   readonly ok: boolean;
   readonly title: string;
   readonly message: string;
+  readonly serverLogo?: OAuthResultServerLogo;
 }): string {
   const safeTitle = escapeHtml(params.title);
   const safeMessage = escapeHtml(params.message);
   const pillClass = params.ok ? "pill ok" : "pill err";
   const pillText = params.ok ? "Connected" : "Connection failed";
+  const hasLogo = params.serverLogo !== undefined;
+  const heroHtml = params.serverLogo ? renderOAuthServerLogoHtml(params.serverLogo) : "";
+  const bodyClass = hasLogo ? "body-centered" : "";
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -445,6 +476,7 @@ export function renderOAuthResultHtml(params: {
       :root {
         --bg: #fafafa;
         --surface: #ffffff;
+        --surface-2: #f4f4f5;
         --ink: #09090b;
         --ink-2: #52525b;
         --hair: rgba(9, 9, 11, 0.1);
@@ -462,6 +494,7 @@ export function renderOAuthResultHtml(params: {
         :root {
           --bg: #09090b;
           --surface: #111114;
+          --surface-2: #18181b;
           --ink: #fafafa;
           --ink-2: #a1a1aa;
           --hair: rgba(255, 255, 255, 0.1);
@@ -478,14 +511,21 @@ export function renderOAuthResultHtml(params: {
       * { box-sizing: border-box; }
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
       main { width: 100%; max-width: 400px; padding: 26px; background: var(--surface); border: 1px solid var(--hair); border-radius: 12px; }
-      .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+      .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 18px; }
       .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.02em; }
       .brand img { width: 22px; height: 22px; border-radius: 5px; display: block; }
       .pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 500; }
       .pill.ok { background: var(--ok-bg); color: var(--ok); }
       .pill.err { background: var(--err-bg); color: var(--err); }
+      .hero { display: flex; justify-content: center; margin: 12px 0 18px; }
+      .server-logo { width: 64px; height: 64px; border-radius: 16px; display: grid; place-items: center; border: 1px solid var(--hair); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06); overflow: hidden; }
+      .server-logo-img { background: #ffffff; padding: 10px; }
+      .server-logo-img img { width: 100%; height: 100%; object-fit: contain; display: block; }
+      .server-logo-badge { background: var(--surface-2); color: var(--ink); font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+      .server-logo-badge svg { width: 28px; height: 28px; display: block; }
+      .body-centered { text-align: center; }
       h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
-      p { margin: 0 0 20px; color: var(--ink-2); font-size: 13.5px; line-height: 1.5; }
+      p { margin: 0 0 22px; color: var(--ink-2); font-size: 13.5px; line-height: 1.5; }
       .cta { display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 36px; border-radius: 8px; background: var(--primary); color: var(--primary-ink); text-decoration: none; font-size: 13px; font-weight: 500; }
       .cta:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     </style>
@@ -496,8 +536,11 @@ export function renderOAuthResultHtml(params: {
         <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" /><span>mcpfs</span></div>
         <span class="${pillClass}">${pillText}</span>
       </div>
-      <h1>${safeTitle}</h1>
-      <p>${safeMessage}</p>
+      <div class="${bodyClass}">
+        ${heroHtml}
+        <h1>${safeTitle}</h1>
+        <p>${safeMessage}</p>
+      </div>
       <a class="cta" href="/mcp_servers">Return to mcpfs</a>
     </main>
   </body>

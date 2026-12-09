@@ -1139,7 +1139,16 @@ export class AccountDO extends DurableObject<Env> {
       readonly selfOrigin: string;
       readonly oauthError?: string;
     },
-  ): Promise<DoResult<{ serverName: string; generation: number; toolsCount?: number; returnTo?: string }>> {
+  ): Promise<
+    DoResult<{
+      serverName: string;
+      serverUrl?: string;
+      templateId?: string;
+      generation: number;
+      toolsCount?: number;
+      returnTo?: string;
+    }>
+  > {
     return captureDoResult(async () => {
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, params.selfOrigin);
       const now = Date.now();
@@ -1362,6 +1371,8 @@ export class AccountDO extends DurableObject<Env> {
 
       return {
         serverName: flow.server_name,
+        serverUrl: oauthConfig.url,
+        ...(connectorConfig?.templateId ? { templateId: connectorConfig.templateId } : {}),
         generation,
         ...(toolsCount !== undefined ? { toolsCount } : {}),
         ...(returnTo ? { returnTo } : {}),

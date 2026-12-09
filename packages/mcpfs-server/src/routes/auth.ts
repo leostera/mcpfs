@@ -27,6 +27,8 @@ import {
   type AuthEmailMessage,
   type EmailSender,
 } from "../email-auth";
+import { findCuratedAppByUrl } from "../account/catalog/apps-catalog";
+import { findConnectorTemplate } from "../connectors/templates";
 import {
   buildConnectorOAuthFlowCookie,
   clearConnectorOAuthFlowCookie,
@@ -41,6 +43,7 @@ import {
   renderOAuthResultHtml,
   unsealFlowState,
   verifyFlowCookieMatchesState,
+  type OAuthResultServerLogo,
 } from "../mcp-oauth";
 import { isDeviceTokenFormat, resolveMasterKeyMaterial, sha256Hex } from "../secrets";
 import { HttpError } from "../types";
@@ -80,10 +83,49 @@ async function deliverAuthEmail(
   }
 }
 
+function resolveConnectedServerBranding(result: {
+  readonly serverName: string;
+  readonly serverUrl?: string;
+  readonly templateId?: string;
+}): { readonly displayName: string; readonly serverLogo: OAuthResultServerLogo } {
+  const curated = result.serverUrl ? findCuratedAppByUrl(result.serverUrl) : null;
+  if (curated) {
+    return {
+      displayName: curated.title,
+      serverLogo: {
+        label: curated.title,
+        logoUrl: curated.logoUrl,
+        color: curated.color,
+        iconSvg: curated.iconSvg,
+      },
+    };
+  }
+  const tpl = result.templateId ? findConnectorTemplate(result.templateId) : null;
+  if (tpl) {
+    return {
+      displayName: tpl.title,
+      serverLogo: {
+        label: tpl.title,
+        color: tpl.color,
+        iconSvg: tpl.iconSvg,
+      },
+    };
+  }
+  return {
+    displayName: result.serverName,
+    serverLogo: { label: result.serverName },
+  };
+}
+
 function oauthHtmlResponse(
   status: number,
   setCookie: string,
-  page: { readonly ok: boolean; readonly title: string; readonly message: string },
+  page: {
+    readonly ok: boolean;
+    readonly title: string;
+    readonly message: string;
+    readonly serverLogo?: OAuthResultServerLogo;
+  },
 ): Response {
   return new Response(renderOAuthResultHtml(page), {
     status,
@@ -91,7 +133,8 @@ function oauthHtmlResponse(
       "Content-Type": "text/html; charset=utf-8",
       "Set-Cookie": setCookie,
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
+      "Content-Security-Policy":
+        "default-src 'none'; img-src 'self' https://cdn.mcpfs.xyz; style-src 'unsafe-inline'",
     },
   });
 }
@@ -624,12 +667,16 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       });
     }
 
+    const { displayName, serverLogo } = resolveConnectedServerBranding(result.value);
     const toolsSummary =
-      result.value.toolsCount !== undefined ? `, ${result.value.toolsCount} tool(s) synced` : "";
+      result.value.toolsCount !== undefined
+        ? `${result.value.toolsCount} ${result.value.toolsCount === 1 ? "tool" : "tools"} ready across your devices and agents.`
+        : "Ready across your devices and agents.";
     return oauthHtmlResponse(200, clearCookie, {
       ok: true,
-      title: "Connected",
-      message: `Server "${result.value.serverName}" is now signed in (grant generation ${result.value.generation}${toolsSummary}). You can close this tab.`,
+      title: `${displayName} connected`,
+      message: toolsSummary,
+      serverLogo,
     });
   }
 
