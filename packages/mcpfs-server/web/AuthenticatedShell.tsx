@@ -2,6 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   ApiError,
   apiRequest,
+  type AgentCreateResponse,
+  type AgentMcpConnection,
   type AuthenticatedMe,
   type ServerInfo,
   type ServersListResponse,
@@ -13,6 +15,9 @@ const McpServersPage = lazy(() =>
 );
 const AgentsPage = lazy(() =>
   import("./pages/AgentsPage").then((m) => ({ default: m.AgentsPage })),
+);
+const NewAgentPage = lazy(() =>
+  import("./pages/NewAgentPage").then((m) => ({ default: m.NewAgentPage })),
 );
 const SkillsPage = lazy(() =>
   import("./pages/SkillsPage").then((m) => ({ default: m.SkillsPage })),
@@ -71,10 +76,23 @@ export function AuthenticatedShell({
   const [onboardOpen, setOnboardOpen] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [createdAgentConn, setCreatedAgentConn] = useState<{
+    readonly agentName: string;
+    readonly conn: AgentMcpConnection;
+  } | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
   }, []);
+
+  const handleAgentCreated = useCallback(
+    (res: AgentCreateResponse) => {
+      setCreatedAgentConn({ agentName: res.agent.name, conn: res.mcpConnection });
+      showToast(`Created agent ${res.agent.name}`);
+      onNavigate("/agents");
+    },
+    [onNavigate, showToast],
+  );
 
   useEffect(() => {
     if (!toast) return;
@@ -143,10 +161,19 @@ export function AuthenticatedShell({
 
       <main className="app-content">
         <Suspense fallback={<div className="boot-screen" aria-busy="true" />}>
-          {pathname === "/agents" || pathname.startsWith("/agents/") ? (
+          {pathname === "/agents/new" || pathname === "/agents/new/" ? (
+            <NewAgentPage
+              onNavigate={(to, opts) => onNavigate(to, opts)}
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onCreated={handleAgentCreated}
+            />
+          ) : pathname === "/agents" || pathname.startsWith("/agents/") ? (
             <AgentsPage
+              onNavigate={(to) => onNavigate(to)}
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
+              initialOneTimeConn={createdAgentConn}
+              onClearInitialOneTimeConn={() => setCreatedAgentConn(null)}
             />
           ) : pathname === "/skills" || pathname.startsWith("/skills/") ? (
             <SkillsPage onSignedOut={() => onSignedOut(`${pathname}${search}`)} onNotify={showToast} />

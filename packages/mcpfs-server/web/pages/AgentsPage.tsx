@@ -14,7 +14,6 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react
 import {
   ApiError,
   apiRequest,
-  type AgentCreateResponse,
   type AgentInfo,
   type AgentMcpConnection,
   type AgentProvider,
@@ -22,22 +21,21 @@ import {
   type AgentUpdateResponse,
   type ServerInfo,
   type ServersListResponse,
-  type SkillsListResponse,
-  type SkillSummary,
-  type WorkspacesListResponse,
-  type WorkspaceSummary,
 } from "../api";
 
-const NewAgentDialog = lazy(() =>
-  import("../components/NewAgentDialog").then((m) => ({ default: m.NewAgentDialog })),
-);
 const AgentDetailDrawer = lazy(() =>
   import("../components/AgentDetailDrawer").then((m) => ({ default: m.AgentDetailDrawer })),
 );
 
 interface AgentsPageProps {
+  readonly onNavigate: (to: string) => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
+  readonly initialOneTimeConn?: {
+    readonly agentName: string;
+    readonly conn: AgentMcpConnection;
+  } | null;
+  readonly onClearInitialOneTimeConn?: () => void;
 }
 
 type ProviderFilter = "all" | AgentProvider;
@@ -66,43 +64,31 @@ function matchesAgentFilter(agent: AgentInfo, filter: ProviderFilter, q: string)
   );
 }
 
-async function fetchAgentCreateDeps(): Promise<{
-  readonly skills: readonly SkillSummary[];
-  readonly workspaces: readonly WorkspaceSummary[];
-}> {
-  const emptySkills: SkillsListResponse = {
-    repo: "",
-    commit: null,
-    skills: [],
-    files: [],
-    commits: [],
-  };
-  const [skillsRes, workspacesRes] = await Promise.all([
-    apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => emptySkills),
-    apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({
-      workspaces: [],
-    })),
-  ]);
-  return { skills: skillsRes.skills, workspaces: workspacesRes.workspaces };
-}
-
-export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
+export function AgentsPage({
+  onNavigate,
+  onSignedOut,
+  onNotify,
+  initialOneTimeConn = null,
+  onClearInitialOneTimeConn,
+}: AgentsPageProps) {
   const [agents, setAgents] = useState<readonly AgentInfo[]>([]);
   const [servers, setServers] = useState<readonly ServerInfo[]>([]);
-  const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
-  const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
-  const [createDepsLoaded, setCreateDepsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ProviderFilter>("all");
-  const [createOpen, setCreateOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [oneTimeConn, setOneTimeConn] = useState<{
     readonly agentName: string;
     readonly conn: AgentMcpConnection;
-  } | null>(null);
+  } | null>(initialOneTimeConn);
   const [copiedToken, setCopiedToken] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialOneTimeConn) {
+      setOneTimeConn(initialOneTimeConn);
+    }
+  }, [initialOneTimeConn]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -129,22 +115,6 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   }, [loadAll]);
 
   useEffect(() => {
-    if (!createOpen || createDepsLoaded) return;
-    let active = true;
-    const load = async (): Promise<void> => {
-      const deps = await fetchAgentCreateDeps();
-      if (!active) return;
-      setSkills(deps.skills);
-      setWorkspaces(deps.workspaces);
-      setCreateDepsLoaded(true);
-    };
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [createOpen, createDepsLoaded]);
-
-  useEffect(() => {
     if (!copiedToken) return;
     const timer = window.setTimeout(() => setCopiedToken(false), 1800);
     return () => window.clearTimeout(timer);
@@ -159,12 +129,6 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
     () => agents.find((a) => a.id === selectedAgentId) ?? null,
     [agents, selectedAgentId],
   );
-
-  const handleCreated = async (res: AgentCreateResponse) => {
-    setOneTimeConn({ agentName: res.agent.name, conn: res.mcpConnection });
-    await loadAll();
-    onNotify(`Created agent ${res.agent.name}`);
-  };
 
   const handleUpdated = async (res: AgentUpdateResponse, notice: string) => {
     if (res.mcpConnection) {
@@ -226,10 +190,18 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
     <div className="page-container agents-page">
       <div className="page-head">
         <h1 className="page-title">Agents</h1>
-        <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+        <a
+          href="/agents/new"
+          className="btn btn-primary"
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            onNavigate("/agents/new");
+          }}
+        >
           <PlusIcon size={14} aria-hidden="true" />
           <span>New agent</span>
-        </button>
+        </a>
       </div>
 
       {oneTimeConn ? (
@@ -243,7 +215,10 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
               type="button"
               className="icon-btn"
               aria-label="Dismiss token banner"
-              onClick={() => setOneTimeConn(null)}
+              onClick={() => {
+                setOneTimeConn(null);
+                onClearInitialOneTimeConn?.();
+              }}
             >
               <XIcon size={14} />
             </button>
@@ -304,10 +279,18 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
         <div className="repo-card repo-empty">
           <BotIcon size={24} aria-hidden="true" className="repo-empty-icon" />
           <p className="repo-empty-title">No agents yet</p>
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
+          <a
+            href="/agents/new"
+            className="btn btn-primary btn-sm"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onNavigate("/agents/new");
+            }}
+          >
             <PlusIcon size={13} aria-hidden="true" />
             <span>New agent</span>
-          </button>
+          </a>
         </div>
       ) : (
         <div className="agents-grid">
@@ -397,19 +380,6 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
           })}
         </div>
       )}
-
-      {createOpen ? (
-        <Suspense fallback={null}>
-          <NewAgentDialog
-            open={createOpen}
-            onOpenChange={setCreateOpen}
-            servers={servers}
-            skills={skills}
-            workspaces={workspaces}
-            onCreated={handleCreated}
-          />
-        </Suspense>
-      ) : null}
 
       {selectedAgent ? (
         <Suspense fallback={null}>
