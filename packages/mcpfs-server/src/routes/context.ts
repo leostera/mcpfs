@@ -49,6 +49,7 @@ export type AccountStub = Pick<
   | "ensureWorkspace"
   | "deleteWorkspace"
   | "repoFiles"
+  | "agents"
   | "invokeTool"
   | "listAuditCalls"
   | "queryToolCatalog"

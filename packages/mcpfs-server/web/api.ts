@@ -42,7 +42,7 @@ export interface ServerToolsResponse {
   readonly tools: readonly ToolSummary[];
 }
 
-export type SessionKind = "cli" | "oauth" | "web";
+export type SessionKind = "cli" | "oauth" | "web" | "agent";
 
 export interface SessionInfo {
   readonly deviceId: string;
@@ -156,6 +156,64 @@ export interface RepoFileDeleteResponse {
   readonly changed: boolean;
 }
 
+export type AgentProvider = "cloudflare" | "claude" | "custom";
+export type AgentStatus = "active" | "paused" | "revoked";
+
+export interface AgentInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly provider: AgentProvider;
+  readonly model: string;
+  readonly systemPrompt: string;
+  readonly endpointUrl: string | null;
+  readonly remoteAgentId: string | null;
+  readonly allowedServers: readonly string[];
+  readonly skills: readonly string[];
+  readonly workspace: string | null;
+  readonly sessionDeviceId: string | null;
+  readonly mcpUrl: string;
+  readonly status: AgentStatus;
+  readonly hasCredentials: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AgentsListResponse {
+  readonly agents: readonly AgentInfo[];
+}
+
+export interface AgentMcpConnection {
+  readonly url: string;
+  readonly token: string;
+  readonly deviceId: string;
+  readonly expiresAt: string;
+}
+
+export interface AgentCreateResponse {
+  readonly agent: AgentInfo;
+  readonly mcpConnection: AgentMcpConnection;
+  readonly remoteRegistration?: {
+    readonly id?: string;
+    readonly status: string;
+  };
+}
+
+export interface AgentUpdateResponse {
+  readonly agent: AgentInfo;
+  readonly mcpConnection?: AgentMcpConnection;
+}
+
+export interface AgentRunResponse {
+  readonly runId: string;
+  readonly agentId: string;
+  readonly provider: AgentProvider;
+  readonly status: "completed" | "queued" | "error";
+  readonly output: string;
+  readonly remoteRunId?: string;
+  readonly at: string;
+  readonly durationMs: number;
+}
+
 export interface AuthStartResponse {
   readonly ok: boolean;
   readonly expiresInSeconds: number;
@@ -186,7 +244,7 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export async function apiRequest<T>(
-  method: "GET" | "POST" | "PUT" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
 ): Promise<T> {
@@ -288,6 +346,9 @@ export function sanitizeNextPath(raw: string | null): string {
   if (
     trimmed === "/mcp_servers" ||
     trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/agents" ||
+    trimmed.startsWith("/agents/") ||
+    trimmed.startsWith("/agents?") ||
     trimmed === "/skills" ||
     trimmed.startsWith("/skills/") ||
     trimmed.startsWith("/skills?") ||

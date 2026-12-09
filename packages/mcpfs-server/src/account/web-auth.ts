@@ -193,6 +193,9 @@ export function sanitizeWebReturnTo(raw: unknown): string | null {
   if (
     trimmed === "/mcp_servers" ||
     trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/agents" ||
+    trimmed.startsWith("/agents/") ||
+    trimmed.startsWith("/agents?") ||
     trimmed === "/skills" ||
     trimmed.startsWith("/skills/") ||
     trimmed.startsWith("/skills?") ||

@@ -274,6 +274,26 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       remote TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS agents (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      system_prompt TEXT NOT NULL DEFAULT '',
+      endpoint_url TEXT,
+      remote_agent_id TEXT,
+      allowed_servers_json TEXT NOT NULL DEFAULT '[]',
+      skills_json TEXT NOT NULL DEFAULT '[]',
+      workspace TEXT,
+      session_device_id TEXT,
+      mcp_token_enc TEXT,
+      provider_secret_enc TEXT,
+      has_credentials INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agents_created ON agents(created_at);
     CREATE TABLE IF NOT EXISTS sync_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       repo TEXT NOT NULL,
@@ -326,7 +346,14 @@ export function ensureAccountSchema(sql: SqlStorage): void {
   }
 }
 
-export function readAccountMetaRow(sql: SqlStorage): AccountMetaRow | null {
+export interface SqlExecLike {
+  exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+    query: string,
+    ...bindings: unknown[]
+  ): { toArray(): T[] };
+}
+
+export function readAccountMetaRow(sql: SqlExecLike): AccountMetaRow | null {
   const rows = sql
     .exec<AccountMetaRow>(
       `SELECT user_id, user_slug, config_version, next_oauth_generation, servers_repo, servers_remote,
@@ -358,7 +385,7 @@ export function allocateNextOAuthGeneration(sql: SqlStorage): number {
   return rows[0]?.next_oauth_generation ?? 1;
 }
 
-export function readServerRows(sql: SqlStorage): ServerRow[] {
+export function readServerRows(sql: SqlExecLike): ServerRow[] {
   return sql
     .exec<ServerRow>(
       `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
@@ -495,7 +522,13 @@ export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessio
   return rows.map((row) => {
     const allowed = parseStoredAllowedServers(row.allowed_servers_json);
     const kind: SessionKind =
-      row.kind === "web" ? "web" : row.kind === "oauth" ? "oauth" : "cli";
+      row.kind === "web"
+        ? "web"
+        : row.kind === "oauth"
+          ? "oauth"
+          : row.kind === "agent"
+            ? "agent"
+            : "cli";
     return {
       deviceId: row.device_id,
       deviceName: row.device_name,
@@ -624,7 +657,7 @@ export function insertWebHandoffRow(
 }
 
 export async function ensureAccountMetaRow(
-  sql: SqlStorage,
+  sql: SqlExecLike,
   userId: string,
   selfOrigin?: string,
 ): Promise<AccountMetaRow> {
@@ -1313,7 +1346,7 @@ export function queryAuditCalls(
   }));
 }
 
-export function queryEarliestSessionExpiry(sql: SqlStorage): number | null {
+export function queryEarliestSessionExpiry(sql: SqlExecLike): number | null {
   const rows = sql
     .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM device_sessions")
     .toArray();

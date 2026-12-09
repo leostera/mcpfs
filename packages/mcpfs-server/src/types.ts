@@ -25,7 +25,7 @@ export interface PublicServerInfo {
   readonly signInUrl?: string | null;
 }
 
-export type SessionKind = "cli" | "oauth" | "web";
+export type SessionKind = "cli" | "oauth" | "web" | "agent";
 
 export interface SessionRequestMeta {
   readonly ip?: string;
@@ -680,6 +680,271 @@ export function parseRepoFileWriteInput(rawBody: unknown): RepoFileWriteInput {
     content: checked.data.content,
     ...(trimmedMessage ? { message: trimmedMessage } : {}),
   };
+}
+
+export type AgentProvider = "cloudflare" | "claude" | "custom";
+export type AgentStatus = "active" | "paused" | "revoked";
+
+export interface PublicAgentInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly provider: AgentProvider;
+  readonly model: string;
+  readonly systemPrompt: string;
+  readonly endpointUrl: string | null;
+  readonly remoteAgentId: string | null;
+  readonly allowedServers: readonly string[];
+  readonly skills: readonly string[];
+  readonly workspace: string | null;
+  readonly sessionDeviceId: string | null;
+  readonly mcpUrl: string;
+  readonly status: AgentStatus;
+  readonly hasCredentials: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AgentMcpConnection {
+  readonly url: string;
+  readonly token: string;
+  readonly deviceId: string;
+  readonly expiresAt: string;
+}
+
+export interface AgentCreateInput {
+  readonly name: string;
+  readonly provider: AgentProvider;
+  readonly model: string;
+  readonly systemPrompt: string;
+  readonly endpointUrl?: string | null;
+  readonly allowedServers: readonly string[];
+  readonly skills: readonly string[];
+  readonly workspace?: string | null;
+  readonly providerCredential?: string;
+  readonly registerRemote?: boolean;
+}
+
+export interface AgentCreateResult {
+  readonly agent: PublicAgentInfo;
+  readonly mcpConnection: AgentMcpConnection;
+  readonly remoteRegistration?: {
+    readonly id?: string;
+    readonly status: string;
+  };
+}
+
+export interface AgentUpdateInput {
+  readonly name?: string;
+  readonly model?: string;
+  readonly systemPrompt?: string;
+  readonly endpointUrl?: string | null;
+  readonly allowedServers?: readonly string[];
+  readonly skills?: readonly string[];
+  readonly workspace?: string | null;
+  readonly status?: "active" | "paused";
+  readonly providerCredential?: string;
+  readonly clearCredentials?: boolean;
+  readonly rotateToken?: boolean;
+}
+
+export interface AgentUpdateResult {
+  readonly agent: PublicAgentInfo;
+  readonly mcpConnection?: AgentMcpConnection;
+}
+
+export interface AgentRunInput {
+  readonly prompt: string;
+}
+
+export interface AgentRunResult {
+  readonly runId: string;
+  readonly agentId: string;
+  readonly provider: AgentProvider;
+  readonly status: "completed" | "queued" | "error";
+  readonly output: string;
+  readonly remoteRunId?: string;
+  readonly at: string;
+  readonly durationMs: number;
+}
+
+export type AgentAction =
+  | { readonly op: "list" }
+  | { readonly op: "create"; readonly input: AgentCreateInput }
+  | { readonly op: "update"; readonly id: string; readonly input: AgentUpdateInput }
+  | { readonly op: "run"; readonly id: string; readonly input: AgentRunInput }
+  | { readonly op: "delete"; readonly id: string };
+
+export type AgentActionResult =
+  | { readonly agents: readonly PublicAgentInfo[] }
+  | AgentCreateResult
+  | AgentUpdateResult
+  | AgentRunResult
+  | { readonly deleted: true; readonly id: string; readonly revokedDeviceId: string | null };
+
+const AgentProviderSchema = z.enum(["cloudflare", "claude", "custom"]);
+
+const AgentCreateBodySchema = z.object({
+  name: z.string().min(1).max(80),
+  provider: AgentProviderSchema,
+  model: z.string().max(120).optional(),
+  systemPrompt: z.string().max(16_000).optional(),
+  endpointUrl: z.string().max(1024).nullable().optional(),
+  allowedServers: z.array(z.string()).max(128).optional(),
+  skills: z.array(z.string().max(128)).max(64).optional(),
+  workspace: z.string().max(64).nullable().optional(),
+  providerCredential: z.string().max(4096).optional(),
+  registerRemote: z.boolean().optional(),
+});
+
+const AgentUpdateBodySchema = z.object({
+  name: z.string().min(1).max(80).optional(),
+  model: z.string().min(1).max(120).optional(),
+  systemPrompt: z.string().max(16_000).optional(),
+  endpointUrl: z.string().max(1024).nullable().optional(),
+  allowedServers: z.array(z.string()).max(128).optional(),
+  skills: z.array(z.string().max(128)).max(64).optional(),
+  workspace: z.string().max(64).nullable().optional(),
+  status: z.enum(["active", "paused"]).optional(),
+  providerCredential: z.string().max(4096).optional(),
+  clearCredentials: z.boolean().optional(),
+  rotateToken: z.boolean().optional(),
+});
+
+const AgentRunBodySchema = z.object({
+  prompt: z.string().min(1).max(32_000),
+});
+
+function defaultModelForProvider(provider: AgentProvider): string {
+  if (provider === "claude") return "claude-sonnet-4-5";
+  if (provider === "cloudflare") return "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+  return "custom";
+}
+
+function parseOptionalAgentEndpointUrl(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HttpError(400, "Field 'endpointUrl' must be a valid URL");
+  }
+  const isLoopback =
+    parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    throw new HttpError(400, "Field 'endpointUrl' must use HTTPS");
+  }
+  return parsed.toString();
+}
+
+function parseSkillIds(raw: readonly string[] | undefined): readonly string[] {
+  if (!raw) return [];
+  const unique = new Set<string>();
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 128 || /[\0-\x1f\x7f\\]/.test(trimmed) || trimmed.includes("..")) {
+      throw new HttpError(400, "Each skill identifier must be a valid relative skill name");
+    }
+    unique.add(trimmed);
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function parseAgentCreateInput(rawBody: unknown): AgentCreateInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = AgentCreateBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    throw new HttpError(400, checked.error.issues[0]?.message ?? "Invalid agent payload");
+  }
+  const name = checked.data.name.trim();
+  if (!name || /[\r\n\0]/.test(name)) {
+    throw new HttpError(400, "Field 'name' must be 1..80 printable characters");
+  }
+  const model = checked.data.model?.trim() || defaultModelForProvider(checked.data.provider);
+  const allowedServers = parseOptionalAllowedServers(checked.data.allowedServers ?? []) ?? [];
+  const skills = parseSkillIds(checked.data.skills);
+  const rawWs = checked.data.workspace?.trim();
+  const workspace = rawWs ? parseWorkspaceName(rawWs) : null;
+  const endpointUrl = parseOptionalAgentEndpointUrl(checked.data.endpointUrl);
+  const credential = checked.data.providerCredential?.trim();
+  return {
+    name,
+    provider: checked.data.provider,
+    model,
+    systemPrompt: checked.data.systemPrompt ?? "",
+    endpointUrl,
+    allowedServers,
+    skills,
+    workspace,
+    ...(credential ? { providerCredential: credential } : {}),
+    ...(checked.data.registerRemote !== undefined ? { registerRemote: checked.data.registerRemote } : {}),
+  };
+}
+
+export function parseAgentUpdateInput(rawBody: unknown): AgentUpdateInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = AgentUpdateBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    throw new HttpError(400, checked.error.issues[0]?.message ?? "Invalid agent update payload");
+  }
+  const d = checked.data;
+  let name: string | undefined;
+  if (d.name !== undefined) {
+    name = d.name.trim();
+    if (!name || /[\r\n\0]/.test(name)) {
+      throw new HttpError(400, "Field 'name' must be 1..80 printable characters");
+    }
+  }
+  const model = d.model !== undefined ? d.model.trim() : undefined;
+  if (model !== undefined && (!model || /[\r\n\0]/.test(model))) {
+    throw new HttpError(400, "Field 'model' must be 1..120 printable characters");
+  }
+  const allowedServers =
+    d.allowedServers !== undefined ? (parseOptionalAllowedServers(d.allowedServers) ?? []) : undefined;
+  const skills = d.skills !== undefined ? parseSkillIds(d.skills) : undefined;
+  const workspace =
+    d.workspace !== undefined
+      ? d.workspace && d.workspace.trim()
+        ? parseWorkspaceName(d.workspace.trim())
+        : null
+      : undefined;
+  const endpointUrl =
+    d.endpointUrl !== undefined ? parseOptionalAgentEndpointUrl(d.endpointUrl) : undefined;
+  const credential = d.providerCredential?.trim();
+
+  return {
+    ...(name !== undefined ? { name } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(d.systemPrompt !== undefined ? { systemPrompt: d.systemPrompt } : {}),
+    ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+    ...(allowedServers !== undefined ? { allowedServers } : {}),
+    ...(skills !== undefined ? { skills } : {}),
+    ...(workspace !== undefined ? { workspace } : {}),
+    ...(d.status !== undefined ? { status: d.status } : {}),
+    ...(credential ? { providerCredential: credential } : {}),
+    ...(d.clearCredentials !== undefined ? { clearCredentials: d.clearCredentials } : {}),
+    ...(d.rotateToken !== undefined ? { rotateToken: d.rotateToken } : {}),
+  };
+}
+
+export function parseAgentRunInput(rawBody: unknown): AgentRunInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = AgentRunBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    throw new HttpError(400, "Field 'prompt' must be a non-empty string up to 32,000 characters");
+  }
+  const prompt = checked.data.prompt.trim();
+  if (!prompt) {
+    throw new HttpError(400, "Field 'prompt' must not be blank");
+  }
+  return { prompt };
 }
 
 export class HttpError extends Error {

@@ -21,6 +21,7 @@ import {
   resolveMasterKeyForEnv,
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
+import { executeAccountAgentAction } from "./account/agents";
 import { executeAccountRepoFileAction } from "./account/repo-files";
 import {
   generateOAuthAuthCode,
@@ -151,6 +152,8 @@ import {
   HttpError,
   parseValidName,
   parseWorkspaceName,
+  type AgentAction,
+  type AgentActionResult,
   type AuditCallEntry,
   type AuditQueryOptions,
   type BootstrapPayload,
@@ -1427,6 +1430,17 @@ export class AccountDO extends DurableObject<Env> {
     );
   }
 
+  async agents(userId: string, action: AgentAction, selfOrigin: string): Promise<DoResult<AgentActionResult>> {
+    const reschedule = () => rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions").catch(ignoreError);
+    return captureDoResult(() =>
+      executeAccountAgentAction({
+        storage: this.ctx.storage, env: this.env, sessionLock: this.locks.session,
+        armPruneSessions: (atMs) => this.alarms.pruneExpiredSessions(atMs),
+        rescheduleSessionsAlarm: reschedule, userId, action, selfOrigin,
+      }),
+    );
+  }
+
   async invokeTool(
     userId: string,
     input: RpcCallInput,
@@ -1975,11 +1989,11 @@ async function rescheduleAccountAlarms(
   }
 }
 
+function ignoreError(): void {}
+
 async function scheduleFollowupSyncOp(
   ops: InstanceType<
-    typeof Durability<{
-      syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
-    }>
+    typeof Durability<{ syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord> }>
   >,
   userId: string,
   userSlug: string,

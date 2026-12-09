@@ -1,4 +1,11 @@
-import { GlobeIcon, LaptopIcon, RefreshCwIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
+import {
+  BotIcon,
+  GlobeIcon,
+  LaptopIcon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
   apiRequest,
@@ -24,6 +31,7 @@ function removeSessionById(
 function kindMeta(kind: SessionKind): { label: string; icon: typeof LaptopIcon } {
   if (kind === "web") return { label: "Web", icon: GlobeIcon };
   if (kind === "oauth") return { label: "OAuth", icon: ShieldCheckIcon };
+  if (kind === "agent") return { label: "Agent", icon: BotIcon };
   return { label: "CLI", icon: LaptopIcon };
 }
 

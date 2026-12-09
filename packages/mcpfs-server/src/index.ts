@@ -6,6 +6,7 @@ import { extractTenantSubdomain, type AuthEmailMessage, type EmailSender } from 
 import { FAVICON_SVG } from "./routes/favicon";
 import { handleFixtureMcp, handleFixtureOAuth } from "./fixture-mcp";
 import { McpRpcError } from "./mcp-client";
+import { createAgentsRoutes } from "./routes/agents";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
 import { createFilesRoutes } from "./routes/files";
@@ -58,6 +59,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/apps/": ["GET"],
   "/mcp_servers": ["GET"],
   "/mcp_servers/": ["GET"],
+  "/agents": ["GET"],
+  "/agents/": ["GET"],
   "/skills": ["GET"],
   "/skills/": ["GET"],
   "/workspaces": ["GET"],
@@ -87,6 +90,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/rpc": ["POST"],
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],
+  "/api/agents": ["GET", "POST"],
   "/api/skills": ["GET"],
   "/api/skills/file": ["GET", "PUT", "DELETE"],
   "/api/workspaces": ["GET"],
@@ -95,8 +99,11 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^\/agents\/.+$/, ["GET"]],
   [/^\/skills\/.+$/, ["GET"]],
   [/^\/workspaces\/.+$/, ["GET"]],
+  [/^\/api\/agents\/[^/]+\/run$/, ["POST"]],
+  [/^\/api\/agents\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],
   [/^\/api\/servers\/[^/]+\/sign-in$/, ["POST"]],
@@ -273,6 +280,9 @@ function buildHonoApp(
   for (const spaPath of [
     "/mcp_servers",
     "/mcp_servers/",
+    "/agents",
+    "/agents/",
+    "/agents/*",
     "/skills",
     "/skills/",
     "/skills/*",
@@ -306,6 +316,7 @@ function buildHonoApp(
   app.route("/", createAuthRoutes());
   app.route("/", createApiRoutes());
   app.route("/", createFilesRoutes());
+  app.route("/", createAgentsRoutes());
 
   app.notFound((c) => {
     const url = c.get("reqUrl") ?? new URL(c.req.raw.url);

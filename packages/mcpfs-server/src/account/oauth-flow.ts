@@ -40,6 +40,7 @@ import {
   readServerRow,
   readServerRows,
   type ServerRow,
+  type SqlExecLike,
 } from "./store";
 
 export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
@@ -49,8 +50,8 @@ export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
  * making upstream network calls, returning redaction/secret-scan patterns.
  */
 export async function collectStoredAccountSecretPatterns(
-  sql: SqlStorage,
-  env: Env,
+  sql: SqlExecLike,
+  env: unknown,
   userId: string,
   selfOrigin: string,
 ): Promise<readonly string[]> {
@@ -114,7 +115,7 @@ export function extractAuthEnv(env: unknown): ControlPlaneAuthEnv {
   };
 }
 
-export function resolveMasterKeyForEnv(env: Env, selfOrigin: string): string {
+export function resolveMasterKeyForEnv(env: unknown, selfOrigin: string): string {
   const hostname = new URL(selfOrigin).hostname;
   return resolveMasterKeyMaterial(extractAuthEnv(env).MCPFS_MASTER_KEY, hostname);
 }
@@ -453,13 +454,6 @@ export async function decryptServerRowsWithOAuth(params: {
   );
 
   return { servers, extraSecrets };
-}
-
-export interface SqlExecLike {
-  exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
-    query: string,
-    ...bindings: unknown[]
-  ): { toArray(): T[] };
 }
 
 export async function executeSingleOAuthRefresh(params: {
