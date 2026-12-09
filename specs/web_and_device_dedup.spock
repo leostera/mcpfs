@@ -1,0 +1,345 @@
+// Formal specification of web handoff tokens, HttpOnly cookie CSRF protection,
+// immediate logout revocation, and atomic CLI device deduplication in AccountDO:
+// 1. Single-use 60s web handoff tokens cannot be replayed or redeemed after expiry.
+// 2. Re-authenticating the same CLI device name atomically revokes its prior session
+//    (zero duplicate active CLI rows) while preserving other CLI devices and web sessions.
+// 3. Mutating cookie-authenticated /api/* requests enforce same-origin Origin / CSRF header.
+// 4. POST /api/auth/logout immediately revokes the browser session.
+
+const MAX_TIME: Int;
+const SINGLE_USE_HANDOFF: Bool;
+const ENFORCE_HANDOFF_TTL: Bool;
+const ATOMIC_DEVICE_DEDUP: Bool;
+const PRESERVE_OTHER_SESSIONS: Bool;
+const ENFORCE_COOKIE_CSRF: Bool;
+const ENFORCE_LOGOUT_REVOCATION: Bool;
+
+type Time = 0..=MAX_TIME;
+type HandoffStatus = | Absent | Pending(Time) | Redeemed | Expired
+type SessionStatus = | Absent | Active | Revoked
+
+struct State {
+    now: Time,
+    handoff: HandoffStatus,
+    web_session: SessionStatus,
+    mbp_v1: SessionStatus,
+    mbp_v2: SessionStatus,
+    studio: SessionStatus,
+    handoff_replayed: Bool,
+    expired_handoff_redeemed: Bool,
+    csrf_bypassed: Bool,
+    logout_bypassed: Bool,
+    collateral_revocation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            handoff: Absent,
+            web_session: Absent,
+            mbp_v1: Absent,
+            mbp_v2: Absent,
+            studio: Absent,
+            handoff_replayed: false,
+            expired_handoff_redeemed: false,
+            csrf_bypassed: false,
+            logout_bypassed: false,
+            collateral_revocation: false,
+        }
+    }
+
+    // CLI device "macbook-pro" signs in for the first time.
+    action login_mbp_v1(self) -> State {
+        require self.mbp_v1 == Absent;
+        Self {
+            ..self,
+            mbp_v1: Active,
+        }
+    }
+
+    // Second distinct CLI device "mac-studio" signs in.
+    action login_studio(self) -> State {
+        require self.studio == Absent;
+        Self {
+            ..self,
+            studio: Active,
+        }
+    }
+
+    // POST /api/auth/web-handoff mints a short-lived single-use handoff link (TTL = 1 tick).
+    action create_handoff(self) -> State {
+        require self.handoff == Absent;
+        require self.now + 1 <= MAX_TIME;
+        Self {
+            ..self,
+            handoff: Pending(self.now + 1),
+        }
+    }
+
+    // GET /auth/session?t=... before expiry redeems the handoff token into a web session.
+    action redeem_handoff_valid(self) -> State {
+        require let Pending(exp) = self.handoff;
+        require self.now < exp;
+        require self.web_session == Absent;
+        Self {
+            ..self,
+            handoff: if SINGLE_USE_HANDOFF { Redeemed } else { Pending(exp) },
+            web_session: Active,
+        }
+    }
+
+    // Replay of an already-redeemed handoff token must fail (401).
+    action replay_handoff(self) -> State {
+        require self.web_session != Absent;
+        match self.handoff {
+            Pending(_) => if SINGLE_USE_HANDOFF {
+                self
+            } else {
+                Self {
+                    ..self,
+                    handoff_replayed: true,
+                }
+            },
+            _ => self,
+        }
+    }
+
+    // Attempting to redeem a handoff token once now >= exp must fail (401).
+    action redeem_handoff_expired(self) -> State {
+        require let Pending(exp) = self.handoff;
+        require self.now >= exp;
+        if ENFORCE_HANDOFF_TTL {
+            Self {
+                ..self,
+                handoff: Expired,
+            }
+        } else {
+            Self {
+                ..self,
+                handoff: Redeemed,
+                web_session: Active,
+                expired_handoff_redeemed: true,
+            }
+        }
+    }
+
+    // CLI device "MacBook-Pro" re-authenticates: atomically replaces mbp_v1 with mbp_v2
+    // without touching studio or web_session.
+    action relogin_mbp_v2(self) -> State {
+        require self.mbp_v1 == Active;
+        require self.mbp_v2 == Absent;
+        let next_v1 = if ATOMIC_DEVICE_DEDUP { Revoked } else { Active };
+        let next_web = if PRESERVE_OTHER_SESSIONS {
+            self.web_session
+        } else if self.web_session == Active {
+            Revoked
+        } else {
+            self.web_session
+        };
+        let next_studio = if PRESERVE_OTHER_SESSIONS {
+            self.studio
+        } else if self.studio == Active {
+            Revoked
+        } else {
+            self.studio
+        };
+        let collateral = !PRESERVE_OTHER_SESSIONS
+            && (self.web_session == Active || self.studio == Active);
+        Self {
+            ..self,
+            mbp_v1: next_v1,
+            mbp_v2: Active,
+            web_session: next_web,
+            studio: next_studio,
+            collateral_revocation: self.collateral_revocation || collateral,
+        }
+    }
+
+    // Mutating cookie request with missing CSRF header or cross-origin Origin.
+    action cookie_mutation_bad_csrf(self) -> State {
+        require self.web_session == Active;
+        if ENFORCE_COOKIE_CSRF {
+            self
+        } else {
+            Self {
+                ..self,
+                csrf_bypassed: true,
+            }
+        }
+    }
+
+    // POST /api/auth/logout with valid CSRF revokes web_session immediately.
+    action logout_web(self) -> State {
+        require self.web_session == Active;
+        Self {
+            ..self,
+            web_session: if ENFORCE_LOGOUT_REVOCATION { Revoked } else { Active },
+        }
+    }
+
+    // Attempting to use the browser cookie after logout.
+    action use_web_after_logout(self) -> State {
+        require self.web_session == Revoked || (!ENFORCE_LOGOUT_REVOCATION && self.web_session == Active);
+        if self.web_session == Revoked {
+            self
+        } else {
+            Self {
+                ..self,
+                logout_bypassed: true,
+            }
+        }
+    }
+
+    action tick(self) -> State {
+        require self.now < MAX_TIME;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.login_mbp_v1(),
+            self.login_studio(),
+            self.create_handoff(),
+            self.redeem_handoff_valid(),
+            self.replay_handoff(),
+            self.redeem_handoff_expired(),
+            self.relogin_mbp_v2(),
+            self.cookie_mutation_bad_csrf(),
+            self.logout_web(),
+            self.use_web_after_logout(),
+            self.tick(),
+        }
+    }
+
+    fn no_handoff_replay(self) -> Bool {
+        !self.handoff_replayed
+    }
+
+    fn no_expired_handoff_redemption(self) -> Bool {
+        !self.expired_handoff_redeemed
+    }
+
+    fn no_duplicate_mbp_active(self) -> Bool {
+        !(self.mbp_v1 == Active && self.mbp_v2 == Active)
+    }
+
+    fn no_collateral_revocation(self) -> Bool {
+        !self.collateral_revocation
+    }
+
+    fn no_cookie_csrf_bypass(self) -> Bool {
+        !self.csrf_bypassed
+    }
+
+    fn no_post_logout_use(self) -> Bool {
+        !self.logout_bypassed
+    }
+
+    fn redeemed_handoff_not_pending(self) -> Bool {
+        match self.handoff {
+            Pending(_) => self.web_session == Absent,
+            _ => true,
+        }
+    }
+
+    fn mbp_v2_follows_v1(self) -> Bool {
+        self.mbp_v2 == Absent || self.mbp_v1 != Absent
+    }
+
+    fn web_session_requires_redeemed_handoff(self) -> Bool {
+        self.web_session == Absent || self.handoff == Redeemed
+    }
+}
+
+model safe {
+    const MAX_TIME = 3;
+    const SINGLE_USE_HANDOFF = true;
+    const ENFORCE_HANDOFF_TTL = true;
+    const ATOMIC_DEVICE_DEDUP = true;
+    const PRESERVE_OTHER_SESSIONS = true;
+    const ENFORCE_COOKIE_CSRF = true;
+    const ENFORCE_LOGOUT_REVOCATION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_handoff_replay,
+        State::no_expired_handoff_redemption,
+        State::no_duplicate_mbp_active,
+        State::no_collateral_revocation,
+        State::no_cookie_csrf_bypass,
+        State::no_post_logout_use,
+        State::redeemed_handoff_not_pending,
+        State::mbp_v2_follows_v1,
+        State::web_session_requires_redeemed_handoff,
+    ];
+    deadlock = false;
+}
+
+fn valid_max_time() -> Bool {
+    MAX_TIME >= 2
+}
+
+model safe_unbounded {
+    const SINGLE_USE_HANDOFF = true;
+    const ENFORCE_HANDOFF_TTL = true;
+    const ATOMIC_DEVICE_DEDUP = true;
+    const PRESERVE_OTHER_SESSIONS = true;
+    const ENFORCE_COOKIE_CSRF = true;
+    const ENFORCE_LOGOUT_REVOCATION = true;
+    assumptions = [valid_max_time];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_handoff_replay,
+        State::no_expired_handoff_redemption,
+        State::no_duplicate_mbp_active,
+        State::no_collateral_revocation,
+        State::no_cookie_csrf_bypass,
+        State::no_post_logout_use,
+        State::redeemed_handoff_not_pending,
+        State::mbp_v2_follows_v1,
+        State::web_session_requires_redeemed_handoff,
+    ];
+    deadlock = false;
+}
+
+model bug_handoff_replay {
+    ..safe;
+    const SINGLE_USE_HANDOFF = false;
+    invariants = [State::no_handoff_replay];
+    expect = invariant(State::no_handoff_replay);
+}
+
+model bug_expired_handoff_accepted {
+    ..safe;
+    const ENFORCE_HANDOFF_TTL = false;
+    expect = invariant(State::no_expired_handoff_redemption);
+}
+
+model bug_duplicate_cli_sessions {
+    ..safe;
+    const ATOMIC_DEVICE_DEDUP = false;
+    expect = invariant(State::no_duplicate_mbp_active);
+}
+
+model bug_relogin_kills_other_sessions {
+    ..safe;
+    const PRESERVE_OTHER_SESSIONS = false;
+    expect = invariant(State::no_collateral_revocation);
+}
+
+model bug_cookie_csrf_skipped {
+    ..safe;
+    const ENFORCE_COOKIE_CSRF = false;
+    expect = invariant(State::no_cookie_csrf_bypass);
+}
+
+model bug_logout_keeps_session {
+    ..safe;
+    const ENFORCE_LOGOUT_REVOCATION = false;
+    expect = invariant(State::no_post_logout_use);
+}

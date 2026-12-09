@@ -575,12 +575,15 @@ export function insertDeviceSessionAtomic(
 ): void {
   storage.transactionSync(() => {
     if (row.kind !== "web") {
-      // Enforce at most one active grant per device name per account so
-      // re-running setup on the same machine replaces and revokes its
-      // previous grant atomically without touching browser sessions.
+      // Enforce at most one active grant per (kind, device_name) per account so
+      // re-running CLI setup or re-authorizing an OAuth client replaces its own
+      // previous grant atomically without evicting sessions of another kind
+      // (e.g. an OAuth client named "Claude Code" must never revoke a CLI session
+      // or browser session).
       storage.sql.exec(
         `DELETE FROM device_sessions
-         WHERE kind != 'web' AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,
+         WHERE kind = ? AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,
+        row.kind,
         row.deviceName,
       );
     }
@@ -737,7 +740,7 @@ export function consumeAndExchangeOAuthCodeAtomic(
 
     storage.sql.exec(
       `DELETE FROM device_sessions
-       WHERE kind != 'web' AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,
+       WHERE kind = 'oauth' AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,
       row.client_name,
     );
     storage.sql.exec(

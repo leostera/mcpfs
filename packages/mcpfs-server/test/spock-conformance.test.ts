@@ -1527,4 +1527,449 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       headers: bearerHeaders(cliToken),
     });
   });
+
+  test("real MCP OAuth 2.1 Authorization Server lifecycle conforms to specs/mcp_oauth_as.spock", async () => {
+    const trace = createTrace({
+      dcr: "Unregistered",
+      csrf: "NoCsrf",
+      code: "NoCode",
+      session: "NoSession",
+      bad_redirect_registered: false,
+      csrf_bypassed: false,
+      code_replayed: false,
+      pkce_bypassed: false,
+      binding_bypassed: false,
+      tenant_bypassed: false,
+      revoked_session_accepted: false,
+    });
+
+    // Establish web session so we can approve consent
+    const cliLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "spock-as-cli", ttlSeconds: 300 }),
+    });
+    const cliToken = requireString(cliLogin, "token");
+    const cliDeviceId = requireString(cliLogin, "deviceId");
+    const handoff = await jsonFetch("/api/auth/web-handoff", {
+      method: "POST",
+      headers: bearerHeaders(cliToken),
+    });
+    const handoffRes = await fetch(requireString(handoff, "webLoginUrl"), { redirect: "manual" });
+    const webCookie = (handoffRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    expect(webCookie).toContain("mcpfs_session=");
+
+    // 1. Bad redirect URI (javascript:) rejected by DCR
+    const badDcr = await fetch(`${BASE_URL}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Evil",
+        redirect_uris: ["javascript:alert(1)"],
+      }),
+    });
+    expect(badDcr.status).toBe(400);
+    trace.step("register_bad_redirect", {
+      dcr: "Unregistered",
+      bad_redirect_registered: false,
+    });
+
+    // 2. Valid HTTPS redirect URI registered
+    const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+    const goodDcr = await fetch(`${BASE_URL}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Spock AS Client",
+        redirect_uris: [redirectUri],
+      }),
+    });
+    expect(goodDcr.status).toBe(201);
+    const dcrObj = requireObject(await goodDcr.json(), "dcr");
+    const clientId = requireString(dcrObj, "client_id");
+    trace.step("register_valid_client", { dcr: "Registered" });
+
+    // 3. Submit consent with forged CSRF token -> rejected (403)
+    const verifier = "spock-oauth-as-verifier-1234567890-abcdefghijklmnopqrstuvwxyz";
+    const challenge = await computePkceS256(verifier);
+    const forgedConsent = await fetch(`${BASE_URL}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: BASE_URL,
+        Cookie: webCookie,
+      },
+      body: new URLSearchParams({
+        csrf: "forged-csrf-token",
+        decision: "approve",
+        scope_mode: "all",
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state: "spock-state-1",
+      }).toString(),
+    });
+    expect(forgedConsent.status).toBe(403);
+    trace.step("submit_consent_bad_csrf", { csrf_bypassed: false });
+
+    // Helper to run consent open + approve and record both transitions
+    const mintConsentCode = async (stateVal: string, challengeVal: string): Promise<string> => {
+      const getConsent = await fetch(
+        `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challengeVal)}&code_challenge_method=S256&state=${encodeURIComponent(stateVal)}`,
+        { headers: { Cookie: webCookie } },
+      );
+      expect(getConsent.status).toBe(200);
+      const csrfCookie = (getConsent.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const csrfVal = csrfCookie.split("=")[1] ?? "";
+      trace.step("open_consent", { csrf: "ValidCsrf" });
+
+      const approveConsent = await fetch(`${BASE_URL}/oauth/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: BASE_URL,
+          Cookie: `${webCookie}; ${csrfCookie}`,
+        },
+        body: new URLSearchParams({
+          csrf: csrfVal,
+          decision: "approve",
+          scope_mode: "all",
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: challengeVal,
+          code_challenge_method: "S256",
+          state: stateVal,
+        }).toString(),
+      });
+      expect(approveConsent.status).toBe(302);
+      const code = new URL(approveConsent.headers.get("location") ?? "").searchParams.get("code") ?? "";
+      expect(code.length).toBeGreaterThan(10);
+      trace.step("approve_consent", { csrf: "NoCsrf", code: "ActiveCode" });
+      return code;
+    };
+
+    // 4. Open consent + approve -> wrong PKCE verifier rejected (400) AND burns code atomically
+    const code1 = await mintConsentCode("spock-state-1", challenge);
+    const wrongPkce = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code1,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: "wrong-verifier-1234567890-abcdefghijklmnopqrstuvwxyz",
+      }).toString(),
+    });
+    expect(wrongPkce.status).toBe(400);
+    trace.step("exchange_wrong_pkce", { code: "Consumed", pkce_bypassed: false });
+
+    // 5. Mint fresh code -> wrong redirect_uri binding rejected (400) AND burns code atomically
+    const code2 = await mintConsentCode("spock-state-2", challenge);
+    const wrongBinding = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code2,
+        client_id: clientId,
+        redirect_uri: "https://attacker.example.com/cb",
+        code_verifier: verifier,
+      }).toString(),
+    });
+    expect(wrongBinding.status).toBe(400);
+    trace.step("exchange_wrong_binding", { code: "Consumed", binding_bypassed: false });
+
+    // 6. Mint fresh code -> valid PKCE S256 exchange mints OAuth Bearer token & consumes code
+    const authCode = await mintConsentCode("spock-state-3", challenge);
+    const tokenRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokenObj = requireObject(await tokenRes.json(), "oauth token");
+    const accessToken = requireString(tokenObj, "access_token");
+    trace.step("exchange_valid", { code: "Consumed", session: "ActiveSession" });
+
+    // 8. Replaying consumed authorization code -> rejected (400)
+    const replayRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    expect(replayRes.status).toBe(400);
+    trace.step("replay_code", { code_replayed: false });
+
+    // 9. Use active OAuth session on /mcp
+    const mcpOk = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    expect(mcpOk.status).toBe(200);
+    trace.step("use_active_session", {});
+
+    // 10. Revoke OAuth session from /api/sessions
+    const sessList = await jsonFetch("/api/sessions", { headers: { Cookie: webCookie } });
+    const sessions = Array.isArray(sessList.sessions) ? sessList.sessions : [];
+    const oauthSess = sessions.find((s) => isRecord(s) && s.deviceName === "Spock AS Client");
+    expect(oauthSess).toBeTruthy();
+    const oauthDeviceId = isRecord(oauthSess) ? requireString(oauthSess, "deviceId") : "";
+    await jsonFetch(`/api/sessions/${encodeURIComponent(oauthDeviceId)}`, {
+      method: "DELETE",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+    trace.step("revoke_session", { session: "RevokedSession" });
+
+    // 11. Using revoked OAuth session -> 401
+    const mcpRevoked = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    expect(mcpRevoked.status).toBe(401);
+    trace.step("use_revoked_session", { revoked_session_accepted: false });
+
+    await expect(trace).toConformTo("specs/mcp_oauth_as.spock", { model: "safe" });
+
+    // Cleanup
+    await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(cliDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(cliToken),
+    });
+  });
+
+  test("real web handoff, cookie CSRF, logout, and atomic device dedup conform to specs/web_and_device_dedup.spock", async () => {
+    const trace = createTrace({
+      now: 0,
+      handoff: "Absent",
+      web_session: "Absent",
+      mbp_v1: "Absent",
+      mbp_v2: "Absent",
+      studio: "Absent",
+      handoff_replayed: false,
+      expired_handoff_redeemed: false,
+      csrf_bypassed: false,
+      logout_bypassed: false,
+      collateral_revocation: false,
+    });
+
+    // 1. Login first CLI session for MacBook Pro (mbp_v1)
+    const mbp1 = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "spock-mbp", ttlSeconds: 300 }),
+    });
+    const mbp1Token = requireString(mbp1, "token");
+    trace.step("login_mbp_v1", { mbp_v1: "Active" });
+
+    // 2. Login second CLI device (studio)
+    const studio = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "spock-studio", ttlSeconds: 300 }),
+    });
+    const studioToken = requireString(studio, "token");
+    const studioId = requireString(studio, "deviceId");
+    trace.step("login_studio", { studio: "Active" });
+
+    // 3. Create 60s web handoff token from mbp_v1
+    const handoff = await jsonFetch("/api/auth/web-handoff", {
+      method: "POST",
+      headers: bearerHeaders(mbp1Token),
+    });
+    const webLoginUrl = requireString(handoff, "webLoginUrl");
+    trace.step("create_handoff", { handoff: { Pending: 1 } });
+
+    // 4. Redeem handoff once -> sets HttpOnly web cookie
+    const redeem1 = await fetch(webLoginUrl, { redirect: "manual" });
+    expect(redeem1.status).toBe(302);
+    const webCookie = (redeem1.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    expect(webCookie).toContain("mcpfs_session=");
+    trace.step("redeem_handoff_valid", { handoff: "Redeemed", web_session: "Active" });
+
+    // 5. Replaying the same handoff token fails (401)
+    const redeemReplay = await fetch(webLoginUrl, { redirect: "manual" });
+    expect(redeemReplay.status).toBe(401);
+    trace.step("replay_handoff", { handoff_replayed: false });
+
+    // 6. Cross-origin cookie mutation without same-origin / X-Requested-With -> rejected (403)
+    const badCsrf = await fetch(`${BASE_URL}/api/sync`, {
+      method: "POST",
+      headers: { Cookie: webCookie, Origin: "https://evil.example.com" },
+    });
+    expect(badCsrf.status).toBe(403);
+    trace.step("cookie_mutation_bad_csrf", { csrf_bypassed: false });
+
+    // 7. Re-login MacBook Pro with replaceDeviceName -> atomically revokes mbp_v1, keeps studio & web
+    const mbp2 = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        deviceName: "spock-mbp",
+        replaceDeviceName: "spock-mbp",
+        ttlSeconds: 300,
+      }),
+    });
+    const mbp2Token = requireString(mbp2, "token");
+    const mbp2Id = requireString(mbp2, "deviceId");
+
+    // Verify mbp_v1 is immediately revoked (401)
+    const mbp1Check = await fetch(`${BASE_URL}/api/sessions`, { headers: bearerHeaders(mbp1Token) });
+    expect(mbp1Check.status).toBe(401);
+    // Verify studio is STILL active (200)
+    const studioCheck = await fetch(`${BASE_URL}/api/sessions`, {
+      headers: bearerHeaders(studioToken),
+    });
+    expect(studioCheck.status).toBe(200);
+    // Verify web session is STILL active (200)
+    const webCheck = await fetch(`${BASE_URL}/api/me`, { headers: { Cookie: webCookie } });
+    expect(webCheck.status).toBe(200);
+    trace.step("relogin_mbp_v2", {
+      mbp_v1: "Revoked",
+      mbp_v2: "Active",
+      studio: "Active",
+      web_session: "Active",
+      collateral_revocation: false,
+    });
+
+    // 8. Logout web session -> immediately revokes cookie
+    const logoutRes = await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+    expect(logoutRes.status).toBe(200);
+    trace.step("logout_web", { web_session: "Revoked" });
+
+    // 9. Using logged-out web cookie fails on protected endpoints (401)
+    const afterLogout = await fetch(`${BASE_URL}/api/sessions`, { headers: { Cookie: webCookie } });
+    expect(afterLogout.status).toBe(401);
+    trace.step("use_web_after_logout", { logout_bypassed: false });
+
+    await expect(trace).toConformTo("specs/web_and_device_dedup.spock", { model: "safe" });
+
+    // Cleanup remaining test sessions
+    await jsonFetch(`/api/sessions/${encodeURIComponent(mbp2Id)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(mbp2Token),
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(studioId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(studioToken),
+    });
+  });
+
+  test("OAuth client with same name as a CLI device does not evict the CLI session (kind-scoped dedup)", async () => {
+    const sharedName = "Shared Workstation Name";
+    const cli = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: sharedName, ttlSeconds: 300 }),
+    });
+    const cliToken = requireString(cli, "token");
+    const cliId = requireString(cli, "deviceId");
+
+    // Mint web session from CLI to approve OAuth consent
+    const handoff = await jsonFetch("/api/auth/web-handoff", {
+      method: "POST",
+      headers: bearerHeaders(cliToken),
+    });
+    const redeem = await fetch(requireString(handoff, "webLoginUrl"), { redirect: "manual" });
+    const webCookie = (redeem.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    // Register an OAuth client with the EXACT same name as the CLI device
+    const redirectUri = "https://shared-client.example.com/cb";
+    const reg = await fetch(`${BASE_URL}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: sharedName, redirect_uris: [redirectUri] }),
+    });
+    expect(reg.status).toBe(201);
+    const clientId = requireString(requireObject(await reg.json(), "reg"), "client_id");
+
+    const verifier = "shared-name-dedup-verifier-1234567890-abcdefghijklmnopqrstuvwxyz";
+    const challenge = await computePkceS256(verifier);
+    const getConsent = await fetch(
+      `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=shared-name`,
+      { headers: { Cookie: webCookie } },
+    );
+    const csrfCookie = (getConsent.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const csrfVal = csrfCookie.split("=")[1] ?? "";
+    const approve = await fetch(`${BASE_URL}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: BASE_URL,
+        Cookie: `${webCookie}; ${csrfCookie}`,
+      },
+      body: new URLSearchParams({
+        csrf: csrfVal,
+        decision: "approve",
+        scope_mode: "all",
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state: "shared-name",
+      }).toString(),
+    });
+    const authCode = new URL(approve.headers.get("location") ?? "").searchParams.get("code") ?? "";
+    const tokenRes = await fetch(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    expect(tokenRes.status).toBe(200);
+    const oauthToken = requireString(requireObject(await tokenRes.json(), "token"), "access_token");
+
+    // Both the CLI session AND the OAuth session with the same name must remain valid!
+    const cliStillValid = await fetch(`${BASE_URL}/api/sessions`, { headers: bearerHeaders(cliToken) });
+    expect(cliStillValid.status).toBe(200);
+    const oauthStillValid = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${oauthToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    expect(oauthStillValid.status).toBe(200);
+
+    // Cleanup
+    await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(cliId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(cliToken),
+    });
+  });
 });

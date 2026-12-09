@@ -1,0 +1,392 @@
+// Formal specification of the mcpfs MCP OAuth 2.1 Authorization Server:
+// - Dynamic Client Registration (RFC 7591) strictly validates redirect_uris
+//   (https:// or http://localhost / http://127.0.0.1, no fragments/schemes).
+// - Consent submission (POST /oauth/authorize) verifies a double-submit CSRF
+//   cookie and same-origin Origin header before minting an authorization code.
+// - Token exchange (POST /oauth/token) verifies PKCE S256 code_verifier,
+//   binds client_id and redirect_uri, enforces tenant subdomain isolation,
+//   and consumes authorization codes atomically (strictly single-use).
+// - Revoking an OAuth session immediately rejects subsequent /mcp requests.
+
+const ENFORCE_REDIRECT_URI_VALIDATION: Bool;
+const ENFORCE_CONSENT_CSRF: Bool;
+const ENFORCE_SINGLE_USE_CODE: Bool;
+const ENFORCE_PKCE_S256: Bool;
+const ENFORCE_CLIENT_REDIRECT_BINDING: Bool;
+const ENFORCE_TENANT_SUBDOMAIN: Bool;
+const ENFORCE_REVOCATION: Bool;
+
+type DcrStatus = | Unregistered | Registered
+type CsrfStatus = | NoCsrf | ValidCsrf
+type CodeStatus = | NoCode | ActiveCode | Consumed
+type OAuthSessionStatus = | NoSession | ActiveSession | RevokedSession
+
+struct State {
+    dcr: DcrStatus,
+    csrf: CsrfStatus,
+    code: CodeStatus,
+    session: OAuthSessionStatus,
+    bad_redirect_registered: Bool,
+    csrf_bypassed: Bool,
+    code_replayed: Bool,
+    pkce_bypassed: Bool,
+    binding_bypassed: Bool,
+    tenant_bypassed: Bool,
+    revoked_session_accepted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            dcr: Unregistered,
+            csrf: NoCsrf,
+            code: NoCode,
+            session: NoSession,
+            bad_redirect_registered: false,
+            csrf_bypassed: false,
+            code_replayed: false,
+            pkce_bypassed: false,
+            binding_bypassed: false,
+            tenant_bypassed: false,
+            revoked_session_accepted: false,
+        }
+    }
+
+    // POST /oauth/register with a valid https:// or loopback redirect_uri.
+    action register_valid_client(self) -> State {
+        require self.dcr == Unregistered;
+        Self {
+            ..self,
+            dcr: Registered,
+        }
+    }
+
+    // POST /oauth/register with a dangerous redirect_uri (javascript:, http://evil, #frag).
+    action register_bad_redirect(self) -> State {
+        if ENFORCE_REDIRECT_URI_VALIDATION {
+            self
+        } else {
+            Self {
+                ..self,
+                dcr: Registered,
+                bad_redirect_registered: true,
+            }
+        }
+    }
+
+    // GET /oauth/authorize for a registered client issues a consent CSRF cookie.
+    action open_consent(self) -> State {
+        require self.dcr == Registered;
+        require self.csrf == NoCsrf;
+        require self.code == NoCode || self.code == Consumed;
+        require self.session == NoSession;
+        Self {
+            ..self,
+            csrf: ValidCsrf,
+        }
+    }
+
+    // POST /oauth/authorize with missing/wrong CSRF token or cross-origin Origin.
+    action submit_consent_bad_csrf(self) -> State {
+        require self.dcr == Registered;
+        require self.code == NoCode;
+        if ENFORCE_CONSENT_CSRF {
+            self
+        } else {
+            Self {
+                ..self,
+                csrf: NoCsrf,
+                code: ActiveCode,
+                csrf_bypassed: true,
+            }
+        }
+    }
+
+    // POST /oauth/authorize with decision=deny clears CSRF and mints no code.
+    action deny_consent(self) -> State {
+        require self.dcr == Registered;
+        require self.csrf == ValidCsrf;
+        Self {
+            ..self,
+            csrf: NoCsrf,
+        }
+    }
+
+    // POST /oauth/authorize with valid CSRF and decision=approve mints a code.
+    action approve_consent(self) -> State {
+        require self.dcr == Registered;
+        require self.csrf == ValidCsrf;
+        require self.code == NoCode || self.code == Consumed;
+        require self.session == NoSession;
+        Self {
+            ..self,
+            csrf: NoCsrf,
+            code: ActiveCode,
+        }
+    }
+
+    // POST /oauth/token with a wrong PKCE S256 code_verifier.
+    // RFC 6749 §10.5 defense-in-depth: even a failed exchange attempt atomically
+    // burns the authorization code (DELETE ... RETURNING) so it cannot be probed.
+    action exchange_wrong_pkce(self) -> State {
+        require self.code == ActiveCode;
+        if ENFORCE_PKCE_S256 {
+            Self {
+                ..self,
+                code: Consumed,
+            }
+        } else {
+            Self {
+                ..self,
+                code: if ENFORCE_SINGLE_USE_CODE { Consumed } else { ActiveCode },
+                session: ActiveSession,
+                pkce_bypassed: true,
+            }
+        }
+    }
+
+    // POST /oauth/token with a mismatched client_id or redirect_uri.
+    action exchange_wrong_binding(self) -> State {
+        require self.code == ActiveCode;
+        if ENFORCE_CLIENT_REDIRECT_BINDING {
+            Self {
+                ..self,
+                code: Consumed,
+            }
+        } else {
+            Self {
+                ..self,
+                code: if ENFORCE_SINGLE_USE_CODE { Consumed } else { ActiveCode },
+                session: ActiveSession,
+                binding_bypassed: true,
+            }
+        }
+    }
+
+    // POST /oauth/token on another tenant's subdomain (e.g. bob.mcpfs.xyz).
+    action exchange_wrong_tenant(self) -> State {
+        require self.code == ActiveCode;
+        if ENFORCE_TENANT_SUBDOMAIN {
+            self
+        } else {
+            Self {
+                ..self,
+                code: if ENFORCE_SINGLE_USE_CODE { Consumed } else { ActiveCode },
+                session: ActiveSession,
+                tenant_bypassed: true,
+            }
+        }
+    }
+
+    // POST /oauth/token with matching PKCE verifier, binding, and tenant subdomain.
+    action exchange_valid(self) -> State {
+        require self.code == ActiveCode;
+        require self.session == NoSession;
+        Self {
+            ..self,
+            code: if ENFORCE_SINGLE_USE_CODE { Consumed } else { ActiveCode },
+            session: ActiveSession,
+        }
+    }
+
+    // Second POST /oauth/token attempting to replay an already-exchanged code.
+    action replay_code(self) -> State {
+        require self.session != NoSession;
+        if self.code == ActiveCode && !ENFORCE_SINGLE_USE_CODE {
+            Self {
+                ..self,
+                code_replayed: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    // POST /mcp presenting an active OAuth bearer token on the owning tenant.
+    action use_active_session(self) -> State {
+        require self.session == ActiveSession;
+        self
+    }
+
+    // POST /mcp presenting Alice's OAuth bearer token on bob.mcpfs.xyz.
+    action use_session_wrong_tenant(self) -> State {
+        require self.session == ActiveSession;
+        if ENFORCE_TENANT_SUBDOMAIN {
+            self
+        } else {
+            Self {
+                ..self,
+                tenant_bypassed: true,
+            }
+        }
+    }
+
+    // DELETE /api/sessions/:deviceId revokes the OAuth bearer session.
+    action revoke_session(self) -> State {
+        require self.session == ActiveSession;
+        Self {
+            ..self,
+            session: RevokedSession,
+        }
+    }
+
+    // POST /mcp presenting a revoked OAuth bearer token.
+    action use_revoked_session(self) -> State {
+        require self.session == RevokedSession;
+        if ENFORCE_REVOCATION {
+            self
+        } else {
+            Self {
+                ..self,
+                revoked_session_accepted: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.register_valid_client(),
+            self.register_bad_redirect(),
+            self.open_consent(),
+            self.submit_consent_bad_csrf(),
+            self.deny_consent(),
+            self.approve_consent(),
+            self.exchange_wrong_pkce(),
+            self.exchange_wrong_binding(),
+            self.exchange_wrong_tenant(),
+            self.exchange_valid(),
+            self.replay_code(),
+            self.use_active_session(),
+            self.use_session_wrong_tenant(),
+            self.revoke_session(),
+            self.use_revoked_session(),
+        }
+    }
+
+    fn no_bad_redirect_registered(self) -> Bool {
+        !self.bad_redirect_registered
+    }
+
+    fn no_csrf_bypass(self) -> Bool {
+        !self.csrf_bypassed
+    }
+
+    fn no_code_replay(self) -> Bool {
+        !self.code_replayed
+    }
+
+    fn no_pkce_bypass(self) -> Bool {
+        !self.pkce_bypassed
+    }
+
+    fn no_binding_bypass(self) -> Bool {
+        !self.binding_bypassed
+    }
+
+    fn no_tenant_bypass(self) -> Bool {
+        !self.tenant_bypassed
+    }
+
+    fn no_revoked_session_use(self) -> Bool {
+        !self.revoked_session_accepted
+    }
+
+    fn code_requires_registered_client(self) -> Bool {
+        self.code == NoCode || self.dcr == Registered
+    }
+
+    fn session_consumes_code(self) -> Bool {
+        self.session == NoSession || self.code == Consumed
+    }
+}
+
+model safe {
+    const ENFORCE_REDIRECT_URI_VALIDATION = true;
+    const ENFORCE_CONSENT_CSRF = true;
+    const ENFORCE_SINGLE_USE_CODE = true;
+    const ENFORCE_PKCE_S256 = true;
+    const ENFORCE_CLIENT_REDIRECT_BINDING = true;
+    const ENFORCE_TENANT_SUBDOMAIN = true;
+    const ENFORCE_REVOCATION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_bad_redirect_registered,
+        State::no_csrf_bypass,
+        State::no_code_replay,
+        State::no_pkce_bypass,
+        State::no_binding_bypass,
+        State::no_tenant_bypass,
+        State::no_revoked_session_use,
+        State::code_requires_registered_client,
+        State::session_consumes_code,
+    ];
+    deadlock = false;
+}
+
+model safe_unbounded {
+    const ENFORCE_REDIRECT_URI_VALIDATION = true;
+    const ENFORCE_CONSENT_CSRF = true;
+    const ENFORCE_SINGLE_USE_CODE = true;
+    const ENFORCE_PKCE_S256 = true;
+    const ENFORCE_CLIENT_REDIRECT_BINDING = true;
+    const ENFORCE_TENANT_SUBDOMAIN = true;
+    const ENFORCE_REVOCATION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_bad_redirect_registered,
+        State::no_csrf_bypass,
+        State::no_code_replay,
+        State::no_pkce_bypass,
+        State::no_binding_bypass,
+        State::no_tenant_bypass,
+        State::no_revoked_session_use,
+        State::code_requires_registered_client,
+        State::session_consumes_code,
+    ];
+    deadlock = false;
+}
+
+model bug_bad_redirect_allowed {
+    ..safe;
+    const ENFORCE_REDIRECT_URI_VALIDATION = false;
+    expect = invariant(State::no_bad_redirect_registered);
+}
+
+model bug_csrf_bypass {
+    ..safe;
+    const ENFORCE_CONSENT_CSRF = false;
+    expect = invariant(State::no_csrf_bypass);
+}
+
+model bug_code_replay {
+    ..safe;
+    const ENFORCE_SINGLE_USE_CODE = false;
+    invariants = [State::no_code_replay];
+    expect = invariant(State::no_code_replay);
+}
+
+model bug_pkce_skipped {
+    ..safe;
+    const ENFORCE_PKCE_S256 = false;
+    expect = invariant(State::no_pkce_bypass);
+}
+
+model bug_client_binding_skipped {
+    ..safe;
+    const ENFORCE_CLIENT_REDIRECT_BINDING = false;
+    expect = invariant(State::no_binding_bypass);
+}
+
+model bug_cross_tenant_exchange {
+    ..safe;
+    const ENFORCE_TENANT_SUBDOMAIN = false;
+    expect = invariant(State::no_tenant_bypass);
+}
+
+model bug_revoked_oauth_accepted {
+    ..safe;
+    const ENFORCE_REVOCATION = false;
+    expect = invariant(State::no_revoked_session_use);
+}
