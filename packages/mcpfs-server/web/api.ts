@@ -1,4 +1,4 @@
-export interface MeResponse {
+export interface AuthenticatedMe {
   readonly authenticated: true;
   readonly username: string;
   readonly deviceId: string;
@@ -6,6 +6,8 @@ export interface MeResponse {
   readonly mcpUrl: string;
   readonly handoffUrl?: string;
 }
+
+export type MeResponse = AuthenticatedMe | { readonly authenticated: false };
 
 export type ServerStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
 

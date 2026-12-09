@@ -128,6 +128,7 @@ body,
 /* Shell & Navbar */
 .app-shell {
   min-height: 100vh;
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
@@ -136,7 +137,7 @@ body,
   position: sticky;
   top: 0;
   z-index: 20;
-  height: 52px;
+  min-height: 52px;
   padding: 0 20px;
   display: flex;
   align-items: center;
@@ -158,6 +159,8 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-height: 32px;
+  padding: 4px 2px;
   text-decoration: none;
   color: var(--ink);
   font-weight: 600;
@@ -242,7 +245,16 @@ body,
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
   transition: background-color var(--duration-quick) var(--ease-smooth-out);
+}
+
+.user-handle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
 }
 
 .user-menu-trigger:hover,
@@ -1639,7 +1651,8 @@ button:disabled {
 
 @media (max-width: 780px) {
   .topbar {
-    padding: 0 12px;
+    padding: 8px 12px;
+    gap: 8px;
   }
   .apps-layout {
     grid-template-columns: 1fr;
@@ -1660,12 +1673,61 @@ button:disabled {
   .apps-main {
     padding: 16px;
   }
+  .onboard-btn {
+    padding: 0 9px;
+  }
   .onboard-btn span {
     display: none;
   }
   .device-row {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    column-gap: 8px;
+    padding: 8px 12px 6px;
+  }
+  .topbar-left {
+    display: contents;
+  }
+  .brand-link {
+    order: 1;
+    margin-right: 0;
+  }
+  .topbar-right {
+    order: 2;
+    margin-left: auto;
+    gap: 6px;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .topbar-nav {
+    order: 3;
+    flex: 1 0 100%;
+    min-width: 0;
+    gap: 4px;
+    padding-top: 6px;
+    border-top: 1px solid var(--hair);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .topbar-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .nav-link {
+    padding: 0 9px;
+    font-size: 13px;
+  }
+  .user-menu-trigger {
+    padding: 0 6px;
+  }
+  .user-handle {
+    max-width: 112px;
   }
 }
 

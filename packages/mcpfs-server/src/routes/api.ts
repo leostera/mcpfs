@@ -46,8 +46,8 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     );
     if (!session.authenticated) {
       return Response.json(
-        { authenticated: false, error: "Not authenticated" },
-        { status: 401, headers: { "Cache-Control": "no-store" } },
+        { authenticated: false },
+        { status: 200, headers: { "Cache-Control": "no-store" } },
       );
     }
     const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username);

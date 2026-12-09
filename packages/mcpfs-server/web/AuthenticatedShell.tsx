@@ -1,0 +1,162 @@
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import {
+  ApiError,
+  apiRequest,
+  type AuthenticatedMe,
+  type ServerInfo,
+  type ServersListResponse,
+} from "./api";
+import { Navbar } from "./components/Navbar";
+
+const McpServersPage = lazy(() =>
+  import("./pages/McpServersPage").then((m) => ({ default: m.McpServersPage })),
+);
+const DevicesPage = lazy(() =>
+  import("./pages/DevicesPage").then((m) => ({ default: m.DevicesPage })),
+);
+const ActivityPage = lazy(() =>
+  import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
+);
+const OnboardDialog = lazy(() =>
+  import("./components/OnboardDialog").then((m) => ({ default: m.OnboardDialog })),
+);
+const AddCustomMcpDialog = lazy(() =>
+  import("./components/AddCustomMcpDialog").then((m) => ({ default: m.AddCustomMcpDialog })),
+);
+
+interface AuthenticatedShellProps {
+  readonly me: AuthenticatedMe;
+  readonly pathname: string;
+  readonly search: string;
+  readonly onNavigate: (to: string, opts?: { replace?: boolean }) => void;
+  readonly onSignedOut: (nextPath?: string) => void;
+}
+
+export function AuthenticatedShell({
+  me,
+  pathname,
+  search,
+  onNavigate,
+  onSignedOut,
+}: AuthenticatedShellProps) {
+  const [servers, setServers] = useState<readonly ServerInfo[]>([]);
+  const [serversLoading, setServersLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [onboardOpen, setOnboardOpen] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const loadServers = useCallback(
+    async (toastMsg?: string) => {
+      setServersLoading(true);
+      try {
+        const res = await apiRequest<ServersListResponse>("GET", "/api/servers");
+        setServers(res.servers);
+        if (toastMsg) showToast(toastMsg);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onSignedOut(`${pathname}${search}`);
+        }
+      } finally {
+        setServersLoading(false);
+      }
+    },
+    [onSignedOut, pathname, search, showToast],
+  );
+
+  useEffect(() => {
+    if (pathname === "/mcp_servers" || pathname === "/") {
+      void loadServers();
+    }
+  }, [pathname, loadServers]);
+
+  const handleSyncTools = useCallback(async () => {
+    setSyncing(true);
+    try {
+      await apiRequest("POST", "/api/sync");
+      await loadServers("Synced all MCP tools");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  }, [loadServers, showToast]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await apiRequest("POST", "/api/auth/logout");
+    } catch {
+      // clear locally regardless
+    }
+    setServers([]);
+    onSignedOut();
+  }, [onSignedOut]);
+
+  return (
+    <div className="app-shell">
+      <Navbar
+        pathname={pathname}
+        username={me.username}
+        syncing={syncing}
+        onNavigate={(to) => onNavigate(to)}
+        onOpenOnboard={() => setOnboardOpen(true)}
+        onOpenAddCustom={() => setCustomOpen(true)}
+        onSyncTools={handleSyncTools}
+        onSignOut={handleSignOut}
+      />
+
+      <main className="app-content">
+        <Suspense fallback={<div className="boot-screen" aria-busy="true" />}>
+          {pathname === "/devices" ? (
+            <DevicesPage onSignedOut={() => onSignedOut()} onNotify={showToast} />
+          ) : pathname === "/activity" ? (
+            <ActivityPage />
+          ) : (
+            <McpServersPage
+              servers={servers}
+              loading={serversLoading}
+              search={search}
+              onRefresh={loadServers}
+              onOpenAddCustom={() => setCustomOpen(true)}
+              onClearQueryBanner={() => onNavigate("/mcp_servers", { replace: true })}
+            />
+          )}
+        </Suspense>
+      </main>
+
+      {onboardOpen ? (
+        <Suspense fallback={null}>
+          <OnboardDialog open={onboardOpen} onOpenChange={setOnboardOpen} mcpUrl={me.mcpUrl} />
+        </Suspense>
+      ) : null}
+
+      {customOpen ? (
+        <Suspense fallback={null}>
+          <AddCustomMcpDialog
+            open={customOpen}
+            onOpenChange={setCustomOpen}
+            onAdded={async (msg) => {
+              await loadServers(msg);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {toast ? (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}

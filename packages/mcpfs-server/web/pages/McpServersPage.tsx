@@ -1,5 +1,5 @@
 import { PlusIcon, SearchIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   APP_CATEGORIES,
   buildCatalogServerUrl,
@@ -8,7 +8,11 @@ import {
   type AppCategoryId,
 } from "../../src/account/apps-catalog";
 import type { ServerInfo } from "../api";
-import { ServerDetailDrawer, type AppCardModel } from "../components/ServerDetailDrawer";
+import type { AppCardModel } from "../components/ServerDetailDrawer";
+
+const ServerDetailDrawer = lazy(() =>
+  import("../components/ServerDetailDrawer").then((m) => ({ default: m.ServerDetailDrawer })),
+);
 
 type CategoryFilter = "all" | "connected" | AppCategoryId | "custom";
 
@@ -368,12 +372,16 @@ export function McpServersPage({
         )}
       </section>
 
-      <ServerDetailDrawer
-        app={selectedModel}
-        allServerNames={allServerNames}
-        onClose={() => setSelectedId(null)}
-        onRefresh={onRefresh}
-      />
+      {selectedModel ? (
+        <Suspense fallback={null}>
+          <ServerDetailDrawer
+            app={selectedModel}
+            allServerNames={allServerNames}
+            onClose={() => setSelectedId(null)}
+            onRefresh={onRefresh}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

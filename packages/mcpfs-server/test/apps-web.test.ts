@@ -360,13 +360,16 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(legacyDevicesTab.status).toBe(302);
     expect(legacyDevicesTab.headers.get("Location")).toBe("/devices");
 
-    // GET /api/me returns 401 when unauthenticated, and profile JSON when authenticated
+    // GET /api/me returns 200 { authenticated: false } (no-store) when unauthenticated,
+    // and profile JSON when authenticated (avoiding noisy 401 console errors on /auth/login)
     const anonMe = await handleWorkerRequest(
       new Request("https://alice.mcpfs.xyz/api/me"),
       {},
       () => stub,
     );
-    expect(anonMe.status).toBe(401);
+    expect(anonMe.status).toBe(200);
+    expect(anonMe.headers.get("Cache-Control")).toBe("no-store");
+    expect(await anonMe.json()).toEqual({ authenticated: false });
 
     const authedMe = await handleWorkerRequest(
       new Request("https://alice.mcpfs.xyz/api/me", {
