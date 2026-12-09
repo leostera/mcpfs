@@ -432,28 +432,73 @@ export function renderOAuthResultHtml(params: {
 }): string {
   const safeTitle = escapeHtml(params.title);
   const safeMessage = escapeHtml(params.message);
-  const accent = params.ok ? "#059669" : "#dc2626";
+  const pillClass = params.ok ? "pill ok" : "pill err";
+  const pillText = params.ok ? "Connected" : "Connection failed";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${safeTitle} — mcpfs</title>
+    <title>${safeTitle} · mcpfs</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <style>
-      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f9fafb; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-      main { max-width: 440px; margin: 16px; padding: 32px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
-      .brand { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; font-weight: 600; font-size: 14px; }
+      :root {
+        --bg: #fafafa;
+        --surface: #ffffff;
+        --ink: #09090b;
+        --ink-2: #52525b;
+        --hair: rgba(9, 9, 11, 0.1);
+        --accent: #188c7b;
+        --primary: #09090b;
+        --primary-ink: #ffffff;
+        --ok: #15803d;
+        --ok-bg: rgba(22, 163, 74, 0.1);
+        --err: #b91c1c;
+        --err-bg: rgba(220, 38, 38, 0.1);
+        color-scheme: light;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #09090b;
+          --surface: #111114;
+          --ink: #fafafa;
+          --ink-2: #a1a1aa;
+          --hair: rgba(255, 255, 255, 0.1);
+          --accent: #4ecbb9;
+          --primary: #fafafa;
+          --primary-ink: #09090b;
+          --ok: #4ade80;
+          --ok-bg: rgba(34, 197, 94, 0.14);
+          --err: #f87171;
+          --err-bg: rgba(239, 68, 68, 0.16);
+          color-scheme: dark;
+        }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
+      main { width: 100%; max-width: 400px; padding: 26px; background: var(--surface); border: 1px solid var(--hair); border-radius: 12px; }
+      .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+      .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.02em; }
       .brand img { width: 22px; height: 22px; border-radius: 5px; display: block; }
-      h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; color: ${accent}; }
-      p { margin: 0; color: #4b5563; font-size: 14px; line-height: 1.5; }
+      .pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 500; }
+      .pill.ok { background: var(--ok-bg); color: var(--ok); }
+      .pill.err { background: var(--err-bg); color: var(--err); }
+      h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
+      p { margin: 0 0 20px; color: var(--ink-2); font-size: 13.5px; line-height: 1.5; }
+      .cta { display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 36px; border-radius: 8px; background: var(--primary); color: var(--primary-ink); text-decoration: none; font-size: 13px; font-weight: 500; }
+      .cta:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     </style>
   </head>
   <body>
     <main>
-      <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" /><span>mcpfs</span></div>
+      <div class="top">
+        <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" /><span>mcpfs</span></div>
+        <span class="${pillClass}">${pillText}</span>
+      </div>
       <h1>${safeTitle}</h1>
       <p>${safeMessage}</p>
+      <a class="cta" href="/mcp_servers">Return to mcpfs</a>
     </main>
   </body>
 </html>`;

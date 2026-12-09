@@ -278,21 +278,35 @@ export function AgentsPage({
           </div>
         </div>
       ) : filteredAgents.length === 0 ? (
-        <div className="repo-card repo-empty">
-          <BotIcon size={24} aria-hidden="true" className="repo-empty-icon" />
-          <p className="repo-empty-title">No agents yet</p>
-          <a
-            href="/agents/new"
-            className="btn btn-primary btn-sm"
-            onClick={(e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-              e.preventDefault();
-              onNavigate("/agents/new");
-            }}
-          >
-            <PlusIcon size={13} aria-hidden="true" />
-            <span>New agent</span>
-          </a>
+        <div className="empty-state">
+          <h2 className="empty-title">
+            {agents.length === 0 ? "No agents yet" : "No matching agents"}
+          </h2>
+          {agents.length === 0 ? (
+            <a
+              href="/agents/new"
+              className="btn-primary"
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
+                onNavigate("/agents/new");
+              }}
+            >
+              <PlusIcon size={14} aria-hidden="true" />
+              <span>New agent</span>
+            </a>
+          ) : (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setFilter("all");
+                setQuery("");
+              }}
+            >
+              Clear filter
+            </button>
+          )}
         </div>
       ) : (
         <div className="agents-grid">

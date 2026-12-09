@@ -1759,7 +1759,7 @@ body,
   width: 100%;
   max-width: 400px;
   padding: 26px;
-  border-radius: 14px;
+  border-radius: 12px;
   border: 1px solid var(--hair);
   background: var(--surface);
 }

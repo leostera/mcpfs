@@ -550,22 +550,25 @@ export function buildSignInEmail(params: {
   const safeCode = escapeHtml(params.code);
   const magicButtonHtml = params.magicLink
     ? `<p style="margin:20px 0 0;">
-        <a href="${escapeHtml(params.magicLink)}" style="display:inline-block;padding:12px 20px;background:#111827;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:15px;">Sign in to mcpfs</a>
+        <a href="${escapeHtml(params.magicLink)}" style="display:inline-block;padding:10px 18px;background:#09090b;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;">Sign in to mcpfs</a>
       </p>`
     : "";
 
   const html = `<!doctype html>
 <html lang="en">
-  <body style="margin:0;padding:32px 16px;background:#f9fafb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
+  <body style="margin:0;padding:32px 16px;background:#fafafa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#09090b;">
     <span style="display:none;max-height:0;overflow:hidden;opacity:0;">Your mcpfs verification code is ${safeCode}.</span>
-    <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:12px;padding:32px;">
-      <h1 style="margin:0 0 12px;font-size:20px;font-weight:600;">Sign in to mcpfs</h1>
-      <p style="margin:0 0 14px;color:#4b5563;font-size:14px;">Your verification code is:</p>
+    <div style="max-width:440px;margin:0 auto;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px;padding:28px;">
+      <div style="margin:0 0 18px;font-size:14px;font-weight:600;letter-spacing:-0.02em;color:#09090b;">
+        <span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#188c7b;margin-right:8px;vertical-align:middle;"></span><span style="vertical-align:middle;">mcpfs</span>
+      </div>
+      <h1 style="margin:0 0 8px;font-size:19px;font-weight:600;letter-spacing:-0.02em;color:#09090b;">Sign in to mcpfs</h1>
+      <p style="margin:0 0 14px;color:#52525b;font-size:14px;">Your verification code is:</p>
       <p style="margin:0 0 8px;">
-        <code style="display:inline-block;padding:14px 22px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:700;letter-spacing:6px;color:#111827;user-select:all;-webkit-user-select:all;">${safeCode}</code>
+        <code style="display:inline-block;padding:12px 20px;background:#f4f4f5;border:1px solid #e4e4e7;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:700;letter-spacing:6px;color:#09090b;user-select:all;-webkit-user-select:all;">${safeCode}</code>
       </p>
       ${magicButtonHtml}
-      <p style="margin:24px 0 0;color:#6b7280;font-size:13px;line-height:1.5;">This one-time verification code expires in ${expiresMinutes} minutes. If you did not request this email, you can safely ignore it.</p>
+      <p style="margin:22px 0 0;color:#71717a;font-size:12.5px;line-height:1.5;">Expires in ${expiresMinutes} minutes. Ignore this email if you did not request it.</p>
     </div>
   </body>
 </html>`;
@@ -586,23 +589,45 @@ export function renderAuthClickHtml(code: string): string {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>mcpfs sign-in code</title>
+    <title>Sign-in code · mcpfs</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <style>
-      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f9fafb; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-      main { max-width: 420px; margin: 16px; padding: 32px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; text-align: center; }
-      .brand { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; font-weight: 600; font-size: 14px; }
+      :root {
+        --bg: #fafafa;
+        --surface: #ffffff;
+        --surface-subtle: #f4f4f5;
+        --ink: #09090b;
+        --ink-2: #52525b;
+        --hair: rgba(9, 9, 11, 0.1);
+        color-scheme: light;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #09090b;
+          --surface: #111114;
+          --surface-subtle: #16161a;
+          --ink: #fafafa;
+          --ink-2: #a1a1aa;
+          --hair: rgba(255, 255, 255, 0.1);
+          color-scheme: dark;
+        }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
+      main { width: 100%; max-width: 400px; padding: 26px; background: var(--surface); border: 1px solid var(--hair); border-radius: 12px; text-align: center; }
+      .brand { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; font-weight: 600; font-size: 14px; letter-spacing: -0.02em; }
       .brand img { width: 22px; height: 22px; border-radius: 5px; display: block; }
-      h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; }
-      p { margin: 0 0 20px; color: #4b5563; font-size: 14px; line-height: 1.5; }
-      .code { display: inline-block; padding: 14px 24px; background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; font-weight: 700; letter-spacing: 6px; user-select: all; }
+      h1 { margin: 0 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
+      p { margin: 0 0 18px; color: var(--ink-2); font-size: 13.5px; line-height: 1.45; }
+      .code { display: inline-block; padding: 12px 22px; background: var(--surface-subtle); border: 1px solid var(--hair); border-radius: 8px; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 30px; font-weight: 700; letter-spacing: 6px; user-select: all; -webkit-user-select: all; }
     </style>
   </head>
   <body>
     <main>
       <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" /><span>mcpfs</span></div>
-      <h1>Your mcpfs sign-in code</h1>
-      <p>Paste this code into your terminal to finish signing in.</p>
+      <h1>Sign-in code</h1>
+      <p>Paste into your terminal.</p>
       <div class="code">${safeCode}</div>
     </main>
   </body>

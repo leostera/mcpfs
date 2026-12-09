@@ -530,7 +530,7 @@ export function renderMcpEndpointHtml(opts: {
   <section class="card">
     <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>
     <h1>${escapeHtml(heading)}</h1>
-    <p class="desc">Paste this URL into ChatGPT, Claude, Cursor, or Managed Agents — you'll be prompted to sign in automatically.</p>
+    <p class="desc">Connect ChatGPT, Claude, Cursor, or Managed Agents to this URL.</p>
     <div class="ep-row">
       <code class="ep-url mono" id="mcp-ep">${safeEndpoint}</code>
       <button type="button" class="copy-btn" id="copy-ep" aria-label="Copy MCP endpoint URL">
@@ -541,7 +541,7 @@ export function renderMcpEndpointHtml(opts: {
         <span id="copy-lbl">Copy</span>
       </button>
     </div>
-    <a class="cta-link" href="/mcp_servers">Sign in / Open MCP Servers</a>
+    <a class="cta-link" href="/mcp_servers">Open MCP Servers</a>
   </section>
 </main>
 <script>
@@ -578,10 +578,13 @@ export function renderOAuthErrorHtml(title: string, message: string): string {
 <body>
 <main class="wrap">
   <section class="card">
-    <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>
+    <div class="card-top">
+      <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>
+      <span class="pill err">Error</span>
+    </div>
     <h1>${escapeHtml(title)}</h1>
     <p class="desc">${escapeHtml(message)}</p>
-    <p class="hint">Close this tab and retry connecting from your MCP client.</p>
+    <a class="btn btn-primary full cta-btn" href="/mcp_servers">Return to mcpfs</a>
   </section>
 </main>
 </body>
@@ -644,9 +647,8 @@ export function renderOAuthConsentHtml(opts: {
     <h1>Allow ${escapeHtml(opts.client.clientName)} to connect?</h1>
     <p class="desc">
       <strong>${escapeHtml(opts.client.clientName)}</strong> (<span class="mono">${escapeHtml(redirectHost)}</span>)
-      wants to access MCP tools for <strong>@${escapeHtml(opts.username)}</strong>.
+      for <strong>@${escapeHtml(opts.username)}</strong>.
     </p>
-    <p class="hint">This client will appear under <strong>Devices</strong> in <span class="mono">/devices</span> and can be revoked in one click at any time.</p>
     <form method="POST" action="/oauth/authorize" id="consent-form">
       <input type="hidden" name="csrf" value="${escapeHtml(opts.csrfToken)}" />
       <input type="hidden" name="response_type" value="code" />
@@ -756,13 +758,9 @@ export function renderOAuthSignInHtml(opts: {
     var errHtml = st.err ? '<div class="alert err">' + esc(st.err) + '</div>' : '';
     var header = '<div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>';
     if (st.step === "email") {
-      var heading = boot.clientName ? ('Sign in to authorize ' + esc(boot.clientName)) : 'Sign in / Get started';
-      var subtitle = boot.clientName
-        ? ('Sign in to your mcpfs account' + (boot.tenant ? ' (<strong>@' + esc(boot.tenant) + '</strong>)' : '') + ' to review and approve this connection.')
-        : ('Enter your email' + (boot.tenant ? ' for <strong>@' + esc(boot.tenant) + '</strong>' : '') + ' to sign in or create an account — we&#39;ll send a one-click link and 6-digit code.');
+      var heading = boot.clientName ? ('Sign in to authorize ' + esc(boot.clientName)) : ('Sign in' + (boot.tenant ? ' to @' + esc(boot.tenant) : ''));
       root.innerHTML = header
         + '<h1>' + heading + '</h1>'
-        + '<p class="desc">' + subtitle + '</p>'
         + errHtml
         + '<form id="f-email"><div class="field"><label for="i-email">Email address</label>'
         + '<input id="i-email" type="email" required autocomplete="email" placeholder="you@example.com" value="' + esc(st.email) + '" /></div>'
@@ -780,12 +778,12 @@ export function renderOAuthSignInHtml(opts: {
       });
     } else if (st.step === "code") {
       root.innerHTML = header
-        + '<h1>Enter your 6-digit code</h1>'
-        + '<p class="desc">We sent a sign-in link and code to <strong>' + esc(st.email) + '</strong>.</p>'
+        + '<h1>Enter code</h1>'
+        + '<p class="desc">Sent to <strong>' + esc(st.email) + '</strong></p>'
         + (st.devCode ? '<div class="alert ok">Local dev code: <code class="mono">' + esc(st.devCode) + '</code></div>' : '')
         + errHtml
         + '<form id="f-code"><div class="field"><label for="i-code">6-digit code</label>'
-        + '<input id="i-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="123456" value="' + esc(st.code) + '" /></div>'
+        + '<input id="i-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code" placeholder="123456" value="' + esc(st.code) + '" /></div>'
         + '<div class="actions"><button class="btn" type="button" id="b-back">Back</button>'
         + '<button class="btn btn-primary" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Verifying…" : "Verify &amp; continue") + '</button></div></form>';
       document.getElementById("b-back").addEventListener("click", function(){ st.step = "email"; st.err = null; render(); });
@@ -805,24 +803,12 @@ export function renderOAuthSignInHtml(opts: {
         st.busy = false; render();
       });
     } else {
-      var previewName = (st.username || "you").toLowerCase();
-      var claimDesc = boot.clientName
-        ? ('Choose your username (<strong class="mono" id="u-preview">' + esc(previewName) + '.mcpfs.xyz</strong>) to authorize <strong>' + esc(boot.clientName) + '</strong>.')
-        : ('Your personal mcpfs space will live at <strong class="mono" id="u-preview">' + esc(previewName) + '.mcpfs.xyz</strong>.');
       root.innerHTML = header
-        + '<h1>Choose your username</h1>'
-        + '<p class="desc">' + claimDesc + '</p>'
+        + '<h1>Choose username</h1>'
         + errHtml
         + '<form id="f-claim"><div class="field"><label for="i-user">Username</label>'
-        + '<div class="domain-input"><input id="i-user" type="text" required minlength="2" maxlength="32" pattern="[a-z0-9][a-z0-9-]{1,31}" autocomplete="username" placeholder="alice" value="' + esc(st.username) + '" /><span class="domain-suffix mono">.mcpfs.xyz</span></div></div>'
-        + '<button class="btn btn-primary full" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Creating…" : "Create account &amp; continue") + '</button></form>';
-      var uInput = document.getElementById("i-user");
-      var uPrev = document.getElementById("u-preview");
-      if (uInput && uPrev) {
-        uInput.addEventListener("input", function(){
-          uPrev.textContent = (uInput.value.trim().toLowerCase() || "you") + ".mcpfs.xyz";
-        });
-      }
+        + '<div class="domain-input"><input id="i-user" type="text" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" autocomplete="username" placeholder="alice" value="' + esc(st.username) + '" /><span class="domain-suffix mono">.mcpfs.xyz</span></div></div>'
+        + '<button class="btn btn-primary full" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Creating…" : "Create account") + '</button></form>';
       document.getElementById("f-claim").addEventListener("submit", async function(ev){
         ev.preventDefault();
         st.username = document.getElementById("i-user").value.trim();
@@ -855,10 +841,13 @@ const OAUTH_UI_CSS = `
 :root {
   --bg: #fafafa;
   --surface: #ffffff;
+  --surface-subtle: #f4f4f5;
   --ink: #09090b;
   --ink-2: #52525b;
   --ink-3: #71717a;
-  --hair: rgba(9, 9, 11, 0.12);
+  --hair: rgba(9, 9, 11, 0.1);
+  --hair-strong: rgba(9, 9, 11, 0.18);
+  --accent: #188c7b;
   --primary: #09090b;
   --primary-ink: #ffffff;
   --ok-bg: rgba(22, 163, 74, 0.1);
@@ -867,52 +856,63 @@ const OAUTH_UI_CSS = `
   --err: #b91c1c;
   color-scheme: light;
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  caret-color: var(--accent);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #09090b;
     --surface: #111114;
+    --surface-subtle: #16161a;
     --ink: #fafafa;
     --ink-2: #a1a1aa;
     --ink-3: #71717a;
-    --hair: rgba(255, 255, 255, 0.12);
+    --hair: rgba(255, 255, 255, 0.1);
+    --hair-strong: rgba(255, 255, 255, 0.2);
+    --accent: #4ecbb9;
     --primary: #fafafa;
     --primary-ink: #09090b;
     --ok-bg: rgba(34, 197, 94, 0.14);
     --ok: #4ade80;
-    --err-bg: rgba(239, 68, 68, 0.15);
+    --err-bg: rgba(239, 68, 68, 0.16);
     --err: #f87171;
     color-scheme: dark;
   }
 }
 * { box-sizing: border-box; }
-body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; font-size: 14px; line-height: 1.45; }
 .wrap { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
-.card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--hair); border-radius: 14px; padding: 26px; }
+.card { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--hair); border-radius: 12px; padding: 26px; }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.02em; }
 .brand-logo { width: 22px; height: 22px; display: block; flex-shrink: 0; border-radius: 5px; }
-h1 { margin: 14px 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
-.desc { margin: 0 0 12px; font-size: 13.5px; color: var(--ink-2); line-height: 1.5; }
-.hint { margin: 0 0 16px; font-size: 12.5px; color: var(--ink-3); line-height: 1.45; }
+.pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 500; }
+.pill.err { background: var(--err-bg); color: var(--err); }
+h1 { margin: 14px 0 8px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
+.desc { margin: 0 0 16px; font-size: 13.5px; color: var(--ink-2); line-height: 1.5; }
 .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.92em; }
-.field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
 .field label { font-size: 12px; font-weight: 500; color: var(--ink-2); }
-.field input { height: 36px; padding: 0 10px; border: 1px solid var(--hair); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13.5px; }
-.domain-input { display: flex; align-items: center; border: 1px solid var(--hair); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.field input { width: 100%; height: 36px; padding: 0 11px; border: 1px solid var(--hair-strong); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13.5px; }
+.domain-input { display: flex; align-items: center; border: 1px solid var(--hair-strong); border-radius: 8px; background: var(--bg); overflow: hidden; }
 .domain-input input { flex: 1 1 auto; min-width: 0; border: 0; border-radius: 0; background: transparent; outline: none; }
 .domain-suffix { padding: 0 10px 0 4px; color: var(--ink-3); font-size: 12.5px; user-select: none; white-space: nowrap; }
 .scope-box { border: 1px solid var(--hair); border-radius: 10px; padding: 12px; margin: 0 0 16px; }
 .scope-box legend { font-size: 12px; font-weight: 600; color: var(--ink-2); padding: 0 4px; }
+.scope-box input { accent-color: var(--accent); }
 .radio-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 4px 0; cursor: pointer; }
 .srv-list { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; }
 .srv-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
 .srv-meta { margin-left: auto; font-size: 11.5px; color: var(--ink-3); }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
-.btn { height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--hair); background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.btn { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--hair-strong); background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; text-decoration: none; }
 .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
 .btn.full { width: 100%; }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .alert { padding: 9px 12px; border-radius: 8px; font-size: 12.5px; margin-bottom: 14px; }
 .alert.err { background: var(--err-bg); color: var(--err); }
 .alert.ok { background: var(--ok-bg); color: var(--ok); }
+@media (max-width: 640px) {
+  .field input { font-size: 16px; }
+}
 `;
