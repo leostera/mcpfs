@@ -711,6 +711,7 @@ async fn cli_setup_end_to_end_new_user_retries_409_and_has_clean_user_output() {
             "--no-mount",
             "--no-launchagent",
         ])
+        .env("HOME", xdg.path())
         .env("XDG_CONFIG_HOME", xdg.path())
         .env("MCPFS_TOKEN_STORE", "memory")
         .stdin(Stdio::piped())
@@ -743,6 +744,12 @@ async fn cli_setup_end_to_end_new_user_retries_409_and_has_clean_user_output() {
     assert!(stdout.contains("already taken"));
     assert!(stdout.contains("Invalid username"));
     assert!(stdout.contains(&format!("✓ Signed in as leostera ({}/u/leostera)", srv.base_url)));
+    assert!(stdout.contains("✓ Installed agent skill (~/.agents/skills/mcpfs/SKILL.md)"));
+    let installed_skill = xdg.path().join(".agents/skills/mcpfs/SKILL.md");
+    assert!(
+        installed_skill.exists(),
+        "setup must install ~/.agents/skills/mcpfs/SKILL.md by default"
+    );
 
     // Verify ZERO infrastructure jargon leaks into normal CLI output!
     let lower = stdout.to_ascii_lowercase();
@@ -813,7 +820,9 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
             "alice@example.com",
             "--no-mount",
             "--no-launchagent",
+            "--no-skill",
         ])
+        .env("HOME", xdg.path())
         .env("XDG_CONFIG_HOME", xdg.path())
         .env("MCPFS_TOKEN_STORE", "memory")
         .stdin(Stdio::null())
@@ -859,6 +868,66 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
         "mcpfs setup failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(stdout.contains(&format!("✓ Signed in as alice ({}/u/alice)", srv.base_url)));
+    assert!(
+        !xdg.path().join(".agents/skills/mcpfs/SKILL.md").exists(),
+        "--no-skill must skip installing SKILL.md"
+    );
+}
+
+#[test]
+fn cli_skill_prints_and_installs_clean_agent_skill() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.path().join(".pi/agent")).unwrap();
+    let bin = env!("CARGO_BIN_EXE_mcpfs");
+
+    // 1. `mcpfs skill` prints bundled SKILL.md with valid YAML frontmatter & zero infra jargon
+    let printed = Command::new(bin).arg("skill").output().unwrap();
+    assert!(printed.status.success());
+    let skill_md = String::from_utf8_lossy(&printed.stdout);
+    assert!(skill_md.starts_with("---\nname: mcpfs\n"));
+    assert!(skill_md.contains("/Volumes/mcpfs/servers"));
+    assert!(skill_md.contains("/Volumes/mcpfs/skills/"));
+    assert!(skill_md.contains("/Volumes/mcpfs/workspace/"));
+    let lower = skill_md.to_ascii_lowercase();
+    for forbidden in [
+        "cloudflare",
+        "artifacts",
+        "durable object",
+        "nfsv3",
+        "keychain",
+        "launchagent",
+        "mcpfsd",
+        "worker",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "SKILL.md must not contain internal jargon {forbidden:?}"
+        );
+    }
+
+    // 2. `mcpfs skill --install` writes to ~/.agents, ~/.claude, and ~/.pi/agent
+    let installed = Command::new(bin)
+        .args(["skill", "--install"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "mcpfs skill --install failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let out = String::from_utf8_lossy(&installed.stdout);
+    assert!(out.contains("✓ Installed agent skill"));
+    for rel in [
+        ".agents/skills/mcpfs/SKILL.md",
+        ".claude/skills/mcpfs/SKILL.md",
+        ".pi/agent/skills/mcpfs/SKILL.md",
+    ] {
+        let p = home.path().join(rel);
+        assert!(p.exists(), "expected installed skill at {}", p.display());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), skill_md);
+    }
 }
 
 #[tokio::test]

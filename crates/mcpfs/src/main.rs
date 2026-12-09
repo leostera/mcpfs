@@ -34,6 +34,8 @@ use mcpfs::secrets_input::{
 };
 use mcpfs::socket::SocketClient;
 
+const BUNDLED_SKILL_MD: &str = include_str!("../skills/mcpfs/SKILL.md");
+
 #[derive(Parser)]
 #[command(
     name = "mcpfs",
@@ -66,6 +68,9 @@ struct SetupArgs {
     no_launchagent: bool,
     #[arg(long, hide = true)]
     no_mount: bool,
+    /// Skip installing the agent skill
+    #[arg(long)]
+    no_skill: bool,
 }
 
 #[derive(Args)]
@@ -164,6 +169,12 @@ enum Commands {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
+    /// Print or install the bundled agent skill
+    Skill {
+        /// Install SKILL.md into local agent skill directories
+        #[arg(long)]
+        install: bool,
+    },
     /// Show background service logs
     Logs,
 }
@@ -232,6 +243,14 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Daemon(args) => cmd_daemon(args).await,
         Commands::Stop => cmd_stop().await,
         Commands::Workspace { action } => cmd_workspace(action).await,
+        Commands::Skill { install } => {
+            let mode = if install {
+                SkillMode::Install
+            } else {
+                SkillMode::Print
+            };
+            cmd_skill(mode)
+        }
         Commands::Logs => cmd_logs(),
     }
 }
@@ -605,6 +624,39 @@ async fn finalize_setup_mount(
     Ok(())
 }
 
+struct InstalledSkills {
+    home: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+impl InstalledSkills {
+    fn formatted_paths(&self) -> String {
+        self.paths
+            .iter()
+            .map(|p| format_home_relative(&self.home, p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn persist_setup_config(
+    cfg: &CliConfig,
+    token: String,
+    username: &str,
+    account_url: &str,
+) -> Result<()> {
+    let store = default_token_store();
+    store
+        .save(
+            &token_account_for_config(Some(cfg)),
+            &SecretToken::new(token),
+        )
+        .context("save sign-in credentials")?;
+    save_config(cfg.clone())?;
+    println!("{} Signed in as {} ({})", check_mark(), username, account_url);
+    Ok(())
+}
+
 async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     let server_origin = validate_server_url(&args.server)?;
     let listener = LoopbackAuthListener::bind().await?;
@@ -668,7 +720,6 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         Some(p) => p,
         None => default_mount_point()?,
     };
-
     let cfg = CliConfig {
         worker_url: server_origin,
         account_url: Some(resolved_account_url.clone()),
@@ -678,22 +729,85 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         mount_point: Some(target_mount.to_string_lossy().to_string()),
     };
 
-    let store = default_token_store();
-    store
-        .save(&token_account_for_config(Some(&cfg)), &SecretToken::new(token))
-        .context("save sign-in credentials")?;
-    save_config(cfg.clone())?;
-
-    println!(
-        "{} Signed in as {} ({})",
-        check_mark(),
-        username,
-        resolved_account_url
-    );
+    persist_setup_config(&cfg, token, &username, &resolved_account_url)?;
+    if !args.no_skill {
+        install_and_report_agent_skill();
+    }
     if args.no_mount {
         return Ok(());
     }
     finalize_setup_mount(&cfg, &target_mount, args.no_launchagent, &servers).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillMode {
+    Print,
+    Install,
+}
+
+fn format_home_relative(home: &Path, path: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+fn install_agent_skills() -> Result<InstalledSkills> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("cannot determine HOME directory"))?;
+
+    let mut paths = vec![home.join(".agents/skills/mcpfs/SKILL.md")];
+    if home.join(".claude").is_dir() {
+        paths.push(home.join(".claude/skills/mcpfs/SKILL.md"));
+    }
+    if home.join(".pi/agent").is_dir() {
+        paths.push(home.join(".pi/agent/skills/mcpfs/SKILL.md"));
+    }
+
+    for dest in &paths {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create skill directory {}", parent.display()))?;
+        }
+        fs::write(dest, BUNDLED_SKILL_MD)
+            .with_context(|| format!("write agent skill {}", dest.display()))?;
+    }
+    Ok(InstalledSkills { home, paths })
+}
+
+fn install_and_report_agent_skill() {
+    match install_agent_skills() {
+        Ok(installed) => {
+            println!(
+                "{} Installed agent skill ({})",
+                check_mark(),
+                installed.formatted_paths()
+            );
+        }
+        Err(err) => {
+            tracing::warn!("install agent skill failed: {err:#}");
+        }
+    }
+}
+
+fn cmd_skill(mode: SkillMode) -> Result<()> {
+    match mode {
+        SkillMode::Print => {
+            print!("{BUNDLED_SKILL_MD}");
+            Ok(())
+        }
+        SkillMode::Install => {
+            let installed = install_agent_skills()?;
+            println!(
+                "{} Installed agent skill ({})",
+                check_mark(),
+                installed.formatted_paths()
+            );
+            Ok(())
+        }
+    }
 }
 
 fn install_launch_agent(target: &Path) -> Result<()> {
