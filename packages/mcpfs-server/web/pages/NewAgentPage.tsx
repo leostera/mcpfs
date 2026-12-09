@@ -6,7 +6,6 @@ import {
   CloudIcon,
   CpuIcon,
   FolderIcon,
-  LockIcon,
   PlusIcon,
   ServerIcon,
 } from "lucide-react";
@@ -94,18 +93,10 @@ async function fetchToolsAndSkills(): Promise<{
 
 function StepPlatform({
   provider,
-  endpointUrl,
-  providerCredential,
   onSelectProvider,
-  onChangeEndpoint,
-  onChangeCredential,
 }: {
   readonly provider: AgentProvider;
-  readonly endpointUrl: string;
-  readonly providerCredential: string;
   readonly onSelectProvider: (next: AgentProvider) => void;
-  readonly onChangeEndpoint: (val: string) => void;
-  readonly onChangeCredential: (val: string) => void;
 }) {
   return (
     <div className="wizard-step-panel">
@@ -134,54 +125,6 @@ function StepPlatform({
           );
         })}
       </div>
-
-      {provider === "cloudflare" ? (
-        <div className="wizard-fields">
-          <label className="wizard-field">
-            <span className="wizard-label">Endpoint URL</span>
-            <input
-              type="url"
-              className="wizard-input mono"
-              value={endpointUrl}
-              onChange={(e) => onChangeEndpoint(e.target.value)}
-              placeholder="my-agent.workers.dev/run"
-            />
-          </label>
-          <label className="wizard-field">
-            <span className="wizard-label">
-              <LockIcon size={12} aria-hidden="true" />
-              <span>Bearer token (optional)</span>
-            </span>
-            <input
-              type="password"
-              className="wizard-input mono"
-              value={providerCredential}
-              onChange={(e) => onChangeCredential(e.target.value)}
-              placeholder="Optional"
-              autoComplete="new-password"
-            />
-          </label>
-        </div>
-      ) : null}
-
-      {provider === "claude" ? (
-        <div className="wizard-fields">
-          <label className="wizard-field">
-            <span className="wizard-label">
-              <LockIcon size={12} aria-hidden="true" />
-              <span>Anthropic API key (optional)</span>
-            </span>
-            <input
-              type="password"
-              className="wizard-input mono"
-              value={providerCredential}
-              onChange={(e) => onChangeCredential(e.target.value)}
-              placeholder="sk-ant-…"
-              autoComplete="new-password"
-            />
-          </label>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -483,8 +426,6 @@ function StepWorkspace({
 export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPageProps) {
   const [step, setStep] = useState<WizardStep>(1);
   const [provider, setProvider] = useState<AgentProvider>("claude");
-  const [endpointUrl, setEndpointUrl] = useState("");
-  const [providerCredential, setProviderCredential] = useState("");
 
   const [name, setName] = useState("");
   const [model, setModel] = useState(defaultModelFor("claude"));
@@ -563,8 +504,6 @@ export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPag
   function handleSelectProvider(next: AgentProvider) {
     setProvider(next);
     setModel(defaultModelFor(next));
-    if (next !== "cloudflare") setEndpointUrl("");
-    if (next === "custom") setProviderCredential("");
     setError(null);
   }
 
@@ -638,10 +577,6 @@ export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPag
         allowedServers,
         skills: selectedSkills,
         workspace: workspace || null,
-        endpointUrl: provider === "cloudflare" ? endpointUrl.trim() || null : null,
-        ...(provider !== "custom" && providerCredential.trim()
-          ? { providerCredential: providerCredential.trim() }
-          : {}),
       });
       onCreated(res);
     } catch (err) {
@@ -702,14 +637,7 @@ export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPag
       <form className="wizard-card" onSubmit={(e) => void handleSubmit(e)}>
         <div key={step} className="wizard-card-body">
           {step === 1 ? (
-            <StepPlatform
-              provider={provider}
-              endpointUrl={endpointUrl}
-              providerCredential={providerCredential}
-              onSelectProvider={handleSelectProvider}
-              onChangeEndpoint={setEndpointUrl}
-              onChangeCredential={setProviderCredential}
-            />
+            <StepPlatform provider={provider} onSelectProvider={handleSelectProvider} />
           ) : step === 2 ? (
             <StepIdentity
               name={name}
