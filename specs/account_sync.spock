@@ -168,6 +168,25 @@ impl State {
         next.repo_ver >= self.repo_ver
     }
 
+    // Inductive strengthening for unbounded Z3 proofs: any in-flight sync
+    // worker captured a version <= config_ver after provisioning core repos,
+    // and under SERIALIZE_SYNCS at most one worker runs at a time with v >= repo_ver.
+    fn sync_workers_inductive(self) -> Bool {
+        all w: Worker {
+            match self.workers[w] {
+                Idle => true,
+                Syncing(v) =>
+                    v <= self.config_ver
+                    && self.servers_repo_ready
+                    && self.skills_repo_ready
+                    && (!SERIALIZE_SYNCS || (
+                        v >= self.repo_ver
+                        && all other: Worker { other == w || self.workers[other] == Idle }
+                    )),
+            }
+        }
+    }
+
     fn always_converges() -> Temporal {
         leads_to(
             |s: State| s.synced_ver < s.config_ver || s.repo_ver < s.config_ver,
@@ -192,7 +211,19 @@ model safe {
         State::no_secrets_in_artifacts,
         State::no_untracked_server_drift,
     ];
+    inductive = [
+        State::synced_never_exceeds_config,
+        State::core_repos_ready_when_synced,
+        State::no_secrets_in_artifacts,
+        State::no_untracked_server_drift,
+        State::sync_workers_inductive,
+    ];
     step_properties = [State::synced_monotonic, State::repo_monotonic];
+    deadlock = false;
+}
+
+model liveness {
+    ..safe;
     properties = [State::always_converges];
     fairness = [
         all w: Worker {
@@ -202,7 +233,6 @@ model safe {
             weakly_fair(|s: State| s.finish_sync_clean(w))
         },
     ];
-    deadlock = false;
 }
 
 model bug_stale_overwrite {
@@ -210,8 +240,6 @@ model bug_stale_overwrite {
     const GUARD_MONOTONIC = false;
     const SERIALIZE_SYNCS = false;
     step_properties = [State::synced_monotonic];
-    properties = [];
-    fairness = [];
     expect = step_property(State::synced_monotonic);
 }
 
@@ -220,23 +248,49 @@ model bug_concurrent_repo_regression {
     const GUARD_MONOTONIC = true;
     const SERIALIZE_SYNCS = false;
     step_properties = [State::synced_monotonic, State::repo_monotonic];
-    properties = [];
-    fairness = [];
     expect = step_property(State::repo_monotonic);
 }
 
 model bug_secret_leak_to_artifacts {
     ..safe;
     const CHECK_SECRETS_BEFORE_PUSH = false;
-    properties = [];
-    fairness = [];
     expect = invariant(State::no_secrets_in_artifacts);
 }
 
 model bug_nonatomic_mutation_skips_version_bump {
     ..safe;
     const ATOMIC_CONFIG_MUTATION = false;
-    properties = [];
-    fairness = [];
     expect = invariant(State::no_untracked_server_drift);
+}
+
+fn valid_max_version() -> Bool {
+    MAX_VERSION >= 1
+}
+
+// Unbounded inductive proof (arbitrary number of workers and config versions):
+// automatically dispatched to Z3 by both `spock check` and `spock prove --filter safe`.
+model safe_unbounded {
+    const GUARD_MONOTONIC = true;
+    const SERIALIZE_SYNCS = true;
+    const FOLLOWUP_ON_STALE = true;
+    const CHECK_SECRETS_BEFORE_PUSH = true;
+    const ATOMIC_CONFIG_MUTATION = true;
+    assumptions = [valid_max_version];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::synced_never_exceeds_config,
+        State::core_repos_ready_when_synced,
+        State::no_secrets_in_artifacts,
+        State::no_untracked_server_drift,
+    ];
+    inductive = [
+        State::synced_never_exceeds_config,
+        State::core_repos_ready_when_synced,
+        State::no_secrets_in_artifacts,
+        State::no_untracked_server_drift,
+        State::sync_workers_inductive,
+    ];
+    step_properties = [State::synced_monotonic, State::repo_monotonic];
+    deadlock = false;
 }

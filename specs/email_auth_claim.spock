@@ -249,3 +249,25 @@ model bug_open_redirect {
     const STRICT_LOOPBACK_ONLY = false;
     expect = invariant(State::no_open_redirect);
 }
+
+fn valid_max_attempts() -> Bool {
+    MAX_ATTEMPTS >= 1
+}
+
+// Unbounded inductive proof across arbitrary MAX_ATTEMPTS.
+model safe_unbounded {
+    const SINGLE_USE_CODE = true;
+    const ENFORCE_ATTEMPT_LIMIT = true;
+    const ATOMIC_UNIQUE_USERNAME = true;
+    const STRICT_LOOPBACK_ONLY = true;
+    assumptions = [valid_max_attempts];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_code_reuse,
+        State::attempt_limit_enforced,
+        State::unique_username_ownership,
+        State::no_open_redirect,
+    ];
+    deadlock = false;
+}

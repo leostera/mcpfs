@@ -203,34 +203,48 @@ model safe {
     init = State::init;
     next = State::next;
     invariants = [State::alarm_covers_earliest, State::no_unauthorized_use];
+    deadlock = false;
+}
+
+model liveness {
+    ..safe;
     properties = [State::active_sessions_eventually_pruned];
     fairness = [
         weakly_fair(|s: State| s.tick()),
         weakly_fair(|s: State| s.run_prune()),
     ];
-    deadlock = false;
 }
 
 model bug_overwrite_earlier_alarm {
     ..safe;
     const SCHEDULE_EARLIEST_ONLY = false;
-    properties = [];
-    fairness = [];
     expect = invariant(State::alarm_covers_earliest);
 }
 
 model bug_orphaned_remaining_session {
     ..safe;
     const RESCHEDULE_AFTER_PRUNE = false;
-    properties = [];
-    fairness = [];
     expect = invariant(State::alarm_covers_earliest);
 }
 
 model bug_revoked_token_accepted {
     ..safe;
     const REJECT_REVOKED_OR_EXPIRED = false;
-    properties = [];
-    fairness = [];
     expect = invariant(State::no_unauthorized_use);
+}
+
+fn valid_max_time() -> Bool {
+    MAX_TIME >= 2
+}
+
+// Unbounded inductive proof across arbitrary MAX_TIME.
+model safe_unbounded {
+    const SCHEDULE_EARLIEST_ONLY = true;
+    const RESCHEDULE_AFTER_PRUNE = true;
+    const REJECT_REVOKED_OR_EXPIRED = true;
+    assumptions = [valid_max_time];
+    init = State::init;
+    next = State::next;
+    invariants = [State::alarm_covers_earliest, State::no_unauthorized_use];
+    deadlock = false;
 }

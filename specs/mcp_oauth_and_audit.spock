@@ -390,3 +390,34 @@ model bug_premature_commit_before_oauth {
     const COMMIT_ONLY_AFTER_OAUTH = false;
     expect = invariant(State::no_unauthorized_pending_server_in_active_list);
 }
+
+fn valid_max_gen() -> Bool {
+    MAX_GEN >= 2
+}
+
+// Unbounded inductive proof across arbitrary OAuth generations (MAX_GEN).
+model safe_unbounded {
+    const GUARD_REFRESH_GENERATION = true;
+    const GUARD_STALE_401_GENERATION = true;
+    const WIPE_OAUTH_ON_URL_CHANGE = true;
+    const VERIFY_FLOW_COOKIE = true;
+    const REFUSE_CROSS_ORIGIN_REDIRECT = true;
+    const ENFORCE_SERVER_ALLOWLIST = true;
+    const BLOCK_SCOPED_ADMIN_MUTATIONS = true;
+    const COMMIT_ONLY_AFTER_OAUTH = true;
+    assumptions = [valid_max_gen];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_stale_refresh_overwrite,
+        State::no_stale_401_downgrade,
+        State::no_oauth_grant_after_url_change,
+        State::no_csrf_grant,
+        State::no_credential_redirect_leak,
+        State::device_scope_enforced,
+        State::audit_metadata_only,
+        State::no_unauthorized_pending_server_in_active_list,
+    ];
+    step_properties = [State::generation_monotonic];
+    deadlock = false;
+}
