@@ -52,8 +52,8 @@
   --warn-bg: rgba(217, 119, 6, 0.12);
   --err: #b91c1c;
   --err-bg: rgba(220, 38, 38, 0.1);
-  --backdrop: rgba(9, 9, 11, 0.36);
-  --shadow-popup: 0 12px 32px rgba(9, 9, 11, 0.12);
+  --backdrop: rgba(15, 23, 42, 0.45);
+  --shadow-popup: 0 18px 44px rgba(15, 23, 42, 0.18);
 
   color-scheme: light;
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -81,8 +81,8 @@
     --warn-bg: rgba(245, 158, 11, 0.15);
     --err: #f87171;
     --err-bg: rgba(239, 68, 68, 0.16);
-    --backdrop: rgba(0, 0, 0, 0.56);
-    --shadow-popup: 0 16px 40px rgba(0, 0, 0, 0.45);
+    --backdrop: rgba(0, 0, 0, 0.62);
+    --shadow-popup: 0 20px 48px rgba(0, 0, 0, 0.52);
     color-scheme: dark;
   }
 }
@@ -611,21 +611,25 @@ body,
   color: var(--err);
 }
 
-/* Drawer (ui-sdk) */
+/* Drawer & Dialog Backdrops (ui-sdk) */
+.backdrop,
 .drawer-backdrop,
 .dialog-backdrop {
   position: fixed;
   inset: 0;
   z-index: 40;
   background: var(--backdrop);
+  backdrop-filter: blur(2px);
   transition: opacity var(--duration-fast) var(--ease-smooth-out);
 }
 
+.backdrop[data-starting-style],
 .drawer-backdrop[data-starting-style],
 .dialog-backdrop[data-starting-style] {
   opacity: 0;
 }
 
+.backdrop[data-ending-style],
 .drawer-backdrop[data-ending-style],
 .dialog-backdrop[data-ending-style] {
   opacity: 0;
@@ -933,7 +937,7 @@ body,
   border-radius: 14px;
   border: 1px solid var(--hair-strong);
   background: var(--surface);
-  padding: 20px;
+  padding: 20px 24px;
   box-shadow: var(--shadow-popup);
   transition: opacity var(--duration-fast) var(--ease-smooth-out),
     transform var(--duration-fast) var(--ease-smooth-out);
@@ -952,10 +956,16 @@ body,
 
 .dialog-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
+}
+
+.dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .dialog-title {
@@ -974,7 +984,8 @@ body,
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
   margin-top: 8px;
 }
 
@@ -1843,30 +1854,56 @@ body,
 .form-stack {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
 }
 
+.field,
 .field-group {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.field > .input,
+.field > .field-input,
+.field > input,
+.field > textarea,
+.field > select,
+.field-group > .input,
+.field-group > .field-input,
+.field-group > input,
+.field-group > textarea,
+.field-group > select {
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .field-label {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--ink-2);
 }
 
 .field-input {
-  height: 36px;
-  padding: 0 10px;
+  min-height: 38px;
+  padding: 8px 11px;
   border-radius: 8px;
   border: 1px solid var(--hair-strong);
   background: var(--bg);
   color: var(--ink);
   font: inherit;
-  font-size: 13.5px;
+  font-size: 14px;
+}
+
+@media (max-width: 560px) {
+  .dialog-content {
+    padding: 18px 18px;
+  }
+  .field-input {
+    font-size: 16px;
+  }
 }
 
 .headers-section {
