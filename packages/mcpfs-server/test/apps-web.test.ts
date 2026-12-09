@@ -841,4 +841,168 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       ],
     });
   });
+
+  it("serves /settings SPA with private, no-cache and enriches GET /api/me with account email", async () => {
+    const token = generateDeviceToken("alice");
+    const stub = makeStub({
+      verifyDeviceToken: vi.fn(async (t) =>
+        t === token
+          ? { userId: "alice", deviceId: "web-1", deviceName: "Browser", kind: "web" as const }
+          : null,
+      ),
+    });
+    const dirStub: DirectoryStub = {
+      createChallenge: vi.fn(),
+      verifyChallenge: vi.fn(),
+      claimUsername: vi.fn(),
+      registerOAuthClient: vi.fn(),
+      getOAuthClient: vi.fn(),
+      getAccountProfile: vi.fn(async (username: string) => ({
+        username,
+        email: "alice@example.com",
+        createdAt: "2026-01-15T12:00:00.000Z",
+      })),
+    };
+    const fakeAssets = {
+      fetch: async () =>
+        new Response("<!doctype html><div id='root'></div>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+    };
+
+    const settingsRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/settings"),
+      {},
+      () => stub,
+      { assets: fakeAssets, resolveDirectoryStub: () => dirStub },
+    );
+    expect(settingsRes.status).toBe(200);
+    expect(settingsRes.headers.get("Cache-Control")).toBe("private, no-cache");
+
+    const meRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/me", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${token}` },
+      }),
+      {},
+      () => stub,
+      { assets: fakeAssets, resolveDirectoryStub: () => dirStub },
+    );
+    expect(meRes.status).toBe(200);
+    expect(meRes.headers.get("Cache-Control")).toBe("no-store");
+    const meJson: {
+      authenticated: boolean;
+      username?: string;
+      email?: string;
+      accountUrl?: string;
+      mcpUrl?: string;
+    } = await meRes.json();
+    expect(meJson).toMatchObject({
+      authenticated: true,
+      username: "alice",
+      email: "alice@example.com",
+      accountUrl: "https://alice.mcpfs.xyz",
+      mcpUrl: "https://alice.mcpfs.xyz/mcp",
+    });
+  });
+
+  it("revokes only other sessions on POST /api/sessions/revoke-others with CSRF + scope guards, and clears cookie on DELETE /api/sessions", async () => {
+    const webToken = generateDeviceToken("alice");
+    const scopedToken = generateDeviceToken("alice");
+    const revokeAllSpy = vi.fn(async (exceptDeviceId?: string) => ({
+      revoked: exceptDeviceId ? 2 : 3,
+    }));
+    const stub = makeStub({
+      verifyDeviceToken: vi.fn(async (t) => {
+        if (t === webToken) {
+          return {
+            userId: "alice",
+            deviceId: "web-current",
+            deviceName: "Browser",
+            kind: "web" as const,
+          };
+        }
+        if (t === scopedToken) {
+          return {
+            userId: "alice",
+            deviceId: "oauth-scoped",
+            deviceName: "Scoped",
+            kind: "oauth" as const,
+            allowedServers: ["linear"],
+          };
+        }
+        return null;
+      }),
+      revokeAllSessions: revokeAllSpy,
+    });
+
+    // Unauthenticated rejected with 401
+    const unauthRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/revoke-others", { method: "POST" }),
+      {},
+      () => stub,
+    );
+    expect(unauthRes.status).toBe(401);
+
+    // Cross-origin CSRF blocked with 403
+    const csrfRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/revoke-others", {
+        method: "POST",
+        headers: {
+          Cookie: `${SESSION_COOKIE_NAME}=${webToken}`,
+          Origin: "https://evil.example",
+          "X-Requested-With": "mcpfs-web",
+        },
+      }),
+      {},
+      () => stub,
+    );
+    expect(csrfRes.status).toBe(403);
+
+    // Scoped OAuth token blocked with 403
+    const scopedRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/revoke-others", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(scopedRes.status).toBe(403);
+
+    // Legitimate same-origin web cookie call revokes all EXCEPT current session
+    const okRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/revoke-others", {
+        method: "POST",
+        headers: {
+          Cookie: `${SESSION_COOKIE_NAME}=${webToken}`,
+          Origin: "https://alice.mcpfs.xyz",
+          "X-Requested-With": "mcpfs-web",
+        },
+      }),
+      {},
+      () => stub,
+    );
+    expect(okRes.status).toBe(200);
+    const okJson: { revoked: number; keptDeviceId: string } = await okRes.json();
+    expect(okJson).toEqual({ revoked: 2, keptDeviceId: "web-current" });
+    expect(revokeAllSpy).toHaveBeenCalledWith("web-current");
+
+    // DELETE /api/sessions revokes all and clears browser cookie
+    const deleteAllRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions", {
+        method: "DELETE",
+        headers: {
+          Cookie: `${SESSION_COOKIE_NAME}=${webToken}`,
+          Origin: "https://alice.mcpfs.xyz",
+          "X-Requested-With": "mcpfs-web",
+        },
+      }),
+      {},
+      () => stub,
+    );
+    expect(deleteAllRes.status).toBe(200);
+    expect(deleteAllRes.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    expect(revokeAllSpy).toHaveBeenCalledWith();
+  });
 });

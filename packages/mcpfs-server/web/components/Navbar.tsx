@@ -1,5 +1,12 @@
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu";
-import { ChevronDownIcon, LogOutIcon, PlusIcon, RefreshCwIcon, SparklesIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  LogOutIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  SettingsIcon,
+  SparklesIcon,
+} from "lucide-react";
 import { McpfsLogo } from "./Logo";
 
 interface NavbarProps {
@@ -82,6 +89,8 @@ export function Navbar({
               onOpenAddCustom();
             } else if (value === "sync") {
               await onSyncTools();
+            } else if (value === "settings") {
+              onNavigate("/settings");
             } else if (value === "sign-out") {
               await onSignOut();
             }
@@ -103,6 +112,10 @@ export function Navbar({
                 className={syncing ? "spin" : undefined}
               />
               <span>{syncing ? "Syncing tools…" : "Sync tools"}</span>
+            </MenuItem>
+            <MenuItem value="settings" className="menu-item">
+              <SettingsIcon size={14} aria-hidden="true" />
+              <span>Settings</span>
             </MenuItem>
             <MenuSeparator className="menu-sep" />
             <MenuItem value="sign-out" className="menu-item menu-item-danger">

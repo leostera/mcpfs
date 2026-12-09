@@ -2,6 +2,8 @@ export interface AuthenticatedMe {
   readonly authenticated: true;
   readonly username: string;
   readonly deviceId: string;
+  readonly email?: string;
+  readonly createdAt?: string;
   readonly accountUrl: string;
   readonly mcpUrl: string;
   readonly handoffUrl?: string;
@@ -296,6 +298,8 @@ export function sanitizeNextPath(raw: string | null): string {
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||
     trimmed.startsWith("/activity?") ||
+    trimmed === "/settings" ||
+    trimmed.startsWith("/settings?") ||
     trimmed.startsWith("/oauth/authorize?")
   ) {
     return trimmed;

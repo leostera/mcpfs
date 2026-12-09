@@ -585,8 +585,24 @@ export class AccountDO extends DurableObject<Env> {
     );
   }
 
-  async revokeAllSessions(): Promise<{ revoked: number }> {
+  async revokeAllSessions(exceptDeviceId?: string): Promise<{ revoked: number }> {
     return this.locks.session.runExclusive(async () => {
+      if (exceptDeviceId) {
+        const countRows = this.ctx.storage.sql
+          .exec<CountRow>(
+            "SELECT COUNT(*) AS count FROM device_sessions WHERE device_id != ?",
+            exceptDeviceId,
+          )
+          .toArray();
+        const count = countRows[0]?.count ?? 0;
+        this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE device_id != ?", exceptDeviceId);
+        try {
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
+        } catch {
+          // Previously armed earlier alarm still fires and self-cleans safely.
+        }
+        return { revoked: count };
+      }
       const countRows = this.ctx.storage.sql
         .exec<CountRow>("SELECT COUNT(*) AS count FROM device_sessions")
         .toArray();

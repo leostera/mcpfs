@@ -61,7 +61,9 @@ export type DirectoryStub = Pick<
   | "claimUsername"
   | "registerOAuthClient"
   | "getOAuthClient"
->;
+> & {
+  readonly getAccountProfile?: DirectoryDO["getAccountProfile"];
+};
 
 export type AccountStubResolver = (userId: string) => AccountStub;
 export type DirectoryStubResolver = () => DirectoryStub;

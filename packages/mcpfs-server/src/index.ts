@@ -66,6 +66,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/devices/": ["GET"],
   "/activity": ["GET"],
   "/activity/": ["GET"],
+  "/settings": ["GET"],
+  "/settings/": ["GET"],
   "/auth/login": ["GET"],
   "/auth/login/": ["GET"],
   "/api/me": ["GET"],
@@ -89,6 +91,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/skills/file": ["GET", "PUT", "DELETE"],
   "/api/workspaces": ["GET"],
   "/api/sessions": ["GET", "DELETE"],
+  "/api/sessions/revoke-others": ["POST"],
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
@@ -280,6 +283,8 @@ function buildHonoApp(
     "/devices/",
     "/activity",
     "/activity/",
+    "/settings",
+    "/settings/",
   ]) {
     app.get(spaPath, async (c) => {
       const url = c.get("reqUrl");

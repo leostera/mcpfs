@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  clearSessionCookie,
   extractSessionRequestMeta,
   resolveAccountWebOrigin,
 } from "../account/web-auth";
@@ -18,6 +19,7 @@ import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
   authenticateDeviceOrControlPlane,
+  authenticateDeviceOrWebCookie,
   authenticateDeviceToken,
   decodePathParam,
   DEFAULT_APP_PATH,
@@ -50,11 +52,28 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       );
     }
     const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username);
+    const runtimeOptions = c.get("runtimeOptions");
+    let email: string | undefined;
+    let createdAt: string | undefined;
+    if (runtimeOptions?.resolveDirectoryStub) {
+      try {
+        const dir = runtimeOptions.resolveDirectoryStub();
+        const profile = await dir.getAccountProfile?.(session.username);
+        if (profile) {
+          email = profile.email;
+          createdAt = profile.createdAt;
+        }
+      } catch {
+        // Account profile enrichment is best-effort.
+      }
+    }
     return Response.json(
       {
         authenticated: true,
         username: session.username,
         deviceId: session.deviceId,
+        ...(email ? { email } : {}),
+        ...(createdAt ? { createdAt } : {}),
         accountUrl: resolveAccountUrl(url, session.username),
         mcpUrl: `${webOrigin}/mcp`,
         ...(session.handoffRedirectUrl ? { handoffUrl: session.handoffRedirectUrl } : {}),
@@ -357,6 +376,21 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     });
   });
 
+  app.post("/api/sessions/revoke-others", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    if (!auth.deviceId) {
+      throw new HttpError(400, "Current session id is unavailable");
+    }
+    const result = await auth.stub.revokeAllSessions(auth.deviceId);
+    return Response.json({
+      revoked: result.revoked,
+      keptDeviceId: auth.deviceId,
+    });
+  });
+
   app.delete("/api/sessions", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
@@ -368,7 +402,12 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       resolveAccountStub,
     );
     assertUnscopedDeviceSession(auth);
-    return Response.json(await auth.stub.revokeAllSessions());
+    const result = await auth.stub.revokeAllSessions();
+    const headers: Record<string, string> = {};
+    if (auth.authMode === "web-cookie") {
+      headers["Set-Cookie"] = clearSessionCookie(url.protocol === "https:");
+    }
+    return Response.json(result, { headers });
   });
 
   app.delete("/api/sessions/:deviceId", async (c) => {

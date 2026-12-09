@@ -23,6 +23,9 @@ const DevicesPage = lazy(() =>
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
 const OnboardDialog = lazy(() =>
   import("./components/OnboardDialog").then((m) => ({ default: m.OnboardDialog })),
 );
@@ -134,6 +137,15 @@ export function AuthenticatedShell({
             <DevicesPage onSignedOut={() => onSignedOut()} onNotify={showToast} />
           ) : pathname === "/activity" ? (
             <ActivityPage />
+          ) : pathname === "/settings" ? (
+            <SettingsPage
+              me={me}
+              syncing={syncing}
+              onNavigate={(to) => onNavigate(to)}
+              onSyncTools={handleSyncTools}
+              onSignedOut={() => onSignedOut()}
+              onNotify={showToast}
+            />
           ) : (
             <McpServersPage
               servers={servers}

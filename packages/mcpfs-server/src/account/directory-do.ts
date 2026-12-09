@@ -576,6 +576,20 @@ export class DirectoryDO extends DurableObject<Env> {
     }
   }
 
+  async getAccountProfile(
+    username: string,
+  ): Promise<{ readonly username: string; readonly email: string; readonly createdAt: string } | null> {
+    const row = this.ctx.storage.sql
+      .exec<UserRow>("SELECT username, email, created_at FROM users WHERE username = ?", username)
+      .toArray()[0];
+    if (!row) return null;
+    return {
+      username: row.username,
+      email: row.email,
+      createdAt: row.created_at,
+    };
+  }
+
   private async pruneExpiredAuthNow(): Promise<void> {
     await this.authLock.runExclusive(async () => {
       const now = Date.now();
