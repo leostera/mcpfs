@@ -17,6 +17,7 @@ import {
   findServerToolCount,
   prepareOAuthForServerRow,
   recordTerminalPendingStatus,
+  executeSingleOAuthRefresh,
   resolveMasterKeyForEnv,
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
@@ -116,7 +117,6 @@ import {
   OAUTH_FLOW_TTL_MS,
   OAuthError,
   parseStoredDiscovery,
-  refreshOAuthToken,
   sealFlowState,
   type OAuthClient,
   type OAuthDiscovery,
@@ -1684,7 +1684,7 @@ export class AccountDO extends DurableObject<Env> {
 
     const attempt = executeSingleOAuthRefresh({
       sql: this.ctx.storage.sql,
-      alarms: this.alarms,
+      rescheduleOAuthAlarm: () => rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth"),
       env: this.env,
       userId,
       serverName: row.name,
@@ -1798,62 +1798,6 @@ export class AccountDO extends DurableObject<Env> {
     return record;
   }
 
-}
-
-async function executeSingleOAuthRefresh(params: {
-  readonly sql: SqlStorage;
-  readonly alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>;
-  readonly env: Env;
-  readonly userId: string;
-  readonly serverName: string;
-  readonly generation: number;
-  readonly discovery: OAuthDiscovery;
-  readonly client: OAuthClient;
-  readonly refreshToken: string;
-  readonly masterKey: string;
-  readonly selfOrigin: string;
-}): Promise<OAuthGrant | null> {
-  try {
-    const renewed = await refreshOAuthToken({
-      discovery: params.discovery,
-      client: params.client,
-      refreshToken: params.refreshToken,
-      fetchImpl: createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env)),
-    });
-    const grantEnc = await encryptJsonEnvelope({
-      payload: renewed,
-      purpose: "oauth-grant",
-      accountId: params.userId,
-      serverName: params.serverName,
-      masterKeyMaterial: params.masterKey,
-    });
-    // Monotonic generation guard: never overwrite a grant from a newer sign-in.
-    const landed = params.sql
-      .exec<{ [key: string]: SqlStorageValue; name: string }>(
-        `UPDATE servers
-         SET oauth_grant_enc = ?, oauth_expires_at_ms = ?, status = 'ready', last_error = NULL, updated_at = ?
-         WHERE name = ? AND oauth_generation = ?
-         RETURNING name`,
-        grantEnc,
-        renewed.expiresAtMs,
-        new Date().toISOString(),
-        params.serverName,
-        params.generation,
-      )
-      .toArray();
-    await rescheduleAccountAlarms(params.sql, params.alarms, "oauth");
-    return landed.length > 0 ? renewed : null;
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : "OAuth grant refresh failed";
-    markServerNeedsSignInRow(
-      params.sql,
-      params.serverName,
-      params.generation,
-      reason.slice(0, 256),
-    );
-    await rescheduleAccountAlarms(params.sql, params.alarms, "oauth");
-    return null;
-  }
 }
 
 async function backfillMissingToolCatalog(params: {

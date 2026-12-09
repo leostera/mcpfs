@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { executeSingleOAuthRefresh } from "../src/account/oauth-flow";
 import type { FetchLike } from "../src/mcp-client";
 import {
   buildOAuthAuthorizationUrl,
@@ -226,5 +227,98 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
     const exp = now + 20 * 60_000;
     expect(computeNextOAuthRefreshAlarmTime(exp, now)).toBe(exp - OAUTH_REFRESH_LEAD_MS);
     expect(computeNextOAuthRefreshAlarmTime(null, now)).toBeNull();
+  });
+
+  it("does not downgrade server status to needs_sign_in on transient 5xx or storage faults during refresh", async () => {
+    const discovery = {
+      resource: "https://mcp.example/v1",
+      issuer: "https://auth.example",
+      authorizationEndpoint: "https://auth.example/authorize",
+      tokenEndpoint: "https://auth.example/token",
+      registrationEndpoint: null,
+      scopes: [],
+    };
+    const client = { clientId: "cid-1", clientSecret: null };
+    const masterKey = "unit-test-master-key-0123456789abcdef";
+
+    // 1. Transient HTTP 503 from token endpoint -> rethrows, never calls UPDATE status = 'needs_sign_in'
+    const executedSql503: string[] = [];
+    const sql503 = {
+      exec: vi.fn((query: string) => {
+        executedSql503.push(query);
+        return { toArray: () => [] };
+      }),
+    } as unknown as SqlStorage;
+    await expect(
+      executeSingleOAuthRefresh({
+        sql: sql503,
+        rescheduleOAuthAlarm: vi.fn(async () => {}),
+        env: {} as Env,
+        userId: "alice",
+        serverName: "demo",
+        generation: 1,
+        discovery,
+        client,
+        refreshToken: "ref-valid",
+        masterKey,
+        selfOrigin: "https://alice.mcpfs.xyz",
+        fetchImpl: async () => new Response("Service Unavailable", { status: 503 }),
+      }),
+    ).rejects.toThrow(/HTTP 503/);
+    expect(executedSql503.some((q) => q.includes("needs_sign_in"))).toBe(false);
+
+    // 2. Transient SQLite failure persisting the refreshed token -> rethrows, never downgrades to needs_sign_in
+    const executedSqlStorageErr: string[] = [];
+    const sqlStorageErr = {
+      exec: vi.fn((query: string) => {
+        executedSqlStorageErr.push(query);
+        throw new Error("transient storage failure");
+      }),
+    } as unknown as SqlStorage;
+    await expect(
+      executeSingleOAuthRefresh({
+        sql: sqlStorageErr,
+        rescheduleOAuthAlarm: vi.fn(async () => {}),
+        env: {} as Env,
+        userId: "alice",
+        serverName: "demo",
+        generation: 1,
+        discovery,
+        client,
+        refreshToken: "ref-valid",
+        masterKey,
+        selfOrigin: "https://alice.mcpfs.xyz",
+        fetchImpl: async () =>
+          Response.json({ access_token: "fresh-token", refresh_token: "fresh-ref", expires_in: 3600 }),
+      }),
+    ).rejects.toThrow("transient storage failure");
+    expect(executedSqlStorageErr.some((q) => q.includes("needs_sign_in"))).toBe(false);
+
+    // 3. Explicit 400 invalid_grant from OAuth AS -> downgrades to needs_sign_in, reschedules, returns null
+    const executedSql400: string[] = [];
+    const reschedule400 = vi.fn(async () => {});
+    const sql400 = {
+      exec: vi.fn((query: string) => {
+        executedSql400.push(query);
+        return { toArray: () => [] };
+      }),
+    } as unknown as SqlStorage;
+    const refused = await executeSingleOAuthRefresh({
+      sql: sql400,
+      rescheduleOAuthAlarm: reschedule400,
+      env: {} as Env,
+      userId: "alice",
+      serverName: "demo",
+      generation: 1,
+      discovery,
+      client,
+      refreshToken: "revoked-ref",
+      masterKey,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      fetchImpl: async () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+    });
+    expect(refused).toBeNull();
+    expect(executedSql400.some((q) => q.includes("needs_sign_in"))).toBe(true);
+    expect(reschedule400).toHaveBeenCalledTimes(1);
   });
 });

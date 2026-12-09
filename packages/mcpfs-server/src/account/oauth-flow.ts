@@ -6,8 +6,12 @@ import {
   generateOAuthFlowToken,
   generatePkceVerifier,
   OAUTH_FLOW_TTL_MS,
+  OAuthGrantRefusedError,
   parseStoredDiscovery,
+  refreshOAuthToken,
   registerOAuthClient,
+  type OAuthClient,
+  type OAuthDiscovery,
   type OAuthGrant,
 } from "../mcp-oauth";
 import {
@@ -29,6 +33,7 @@ import {
   decryptStoredOAuthGrant,
   insertPendingOAuthServerRow,
   markPendingOAuthServerTerminal,
+  markServerNeedsSignInRow,
   pruneExpiredPendingOAuthRows,
   queryEarliestPendingOAuthExpiry,
   readServerRow,
@@ -392,4 +397,69 @@ export async function decryptServerRowsWithOAuth(params: {
   );
 
   return { servers, extraSecrets };
+}
+
+export async function executeSingleOAuthRefresh(params: {
+  readonly sql: SqlStorage;
+  readonly rescheduleOAuthAlarm: () => Promise<void>;
+  readonly env: Env;
+  readonly userId: string;
+  readonly serverName: string;
+  readonly generation: number;
+  readonly discovery: OAuthDiscovery;
+  readonly client: OAuthClient;
+  readonly refreshToken: string;
+  readonly masterKey: string;
+  readonly selfOrigin: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<OAuthGrant | null> {
+  let renewed: OAuthGrant;
+  try {
+    renewed = await refreshOAuthToken({
+      discovery: params.discovery,
+      client: params.client,
+      refreshToken: params.refreshToken,
+      fetchImpl: params.fetchImpl ?? createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env)),
+    });
+  } catch (err) {
+    // Only permanently downgrade to `needs_sign_in` when the upstream OAuth AS
+    // explicitly refuses the refresh token (HTTP 4xx -> OAuthGrantRefusedError).
+    // Transient 5xx, network timeouts, or local storage/alarm faults must NOT
+    // revoke a valid connection; rethrow so alarms retry or on-demand RPC recovers.
+    if (err instanceof OAuthGrantRefusedError) {
+      markServerNeedsSignInRow(
+        params.sql,
+        params.serverName,
+        params.generation,
+        err.message.slice(0, 256),
+      );
+      await params.rescheduleOAuthAlarm();
+      return null;
+    }
+    throw err;
+  }
+
+  const grantEnc = await encryptJsonEnvelope({
+    payload: renewed,
+    purpose: "oauth-grant",
+    accountId: params.userId,
+    serverName: params.serverName,
+    masterKeyMaterial: params.masterKey,
+  });
+  // Monotonic generation guard: never overwrite a grant from a newer sign-in.
+  const landed = params.sql
+    .exec<{ [key: string]: SqlStorageValue; name: string }>(
+      `UPDATE servers
+       SET oauth_grant_enc = ?, oauth_expires_at_ms = ?, status = 'ready', last_error = NULL, updated_at = ?
+       WHERE name = ? AND oauth_generation = ?
+       RETURNING name`,
+      grantEnc,
+      renewed.expiresAtMs,
+      new Date().toISOString(),
+      params.serverName,
+      params.generation,
+    )
+    .toArray();
+  await params.rescheduleOAuthAlarm();
+  return landed.length > 0 ? renewed : null;
 }
