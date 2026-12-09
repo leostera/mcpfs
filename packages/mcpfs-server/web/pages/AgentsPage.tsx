@@ -118,15 +118,19 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
       files: [],
       commits: [],
     };
-    Promise.all([
-      apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => emptySkills),
-      apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({ workspaces: [] })),
-    ]).then(([skillsRes, workspacesRes]) => {
+    const loadCreateDeps = async (): Promise<void> => {
+      const [skillsRes, workspacesRes] = await Promise.all([
+        apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => emptySkills),
+        apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({
+          workspaces: [],
+        })),
+      ]);
       if (!active) return;
       setSkills(skillsRes.skills);
       setWorkspaces(workspacesRes.workspaces);
       setCreateDepsLoaded(true);
-    });
+    };
+    void loadCreateDeps();
     return () => {
       active = false;
     };
