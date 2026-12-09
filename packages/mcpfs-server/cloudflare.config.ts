@@ -15,6 +15,7 @@ export default defineConfig(({ mode }) => {
       domains: local ? [] : ["mcpfs.xyz"],
       triggers: local ? [] : [triggers.fetch({ pattern: "*.mcpfs.xyz/*", zone: "mcpfs.xyz" })],
       assets: {
+        htmlHandling: "none",
         notFoundHandling: "none",
         runWorkerFirst: [
           "/",
