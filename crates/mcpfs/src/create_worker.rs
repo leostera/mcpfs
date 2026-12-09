@@ -377,6 +377,7 @@ export default defineConfig(({{ mode }}) => {{
       domains: local ? [] : [{domain_lit}],
       triggers: local ? [] : [triggers.fetch({{ pattern: {wildcard_lit} }})],
       assets: {{
+        htmlHandling: "none",
         notFoundHandling: "single-page-application",
         runWorkerFirst: ["/api/*", "/auth/*", "/oauth/*", "/.well-known/*", "/mcp", "/health"],
       }},
@@ -417,6 +418,7 @@ export default defineConfig(() => ({{
     // domains: ["mcpfs.example.com"],
     // triggers: [triggers.fetch({{ pattern: "*.mcpfs.example.com/*" }})],
     assets: {{
+      htmlHandling: "none",
       notFoundHandling: "single-page-application",
       runWorkerFirst: ["/api/*", "/auth/*", "/oauth/*", "/.well-known/*", "/mcp", "/health"],
     }},

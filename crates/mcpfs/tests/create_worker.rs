@@ -160,6 +160,7 @@ fn renders_valid_scaffold_with_domain_and_email() {
         r#"triggers: local ? [] : [triggers.fetch({ pattern: "*.mcpfs.lostera.me.cloudflare.dev/*" })]"#
     ));
     assert!(cf_cfg.contains(r#"ASSETS: bindings.assets()"#));
+    assert!(cf_cfg.contains(r#"htmlHandling: "none""#));
     assert!(cf_cfg.contains(r#"notFoundHandling: "single-page-application""#));
     assert!(cf_cfg.contains(r#"ARTIFACTS: bindings.artifacts({ namespace: "acme-mcpfs", dev: { remote: false } })"#));
     assert!(cf_cfg.contains(r#"ACCOUNTS: bindings.durableObject({ worker: "acme-mcpfs", exportName: "AccountDO" })"#));
@@ -220,6 +221,7 @@ fn renders_valid_scaffold_without_optional_domain_or_email() {
     assert!(!cf_cfg.contains("import { bindings, defineConfig, exports, triggers }"));
     assert!(cf_cfg.contains("workersDev: false"));
     assert!(cf_cfg.contains("previewUrls: false"));
+    assert!(cf_cfg.contains(r#"htmlHandling: "none""#));
     assert!(cf_cfg.contains("// MCPFS_EMAIL_FROM:"));
     assert_valid_typescript_syntax(cf_cfg, "cloudflare.config.ts");
 }
