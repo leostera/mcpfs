@@ -1,3 +1,4 @@
+pub mod auth_flow;
 pub mod client;
 pub mod config;
 pub mod daemon;

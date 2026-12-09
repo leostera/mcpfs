@@ -11,14 +11,18 @@ use serde::{Deserialize, Serialize};
 pub const KEYCHAIN_SERVICE: &str = "dev.leostera.mcpfs";
 pub const LAUNCH_AGENT_LABEL: &str = "dev.leostera.mcpfsd";
 pub const DEFAULT_DARWIN_MOUNTPOINT: &str = "/Volumes/mcpfs";
+pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.leostera.dev";
 
 /// Non-secret CLI configuration stored at `~/.config/mcpfs/config.json` (mode 0600).
-/// Device tokens are NEVER written here; they live exclusively in `TokenStore`
-/// (macOS Keychain or `MCPFS_TOKEN`).
+/// Device credentials are NEVER written here; they live exclusively in `TokenStore`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CliConfig {
     pub worker_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,6 +31,36 @@ pub struct CliConfig {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_point: Option<String>,
+}
+
+impl CliConfig {
+    /// Returns the base URL for authenticated API requests, preferring the
+    /// tenant-scoped `api_base` (e.g. `https://mcpfs.leostera.dev/u/<user>/api`)
+    /// and falling back to `<worker_url>/api` for legacy/self-hosted configs.
+    pub fn effective_api_base(&self) -> String {
+        if let Some(base) = self.api_base.as_deref()
+            && !base.trim().is_empty()
+        {
+            return resolve_server_url(&self.worker_url, base);
+        }
+        format!("{}/api", self.worker_url.trim_end_matches('/'))
+    }
+}
+
+/// Resolves an absolute or root-relative URL returned by the server against its origin.
+pub fn resolve_server_url(origin: &str, raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    let origin = origin.trim_end_matches('/');
+    if trimmed.starts_with('/') {
+        format!("{origin}{trimmed}")
+    } else if trimmed.is_empty() {
+        origin.to_string()
+    } else {
+        format!("{origin}/{trimmed}")
+    }
 }
 
 /// Metadata tracking the single persistent `mcpfsd` daemon process.
@@ -38,6 +72,8 @@ pub struct DaemonRecord {
     pub mount_point: String,
     pub socket_path: String,
     pub worker_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     pub started_at: String,
@@ -140,6 +176,12 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub fn save_config(mut cfg: CliConfig) -> Result<()> {
     cfg.worker_url = cfg.worker_url.trim_end_matches('/').to_string();
+    if let Some(base) = cfg.api_base.as_mut() {
+        *base = base.trim_end_matches('/').to_string();
+    }
+    if let Some(url) = cfg.account_url.as_mut() {
+        *url = url.trim_end_matches('/').to_string();
+    }
     let mut data = serde_json::to_vec_pretty(&cfg)?;
     data.push(b'\n');
     write_private_file(&config_file_path()?, &data)
@@ -150,13 +192,19 @@ pub fn load_config() -> Result<CliConfig> {
     let data = match fs::read(&path) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("not logged in — run: mcpfs login <worker-url>")
+            bail!("not signed in — run `mcpfs setup`")
         }
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let mut cfg: CliConfig =
         serde_json::from_slice(&data).with_context(|| format!("corrupt config {}", path.display()))?;
     cfg.worker_url = cfg.worker_url.trim_end_matches('/').to_string();
+    if let Some(base) = cfg.api_base.as_mut() {
+        *base = base.trim_end_matches('/').to_string();
+    }
+    if let Some(url) = cfg.account_url.as_mut() {
+        *url = url.trim_end_matches('/').to_string();
+    }
     Ok(cfg)
 }
 

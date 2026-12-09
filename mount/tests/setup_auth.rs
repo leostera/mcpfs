@@ -1,0 +1,711 @@
+use std::io::{self, BufRead, Cursor, Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+use mcpfs::auth_flow::{
+    CodeSource, LoopbackAuthListener, StdinLineReader, generate_state_nonce, normalize_pasted_code,
+    wait_for_auth_code,
+};
+use mcpfs::client::{ApiClient, ApiHttpError, AuthCompleteResponse, RpcForwarder, RpcRequest};
+use mcpfs::config::{CliConfig, resolve_server_url};
+use mcpfs::keychain::{MemoryTokenStore, TokenStore};
+
+struct MockAuthServer {
+    base_url: String,
+    seen_paths: Arc<Mutex<Vec<String>>>,
+    seen_callbacks: Arc<Mutex<Vec<(String, String)>>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for MockAuthServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MockUserMode {
+    ExistingUser,
+    NewUser,
+}
+
+async fn start_mock_auth_server(mode: MockUserMode) -> MockAuthServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let seen_paths = Arc::new(Mutex::new(Vec::new()));
+    let seen_callbacks = Arc::new(Mutex::new(Vec::new()));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+
+    let paths_ref = seen_paths.clone();
+    let cb_ref = seen_callbacks.clone();
+    let origin = base_url.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else {
+                        continue;
+                    };
+                    let paths = paths_ref.clone();
+                    let callbacks = cb_ref.clone();
+                    let origin = origin.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_mock_request(&mut stream, &origin, mode, paths, callbacks).await;
+                    });
+                }
+            }
+        }
+    });
+
+    MockAuthServer {
+        base_url,
+        seen_paths,
+        seen_callbacks,
+        shutdown_tx: Some(shutdown_tx),
+    }
+}
+
+async fn handle_mock_request(
+    stream: &mut TcpStream,
+    origin: &str,
+    mode: MockUserMode,
+    seen_paths: Arc<Mutex<Vec<String>>>,
+    seen_callbacks: Arc<Mutex<Vec<(String, String)>>>,
+) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).await? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+    let path = target.split('?').next().unwrap_or(&target).to_string();
+
+    let mut content_length = 0usize;
+    let mut auth_header = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                auth_header = v.trim().to_string();
+            }
+        }
+    }
+
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body_bytes).await?;
+    }
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+    seen_paths.lock().unwrap().push(format!("{method} {path}"));
+
+    let (status, resp) = match (method.as_str(), path.as_str()) {
+        ("POST", "/api/auth/start") => {
+            if let (Some(cb), Some(st)) = (
+                body.get("callbackUrl").and_then(Value::as_str),
+                body.get("state").and_then(Value::as_str),
+            ) {
+                seen_callbacks
+                    .lock()
+                    .unwrap()
+                    .push((cb.to_string(), st.to_string()));
+            }
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "expiresInSeconds": 600,
+                    "devCode": "424242"
+                }),
+            )
+        }
+        ("POST", "/api/auth/complete") => {
+            if let Some(claim_token) = body.get("claimToken").and_then(Value::as_str) {
+                let username = body.get("username").and_then(Value::as_str).unwrap_or("");
+                if claim_token != "claim_test_token" {
+                    (401, json!({ "error": "invalid claim token" }))
+                } else if username == "taken" {
+                    (409, json!({ "error": "username already taken" }))
+                } else if username.len() < 3 || username.contains('!') {
+                    (400, json!({ "error": "must be 3-32 lowercase letters, digits, or hyphens" }))
+                } else {
+                    (
+                        200,
+                        json!({
+                            "status": "authenticated",
+                            "username": username,
+                            "accountUrl": format!("{origin}/u/{username}"),
+                            "apiBase": format!("{origin}/u/{username}/api"),
+                            "token": "mcpfs_dev_bmV3dXNlcg.secret123456",
+                            "expiresAt": "2099-01-01T00:00:00Z",
+                            "servers": []
+                        }),
+                    )
+                }
+            } else {
+                let email = body.get("email").and_then(Value::as_str).unwrap_or("");
+                let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+                if code != "424242" {
+                    (401, json!({ "error": "invalid verification code" }))
+                } else {
+                    match mode {
+                        MockUserMode::ExistingUser => (
+                            200,
+                            json!({
+                                "status": "authenticated",
+                                "username": "alice",
+                                "accountUrl": format!("{origin}/u/alice"),
+                                "apiBase": format!("{origin}/u/alice/api"),
+                                "token": "mcpfs_dev_YWxpY2U.secret123456",
+                                "expiresAt": "2099-01-01T00:00:00Z",
+                                "servers": [
+                                    { "name": "linear", "url": "https://mcp.linear.app/mcp", "hasHeaders": true },
+                                    { "name": "github", "url": "https://api.githubcopilot.com/mcp", "hasHeaders": true }
+                                ]
+                            }),
+                        ),
+                        MockUserMode::NewUser => (
+                            200,
+                            json!({
+                                "status": "needs_username",
+                                "email": email,
+                                "claimToken": "claim_test_token",
+                                "suggestedUsername": "newbie"
+                            }),
+                        ),
+                    }
+                }
+            }
+        }
+        ("GET", "/u/alice/api/whoami") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "userId": "alice",
+                        "authMode": "device",
+                        "deviceId": "dev_alice"
+                    }),
+                )
+            }
+        }
+        ("GET", "/u/alice/api/servers") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    200,
+                    json!({
+                        "servers": [
+                            { "name": "linear", "url": "https://mcp.linear.app/mcp", "hasHeaders": true }
+                        ]
+                    }),
+                )
+            }
+        }
+        ("POST", "/u/alice/api/rpc") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (200, json!({ "ok": true, "tenant": "alice" }))
+            }
+        }
+        _ => (404, json!({ "error": format!("unhandled {method} {path}") })),
+    };
+
+    let bytes = serde_json::to_vec(&resp)?;
+    let stream = reader.into_inner();
+    let head = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+#[test]
+fn state_nonce_and_code_normalization() {
+    let a = generate_state_nonce().unwrap();
+    let b = generate_state_nonce().unwrap();
+    assert_eq!(a.len(), 48);
+    assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
+
+    assert_eq!(normalize_pasted_code("  123456\n"), "123456");
+    assert_eq!(normalize_pasted_code("123 456"), "123456");
+    assert_eq!(normalize_pasted_code("123-456"), "123456");
+    assert_eq!(normalize_pasted_code("   \n"), "");
+
+    assert_eq!(
+        resolve_server_url("https://mcpfs.leostera.dev/", "/u/leo/api/"),
+        "https://mcpfs.leostera.dev/u/leo/api"
+    );
+    assert_eq!(
+        resolve_server_url("https://mcpfs.leostera.dev", "https://custom.example/u/leo/api/"),
+        "https://custom.example/u/leo/api"
+    );
+}
+
+#[tokio::test]
+async fn loopback_callback_rejects_bad_state_and_accepts_valid_click() {
+    let listener = LoopbackAuthListener::bind().await.unwrap();
+    let cb_url = listener.callback_url().to_string();
+    let expected_state = listener.state().to_string();
+
+    // Closed stdin (EOF) must NOT abort the race before the loopback click arrives.
+    let mut stdin = StdinLineReader::from_reader(Cursor::new(Vec::<u8>::new()));
+    let race = tokio::spawn(async move {
+        wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5)).await
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. /favicon.ico -> 404, listener stays alive
+    let base_origin = cb_url.trim_end_matches("/callback");
+    let fav = http
+        .get(format!("{base_origin}/favicon.ico"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fav.status(), 404);
+
+    // 2. Wrong state -> 400, listener stays alive
+    let bad = http
+        .get(format!("{cb_url}?code=999999&state=wrongstate"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // 3. Valid state + code -> 200 HTML page with exact user message
+    let ok = http
+        .get(format!("{cb_url}?code=123456&state={expected_state}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    let html = ok.text().await.unwrap();
+    assert!(
+        html.contains("Signed in! You can close this tab and return to your terminal."),
+        "unexpected callback HTML: {html}"
+    );
+
+    let outcome = race.await.unwrap().unwrap();
+    assert_eq!(outcome, CodeSource::Callback("123456".to_string()));
+}
+
+/// Reader backed by a channel so tests can send lines at controlled times.
+struct ChannelBufReader {
+    rx: std::sync::mpsc::Receiver<String>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelBufReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(s) => {
+                    self.buf = s.into_bytes();
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl BufRead for ChannelBufReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(s) => {
+                    self.buf = s.into_bytes();
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(&[]),
+            }
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.buf.len());
+    }
+}
+
+#[tokio::test]
+async fn stdin_paste_wins_race_and_subsequent_prompt_still_works_after_callback() {
+    // Part A: Manual code paste wins over loopback listener
+    let listener = LoopbackAuthListener::bind().await.unwrap();
+    let mut stdin = StdinLineReader::from_reader(Cursor::new(b"\n  654 321 \n".to_vec()));
+    let res = wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(res, CodeSource::ManualInput("654321".to_string()));
+
+    // Part B: Loopback callback wins, then follow-up username read STILL receives input
+    let listener = LoopbackAuthListener::bind().await.unwrap();
+    let cb_url = listener.callback_url().to_string();
+    let state = listener.state().to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let mut stdin = StdinLineReader::from_reader(ChannelBufReader {
+        rx,
+        buf: Vec::new(),
+        pos: 0,
+    });
+
+    let http = reqwest::Client::new();
+    let click_task = tokio::spawn(async move {
+        http.get(format!("{cb_url}?code=424242&state={state}"))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let res = wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(res, CodeSource::Callback("424242".to_string()));
+    assert_eq!(click_task.await.unwrap().status(), 200);
+
+    // Now simulate the user typing a username at Step 7 — must not be stolen!
+    tx.send("leostera\n".to_string()).unwrap();
+    let next = stdin.next_line().await.unwrap();
+    assert_eq!(next.as_deref(), Some("leostera\n"));
+}
+
+#[tokio::test]
+async fn auth_contract_and_tenant_scoped_api_routing() {
+    let srv = start_mock_auth_server(MockUserMode::ExistingUser).await;
+    let client = ApiClient::new(&srv.base_url, "", None).unwrap();
+
+    let start = client
+        .auth_start(
+            "alice@example.com",
+            Some("http://127.0.0.1:43210/callback"),
+            Some("state123"),
+        )
+        .await
+        .unwrap();
+    assert!(start.ok);
+    assert_eq!(start.expires_in_seconds, 600);
+    assert_eq!(start.dev_code.as_deref(), Some("424242"));
+
+    let complete = client
+        .auth_complete_code("alice@example.com", "424242", Some("macbook"))
+        .await
+        .unwrap();
+    let AuthCompleteResponse::Authenticated {
+        username,
+        account_url,
+        api_base,
+        token,
+        servers,
+        ..
+    } = complete
+    else {
+        panic!("expected authenticated response");
+    };
+    assert_eq!(username, "alice");
+    assert_eq!(account_url, format!("{}/u/alice", srv.base_url));
+    assert_eq!(api_base, format!("{}/u/alice/api", srv.base_url));
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0].name(), "linear");
+    assert_eq!(servers[1].name(), "github");
+
+    // Save token in memory store and verify all subsequent API calls route to /u/alice/api/*
+    let store = Arc::new(MemoryTokenStore::new());
+    store.save("alice", &token).unwrap();
+    let cfg = CliConfig {
+        worker_url: srv.base_url.clone(),
+        api_base: Some(api_base),
+        account_url: Some(account_url),
+        user_id: Some("alice".into()),
+        device_id: None,
+        device_name: Some("macbook".into()),
+        mount_point: Some("/Volumes/mcpfs".into()),
+    };
+    let authed = ApiClient::from_config(&cfg, store).unwrap();
+    assert_eq!(authed.api_base(), format!("{}/u/alice/api", srv.base_url));
+
+    let who = authed.whoami().await.unwrap();
+    assert_eq!(who.user_id, "alice");
+
+    let list = authed.list_servers().await.unwrap();
+    assert_eq!(list.servers.len(), 1);
+
+    let (rpc_status, rpc_bytes) = authed
+        .call_rpc(&RpcRequest {
+            server: "linear".into(),
+            tool: "list_issues".into(),
+            arguments: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rpc_status, 200);
+    let rpc_json: Value = serde_json::from_slice(&rpc_bytes).unwrap();
+    assert_eq!(rpc_json["tenant"], "alice");
+
+    let paths = srv.seen_paths.lock().unwrap().clone();
+    assert!(paths.contains(&"POST /api/auth/start".to_string()));
+    assert!(paths.contains(&"POST /api/auth/complete".to_string()));
+    assert!(paths.contains(&"GET /u/alice/api/whoami".to_string()));
+    assert!(paths.contains(&"GET /u/alice/api/servers".to_string()));
+    assert!(paths.contains(&"POST /u/alice/api/rpc".to_string()));
+}
+
+#[tokio::test]
+async fn new_user_username_claim_handles_409_and_400_typed_errors() {
+    let srv = start_mock_auth_server(MockUserMode::NewUser).await;
+    let client = ApiClient::new(&srv.base_url, "", None).unwrap();
+
+    let step_a = client
+        .auth_complete_code("newbie@example.com", "424242", Some("laptop"))
+        .await
+        .unwrap();
+    let AuthCompleteResponse::NeedsUsername {
+        claim_token,
+        suggested_username,
+        ..
+    } = step_a
+    else {
+        panic!("expected needs_username");
+    };
+    assert_eq!(suggested_username, "newbie");
+
+    let err_409 = client
+        .auth_complete_username(&claim_token, "taken", Some("laptop"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_409.downcast_ref::<ApiHttpError>().map(|e| e.status),
+        Some(409)
+    );
+
+    let err_400 = client
+        .auth_complete_username(&claim_token, "bad!", Some("laptop"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_400.downcast_ref::<ApiHttpError>().map(|e| e.status),
+        Some(400)
+    );
+
+    let ok = client
+        .auth_complete_username(&claim_token, "leostera", Some("laptop"))
+        .await
+        .unwrap();
+    match ok {
+        AuthCompleteResponse::Authenticated {
+            username,
+            api_base,
+            account_url,
+            ..
+        } => {
+            assert_eq!(username, "leostera");
+            assert!(api_base.ends_with("/u/leostera/api"));
+            assert!(account_url.ends_with("/u/leostera"));
+        }
+        _ => panic!("expected authenticated after valid username claim"),
+    }
+}
+
+#[tokio::test]
+async fn cli_setup_end_to_end_new_user_retries_409_and_has_clean_user_output() {
+    let srv = start_mock_auth_server(MockUserMode::NewUser).await;
+    let xdg = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_mcpfs");
+
+    let mut child = Command::new(bin)
+        .args([
+            "setup",
+            "--server",
+            &srv.base_url,
+            "--email",
+            "newbie@example.com",
+            "--no-mount",
+            "--no-launchagent",
+        ])
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("MCPFS_TOKEN_STORE", "memory")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcpfs setup");
+
+    // Feed: pasted code -> taken username (409) -> invalid username (400) -> valid username
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "424242").unwrap();
+        writeln!(stdin, "taken").unwrap();
+        writeln!(stdin, "bad!").unwrap();
+        writeln!(stdin, "leostera").unwrap();
+    }
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mcpfs setup failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    assert!(stdout.contains("Check your inbox — click the sign-in link or paste the code below."));
+    assert!(stdout.contains("already taken"));
+    assert!(stdout.contains("Invalid username"));
+    assert!(stdout.contains(&format!("✓ Signed in as leostera ({}/u/leostera)", srv.base_url)));
+
+    // Verify ZERO infrastructure jargon leaks into normal CLI output!
+    let lower = stdout.to_ascii_lowercase();
+    for forbidden in [
+        "cloudflare",
+        "artifacts",
+        "durable object",
+        "nfsv3",
+        "keychain",
+        "launchagent",
+        "mcpfsd",
+        "worker",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "CLI output must not mention {forbidden:?}:\n{stdout}"
+        );
+    }
+
+    // Verify saved config.json stores tenant-scoped apiBase and accountUrl and zero token!
+    let cfg_path = xdg.path().join("mcpfs").join("config.json");
+    let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!cfg_raw.contains("token"));
+    let cfg: CliConfig = serde_json::from_str(&cfg_raw).unwrap();
+    assert_eq!(cfg.user_id.as_deref(), Some("leostera"));
+    assert_eq!(
+        cfg.api_base.as_deref(),
+        Some(format!("{}/u/leostera/api", srv.base_url).as_str())
+    );
+    assert_eq!(
+        cfg.account_url.as_deref(),
+        Some(format!("{}/u/leostera", srv.base_url).as_str())
+    );
+}
+
+#[tokio::test]
+async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() {
+    let srv = start_mock_auth_server(MockUserMode::ExistingUser).await;
+    let xdg = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_mcpfs");
+
+    // 1. Verify `mcpfs --help` has zero infrastructure jargon
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout).to_ascii_lowercase();
+    for forbidden in [
+        "cloudflare",
+        "artifacts",
+        "durable object",
+        "nfsv3",
+        "keychain",
+        "launchagent",
+        "mcpfsd",
+        "worker",
+    ] {
+        assert!(
+            !help_text.contains(forbidden),
+            "help output must not mention {forbidden:?}:\n{}",
+            String::from_utf8_lossy(&help.stdout)
+        );
+    }
+
+    // 2. Run `mcpfs setup` with /dev/null stdin and complete via 1-click loopback callback
+    let callbacks = srv.seen_callbacks.clone();
+    let child = Command::new(bin)
+        .args([
+            "setup",
+            "--server",
+            &srv.base_url,
+            "--email",
+            "alice@example.com",
+            "--no-mount",
+            "--no-launchagent",
+        ])
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("MCPFS_TOKEN_STORE", "memory")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcpfs setup");
+
+    // Wait for POST /api/auth/start to record callbackUrl & state, then simulate clicking the email link
+    let (cb_url, state) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pair) = callbacks.lock().unwrap().first().cloned() {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected auth/start callback registration");
+
+    let click_resp = reqwest::Client::new()
+        .get(format!("{cb_url}?code=424242&state={state}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(click_resp.status(), 200);
+    assert!(
+        click_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Signed in! You can close this tab and return to your terminal.")
+    );
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mcpfs setup failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains(&format!("✓ Signed in as alice ({}/u/alice)", srv.base_url)));
+}

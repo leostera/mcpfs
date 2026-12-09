@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,15 +10,16 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use url::Url;
 
+use mcpfs::auth_flow::{LoopbackAuthListener, StdinLineReader, wait_for_auth_code};
 use mcpfs::client::{
-    ApiClient, LoginAuth, WorkspaceProvisioner, fetch_cloudflared_access_token,
-    run_cloudflared_login,
+    ApiClient, ApiHttpError, AuthCompleteResponse, LoginAuth, WorkspaceProvisioner,
+    fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
-    CliConfig, DaemonRecord, daemon_log_path, default_mount_point, default_socket_path,
-    is_daemon_alive, launch_agent_path, load_config, load_daemon_record, remove_config,
-    remove_daemon_record, render_launch_agent_plist, save_config, servers_cache_dir, short_sha,
-    short_sha_or_dash, validate_name, worktrees_root_dir,
+    CliConfig, DEFAULT_SERVER_URL, DaemonRecord, daemon_log_path, default_mount_point,
+    default_socket_path, is_daemon_alive, launch_agent_path, load_config, load_daemon_record,
+    remove_config, remove_daemon_record, render_launch_agent_plist, resolve_server_url,
+    save_config, servers_cache_dir, validate_name, worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
@@ -30,7 +31,7 @@ use mcpfs::socket::SocketClient;
 #[command(
     name = "mcpfs",
     version,
-    about = "Anthropic code-mode MCP filesystem daemon (mcpfsd) & CLI powered by Cloudflare Artifacts"
+    about = "Mount your MCP servers, skills, and workspaces as local files"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,16 +40,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Prepare /Volumes/mcpfs mountpoint and macOS LaunchAgent (dev.leostera.mcpfsd)
+    /// Sign in with your email and mount /Volumes/mcpfs
     Setup {
+        /// Server URL (defaults to https://mcpfs.leostera.dev)
+        #[arg(long, env = "MCPFS_SERVER", default_value = DEFAULT_SERVER_URL)]
+        server: String,
+        /// Email address to sign in with
+        #[arg(long)]
+        email: Option<String>,
+        /// Username to claim for a new account
+        #[arg(long)]
+        username: Option<String>,
+        /// Directory to mount your tools at
         #[arg(long)]
         mountpoint: Option<PathBuf>,
+        /// Name for this device
         #[arg(long)]
+        device_name: Option<String>,
+        #[arg(long, hide = true)]
         no_launchagent: bool,
+        #[arg(long, hide = true)]
+        no_mount: bool,
     },
-    /// Authenticate against your mcpfs Worker, save device token in Keychain & start mcpfsd
+    /// Sign in to a self-hosted mcpfs server
     Login {
-        worker_url: String,
+        server_url: String,
         #[arg(long)]
         access: bool,
         #[arg(long, env = "MCPFS_ADMIN_TOKEN")]
@@ -60,45 +76,45 @@ enum Commands {
         #[arg(long)]
         no_mount: bool,
     },
-    /// Register an upstream MCP server on the Worker and refresh /Volumes/mcpfs/servers/
+    /// Connect an MCP server
     Add {
         name: String,
         mcp_url: String,
-        /// Upstream header: Key=op://..., Key (hidden TTY prompt), or Key=Value (repeatable)
+        /// Header: Key=op://..., Key (hidden prompt), or Key=Value (repeatable)
         #[arg(long = "header")]
         headers: Vec<String>,
-        /// Read upstream headers (Key=Value lines) from stdin (keeps secrets out of argv/history)
+        /// Read headers (Key=Value lines) from stdin
         #[arg(long)]
         header_stdin: bool,
-        /// Prompt interactively (hidden TTY) for a Bearer token
+        /// Prompt interactively (hidden) for a Bearer token
         #[arg(long)]
         auth: bool,
-        /// Skip immediate Artifacts sync
+        /// Skip syncing tools immediately
         #[arg(long)]
         no_sync: bool,
     },
-    /// Remove an upstream MCP server and refresh /Volumes/mcpfs/servers/
+    /// Disconnect an MCP server
     #[command(alias = "remove")]
     Rm { name: String },
-    /// List configured upstream MCP servers
+    /// List connected MCP servers
     #[command(alias = "list")]
     Ls,
-    /// Re-discover upstream MCP tools and sync Artifacts servers repo
+    /// Refresh tool definitions from all connected MCP servers
     Sync {
         #[arg(long = "async")]
         async_mode: bool,
     },
-    /// Show mcpfsd daemon status, mountpoint, commits & workspaces
+    /// Show mount status, account, and workspaces
     Status,
-    /// Show current authenticated identity
+    /// Show current signed-in account
     Whoami,
-    /// Stop daemon, revoke session and delete device token from Keychain
+    /// Unmount and sign out
     Logout {
-        /// Revoke all device sessions for this account
+        /// Sign out all devices on this account
         #[arg(long)]
         all: bool,
     },
-    /// Run the persistent mcpfsd NFSv3 + Unix socket daemon
+    /// Run the background mount service
     #[command(alias = "_daemon")]
     Daemon {
         #[arg(long, alias = "mount")]
@@ -107,6 +123,8 @@ enum Commands {
         socket: Option<PathBuf>,
         #[arg(long)]
         worker_url: Option<String>,
+        #[arg(long, hide = true)]
+        api_base: Option<String>,
         #[arg(long)]
         user_id: Option<String>,
         #[arg(long)]
@@ -126,18 +144,18 @@ enum Commands {
         #[arg(long)]
         log_path: Option<PathBuf>,
     },
-    /// Flush writes, unmount volume and stop mcpfsd
+    /// Unmount and stop the background service
     #[command(alias = "unmount", alias = "umount")]
     Stop,
-    /// Pull latest Artifacts commits into the mounted volume immediately
+    /// Refresh the mounted folder immediately
     Refresh,
-    /// Manage per-folder Artifacts workspaces under /Volumes/mcpfs/workspace/
+    /// Manage workspaces under /Volumes/mcpfs/workspace/
     #[command(alias = "ws")]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
-    /// Print mcpfsd daemon logs
+    /// Show background service logs
     Logs,
 }
 
@@ -170,11 +188,27 @@ async fn main() {
 async fn dispatch(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Setup {
+            server,
+            email,
+            username,
             mountpoint,
+            device_name,
             no_launchagent,
-        } => cmd_setup(mountpoint, no_launchagent),
+            no_mount,
+        } => {
+            cmd_setup(
+                &server,
+                email,
+                username,
+                mountpoint,
+                device_name,
+                no_launchagent,
+                no_mount,
+            )
+            .await
+        }
         Commands::Login {
-            worker_url,
+            server_url,
             access,
             admin_token,
             device_name,
@@ -182,7 +216,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             no_mount,
         } => {
             cmd_login(
-                &worker_url,
+                &server_url,
                 access,
                 admin_token,
                 device_name,
@@ -209,6 +243,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             mountpoint,
             socket,
             worker_url,
+            api_base,
             user_id,
             cache_dir,
             worktrees_dir,
@@ -231,8 +266,9 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             };
             let opts = DaemonOptions {
                 worker_url,
+                api_base,
                 user_id,
-                mount_point: target,
+                mount_point: target.clone(),
                 socket_path: socket,
                 cache_dir,
                 worktrees_dir,
@@ -242,7 +278,9 @@ async fn dispatch(cmd: Commands) -> Result<()> {
                 log_path: log_path.or_else(|| daemon_log_path().ok()),
             };
             if background {
-                spawn_background_daemon(&opts)
+                spawn_background_daemon(&opts)?;
+                println!("✓ Mounted {}", target.display());
+                Ok(())
             } else {
                 run_daemon(opts).await
             }
@@ -254,33 +292,295 @@ async fn dispatch(cmd: Commands) -> Result<()> {
     }
 }
 
-fn cmd_setup(mountpoint: Option<PathBuf>, no_launchagent: bool) -> Result<()> {
-    let target = match mountpoint {
+fn validate_server_url(raw_url: &str) -> Result<String> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).with_context(|| {
+        format!("invalid server URL {trimmed:?} (must start with http:// or https://)")
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        bail!("invalid server URL {trimmed:?}: scheme must be http or https");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn default_device_name(explicit: Option<String>) -> String {
+    explicit
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "mcpfs-cli".to_string())
+        })
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let trimmed = s.trim();
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+}
+
+async fn prompt_line(stdin: &mut StdinLineReader, prompt: &str) -> Result<Option<String>> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    tokio::select! {
+        res = stdin.next_line() => res,
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            bail!("sign-in cancelled")
+        }
+    }
+}
+
+async fn cmd_setup(
+    raw_server: &str,
+    email_flag: Option<String>,
+    mut username_flag: Option<String>,
+    mountpoint: Option<PathBuf>,
+    device_name: Option<String>,
+    no_launchagent: bool,
+    no_mount: bool,
+) -> Result<()> {
+    let server_origin = validate_server_url(raw_server)?;
+    let listener = LoopbackAuthListener::bind().await?;
+    let mut stdin = StdinLineReader::spawn_stdin();
+
+    let email = match email_flag {
+        Some(e) => {
+            let trimmed = e.trim().to_string();
+            if !looks_like_email(&trimmed) {
+                bail!("please provide a valid email address");
+            }
+            trimmed
+        }
+        None => loop {
+            let Some(line) = prompt_line(&mut stdin, "Email: ").await? else {
+                bail!("sign-in cancelled");
+            };
+            let trimmed = line.trim().to_string();
+            if looks_like_email(&trimmed) {
+                break trimmed;
+            }
+            println!("Please enter a valid email address.");
+        },
+    };
+
+    let client = ApiClient::new(&server_origin, "", None)?;
+    let start_res = client
+        .auth_start(&email, Some(listener.callback_url()), Some(listener.state()))
+        .await?;
+
+    println!("Check your inbox — click the sign-in link or paste the code below.");
+    if let Some(dev_code) = start_res
+        .dev_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        println!("  (local dev code: {dev_code})");
+    }
+
+    print!("Code: ");
+    io::stdout().flush()?;
+    let timeout = Duration::from_secs(if start_res.expires_in_seconds > 0 {
+        start_res.expires_in_seconds
+    } else {
+        600
+    });
+
+    let code_source = tokio::select! {
+        res = wait_for_auth_code(listener, &mut stdin, timeout) => res?,
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            bail!("sign-in cancelled")
+        }
+    };
+    if code_source.is_callback() {
+        println!();
+    }
+
+    let dev_name = default_device_name(device_name);
+    let mut auth_res = client
+        .auth_complete_code(&email, code_source.code(), Some(&dev_name))
+        .await?;
+
+    if let AuthCompleteResponse::NeedsUsername {
+        claim_token,
+        suggested_username,
+        ..
+    } = auth_res
+    {
+        loop {
+            let candidate = if let Some(u) = username_flag.take().map(|s| s.trim().to_string())
+                && !u.is_empty()
+            {
+                u
+            } else {
+                let prompt = if suggested_username.is_empty() {
+                    "Choose a username: ".to_string()
+                } else {
+                    format!("Choose a username [{suggested_username}]: ")
+                };
+                let Some(line) = prompt_line(&mut stdin, &prompt).await? else {
+                    bail!("username required (pass --username <name> in non-interactive mode)");
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    if suggested_username.is_empty() {
+                        println!("Please enter a username.");
+                        continue;
+                    }
+                    suggested_username.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+
+            match client
+                .auth_complete_username(&claim_token, &candidate, Some(&dev_name))
+                .await
+            {
+                Ok(completed) => {
+                    auth_res = completed;
+                    break;
+                }
+                Err(err) => {
+                    if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
+                        match http_err.status {
+                            409 => {
+                                println!(
+                                    "Username {:?} is already taken — please choose another.",
+                                    candidate
+                                );
+                                continue;
+                            }
+                            400 => {
+                                println!(
+                                    "Invalid username: {} — please try another.",
+                                    http_err.message
+                                );
+                                continue;
+                            }
+                            _ => return Err(err),
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let AuthCompleteResponse::Authenticated {
+        username,
+        account_url,
+        api_base,
+        token,
+        device_id,
+        device_name: resp_device_name,
+        servers,
+        ..
+    } = auth_res
+    else {
+        bail!("unexpected response while completing sign-in");
+    };
+
+    if token.is_empty() {
+        bail!("sign-in response was missing credentials");
+    }
+
+    let resolved_account_url = if account_url.trim().is_empty() {
+        format!("{server_origin}/u/{username}")
+    } else {
+        resolve_server_url(&server_origin, &account_url)
+    };
+    let resolved_api_base = if api_base.trim().is_empty() {
+        format!("{server_origin}/u/{username}/api")
+    } else {
+        resolve_server_url(&server_origin, &api_base)
+    };
+    let target_mount = match mountpoint {
         Some(p) => p,
         None => default_mount_point()?,
     };
-    ensure_mountpoint_dir(&target)?;
-    println!("Mountpoint ready: {}", target.display());
 
-    if cfg!(target_os = "macos") && !no_launchagent {
-        let exe = std::env::current_exe().context("resolve current executable")?;
-        let log_path = daemon_log_path()?;
-        if let Some(parent) = log_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let plist_path = launch_agent_path()?;
-        if let Some(parent) = plist_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let plist = render_launch_agent_plist(&exe, &target, &log_path);
-        fs::write(&plist_path, plist)?;
-        let uid = unsafe { libc::getuid() };
-        println!("LaunchAgent installed: {}", plist_path.display());
+    let cfg = CliConfig {
+        worker_url: server_origin,
+        api_base: Some(resolved_api_base),
+        account_url: Some(resolved_account_url.clone()),
+        user_id: Some(username.clone()),
+        device_id,
+        device_name: resp_device_name.or(Some(dev_name)),
+        mount_point: Some(target_mount.to_string_lossy().to_string()),
+    };
+
+    let store = default_token_store();
+    store
+        .save(&token_account_for_config(Some(&cfg)), &token)
+        .context("save sign-in credentials")?;
+    save_config(cfg.clone())?;
+
+    println!("✓ Signed in as {} ({})", username, resolved_account_url);
+
+    if no_mount {
+        return Ok(());
+    }
+
+    ensure_mountpoint_dir(&target_mount)?;
+    if cfg!(target_os = "macos")
+        && !no_launchagent
+        && let Err(err) = install_launch_agent(&target_mount)
+    {
+        tracing::warn!("install launch agent failed: {err:#}");
+    }
+
+    if let Err(err) = ensure_daemon_running(&cfg).await {
+        eprintln!("Could not mount {}: {err:#}", target_mount.display());
+        eprintln!("Try again with: mcpfs setup --mountpoint ~/mcpfs");
+        return Ok(());
+    }
+
+    let server_names: Vec<&str> = servers.iter().map(|s| s.name()).collect();
+    if server_names.is_empty() {
         println!(
-            "  start: launchctl bootstrap gui/{uid} {}",
-            plist_path.display()
+            "✓ Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
+            target_mount.display()
+        );
+    } else {
+        let noun = if server_names.len() == 1 {
+            "server"
+        } else {
+            "servers"
+        };
+        println!(
+            "✓ Mounted {} ({} {} ready: {})",
+            target_mount.display(),
+            server_names.len(),
+            noun,
+            server_names.join(", ")
         );
     }
+
+    Ok(())
+}
+
+fn install_launch_agent(target: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let log_path = daemon_log_path()?;
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let plist_path = launch_agent_path()?;
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let plist = render_launch_agent_plist(&exe, target, &log_path);
+    fs::write(&plist_path, plist)?;
     Ok(())
 }
 
@@ -290,7 +590,7 @@ fn ensure_mountpoint_dir(target: &Path) -> Result<()> {
     }
     if !cfg!(target_os = "macos") {
         bail!(
-            "cannot create {} (use a user-writable directory or create it with sudo)",
+            "cannot create {} (use a user-writable directory or pass --mountpoint ~/mcpfs)",
             target.display()
         );
     }
@@ -323,12 +623,8 @@ async fn cmd_login(
     mountpoint: Option<PathBuf>,
     no_mount: bool,
 ) -> Result<()> {
-    let trimmed = raw_url.trim_end_matches('/');
-    let parsed = Url::parse(trimmed)
-        .with_context(|| format!("invalid worker URL {trimmed:?} (must start with http:// or https://)"))?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        bail!("invalid worker URL {trimmed:?}: scheme must be http or https");
-    }
+    let trimmed = validate_server_url(raw_url)?;
+    let parsed = Url::parse(&trimmed)?;
 
     let is_local = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
     let auth = if use_access {
@@ -341,29 +637,21 @@ async fn cmd_login(
         LoginAuth::Local
     };
 
-    if matches!(auth, LoginAuth::Access) && fetch_cloudflared_access_token(trimmed).is_err() {
-        println!("Opening Cloudflare Access login for {trimmed}...");
-        run_cloudflared_login(trimmed)?;
+    if matches!(auth, LoginAuth::Access) && fetch_cloudflared_access_token(&trimmed).is_err() {
+        println!("Opening browser sign-in for {trimmed}...");
+        run_cloudflared_login(&trimmed)?;
     }
 
-    let dev_name = device_name.unwrap_or_else(|| {
-        Command::new("hostname")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "mcpfs-cli".to_string())
-    });
+    let dev_name = default_device_name(device_name);
 
-    let client = ApiClient::new(trimmed, "", None)?;
+    let client = ApiClient::new(&trimmed, "", None)?;
     let res = client.login(&dev_name, &auth).await?;
     if res.token.is_empty() {
-        bail!("worker returned empty device token from /api/login");
+        bail!("sign-in response was missing credentials");
     }
 
-    let worker_url = if res.api_url.is_empty() {
-        trimmed.to_string()
+    let server_url = if res.api_url.is_empty() {
+        trimmed
     } else {
         res.api_url.trim_end_matches('/').to_string()
     };
@@ -373,7 +661,9 @@ async fn cmd_login(
     };
 
     let cfg = CliConfig {
-        worker_url,
+        worker_url: server_url,
+        api_base: None,
+        account_url: None,
         user_id: Some(res.user_id.clone()),
         device_id: Some(res.device_id.clone()),
         device_name: Some(res.device_name.clone()),
@@ -383,31 +673,21 @@ async fn cmd_login(
     let store = default_token_store();
     store
         .save(&token_account_for_config(Some(&cfg)), &res.token)
-        .context("save device token in Keychain")?;
+        .context("save sign-in credentials")?;
     save_config(cfg.clone())?;
 
-    println!("Logged in to {}", cfg.worker_url);
-    println!("  user:    {}", res.user_id);
-    println!("  device:  {} ({})", res.device_name, res.device_id);
-    println!(
-        "  storage: {}",
-        if cfg!(target_os = "macos") {
-            "macOS Keychain (dev.leostera.mcpfs)"
-        } else {
-            "in-memory / MCPFS_TOKEN"
-        }
-    );
+    println!("✓ Signed in as {} ({})", res.user_id, cfg.worker_url);
 
     if no_mount {
         return Ok(());
     }
 
     if let Err(err) = ensure_daemon_running(&cfg).await {
-        eprintln!("warning: login succeeded, but starting mcpfsd failed: {err:#}");
-        eprintln!(
-            "hint: run `mcpfs setup` once for /Volumes/mcpfs, or `mcpfs daemon --mountpoint ~/mcpfs`"
-        );
+        eprintln!("Could not mount {}: {err:#}", target_mount.display());
+        eprintln!("Run `mcpfs setup` or pass `--mountpoint ~/mcpfs`.");
+        return Ok(());
     }
+    println!("✓ Mounted {}", target_mount.display());
     Ok(())
 }
 
@@ -417,27 +697,27 @@ async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or(default_mount_point()?);
+    let desired_api_base = cfg.effective_api_base();
 
     if let Ok(existing) = load_daemon_record()
         && is_daemon_alive(&existing)
     {
         if existing.mount_point == target_mount.to_string_lossy()
             && existing.worker_url == cfg.worker_url
+            && existing.user_id == cfg.user_id
+            && existing.api_base.as_deref() == Some(desired_api_base.as_str())
         {
             let sc = SocketClient::new(PathBuf::from(&existing.socket_path));
             if sc.refresh().await.is_ok() {
-                println!(
-                    "mcpfsd already running at {} (pid {}) — refreshed.",
-                    existing.mount_point, existing.pid
-                );
                 return Ok(());
             }
         }
-        let _ = stop_running_daemon(&existing);
+        let _ = stop_running_daemon_quiet(&existing);
     }
 
     let opts = DaemonOptions {
         worker_url: Some(cfg.worker_url.clone()),
+        api_base: Some(desired_api_base),
         user_id: cfg.user_id.clone(),
         mount_point: target_mount,
         socket_path: Some(default_socket_path()?),
@@ -475,18 +755,12 @@ async fn cmd_add(
     let res = client.add_server(name, mcp_url, &headers, !no_sync).await?;
 
     let auth_tag = if res.server.has_headers { " [auth]" } else { "" };
-    println!(
-        "Registered MCP server {:?} -> {}{}",
-        res.server.name, res.server.url, auth_tag
-    );
-    if let Some(sync) = &res.sync
-        && let Some(commit) = &sync.commit
-        && !commit.is_empty()
-    {
-        println!("  synced commit {}", short_sha(commit));
+    println!("✓ Added {} ({}){}", res.server.name, res.server.url, auth_tag);
+    if no_sync {
+        println!("  Run `mcpfs sync` when ready to fetch its tools.");
+    } else if let Some(mount_point) = notify_daemon_refresh().await {
+        println!("  Ready at {mount_point}/servers/{}/", res.server.name);
     }
-
-    notify_daemon_refresh().await;
     Ok(())
 }
 
@@ -494,15 +768,9 @@ async fn cmd_remove(name: &str) -> Result<()> {
     validate_name("server", name)?;
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
-    let res = client.remove_server(name).await?;
-    println!("Removed MCP server {:?}.", name);
-    if let Some(sync) = &res.sync
-        && let Some(commit) = &sync.commit
-        && !commit.is_empty()
-    {
-        println!("  synced commit {}", short_sha(commit));
-    }
-    notify_daemon_refresh().await;
+    let _ = client.remove_server(name).await?;
+    let _ = notify_daemon_refresh().await;
+    println!("✓ Removed {name}");
     Ok(())
 }
 
@@ -511,22 +779,12 @@ async fn cmd_list() -> Result<()> {
     let client = ApiClient::from_config(&cfg, default_token_store())?;
     let res = client.list_servers().await?;
     if res.servers.is_empty() {
-        println!("No MCP servers configured. Add one with: mcpfs add <name> <mcp-url>");
+        println!("No servers connected yet. Run `mcpfs add <name> <url>` to connect your first tool.");
         return Ok(());
     }
     for srv in &res.servers {
         let auth_tag = if srv.has_headers { " [auth]" } else { "" };
         println!("{:<16} {}{}", srv.name, srv.url, auth_tag);
-    }
-    if let Some(sync) = &res.last_sync
-        && let Some(commit) = &sync.commit
-        && !commit.is_empty()
-    {
-        println!(
-            "\nlast sync: {} ({})",
-            short_sha(commit),
-            sync.synced_at.as_deref().unwrap_or("")
-        );
     }
     Ok(())
 }
@@ -538,19 +796,15 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
     if let Some(op_id) = &res.operation_id
         && !op_id.is_empty()
     {
-        println!(
-            "Queued async sync operation {} (configVersion={})",
-            op_id,
-            res.config_version.unwrap_or(0)
-        );
+        println!("Sync started in the background.");
         return Ok(());
     }
-    println!(
-        "Synced servers repo -> commit {} (changed={})",
-        short_sha_or_dash(res.commit.as_deref().unwrap_or("")),
-        res.changed.unwrap_or(false)
-    );
-    notify_daemon_refresh().await;
+    let _ = notify_daemon_refresh().await;
+    if res.changed.unwrap_or(false) {
+        println!("✓ Tools updated.");
+    } else {
+        println!("✓ Tools are already up to date.");
+    }
     Ok(())
 }
 
@@ -559,25 +813,35 @@ async fn cmd_whoami() -> Result<()> {
     let who = ApiClient::from_config(&cfg, default_token_store())?
         .whoami()
         .await?;
-    println!("worker: {}", cfg.worker_url);
-    println!("user:   {}", who.user_id);
-    println!("mode:   {}", who.auth_mode);
-    if let Some(dev_id) = &who.device_id {
-        println!("device: {dev_id}");
+    if let Some(account_url) = &cfg.account_url {
+        println!("account: {} ({})", who.user_id, account_url);
+    } else {
+        println!("account: {}", who.user_id);
+        println!("server:  {}", cfg.worker_url);
+    }
+    if let Some(dev_name) = &cfg.device_name {
+        println!("device:  {dev_name}");
     }
     Ok(())
 }
 
 async fn cmd_status() -> Result<()> {
+    let cfg = load_config().ok();
     let sock_path = default_socket_path()?;
     if let Ok(st) = SocketClient::new(sock_path).status().await {
-        println!("daemon:     running (pid {})", st.pid);
-        println!("worker:     {}", st.worker_url);
-        println!("user:       {}", st.user_id.as_deref().unwrap_or("-"));
-        println!("mountpoint: {}", st.mount_point);
-        println!("socket:     {}", st.socket_path);
-        println!("servers:    {}", short_sha_or_dash(&st.servers_commit));
-        println!("skills:     {}", short_sha_or_dash(&st.skills_commit));
+        println!("status:     mounted");
+        let user = st
+            .user_id
+            .as_deref()
+            .or_else(|| cfg.as_ref().and_then(|c| c.user_id.as_deref()))
+            .unwrap_or("-");
+        if let Some(account_url) = cfg.as_ref().and_then(|c| c.account_url.as_deref()) {
+            println!("account:    {user} ({account_url})");
+        } else {
+            println!("account:    {user}");
+            println!("server:     {}", st.worker_url);
+        }
+        println!("mount:      {}", st.mount_point);
         if st.workspaces.is_empty() {
             println!("workspaces: (none)");
         } else {
@@ -589,25 +853,30 @@ async fn cmd_status() -> Result<()> {
     if let Ok(rec) = load_daemon_record()
         && is_daemon_alive(&rec)
     {
-        println!("daemon:     running (pid {}, socket unreachable)", rec.pid);
-        println!("mountpoint: {}", rec.mount_point);
-        println!("socket:     {}", rec.socket_path);
+        println!("status:     starting");
+        println!("mount:      {}", rec.mount_point);
         return Ok(());
     }
 
-    match load_config() {
-        Ok(cfg) => {
-            println!("daemon:     stopped");
-            println!("worker:     {}", cfg.worker_url);
-            println!("user:       {}", cfg.user_id.as_deref().unwrap_or("-"));
+    match cfg {
+        Some(cfg) => {
+            println!("status:     not mounted");
+            let user = cfg.user_id.as_deref().unwrap_or("-");
+            if let Some(account_url) = &cfg.account_url {
+                println!("account:    {user} ({account_url})");
+            } else {
+                println!("account:    {user}");
+                println!("server:     {}", cfg.worker_url);
+            }
             println!(
-                "mountpoint: {}",
+                "mount:      {}",
                 cfg.mount_point.as_deref().unwrap_or("(default)")
             );
+            println!("Run `mcpfs setup` to mount your folder.");
         }
-        Err(_) => {
-            println!("daemon:     stopped");
-            println!("login:      not logged in (run: mcpfs login <worker-url>)");
+        None => {
+            println!("status:     not set up");
+            println!("Run `mcpfs setup` to sign in and mount your tools.");
         }
     }
     Ok(())
@@ -617,7 +886,7 @@ async fn cmd_logout(all: bool) -> Result<()> {
     if let Ok(rec) = load_daemon_record()
         && is_daemon_alive(&rec)
     {
-        let _ = stop_running_daemon(&rec);
+        let _ = stop_running_daemon_quiet(&rec);
     }
 
     let store = default_token_store();
@@ -630,23 +899,25 @@ async fn cmd_logout(all: bool) -> Result<()> {
             }
         }
         if let Err(e) = store.delete(&token_account_for_config(Some(&cfg))) {
-            eprintln!("warning: delete Keychain token: {e}");
+            eprintln!("warning: could not clear saved credentials: {e}");
         }
     }
     remove_config()?;
-    println!("Logged out.");
+    println!("✓ Signed out.");
     Ok(())
 }
 
 fn cmd_stop() -> Result<()> {
     let Ok(rec) = load_daemon_record() else {
-        println!("mcpfsd is not running.");
+        println!("Not mounted.");
         return Ok(());
     };
-    stop_running_daemon(&rec)
+    stop_running_daemon_quiet(&rec)?;
+    println!("✓ Unmounted {}", rec.mount_point);
+    Ok(())
 }
 
-fn stop_running_daemon(rec: &DaemonRecord) -> Result<()> {
+fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> {
     if is_daemon_alive(rec) {
         unsafe {
             libc::kill(rec.pid as libc::pid_t, libc::SIGTERM);
@@ -668,7 +939,6 @@ fn stop_running_daemon(rec: &DaemonRecord) -> Result<()> {
         let _ = fs::remove_file(&rec.socket_path);
     }
     remove_daemon_record();
-    println!("Stopped mcpfsd ({})", rec.mount_point);
     Ok(())
 }
 
@@ -677,13 +947,8 @@ async fn cmd_refresh() -> Result<()> {
     let st = SocketClient::new(sock_path)
         .refresh()
         .await
-        .context("refresh failed (is mcpfsd running?)")?;
-    println!(
-        "Refreshed {} (servers={}, skills={})",
-        st.mount_point,
-        short_sha_or_dash(&st.servers_commit),
-        short_sha_or_dash(&st.skills_commit)
-    );
+        .context("refresh failed — is mcpfs mounted? Run `mcpfs setup` to start")?;
+    println!("✓ Refreshed {}", st.mount_point);
     Ok(())
 }
 
@@ -699,8 +964,19 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
                 );
                 return Ok(());
             }
+            let mount_base = cfg
+                .mount_point
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    default_mount_point().unwrap_or_else(|_| PathBuf::from("/Volumes/mcpfs"))
+                });
             for ws in &res.workspaces {
-                println!("{:<18} {}", ws.name, ws.repo);
+                println!(
+                    "{:<18} {}",
+                    ws.name,
+                    mount_base.join("workspace").join(&ws.name).display()
+                );
             }
             Ok(())
         }
@@ -709,13 +985,13 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
             if let Ok(sock_path) = default_socket_path()
                 && let Ok(ws) = SocketClient::new(sock_path).ensure_workspace(&name).await
             {
-                println!("Workspace ready: {}", ws.dir);
+                println!("✓ Workspace ready: {}", ws.dir);
                 return Ok(());
             }
             let cfg = load_config()?;
             let client = ApiClient::from_config(&cfg, default_token_store())?;
             let ws = client.create_workspace(&name).await?;
-            println!("Provisioned workspace {:?} ({})", ws.name, ws.repo);
+            println!("✓ Created workspace {}", ws.name);
             Ok(())
         }
         WorkspaceAction::Rm { name } => {
@@ -723,8 +999,8 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
             let cfg = load_config()?;
             let client = ApiClient::from_config(&cfg, default_token_store())?;
             client.delete_workspace(&name).await?;
-            println!("Deleted workspace {:?}.", name);
-            notify_daemon_refresh().await;
+            let _ = notify_daemon_refresh().await;
+            println!("✓ Removed workspace {name}");
             Ok(())
         }
     }
@@ -733,21 +1009,18 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
 fn cmd_logs() -> Result<()> {
     let path = daemon_log_path()?;
     let text = fs::read_to_string(&path)
-        .with_context(|| format!("read daemon log {}", path.display()))?;
+        .with_context(|| format!("read service log {}", path.display()))?;
     print!("{text}");
     Ok(())
 }
 
-async fn notify_daemon_refresh() {
+async fn notify_daemon_refresh() -> Option<String> {
     if let Ok(sock_path) = default_socket_path()
         && let Ok(st) = SocketClient::new(sock_path).refresh().await
     {
-        println!(
-            "  refreshed {} (servers={})",
-            st.mount_point,
-            short_sha_or_dash(&st.servers_commit)
-        );
+        return Some(st.mount_point);
     }
+    None
 }
 
 fn build_daemon_args(opts: &DaemonOptions, ready_fd: i32) -> Vec<String> {
@@ -766,6 +1039,10 @@ fn build_daemon_args(opts: &DaemonOptions, ready_fd: i32) -> Vec<String> {
     if let Some(url) = &opts.worker_url {
         args.push("--worker-url".to_string());
         args.push(url.clone());
+    }
+    if let Some(base) = &opts.api_base {
+        args.push("--api-base".to_string());
+        args.push(base.clone());
     }
     if let Some(uid) = &opts.user_id {
         args.push("--user-id".to_string());
@@ -802,7 +1079,7 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
         .create(true)
         .append(true)
         .open(&log_path)
-        .with_context(|| format!("open daemon log {}", log_path.display()))?;
+        .with_context(|| format!("open log {}", log_path.display()))?;
     let log_err = log_file.try_clone()?;
 
     // Create a pipe so the child can signal READY synchronously without blind sleeps.
@@ -836,7 +1113,7 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
         });
     }
 
-    let mut child = cmd.spawn().context("spawn mcpfsd daemon")?;
+    let mut child = cmd.spawn().context("start background mount service")?;
     // Close write end in parent so EOF triggers immediately if child exits early.
     unsafe {
         libc::close(write_fd);
@@ -850,14 +1127,9 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
     if n == 0 || !line.starts_with("READY ") {
         let _ = child.try_wait();
         let tail = read_last_lines(&log_path, 20);
-        bail!("mcpfsd exited before becoming ready:\n{tail}");
+        bail!("background mount service exited before becoming ready:\n{tail}");
     }
 
-    println!("Mounted mcpfs at {}", opts.mount_point.display());
-    if let Some(sock) = &opts.socket_path {
-        println!("  socket: {}", sock.display());
-    }
-    println!("  try:    ls {}", opts.mount_point.display());
     Ok(())
 }
 

@@ -517,6 +517,8 @@ fn token_store_and_zero_plaintext_config() {
     // CliConfig JSON never holds a token field
     let cfg = CliConfig {
         worker_url: "https://mcpfs.example.com".into(),
+        api_base: Some("https://mcpfs.example.com/u/usr_1/api".into()),
+        account_url: Some("https://mcpfs.example.com/u/usr_1".into()),
         user_id: Some("usr_1".into()),
         device_id: Some("dev_1".into()),
         device_name: Some("macbook".into()),
@@ -524,6 +526,7 @@ fn token_store_and_zero_plaintext_config() {
     };
     let json = serde_json::to_string(&cfg).unwrap();
     assert!(!json.contains("token"));
+    assert_eq!(cfg.effective_api_base(), "https://mcpfs.example.com/u/usr_1/api");
 }
 
 #[test]
@@ -614,6 +617,7 @@ fn validate_name_and_daemon_pid_safety() {
         mount_point: "/Volumes/mcpfs".into(),
         socket_path: "/Users/leo/.config/mcpfs/mcpfsd.sock".into(),
         worker_url: "https://mcpfs.example.com".into(),
+        api_base: None,
         user_id: None,
         started_at: String::new(),
         log_path: String::new(),

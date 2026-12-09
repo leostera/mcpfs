@@ -5,7 +5,7 @@ members = [".", "sync-core"]
 name = "mcpfs"
 version = "0.2.0"
 edition = "2024"
-description = "Anthropic code-mode MCP filesystem daemon (mcpfsd) and CLI powered by Cloudflare Artifacts"
+description = "Mount MCP servers, skills, and workspaces as local files"
 
 [[bin]]
 name = "mcpfs"

@@ -11,8 +11,6 @@ if (!outcome.ok) {
 
 // npm hides install script output unless --foreground-scripts; the package
 // README repeats these setup steps for everyone else.
-if (process.platform === "darwin") {
-  process.stdout.write("mcpfs-cli: next steps — run `mcpfs setup` then `mcpfs login <worker-url>`.\n");
-} else {
-  process.stdout.write("mcpfs-cli: next steps — run `mcpfs login <worker-url>` to mount your MCP servers.\n");
-}
+process.stdout.write(
+  "mcpfs-cli: get started — run `npx mcpfs-cli setup` (or `mcpfs setup`). Self-hosting? Use `mcpfs login <url>`.\n",
+);

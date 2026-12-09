@@ -30,6 +30,7 @@ const REACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
     pub worker_url: Option<String>,
+    pub api_base: Option<String>,
     pub user_id: Option<String>,
     pub mount_point: PathBuf,
     pub socket_path: Option<PathBuf>,
@@ -46,6 +47,7 @@ struct DaemonInner {
     abs_mount: PathBuf,
     socket_path: PathBuf,
     worker_url: String,
+    api_base: String,
     api_client: Arc<ApiClient>,
     servers_repo: Arc<ReadOnlyGitRepo>,
     skills_repo: Arc<WritableGitRepo>,
@@ -180,6 +182,7 @@ impl DaemonInner {
             mount_point: self.abs_mount.to_string_lossy().to_string(),
             socket_path: self.socket_path.to_string_lossy().to_string(),
             worker_url: self.worker_url.clone(),
+            api_base: Some(self.api_base.clone()),
             user_id: if user_id.is_empty() {
                 None
             } else {
@@ -271,20 +274,35 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         .worker_url
         .clone()
         .or_else(|| loaded_cfg.as_ref().map(|c| c.worker_url.clone()))
-        .ok_or_else(|| {
-            anyhow::anyhow!("missing worker URL (run `mcpfs login <worker-url>` or pass --worker-url)")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("not signed in — run `mcpfs setup` first"))?;
+    let resolved_api_base = opts.api_base.clone().or_else(|| {
+        let cfg = loaded_cfg.as_ref()?;
+        let same_origin = opts
+            .worker_url
+            .as_deref()
+            .map(|u| u.trim_end_matches('/') == cfg.worker_url.trim_end_matches('/'))
+            .unwrap_or(true);
+        if same_origin {
+            Some(cfg.effective_api_base())
+        } else {
+            None
+        }
+    });
     let account = opts
         .user_id
         .clone()
         .unwrap_or_else(|| token_account_for_config(loaded_cfg.as_ref()));
 
     let token_store = default_token_store();
-    let api_client = Arc::new(ApiClient::new(worker_url.clone(), account, Some(token_store))?);
+    let api_client = Arc::new(match resolved_api_base {
+        Some(base) => ApiClient::with_api_base(worker_url.clone(), base, account, Some(token_store))?,
+        None => ApiClient::new(worker_url.clone(), account, Some(token_store))?,
+    });
+    let api_base = api_client.api_base().to_string();
     let boot = api_client
         .bootstrap()
         .await
-        .with_context(|| format!("bootstrap from {worker_url} failed"))?;
+        .with_context(|| format!("could not connect to {worker_url}"))?;
 
     let servers_repo = Arc::new(
         ReadOnlyGitRepo::open(
@@ -322,6 +340,7 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         abs_mount: abs_mount.clone(),
         socket_path: socket_path.clone(),
         worker_url,
+        api_base,
         api_client: api_client.clone(),
         servers_repo: servers_repo.clone(),
         skills_repo: skills_repo.clone(),
@@ -339,7 +358,7 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     let vfs = UnifiedVolumeFS::new(servers_repo.clone(), skills_repo.clone(), ws_mgr.clone());
     let nfs_listener = NFSTcpListener::bind("127.0.0.1:0", vfs)
         .await
-        .context("bind loopback NFSv3 listener")?;
+        .context("bind local mount listener")?;
     let port = nfs_listener.get_listen_port();
 
     let nfs_task = tokio::spawn(async move { nfs_listener.handle_forever().await });
@@ -475,7 +494,7 @@ pub fn mount_loopback_nfs(port: u16, mount_point: &Path) -> Result<()> {
     if let Err(e) = fs::create_dir_all(mount_point) {
         if cfg!(target_os = "macos") && mount_point.starts_with("/Volumes") {
             bail!(
-                "cannot create {}: {e} — run `mcpfs setup` once (creates /Volumes/mcpfs owned by you) or pass --mountpoint ~/mcpfs",
+                "cannot create {}: {e} — run `mcpfs setup` once or pass --mountpoint ~/mcpfs",
                 mount_point.display()
             );
         }
