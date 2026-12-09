@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CURATED_MCP_APPS } from "../src/account/apps-catalog";
+import { CURATED_MCP_APPS } from "../src/account/catalog/apps-catalog";
 import { CONNECTOR_TEMPLATES } from "../src/connectors/templates";
 import { parseSvgIcon } from "../web/components/svg-icon-parser";
 
