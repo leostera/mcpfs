@@ -17,7 +17,7 @@ use mcpfs::config::{CliConfig, DaemonRecord, ResourceKind, matches_daemon_comman
 use mcpfs::fs::UnifiedVolumeFS;
 use mcpfs::gitrepo::{
     GitFileEntry, ReadOnlyGitRepo, ReadOnlyRepoSpec, TreeSnapshot, WorkspaceRegistry,
-    WritableGitRepo, WritableRepoSpec,
+    WritableGitRepo, WritableRepoSpec, redact_url_credentials, run_git,
 };
 use mcpfs::keychain::{
     EnvFallbackTokenStore, MemoryTokenStore, SecretToken, TokenStore, TokenStoreError,
@@ -27,7 +27,10 @@ use mcpfs::secrets_input::{
     HeaderCollectionOptions, collect_cf_access_service_token_headers, collect_server_headers,
     mcp_origin_from_url,
 };
-use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, SocketClient, WorkspaceStatus};
+use mcpfs::socket::{
+    ControlSocketServer, DaemonControl, DaemonStatus, SocketClient, WorkspaceStatus,
+    is_daemon_unavailable,
+};
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -890,4 +893,123 @@ async fn bug_hunt_regressions_vfs_symlinks_inodes_utf16_staged_scan_and_socket_s
         "smuggled request must never execute RPC"
     );
     srv.close();
+}
+
+#[tokio::test]
+async fn git_error_redacts_url_credentials_and_tokens() {
+    let sample = "git --git-dir /tmp/r remote set-url origin https://x:art_v2_x_secret999@artifacts.example.com/repo.git failed: 'https://x:art_v2_x_secret999@artifacts.example.com/repo.git'";
+    let clean = redact_url_credentials(sample);
+    assert!(
+        !clean.contains("art_v2_x_"),
+        "redacted string must never contain art_v2_x_ token: {clean}"
+    );
+    assert!(
+        clean.contains("https://***@artifacts.example.com/repo.git"),
+        "redacted string should preserve host/path: {clean}"
+    );
+    assert_eq!(
+        redact_url_credentials("https://mcpfs.xyz/api/sync"),
+        "https://mcpfs.xyz/api/sync"
+    );
+    assert_eq!(
+        redact_url_credentials("token art_v2_x_rawleak and mcpfs_dev_abc.def"),
+        "token [REDACTED] and [REDACTED]"
+    );
+
+    // Real failing git command must NEVER leak credentials in its anyhow error.
+    let tmp = TempDir::new().unwrap();
+    let err = run_git(
+        Some(tmp.path()),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://x:art_v2_x_live_secret_token@artifacts.cloudflare.com/org/repo.git",
+        ],
+    )
+    .await
+    .expect_err("setting remote outside a git repo must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        !msg.contains("art_v2_x_"),
+        "run_git error leaked secret token: {msg}"
+    );
+    assert!(
+        msg.contains("https://***@artifacts.cloudflare.com/org/repo.git"),
+        "run_git error should keep redacted URL for debugging: {msg}"
+    );
+}
+
+struct FailingRefreshControl;
+
+#[async_trait]
+impl DaemonControl for FailingRefreshControl {
+    async fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            ok: true,
+            pid: 99,
+            user_id: Some("leo".into()),
+            worker_url: "https://mcpfs.xyz".into(),
+            mount_point: "/Volumes/mcpfs".into(),
+            socket_path: "/tmp/fail.sock".into(),
+            servers_commit: "abc".into(),
+            skills_commit: "def".into(),
+            workspaces: vec![],
+            last_refresh: "now".into(),
+            started_at: "now".into(),
+        }
+    }
+
+    async fn refresh(&self) -> anyhow::Result<DaemonStatus> {
+        anyhow::bail!(
+            "fetch servers repo: git remote set-url origin https://x:art_v2_x_leaked@r2.example.com/repo.git failed"
+        )
+    }
+
+    async fn ensure_workspace(&self, name: &str) -> anyhow::Result<WorkspaceStatus> {
+        Ok(WorkspaceStatus {
+            name: name.to_string(),
+            dir: format!("/Volumes/mcpfs/workspace/{name}"),
+            commit: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn socket_refresh_surfaces_redacted_error_on_failure() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("fail-refresh.sock");
+    let mut srv = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(MockRpc),
+        Arc::new(FailingRefreshControl),
+    )
+    .await
+    .unwrap();
+
+    let err = SocketClient::new(sock_path.clone())
+        .refresh()
+        .await
+        .expect_err("failing daemon refresh must return error");
+    assert!(
+        !is_daemon_unavailable(&err),
+        "HTTP 502 from live daemon must NOT be treated as daemon unavailable"
+    );
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("fetch servers repo"),
+        "refresh error should preserve failure context: {msg}"
+    );
+    assert!(
+        !msg.contains("art_v2_x_"),
+        "socket error response must redact credentials: {msg}"
+    );
+    srv.close();
+
+    // Missing socket MUST be classified as daemon unavailable.
+    let missing_err = SocketClient::new(tmp.path().join("missing.sock"))
+        .refresh()
+        .await
+        .expect_err("missing socket must fail");
+    assert!(is_daemon_unavailable(&missing_err));
 }

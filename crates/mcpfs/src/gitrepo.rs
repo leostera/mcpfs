@@ -233,7 +233,7 @@ impl ReadOnlyGitRepo {
         tokio::fs::create_dir_all(&self.cache_dir).await?;
         let init_branch = format!("--initial-branch={}", self.branch);
         run_git(
-            None,
+            Some(&self.cache_dir),
             &[
                 "init",
                 "--bare",
@@ -358,7 +358,7 @@ impl ReadOnlyGitRepo {
         let dir_str = self.cache_dir.to_string_lossy().to_string();
         full.push(&dir_str);
         full.extend_from_slice(args);
-        run_git(None, &full).await
+        run_git(Some(&self.cache_dir), &full).await
     }
 }
 
@@ -653,6 +653,7 @@ impl WritableGitRepo {
     async fn stage_and_commit_locked(&self) -> Result<bool> {
         run_git(Some(&self.dir), &["add", "-A"]).await?;
         let staged_clean = Command::new("git")
+            .current_dir(&self.dir)
             .arg("-C")
             .arg(&self.dir)
             .args(["diff", "--cached", "--quiet"])
@@ -1133,33 +1134,96 @@ impl WorkspaceRegistry {
     }
 }
 
+/// Redacts embedded credentials from URLs (`scheme://user:pass@host` ->
+/// `scheme://***@host`) and any raw mcpfs/artifacts tokens before logging or
+/// formatting subprocess errors.
+pub fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '\'' | '"' | ')' | '>' | ']'
+                )
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    redact_token_prefixes(&out)
+}
+
+fn redact_token_prefixes(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in ["art_v2_", "mcpfs_dev_"] {
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find(prefix) {
+            next.push_str(&rest[..pos]);
+            let tail = &rest[pos..];
+            let tok_end = tail
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\'' | '"' | '@' | '/' | '?' | '#' | ')' | '>' | ']' | ','
+                        )
+                })
+                .unwrap_or(tail.len());
+            next.push_str("[REDACTED]");
+            rest = &tail[tok_end..];
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    out
+}
+
 pub fn inject_basic_auth(auth: RemoteAuth<'_>) -> Result<String> {
     if auth.raw_url.is_empty() || auth.token.is_empty() {
         return Ok(auth.raw_url.to_string());
     }
     let secret = auth.token.split("?expires=").next().unwrap_or(auth.token);
+    let safe_raw = redact_url_credentials(auth.raw_url);
     let mut u =
-        Url::parse(auth.raw_url).with_context(|| format!("invalid remote url {:?}", auth.raw_url))?;
+        Url::parse(auth.raw_url).with_context(|| format!("invalid remote url {safe_raw:?}"))?;
     u.set_username("x")
-        .map_err(|()| anyhow::anyhow!("cannot set basic auth username on {:?}", auth.raw_url))?;
+        .map_err(|()| anyhow::anyhow!("cannot set basic auth username on {safe_raw:?}"))?;
     u.set_password(Some(secret))
-        .map_err(|()| anyhow::anyhow!("cannot set basic auth password on {:?}", auth.raw_url))?;
+        .map_err(|()| anyhow::anyhow!("cannot set basic auth password on {safe_raw:?}"))?;
     Ok(u.to_string())
 }
 
 pub async fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
-    cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(d) = dir {
-        cmd.current_dir(d);
-    }
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(dir.unwrap_or_else(|| Path::new("/")));
+    let safe_args = || {
+        args.iter()
+            .map(|a| redact_url_credentials(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let out = cmd
         .output()
         .await
-        .with_context(|| format!("spawn git {}", args.join(" ")))?;
+        .with_context(|| format!("spawn git {}", safe_args()))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+        let stderr = redact_url_credentials(String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git {} failed: {}", safe_args(), stderr);
     }
     Ok(out.stdout)
 }

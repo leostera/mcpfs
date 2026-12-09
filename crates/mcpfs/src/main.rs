@@ -5,13 +5,16 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use url::Url;
 
-use mcpfs::auth_flow::{LoopbackAuthListener, StdinLineReader, wait_for_auth_code};
+use mcpfs::auth_flow::{
+    CallbackHandoff, LoopbackAuthListener, StdinLineReader, wait_for_auth_code,
+};
 use mcpfs::client::{
     AddServerRequest, ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse,
     AuthServerEntry, LoginAuth, McpAuthFlowState, SyncMode, SyncPolicy, UsernameClaimCompletion,
@@ -26,12 +29,14 @@ use mcpfs::config::{
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
-use mcpfs::keychain::{SecretToken, default_token_store, token_account_for_config};
+use mcpfs::keychain::{
+    MemoryTokenStore, SecretToken, TokenStore, default_token_store, token_account_for_config,
+};
 use mcpfs::secrets_input::{
     HeaderCollectionOptions, collect_cf_access_service_token_headers, collect_server_headers,
     default_op_read, has_cf_access_headers, mcp_origin_from_url, prompt_hidden_tty,
 };
-use mcpfs::socket::SocketClient;
+use mcpfs::socket::{SocketClient, is_daemon_unavailable};
 use mcpfs::ui::CliUi;
 
 const BUNDLED_SKILL_MD: &str = include_str!("../skills/mcpfs/SKILL.md");
@@ -325,6 +330,11 @@ enum SetupInput {
     Piped(StdinLineReader),
 }
 
+struct SetupAuthCode {
+    code: String,
+    handoff: Option<CallbackHandoff>,
+}
+
 struct UsernameClaimContext<'a> {
     claim_token: &'a str,
     suggested_username: &'a str,
@@ -457,7 +467,7 @@ impl SetupInput {
         client: &ApiClient,
         listener: LoopbackAuthListener,
         email: &str,
-    ) -> Result<String> {
+    ) -> Result<SetupAuthCode> {
         let start_res = client
             .auth_start(email, Some(listener.callback_url()), Some(listener.state()))
             .await?;
@@ -513,7 +523,9 @@ impl SetupInput {
         } else if code_source.is_callback() {
             println!();
         }
-        Ok(code_source.code().to_string())
+        let code = code_source.code().to_string();
+        let handoff = code_source.take_handoff();
+        Ok(SetupAuthCode { code, handoff })
     }
 }
 
@@ -656,6 +668,89 @@ fn persist_setup_config(
     Ok(())
 }
 
+async fn complete_browser_handoff(
+    handoff: Option<CallbackHandoff>,
+    cfg: &CliConfig,
+    token: &str,
+) {
+    let Some(handoff) = handoff else {
+        return;
+    };
+    let store = Arc::new(MemoryTokenStore::new());
+    let _ = store.save("setup-handoff", &SecretToken::new(token.to_string()));
+    let authed_client = ApiClient::new(&cfg.worker_url, "setup-handoff", Some(store));
+    let redirect_url = match authed_client {
+        Ok(client) => client
+            .create_web_handoff()
+            .await
+            .ok()
+            .map(|r| r.web_login_url.trim().to_string())
+            .filter(|u| !u.is_empty()),
+        Err(_) => None,
+    };
+    match redirect_url {
+        Some(url) => handoff.redirect(&url).await,
+        None => handoff.finish_success_page().await,
+    }
+}
+
+struct SetupAuthSession {
+    cfg: CliConfig,
+    username: String,
+    account_url: String,
+    token: String,
+    target_mount: PathBuf,
+    servers: Vec<AuthServerEntry>,
+}
+
+fn build_setup_session(
+    auth_res: AuthCompleteResponse,
+    server_origin: String,
+    dev_name: String,
+    mountpoint: Option<PathBuf>,
+) -> Result<SetupAuthSession> {
+    let AuthCompleteResponse::Authenticated {
+        username,
+        account_url,
+        token,
+        device_id,
+        device_name: resp_device_name,
+        servers,
+        ..
+    } = auth_res
+    else {
+        bail!("unexpected response while completing sign-in");
+    };
+    if token.is_empty() {
+        bail!("sign-in response was missing credentials");
+    }
+    let resolved_account_url = if account_url.trim().is_empty() {
+        default_account_url(ServerOrigin(&server_origin), &username)
+    } else {
+        resolve_server_url(ServerOrigin(&server_origin), &account_url)
+    };
+    let target_mount = match mountpoint {
+        Some(p) => p,
+        None => default_mount_point()?,
+    };
+    let cfg = CliConfig {
+        worker_url: server_origin,
+        account_url: Some(resolved_account_url.clone()),
+        user_id: Some(username.clone()),
+        device_id,
+        device_name: resp_device_name.or(Some(dev_name)),
+        mount_point: Some(target_mount.to_string_lossy().to_string()),
+    };
+    Ok(SetupAuthSession {
+        cfg,
+        username,
+        account_url: resolved_account_url,
+        token,
+        target_mount,
+        servers,
+    })
+}
+
 async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs");
@@ -666,13 +761,13 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     let email = input.resolve_email(args.email.take()).await?;
 
     let client = ApiClient::new(&server_origin, "", None)?;
-    let code = input.wait_for_code(ui, &client, listener, &email).await?;
+    let auth_code = input.wait_for_code(ui, &client, listener, &email).await?;
 
     let dev_name = default_device_name(args.device_name.take());
     let mut auth_res = client
         .auth_complete_code(AuthCodeCompletion {
             email: &email,
-            code: &code,
+            code: &auth_code.code,
             device_name: Some(&dev_name),
         })
         .await?;
@@ -700,41 +795,16 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     // Release stdin before spawning sudo or any child process that reads from the TTY.
     input.stop();
 
-    let AuthCompleteResponse::Authenticated {
-        username,
-        account_url,
-        token,
-        device_id,
-        device_name: resp_device_name,
-        servers,
-        ..
-    } = auth_res
-    else {
-        bail!("unexpected response while completing sign-in");
-    };
-    if token.is_empty() {
-        bail!("sign-in response was missing credentials");
-    }
-
-    let resolved_account_url = if account_url.trim().is_empty() {
-        default_account_url(ServerOrigin(&server_origin), &username)
-    } else {
-        resolve_server_url(ServerOrigin(&server_origin), &account_url)
-    };
-    let target_mount = match args.mountpoint {
-        Some(p) => p,
-        None => default_mount_point()?,
-    };
-    let cfg = CliConfig {
-        worker_url: server_origin,
-        account_url: Some(resolved_account_url.clone()),
-        user_id: Some(username.clone()),
-        device_id,
-        device_name: resp_device_name.or(Some(dev_name)),
-        mount_point: Some(target_mount.to_string_lossy().to_string()),
-    };
-
-    persist_setup_config(ui, &cfg, token, &username, &resolved_account_url)?;
+    let session = build_setup_session(auth_res, server_origin, dev_name, args.mountpoint)?;
+    let handoff_token = session.token.clone();
+    persist_setup_config(
+        ui,
+        &session.cfg,
+        session.token,
+        &session.username,
+        &session.account_url,
+    )?;
+    complete_browser_handoff(auth_code.handoff, &session.cfg, &handoff_token).await;
     if !args.no_skill {
         install_and_report_agent_skill(ui);
     }
@@ -742,7 +812,14 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         ui.outro("Signed in");
         return Ok(());
     }
-    finalize_setup_mount(ui, &cfg, &target_mount, args.no_launchagent, &servers).await
+    finalize_setup_mount(
+        ui,
+        &session.cfg,
+        &session.target_mount,
+        args.no_launchagent,
+        &session.servers,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1127,13 +1204,20 @@ async fn handle_pending_server_sign_in(
     let timeout = Duration::from_secs(pending.expires_in_seconds.unwrap_or(300));
     poll_mcp_auth_flow(ui, client, pending.name, pending.mcp_url, flow_id, timeout).await?;
 
-    if let Some(mount_point) = notify_daemon_refresh().await {
-        ui.success(&format!(
-            "Added {} — {mount_point}/servers/{} ready",
-            pending.name, pending.name
-        ));
-    } else {
-        ui.success(&format!("Added {} ({})", pending.name, pending.mcp_url));
+    match notify_daemon_refresh().await {
+        DaemonRefreshOutcome::Refreshed(mount_point) => {
+            ui.success(&format!(
+                "Added {} — {mount_point}/servers/{} ready",
+                pending.name, pending.name
+            ));
+        }
+        DaemonRefreshOutcome::NotRunning => {
+            ui.success(&format!("Added {} ({})", pending.name, pending.mcp_url));
+        }
+        DaemonRefreshOutcome::Failed(err) => {
+            ui.success(&format!("Added {} ({})", pending.name, pending.mcp_url));
+            ui.warning(&format!("Local mount refresh failed: {err:#}"));
+        }
     }
     ui.outro("Server ready");
     Ok(())
@@ -1144,10 +1228,19 @@ async fn print_server_added(ui: CliUi, name: &str, url: &str, has_headers: bool,
     if no_sync {
         ui.success(&format!("Added {name} ({url}){auth_tag}"));
         ui.remark("Run `mcpfs sync` when ready to fetch its tools.");
-    } else if let Some(mount_point) = notify_daemon_refresh().await {
-        ui.success(&format!("Added {name} — {mount_point}/servers/{name} ready"));
     } else {
-        ui.success(&format!("Added {name} ({url}){auth_tag}"));
+        match notify_daemon_refresh().await {
+            DaemonRefreshOutcome::Refreshed(mount_point) => {
+                ui.success(&format!("Added {name} — {mount_point}/servers/{name} ready"));
+            }
+            DaemonRefreshOutcome::NotRunning => {
+                ui.success(&format!("Added {name} ({url}){auth_tag}"));
+            }
+            DaemonRefreshOutcome::Failed(err) => {
+                ui.success(&format!("Added {name} ({url}){auth_tag}"));
+                ui.warning(&format!("Local mount refresh failed: {err:#}"));
+            }
+        }
     }
     ui.outro("Done");
 }
@@ -1322,7 +1415,9 @@ async fn cmd_remove(name: &str) -> Result<()> {
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
     let _ = client.remove_server(name).await?;
-    let _ = notify_daemon_refresh().await;
+    if let DaemonRefreshOutcome::Failed(err) = notify_daemon_refresh().await {
+        ui.warning(&format!("Local mount refresh failed: {err:#}"));
+    }
     ui.success(&format!("Removed {name}"));
     Ok(())
 }
@@ -1394,17 +1489,34 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
         ui.outro("Done");
         return Ok(());
     }
-    let mount_point = notify_daemon_refresh().await;
     let changed = res.changed.unwrap_or(false);
-    let msg = match (mount_point, changed) {
-        (Some(mp), true) => format!("Synced {mp} — tools updated."),
-        (Some(mp), false) => format!("Synced {mp} — already up to date."),
-        (None, true) => "Tools updated.".to_string(),
-        (None, false) => "Tools are already up to date.".to_string(),
-    };
-    spinner.stop_success(&msg);
-    ui.outro("Done");
-    Ok(())
+    match notify_daemon_refresh().await {
+        DaemonRefreshOutcome::Refreshed(mp) => {
+            let msg = if changed {
+                format!("Synced {mp} — tools updated.")
+            } else {
+                format!("Synced {mp} — already up to date.")
+            };
+            spinner.stop_success(&msg);
+            ui.outro("Done");
+            Ok(())
+        }
+        DaemonRefreshOutcome::NotRunning => {
+            let msg = if changed {
+                "Tools updated."
+            } else {
+                "Tools are already up to date."
+            };
+            spinner.stop_success(msg);
+            ui.outro("Done");
+            Ok(())
+        }
+        DaemonRefreshOutcome::Failed(err) => {
+            spinner.stop_error(&format!("Local mount refresh failed: {err:#}"));
+            ui.outro_cancel("Sync incomplete");
+            Err(err)
+        }
+    }
 }
 
 async fn cmd_whoami() -> Result<()> {
@@ -1590,7 +1702,9 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
             let cfg = load_config()?;
             let client = ApiClient::from_config(&cfg, default_token_store())?;
             client.delete_workspace(&name).await?;
-            let _ = notify_daemon_refresh().await;
+            if let DaemonRefreshOutcome::Failed(err) = notify_daemon_refresh().await {
+                eprintln!("warning: local mount refresh failed: {err:#}");
+            }
             println!("✓ Removed workspace {name}");
             Ok(())
         }
@@ -1605,13 +1719,24 @@ fn cmd_logs() -> Result<()> {
     Ok(())
 }
 
-async fn notify_daemon_refresh() -> Option<String> {
-    if let Ok(sock_path) = default_socket_path()
-        && let Ok(st) = SocketClient::new(sock_path).refresh().await
-    {
-        return Some(st.mount_point);
+enum DaemonRefreshOutcome {
+    NotRunning,
+    Refreshed(String),
+    Failed(anyhow::Error),
+}
+
+async fn notify_daemon_refresh() -> DaemonRefreshOutcome {
+    let Ok(sock_path) = default_socket_path() else {
+        return DaemonRefreshOutcome::NotRunning;
+    };
+    if !sock_path.exists() {
+        return DaemonRefreshOutcome::NotRunning;
     }
-    None
+    match SocketClient::new(sock_path).refresh().await {
+        Ok(st) => DaemonRefreshOutcome::Refreshed(st.mount_point),
+        Err(err) if is_daemon_unavailable(&err) => DaemonRefreshOutcome::NotRunning,
+        Err(err) => DaemonRefreshOutcome::Failed(err),
+    }
 }
 
 fn build_daemon_args(opts: &DaemonOptions, ready_fd: i32) -> Vec<String> {
@@ -1689,7 +1814,8 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
     let args = build_daemon_args(&opts_with_log, write_fd);
 
     let mut cmd = Command::new(&exe);
-    cmd.args(&args)
+    cmd.current_dir("/")
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));

@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 
 use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
 use crate::config::{ResourceKind, validate_name};
+use crate::gitrepo::redact_url_credentials;
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;
@@ -172,7 +173,7 @@ async fn handle_workspace_post(raw_name: &str, control: &dyn DaemonControl) -> R
             status: 200,
             body: serde_json::to_vec(&ws).unwrap_or_default(),
         },
-        Err(e) => json_error_response(502, &e.to_string()),
+        Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
     }
 }
 
@@ -219,7 +220,7 @@ async fn route_socket_request(
                 status: 200,
                 body: serde_json::to_vec(&st).unwrap_or_default(),
             },
-            Err(e) => json_error_response(502, &e.to_string()),
+            Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
         };
     }
 
@@ -347,11 +348,8 @@ impl SocketClient {
     pub async fn refresh(&self) -> Result<DaemonStatus> {
         let resp = self.request(Method::POST, "/refresh", None).await?;
         if !(200..300).contains(&resp.status) {
-            bail!(
-                "socket /refresh HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            );
+            let reason = parse_socket_error_body(&resp.body);
+            bail!("{reason}");
         }
         Ok(serde_json::from_slice(&resp.body)?)
     }
@@ -374,4 +372,32 @@ impl SocketClient {
         let payload = serde_json::to_vec(req)?;
         self.request(Method::POST, "/rpc", Some(payload)).await
     }
+}
+
+fn parse_socket_error_body(body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+        && !err.trim().is_empty()
+    {
+        return err.trim().to_string();
+    }
+    let raw = String::from_utf8_lossy(body).trim().to_string();
+    if raw.is_empty() {
+        "local mount refresh failed".to_string()
+    } else {
+        raw
+    }
+}
+
+/// Returns `true` when an error from `SocketClient` indicates no local daemon is
+/// listening on the Unix socket (socket missing or connection refused).
+pub fn is_daemon_unavailable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
+    })
 }

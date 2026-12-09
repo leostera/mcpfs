@@ -16,11 +16,13 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 const MAX_CALLBACK_REQUEST_BYTES: usize = 8 * 1024;
-const CALLBACK_CONN_TIMEOUT: Duration = Duration::from_secs(5);
+const INVALID_CONN_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+const HANDOFF_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SUCCESS_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -85,8 +87,78 @@ pub fn normalize_pasted_code(raw: &str) -> String {
     }
 }
 
+enum CallbackReply {
+    Redirect(String),
+    SuccessHtml,
+}
+
+/// Keeps the browser's loopback `/callback` HTTP response open until `mcpfs setup`
+/// finishes completing sign-in and obtains a one-time `/api/auth/web-handoff` URL
+/// to redirect the waiting tab directly into `/apps`.
+pub struct CallbackHandoff {
+    reply_tx: Option<oneshot::Sender<CallbackReply>>,
+    conn_done: Option<oneshot::Receiver<()>>,
+}
+
+impl fmt::Debug for CallbackHandoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackHandoff")
+            .field("pending", &self.reply_tx.is_some())
+            .finish()
+    }
+}
+
+impl CallbackHandoff {
+    /// Redirects the waiting browser tab via `302 Found` to `target_url` and
+    /// waits until the HTTP response is flushed. Falls back to the static
+    /// success page if `target_url` is not a valid `http://` or `https://` URL.
+    pub async fn redirect(mut self, target_url: &str) {
+        let valid_http = Url::parse(target_url)
+            .map(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or(false);
+        let reply = if valid_http {
+            CallbackReply::Redirect(target_url.to_string())
+        } else {
+            CallbackReply::SuccessHtml
+        };
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(reply);
+        }
+        if let Some(done) = self.conn_done.take() {
+            let _ = tokio::time::timeout(HANDOFF_FLUSH_TIMEOUT, done).await;
+        }
+    }
+
+    /// Completes the waiting browser tab with the static `200 OK` success page
+    /// and waits until the HTTP response is flushed.
+    pub async fn finish_success_page(mut self) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(CallbackReply::SuccessHtml);
+        }
+        if let Some(done) = self.conn_done.take() {
+            let _ = tokio::time::timeout(HANDOFF_FLUSH_TIMEOUT, done).await;
+        }
+    }
+}
+
+impl Drop for CallbackHandoff {
+    fn drop(&mut self) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(CallbackReply::SuccessHtml);
+        }
+    }
+}
+
+/// Verified magic-link callback carrying the code and a handle to complete
+/// (redirect or render success) the waiting browser tab.
+#[derive(Debug)]
+pub struct CapturedCallback {
+    pub code: String,
+    pub handoff: CallbackHandoff,
+}
+
 /// Ephemeral loopback HTTP listener (`http://127.0.0.1:<port>/callback`) for
-/// 1-click email magic-link sign-in.
+/// 1-click email magic-link sign-in with post-login browser redirect handoff.
 pub struct LoopbackAuthListener {
     listener: TcpListener,
     callback_url: String,
@@ -126,8 +198,10 @@ impl LoopbackAuthListener {
 
     /// Waits for `GET /callback?code=...&state=...` with a matching state nonce.
     /// Non-callback paths (like `/favicon.ico`) and mismatched states receive an
-    /// HTTP response and the listener continues waiting.
-    pub async fn wait_for_code(self) -> Result<String> {
+    /// immediate HTTP error response and the listener continues waiting.
+    /// On a valid callback, returns `CapturedCallback` while keeping the browser
+    /// connection open until `CapturedCallback::handoff` sends the final reply.
+    pub async fn wait_for_callback(self) -> Result<CapturedCallback> {
         let expected_state = Arc::new(self.expected_state);
         loop {
             let (stream, _) = self
@@ -135,14 +209,10 @@ impl LoopbackAuthListener {
                 .accept()
                 .await
                 .context("accept local sign-in callback")?;
-            let handled = tokio::time::timeout(
-                CALLBACK_CONN_TIMEOUT,
-                handle_callback_connection(stream, Arc::clone(&expected_state)),
-            )
-            .await;
-
-            if let Ok(Ok(Some(code))) = handled {
-                return Ok(code);
+            if let Some(captured) =
+                accept_callback_connection(stream, Arc::clone(&expected_state)).await
+            {
+                return Ok(captured);
             }
         }
     }
@@ -190,54 +260,98 @@ fn html_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>
         .expect("valid HTML response")
 }
 
-async fn handle_callback_connection(
-    stream: TcpStream,
-    expected_state: Arc<String>,
-) -> Result<Option<String>> {
-    let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let captured_svc = Arc::clone(&captured);
-
-    let service = service_fn(move |req: Request<Incoming>| {
-        let expected = Arc::clone(&expected_state);
-        let slot = Arc::clone(&captured_svc);
-        async move {
-            let resp = evaluate_callback_request(&req, &expected, &slot);
-            Ok::<_, Infallible>(resp)
-        }
-    });
-
-    let _ = server_http1::Builder::new()
-        .keep_alive(false)
-        .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
-
-    Ok(captured.lock().expect("callback slot lock").take())
+fn redirect_response(target_url: &str) -> Response<Full<Bytes>> {
+    let fallback_body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Redirecting — mcpfs</title>\
+         <p>Signed in! Redirecting to <a href=\"{target_url}\">mcpfs</a>…</p>"
+    );
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, target_url)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::from(fallback_body)))
+        .unwrap_or_else(|_| html_response(StatusCode::OK, SUCCESS_HTML))
 }
 
-fn evaluate_callback_request(
+fn validate_callback_request(
     req: &Request<Incoming>,
     expected_state: &str,
-    captured: &Mutex<Option<String>>,
-) -> Response<Full<Bytes>> {
+) -> std::result::Result<String, Response<Full<Bytes>>> {
     if *req.method() != Method::GET {
-        return html_response(StatusCode::METHOD_NOT_ALLOWED, INVALID_HTML);
+        return Err(html_response(StatusCode::METHOD_NOT_ALLOWED, INVALID_HTML));
     }
     let target = req.uri().to_string();
     let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-        return html_response(StatusCode::BAD_REQUEST, INVALID_HTML);
+        return Err(html_response(StatusCode::BAD_REQUEST, INVALID_HTML));
     };
     if parsed.path() != "/callback" {
-        return html_response(StatusCode::NOT_FOUND, "Not found");
+        return Err(html_response(StatusCode::NOT_FOUND, "Not found"));
     }
     let Some(params) = extract_callback_params(&parsed) else {
-        return html_response(StatusCode::BAD_REQUEST, INVALID_HTML);
+        return Err(html_response(StatusCode::BAD_REQUEST, INVALID_HTML));
     };
     if !bool::from(params.nonce.as_bytes().ct_eq(expected_state.as_bytes())) {
-        return html_response(StatusCode::BAD_REQUEST, INVALID_HTML);
+        return Err(html_response(StatusCode::BAD_REQUEST, INVALID_HTML));
     }
-    *captured.lock().expect("callback slot lock") = Some(params.code);
-    html_response(StatusCode::OK, SUCCESS_HTML)
+    Ok(params.code)
+}
+
+async fn accept_callback_connection(
+    stream: TcpStream,
+    expected_state: Arc<String>,
+) -> Option<CapturedCallback> {
+    let (capture_tx, capture_rx) = oneshot::channel::<CapturedCallback>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let capture_slot = Arc::new(Mutex::new(Some((capture_tx, done_rx))));
+
+    tokio::spawn(async move {
+        let service = service_fn(move |req: Request<Incoming>| {
+            let expected = Arc::clone(&expected_state);
+            let slot = Arc::clone(&capture_slot);
+            async move {
+                let code = match validate_callback_request(&req, &expected) {
+                    Ok(c) => c,
+                    Err(resp) => return Ok::<_, Infallible>(resp),
+                };
+                let pending = slot.lock().expect("callback slot lock").take();
+                let Some((tx, conn_done)) = pending else {
+                    return Ok(html_response(StatusCode::OK, SUCCESS_HTML));
+                };
+                let (reply_tx, reply_rx) = oneshot::channel::<CallbackReply>();
+                let captured = CapturedCallback {
+                    code,
+                    handoff: CallbackHandoff {
+                        reply_tx: Some(reply_tx),
+                        conn_done: Some(conn_done),
+                    },
+                };
+                if tx.send(captured).is_err() {
+                    return Ok(html_response(StatusCode::OK, SUCCESS_HTML));
+                }
+                let resp = match tokio::time::timeout(HANDOFF_WAIT_TIMEOUT, reply_rx).await {
+                    Ok(Ok(CallbackReply::Redirect(url))) => redirect_response(&url),
+                    Ok(Ok(CallbackReply::SuccessHtml)) | Ok(Err(_)) | Err(_) => {
+                        html_response(StatusCode::OK, SUCCESS_HTML)
+                    }
+                };
+                Ok(resp)
+            }
+        });
+
+        let _ = server_http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+        let _ = done_tx.send(());
+    });
+
+    match tokio::time::timeout(INVALID_CONN_TIMEOUT, capture_rx).await {
+        Ok(Ok(captured)) => Some(captured),
+        Ok(Err(_)) | Err(_) => None,
+    }
 }
 
 /// Persistent single-thread stdin line reader so racing a loopback callback
@@ -369,21 +483,29 @@ impl StdinLineReader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CodeSource {
-    Callback(String),
+    Callback(CapturedCallback),
     ManualInput(String),
 }
 
 impl CodeSource {
     pub fn code(&self) -> &str {
         match self {
-            Self::Callback(c) | Self::ManualInput(c) => c,
+            Self::Callback(cb) => &cb.code,
+            Self::ManualInput(c) => c,
         }
     }
 
     pub fn is_callback(&self) -> bool {
         matches!(self, Self::Callback(_))
+    }
+
+    pub fn take_handoff(self) -> Option<CallbackHandoff> {
+        match self {
+            Self::Callback(cb) => Some(cb.handoff),
+            Self::ManualInput(_) => None,
+        }
     }
 }
 
@@ -397,7 +519,7 @@ pub async fn wait_for_auth_code(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    let callback_fut = listener.wait_for_code();
+    let callback_fut = listener.wait_for_callback();
     tokio::pin!(callback_fut);
 
     let mut stdin_closed = false;

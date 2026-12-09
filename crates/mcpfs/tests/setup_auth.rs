@@ -202,6 +202,21 @@ async fn handle_mock_request(
                 }
             }
         }
+        ("POST", "/api/auth/web-handoff") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456"
+                && auth_header != "Bearer mcpfs_dev_bmV3dXNlcg.secret123456"
+            {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    200,
+                    json!({
+                        "webLoginUrl": format!("{origin}/auth/session?t=handoff_test_token"),
+                        "expiresAt": "2099-01-01T00:00:00Z"
+                    }),
+                )
+            }
+        }
         ("GET", "/api/whoami") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
@@ -478,21 +493,66 @@ async fn loopback_callback_rejects_bad_state_and_accepts_valid_click() {
         .unwrap();
     assert_eq!(dup.status(), 400);
 
-    // 3. Valid state + code -> 200 HTML page with exact user message
-    let ok = http
-        .get(format!("{cb_url}?code=123456&state={expected_state}"))
-        .send()
-        .await
+    // 3. Valid state + code -> CallbackHandoff redirects waiting tab via 302 Found
+    let no_redirect_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
         .unwrap();
+    let click_task = tokio::spawn({
+        let url = format!("{cb_url}?code=123456&state={expected_state}");
+        async move { no_redirect_http.get(url).send().await.unwrap() }
+    });
+
+    let outcome = race.await.unwrap().unwrap();
+    assert_eq!(outcome.code(), "123456");
+    assert!(outcome.is_callback());
+    outcome
+        .take_handoff()
+        .expect("callback must provide handoff responder")
+        .redirect("https://alice.mcpfs.xyz/auth/session?t=tok_123")
+        .await;
+
+    let resp = click_task.await.unwrap();
+    assert_eq!(resp.status(), 302);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://alice.mcpfs.xyz/auth/session?t=tok_123")
+    );
+}
+
+#[tokio::test]
+async fn loopback_callback_fallback_renders_success_html() {
+    let listener = LoopbackAuthListener::bind().await.unwrap();
+    let cb_url = listener.callback_url().to_string();
+    let expected_state = listener.state().to_string();
+
+    let mut stdin = StdinLineReader::from_reader(Cursor::new(Vec::<u8>::new()));
+    let race = tokio::spawn(async move {
+        wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5)).await
+    });
+
+    let click_task = tokio::spawn({
+        let url = format!("{cb_url}?code=777888&state={expected_state}");
+        async move { reqwest::Client::new().get(url).send().await.unwrap() }
+    });
+
+    let outcome = race.await.unwrap().unwrap();
+    assert_eq!(outcome.code(), "777888");
+    outcome
+        .take_handoff()
+        .expect("callback must provide handoff responder")
+        .finish_success_page()
+        .await;
+
+    let ok = click_task.await.unwrap();
     assert_eq!(ok.status(), 200);
     let html = ok.text().await.unwrap();
     assert!(
         html.contains("Signed in! You can close this tab and return to your terminal."),
         "unexpected callback HTML: {html}"
     );
-
-    let outcome = race.await.unwrap().unwrap();
-    assert_eq!(outcome, CodeSource::Callback("123456".to_string()));
 }
 
 /// Reader backed by a channel so tests can send lines at controlled times.
@@ -547,7 +607,10 @@ async fn stdin_paste_wins_race_and_subsequent_prompt_still_works_after_callback(
     let res = wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(res, CodeSource::ManualInput("654321".to_string()));
+    assert!(matches!(
+        res,
+        CodeSource::ManualInput(ref c) if c == "654321"
+    ));
 
     // Part B: Loopback callback wins, then follow-up username read STILL receives input
     let listener = LoopbackAuthListener::bind().await.unwrap();
@@ -571,7 +634,12 @@ async fn stdin_paste_wins_race_and_subsequent_prompt_still_works_after_callback(
     let res = wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(res, CodeSource::Callback("424242".to_string()));
+    assert_eq!(res.code(), "424242");
+    assert!(res.is_callback());
+    res.take_handoff()
+        .expect("callback handoff")
+        .finish_success_page()
+        .await;
     assert_eq!(click_task.await.unwrap().status(), 200);
 
     // Now simulate the user typing a username at Step 7 — must not be stolen!
@@ -881,18 +949,30 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
     .await
     .expect("expected auth/start callback registration");
 
-    let click_resp = reqwest::Client::new()
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let click_resp = no_redirect
         .get(format!("{cb_url}?code=424242&state={state}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(click_resp.status(), 200);
-    assert!(
+    assert_eq!(click_resp.status(), 302);
+    assert_eq!(
         click_resp
-            .text()
-            .await
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("{}/auth/session?t=handoff_test_token", srv.base_url).as_str())
+    );
+    assert!(
+        srv.seen_paths
+            .lock()
             .unwrap()
-            .contains("Signed in! You can close this tab and return to your terminal.")
+            .iter()
+            .any(|p| p == "POST /api/auth/web-handoff"),
+        "expected setup to call POST /api/auth/web-handoff for browser redirect"
     );
 
     let output = tokio::task::spawn_blocking(move || child.wait_with_output())
@@ -1230,4 +1310,91 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
             "CLI output must not leak {forbidden:?}:\n{combined}"
         );
     }
+
+    // 8. `mcpfs sync` MUST surface local daemon POST /refresh failures instead of claiming up to date
+    struct SyncFailRpc;
+    #[async_trait::async_trait]
+    impl mcpfs::client::RpcForwarder for SyncFailRpc {
+        async fn call_rpc(
+            &self,
+            _req: &mcpfs::client::RpcRequest,
+        ) -> anyhow::Result<mcpfs::client::RpcResponse> {
+            Ok(mcpfs::client::RpcResponse {
+                status: 200,
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+    struct SyncFailControl;
+    #[async_trait::async_trait]
+    impl mcpfs::socket::DaemonControl for SyncFailControl {
+        async fn status(&self) -> mcpfs::socket::DaemonStatus {
+            mcpfs::socket::DaemonStatus {
+                ok: true,
+                pid: 1,
+                user_id: Some("alice".into()),
+                worker_url: "https://mcpfs.xyz".into(),
+                mount_point: "/Volumes/mcpfs".into(),
+                socket_path: String::new(),
+                servers_commit: String::new(),
+                skills_commit: String::new(),
+                workspaces: vec![],
+                last_refresh: String::new(),
+                started_at: String::new(),
+            }
+        }
+        async fn refresh(&self) -> anyhow::Result<mcpfs::socket::DaemonStatus> {
+            anyhow::bail!("fetch servers repo: simulated git failure")
+        }
+        async fn ensure_workspace(&self, name: &str) -> anyhow::Result<mcpfs::socket::WorkspaceStatus> {
+            Ok(mcpfs::socket::WorkspaceStatus {
+                name: name.to_string(),
+                dir: format!("/Volumes/mcpfs/workspace/{name}"),
+                commit: String::new(),
+            })
+        }
+    }
+
+    let sock_dir = TempDir::new().unwrap();
+    let sock_path = sock_dir.path().join("daemon.sock");
+    let mut mock_daemon = mcpfs::socket::ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(SyncFailRpc),
+        Arc::new(SyncFailControl),
+    )
+    .await
+    .unwrap();
+
+    let xdg_path = xdg.path().to_path_buf();
+    let sock_env = sock_path.clone();
+    let sync_fail = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .arg("sync")
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_SOCKET", &sock_env)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    mock_daemon.close();
+
+    assert!(
+        !sync_fail.status.success(),
+        "mcpfs sync MUST exit non-zero when local daemon refresh fails"
+    );
+    let fail_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&sync_fail.stdout),
+        String::from_utf8_lossy(&sync_fail.stderr)
+    );
+    assert!(
+        fail_combined.contains("simulated git failure"),
+        "mcpfs sync must surface daemon refresh error:\n{fail_combined}"
+    );
+    assert!(
+        !fail_combined.contains("already up to date"),
+        "mcpfs sync must never claim already up to date when daemon refresh failed:\n{fail_combined}"
+    );
 }

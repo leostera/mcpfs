@@ -25,6 +25,7 @@ deny = [
   "require-encrypt-headers-on-server-upsert",
   "require-secret-check-before-push",
   "require-secret-scan-before-git-commit-in-mount",
+  "require-git-credential-redaction-in-mount",
   "require-socket-chmod-0600-in-mount",
   "require-redaction-on-rpc-tool-call",
   "no-unverified-device-token-routing",

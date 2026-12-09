@@ -258,6 +258,7 @@ pub fn scan_staged_index(dir: &Path) -> Result<Vec<SecretFinding>> {
     }
     let staged_set: HashSet<String> = staged_paths.into_iter().collect();
     let ls_out = Command::new("git")
+        .current_dir(dir)
         .arg("-C")
         .arg(dir)
         .args(["ls-files", "--stage", "-z"])
@@ -301,6 +302,7 @@ pub fn scan_staged_index(dir: &Path) -> Result<Vec<SecretFinding>> {
 
 fn read_git_object(dir: &Path, oid: &str) -> Result<Vec<u8>> {
     let out = Command::new("git")
+        .current_dir(dir)
         .arg("-C")
         .arg(dir)
         .args(["cat-file", "blob", oid])
@@ -317,6 +319,7 @@ fn read_git_object(dir: &Path, oid: &str) -> Result<Vec<u8>> {
 
 fn staged_index_paths(dir: &Path) -> Result<Vec<String>> {
     let out = Command::new("git")
+        .current_dir(dir)
         .arg("-C")
         .arg(dir)
         .args(["diff", "--cached", "--name-only", "--diff-filter=AMCR", "-z"])
@@ -339,6 +342,7 @@ fn staged_index_paths(dir: &Path) -> Result<Vec<String>> {
 
 fn changed_worktree_files(dir: &Path) -> Option<Vec<String>> {
     let out = Command::new("git")
+        .current_dir(dir)
         .arg("-C")
         .arg(dir)
         .args(["status", "--porcelain", "-z", "-uall"])

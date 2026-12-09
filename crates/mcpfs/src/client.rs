@@ -54,6 +54,14 @@ pub struct AuthStartResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebHandoffResponse {
+    pub web_login_url: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum AuthServerEntry {
     Named(ServerInfo),
@@ -599,6 +607,17 @@ impl ApiClient {
             Some(payload),
             &[],
             false,
+        )
+        .await
+    }
+
+    pub async fn create_web_handoff(&self) -> Result<WebHandoffResponse> {
+        self.send_api_json(
+            reqwest::Method::POST,
+            "/auth/web-handoff",
+            Some(serde_json::json!({})),
+            &[],
+            true,
         )
         .await
     }

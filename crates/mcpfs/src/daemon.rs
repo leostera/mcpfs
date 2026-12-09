@@ -356,6 +356,15 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         opts.debounce = DEFAULT_WRITE_DEBOUNCE;
     }
     let paths = resolve_daemon_paths(&opts)?;
+    // Detach from the caller's shell working directory so git subprocesses
+    // never fail if that directory is later removed (e.g. a temp dir or worktree).
+    if let Err(err) = std::env::set_current_dir(&paths.cache_dir) {
+        tracing::warn!(
+            "set_current_dir({}) failed: {err}; falling back to /",
+            paths.cache_dir.display()
+        );
+        let _ = std::env::set_current_dir("/");
+    }
     let daemon = bootstrap_daemon_inner(&opts, &paths).await?;
 
     let vfs = UnifiedVolumeFS::new(
