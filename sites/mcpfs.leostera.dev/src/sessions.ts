@@ -1,6 +1,6 @@
 /**
- * Walkthrough sessions grounded in mcpfs v2: Anthropic's "Code execution with MCP" filesystem
- * on Cloudflare Artifacts, mounted at /Volumes/mcpfs/ with Varlock-grade secret safety.
+ * Walkthrough sessions grounded in mcpfs v2: zero-friction setup, Anthropic's "Code execution
+ * with MCP" filesystem on Cloudflare Artifacts, mounted at /Volumes/mcpfs/.
  */
 import { esc } from './html.ts';
 
@@ -15,20 +15,24 @@ export interface Session {
 
 export const SESSIONS: readonly Session[] = [
   {
-    id: 'connect',
-    title: '3-command setup',
+    id: 'setup',
+    title: 'npx mcpfs-cli setup',
     look: 'terminal',
-    name: 'Connect & mount',
+    name: 'Sign in & mount',
     caption:
-      'login saves your device token in macOS Keychain, mounts /Volumes/mcpfs/, and compiles Linear into typed .ts modules.',
-    text: `$ npm i -g mcpfs-cli
-$ mcpfs login https://mcpfs.yourdomain.com
-  keychain: device token saved (never plaintext on disk)
-  mounted:  /Volumes/mcpfs (mcpfsd on local Unix socket)
+      'enter your email, click the link or paste the code, claim your username at mcpfs.leostera.dev/u/<username>, and /Volumes/mcpfs is ready.',
+    text: `$ npx mcpfs-cli setup
+Email: leo@example.com
+✓ Sent sign-in link and code to leo@example.com
+  Click the link in your email, or paste the code below.
+Code: 482-917
+✓ Signed in as leo@example.com
+Choose your username: leostera
+✓ Claimed https://mcpfs.leostera.dev/u/leostera
+✓ Mounted /Volumes/mcpfs — ready for your agents
 
 $ mcpfs add linear https://mcp.linear.app/mcp
-  oauth:    encrypted via AES-GCM inside AccountDO
-  compiled: /Volumes/mcpfs/servers/linear/ (18 tools, commit 7a4c91e03b12)`,
+✓ Connected linear — 18 typed tools ready in /Volumes/mcpfs/servers/linear/`,
   },
   {
     id: 'code',
@@ -74,34 +78,36 @@ diff --git a/linear/listIssues.ts b/linear/listIssues.ts
 # Triage Urgent Issues
 Import /Volumes/mcpfs/servers/linear and write P1/P2 digests to workspace/.
 EOF
-  scan:   mcpfsd leak-scan passed -> committed skills/ to Artifacts
+✓ Synced skills/triage-urgent/SKILL.md across your machines & sandboxes
 
 $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
-  repo:   provisioned isolated Artifacts repo for workspace/eng-sprint-42
-  fork:   instant repo.fork() ready for parallel agent runs`,
+✓ Created isolated workspace /Volumes/mcpfs/workspace/eng-sprint-42
+  Full Git history enabled · instant repo.fork() ready`,
   },
   {
     id: 'safety',
-    title: 'Varlock-grade secret safety',
+    title: 'mcpfs status',
     look: 'terminal',
-    name: 'Zero-leak boundary',
+    name: 'Zero secrets on disk',
     caption:
-      'schemas for agents, secrets for humans: Keychain token, Unix socket RPC, Cloudflare AES-GCM, and >=12 char scrubbing.',
-    text: `# Schemas for agents, secrets for humans.
-client.ts --(Unix socket)--> mcpfsd --(Keychain token)--> AccountDO
-  decrypt: AccountDO decrypts upstream OAuth/API keys via AES-GCM in Cloudflare only
-  scrub:   AccountDO scrubs secrets (>=12 chars) from all RPC responses & errors
-  commit:  mcpfsd leak-scans skills/ & workspace/ before pushing to Artifacts
+      'schemas for agents, secrets for humans: your agents see typed TypeScript files and never touch a token.',
+    text: `$ mcpfs status
+  account: https://mcpfs.leostera.dev/u/leostera
+  volume:  /Volumes/mcpfs (mounted)
+  servers: linear (18 tools · 7a4c91e)
+  skills:  synced
+  secrets: 0 on disk · 0 in Git
 
 $ grep -rn "lin_api_" /Volumes/mcpfs/
-  (0 matches — zero secrets on disk, zero secrets in Git)`,
+  (0 matches — schemas live on disk, secrets stay off your machine)`,
   },
 ];
 
 const TS_LINE_START = /^\s*(import|from|const|let|export|interface|return|await|async)\b/;
 const TS_TOKENS = /(&quot;[^&]*&quot;)|\b(import|from|const|let|export|interface|return|await|async)\b/g;
+const PROMPT_LABEL = /^(Email:|Code:|Choose your username:)(.*)$/;
 
-/** Highlight terminal prompts, diffs, comments, TS lines, and quoted strings safely. */
+/** Highlight terminal prompts, checkmarks, diffs, comments, TS lines, and quoted strings safely. */
 export function paint(text: string): string {
   return text
     .split('\n')
@@ -109,6 +115,15 @@ export function paint(text: string): string {
       const escaped = esc(line);
       if (line.startsWith('$ ')) {
         return `<span class="p">$</span> ${esc(line.slice(2))}`;
+      }
+      if (line.startsWith('✓ ')) {
+        return `<span class="add">✓</span> ${esc(line.slice(2))}`;
+      }
+      const promptMatch = PROMPT_LABEL.exec(line);
+      if (promptMatch) {
+        const label = promptMatch[1] ?? '';
+        const value = promptMatch[2] ?? '';
+        return `<span class="d">${esc(label)}</span>${esc(value)}`;
       }
       if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('@@')) {
         return `<span class="d">${escaped}</span>`;
@@ -123,9 +138,7 @@ export function paint(text: string): string {
         return `<span class="c">${escaped}</span>`;
       }
       if (
-        /^\s{2}(keychain:|mounted:|oauth:|compiled:|scan:|repo:|fork:|decrypt:|scrub:|commit:|\(0 matches)/.test(
-          line,
-        )
+        /^\s{2}(Click the link|Full Git history|account:|volume:|servers:|skills:|secrets:|\(0 matches)/.test(line)
       ) {
         return `<span class="d">${escaped}</span>`;
       }

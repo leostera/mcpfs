@@ -13,7 +13,7 @@
 # looked for at `<url>/download/<tag>/` (or `<url>/latest/download/`), as GitHub has them.
 #
 # After installing, run:
-#   mcpfs login https://mcpfs.yourdomain.com
+#   mcpfs setup
 #   mcpfs add linear https://mcp.linear.app/mcp
 
 set -eu

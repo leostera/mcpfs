@@ -122,8 +122,8 @@ export const CAPABILITIES: readonly CapabilityRow[] = [
 
 export const TREE_LINES: readonly { readonly line: string; readonly comment?: string }[] = [
   { line: '/Volumes/mcpfs/' },
+  { line: '├── client.ts', comment: 'calls mcpfsd over local Unix socket (zero secrets)' },
   { line: '├── servers/', comment: 'read-only Artifacts repo (typed .ts from MCP JSON Schema)' },
-  { line: '│   ├── client.ts', comment: 'calls mcpfsd over local Unix socket (zero secrets)' },
   { line: '│   ├── linear/' },
   { line: '│   │   ├── index.ts', comment: 'import linear from "/Volumes/mcpfs/servers/linear"' },
   { line: '│   │   ├── listIssues.ts', comment: 'typed params & return types; diffable via git diff' },

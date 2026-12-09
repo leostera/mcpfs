@@ -11,14 +11,14 @@ import { paint, SESSIONS } from './sessions.ts';
 const AGENTS = ['pi', 'claude', 'codex', 'opencode'] as const;
 
 export const INSTALLS = [
+  { id: 'npx', label: 'npx', cmd: `npx ${NPM_PACKAGE} setup` },
   { id: 'npm', label: 'npm', cmd: `npm i -g ${NPM_PACKAGE}` },
   { id: 'pnpm', label: 'pnpm', cmd: `pnpm add -g ${NPM_PACKAGE}` },
   { id: 'curl', label: 'curl', cmd: `curl -fsSL ${ORIGIN}/install.sh | sh` },
 ] as const;
 
 export const QUICKSTART_COMMANDS = [
-  'npm i -g mcpfs-cli',
-  'mcpfs login https://mcpfs.yourdomain.com',
+  'npx mcpfs-cli setup',
   'mcpfs add linear https://mcp.linear.app/mcp',
 ] as const;
 
@@ -107,15 +107,15 @@ export function landing(): string {
 </header>
 <main>
   <section class="section" aria-labelledby="quickstart">
-    <h2 id="quickstart">Three commands, then just write TypeScript</h2>
-    <p>Install the CLI, sign in to your Cloudflare gateway, and connect an upstream MCP server. Your volume mounts at <code>/Volumes/mcpfs/</code> automatically.</p>
+    <h2 id="quickstart">Two commands, then just write TypeScript</h2>
+    <p>Enter your email, click the sign-in link or paste the code, and claim your username at <code>${ORIGIN}/u/&lt;username&gt;</code>. Your volume mounts at <code>/Volumes/mcpfs/</code> automatically — then connect an MCP server:</p>
     <pre class="code"><code>${renderQuickstartCommands()}</code></pre>
-    <p>Then any coding agent imports typed TypeScript modules straight from <code>/Volumes/mcpfs/servers/</code> — filtering and composing in code without stuffing raw tool schemas into context:</p>
+    <p>Now any coding agent imports typed TypeScript modules straight from <code>/Volumes/mcpfs/servers/</code> — filtering and composing in code without stuffing raw tool schemas into context:</p>
     <pre class="code code-ts"><code>${renderQuickstartTs()}</code></pre>
   </section>
   <section class="section shots" aria-labelledby="walkthrough">
     <h2 id="walkthrough">How code-mode MCP works end to end</h2>
-    <p>Connect remote MCP servers once, compile their JSON Schemas into Git-versioned TypeScript modules, and keep every credential sealed inside Cloudflare.</p>
+    <p>Sign in once by email, connect remote MCP servers, compile their JSON Schemas into Git-versioned TypeScript modules, and keep every credential off your machine.</p>
     <div class="turn">
       <div class="steps" role="tablist" aria-orientation="vertical" aria-label="Walkthrough steps">
       ${tabs}
