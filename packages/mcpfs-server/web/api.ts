@@ -230,13 +230,16 @@ export interface RepoFileDeleteResponse {
 
 export type AgentProvider = "cloudflare" | "claude" | "openai" | "custom";
 export type AccountProviderId = "cloudflare" | "claude" | "openai";
+export type ProviderAuthType = "api_key" | "oauth";
 export type AgentStatus = "active" | "paused" | "revoked";
 
 export interface ProviderInfo {
   readonly id: AccountProviderId;
   readonly label: string;
   readonly connected: boolean;
+  readonly authType?: ProviderAuthType;
   readonly keyHint?: string;
+  readonly accountHint?: string;
   readonly accountId?: string;
   readonly endpointUrl?: string;
   readonly connectedAt?: string;
@@ -248,6 +251,30 @@ export interface ProvidersListResponse {
 }
 
 export interface ProviderUpsertResponse {
+  readonly provider: ProviderInfo;
+}
+
+export interface OpenAiPairStartResponse {
+  readonly flowId: string;
+  readonly userCode: string;
+  readonly verificationUrl: string;
+  readonly intervalSeconds: number;
+  readonly expiresAt: string;
+}
+
+export type OpenAiPairPollResponse =
+  | { readonly status: "pending" }
+  | { readonly status: "slow_down"; readonly intervalSeconds: number }
+  | { readonly status: "connected"; readonly provider: ProviderInfo };
+
+export interface ClaudePairStartResponse {
+  readonly flowId: string;
+  readonly authorizeUrl: string;
+  readonly expiresAt: string;
+}
+
+export interface ClaudePairCompleteResponse {
+  readonly status: "connected";
   readonly provider: ProviderInfo;
 }
 

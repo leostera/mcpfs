@@ -340,6 +340,15 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       connected_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS provider_oauth_flows (
+      flow_id TEXT PRIMARY KEY,
+      provider_id TEXT NOT NULL,
+      state_enc TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_provider_oauth_flows_expires
+      ON provider_oauth_flows (expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_agents_created ON agents(created_at);
     CREATE TABLE IF NOT EXISTS sync_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),

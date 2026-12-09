@@ -79,8 +79,8 @@ async function collectStoredProviderSecretPatterns(
     return [];
   }
   const decrypted = await Promise.all(
-    rows.map(async (row) => {
-      if (!row.secret_enc) return null;
+    rows.map(async (row): Promise<readonly string[]> => {
+      if (!row.secret_enc) return [];
       try {
         const dec = await decryptJsonEnvelope({
           envelopeJson: row.secret_enc,
@@ -89,15 +89,21 @@ async function collectStoredProviderSecretPatterns(
           serverName: `provider:${row.id}`,
           masterKeyMaterial: masterKey,
         });
-        return isRecord(dec) && typeof dec.secret === "string" && dec.secret.length > 0
-          ? dec.secret
-          : null;
+        if (!isRecord(dec)) return [];
+        const secrets: string[] = [];
+        for (const field of ["secret", "apiKey", "accessToken", "refreshToken"] as const) {
+          const val = dec[field];
+          if (typeof val === "string" && val.length > 0) {
+            secrets.push(val);
+          }
+        }
+        return secrets;
       } catch {
-        return null;
+        return [];
       }
     }),
   );
-  return decrypted.filter((s): s is string => s !== null);
+  return decrypted.flat();
 }
 
 async function collectStoredAgentSecretPatterns(

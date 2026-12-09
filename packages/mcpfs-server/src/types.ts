@@ -926,13 +926,16 @@ export function parseRepoFileWriteInput(rawBody: unknown): RepoFileWriteInput {
 
 export type AgentProvider = "cloudflare" | "claude" | "openai" | "custom";
 export type AccountProviderId = "cloudflare" | "claude" | "openai";
+export type ProviderAuthType = "api_key" | "oauth";
 export type AgentStatus = "active" | "paused" | "revoked";
 
 export interface PublicProviderInfo {
   readonly id: AccountProviderId;
   readonly label: string;
   readonly connected: boolean;
+  readonly authType?: ProviderAuthType;
   readonly keyHint?: string;
+  readonly accountHint?: string;
   readonly accountId?: string;
   readonly endpointUrl?: string;
   readonly connectedAt?: string;
@@ -945,15 +948,51 @@ export interface ProviderUpsertInput {
   readonly endpointUrl?: string | null;
 }
 
+export interface OpenAiPairStartResult {
+  readonly flowId: string;
+  readonly userCode: string;
+  readonly verificationUrl: string;
+  readonly intervalSeconds: number;
+  readonly expiresAt: string;
+}
+
+export type OpenAiPairPollResult =
+  | { readonly status: "pending" }
+  | { readonly status: "slow_down"; readonly intervalSeconds: number }
+  | { readonly status: "connected"; readonly provider: PublicProviderInfo };
+
+export interface ClaudePairStartResult {
+  readonly flowId: string;
+  readonly authorizeUrl: string;
+  readonly expiresAt: string;
+}
+
+export interface ClaudePairCompleteResult {
+  readonly status: "connected";
+  readonly provider: PublicProviderInfo;
+}
+
 export type ProviderAction =
   | { readonly op: "list" }
   | { readonly op: "upsert"; readonly id: AccountProviderId; readonly input: ProviderUpsertInput }
-  | { readonly op: "delete"; readonly id: AccountProviderId };
+  | { readonly op: "delete"; readonly id: AccountProviderId }
+  | { readonly op: "pair_start"; readonly id: "openai" | "claude" }
+  | { readonly op: "pair_poll"; readonly id: "openai"; readonly flowId: string }
+  | {
+      readonly op: "pair_complete";
+      readonly id: "claude";
+      readonly flowId: string;
+      readonly code: string;
+    };
 
 export type ProviderActionResult =
   | { readonly providers: readonly PublicProviderInfo[] }
   | { readonly provider: PublicProviderInfo }
-  | { readonly deleted: true; readonly id: AccountProviderId };
+  | { readonly deleted: true; readonly id: AccountProviderId }
+  | OpenAiPairStartResult
+  | OpenAiPairPollResult
+  | ClaudePairStartResult
+  | ClaudePairCompleteResult;
 
 export interface PublicAgentInfo {
   readonly id: string;
@@ -1060,6 +1099,15 @@ const ProviderUpsertBodySchema = z.object({
   endpointUrl: z.string().max(1024).nullable().optional(),
 });
 
+const ProviderPairPollBodySchema = z.object({
+  flowId: z.string().min(1).max(128),
+});
+
+const ProviderPairCompleteBodySchema = z.object({
+  flowId: z.string().min(1).max(128),
+  code: z.string().min(1).max(4096),
+});
+
 const AgentCreateBodySchema = z.object({
   name: z.string().min(1).max(80),
   provider: AgentProviderSchema,
@@ -1144,6 +1192,47 @@ export function parseProviderUpsertInput(
     ...(accountId !== undefined ? { accountId } : {}),
     ...(endpointUrl !== undefined ? { endpointUrl } : {}),
   };
+}
+
+export function parseProviderPairPollInput(rawBody: unknown): { readonly flowId: string } {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = ProviderPairPollBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    throw new HttpError(400, "Field 'flowId' must be a non-empty string");
+  }
+  const flowId = checked.data.flowId.trim();
+  if (!flowId || /[\r\n\0]/.test(flowId)) {
+    throw new HttpError(400, "Field 'flowId' is invalid");
+  }
+  return { flowId };
+}
+
+export function parseProviderPairCompleteInput(rawBody: unknown): {
+  readonly flowId: string;
+  readonly code: string;
+} {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = ProviderPairCompleteBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "flowId") {
+      throw new HttpError(400, "Field 'flowId' must be a non-empty string");
+    }
+    throw new HttpError(400, "Field 'code' must be a non-empty authorization code");
+  }
+  const flowId = checked.data.flowId.trim();
+  const code = checked.data.code.trim();
+  if (!flowId || /[\r\n\0]/.test(flowId)) {
+    throw new HttpError(400, "Field 'flowId' is invalid");
+  }
+  if (!code || /[\r\n\0]/.test(code)) {
+    throw new HttpError(400, "Field 'code' must be a single-line authorization code");
+  }
+  return { flowId, code };
 }
 
 function parseOptionalAgentEndpointUrl(raw: string | null | undefined): string | null {

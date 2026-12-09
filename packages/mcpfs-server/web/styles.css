@@ -4867,6 +4867,90 @@ button:disabled {
   gap: 4px;
 }
 
+/* Provider OAuth pairing dialog */
+.provider-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+.provider-mode-tabs .segmented-btn {
+  justify-content: center;
+  height: 32px;
+}
+
+.pairing-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pairing-code-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 16px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.pairing-code-btn:hover {
+  border-color: var(--hair-strong, var(--ink-3));
+  background: var(--surface-subtle, var(--surface));
+}
+
+.pairing-code-value {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  line-height: 1.2;
+}
+
+.pairing-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.pairing-actions-row {
+  display: flex;
+  align-items: center;
+}
+
+.pairing-open-link {
+  width: 100%;
+  justify-content: center;
+  text-decoration: none;
+}
+
+.pairing-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.pairing-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 /* Accessibility */
 .sr-only {
   position: absolute;

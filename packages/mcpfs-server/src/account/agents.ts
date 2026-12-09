@@ -50,6 +50,7 @@ export interface AgentStorageLike {
 
 const CLAUDE_API_HOST = "api.anthropic.com";
 const OPENAI_API_HOST = "api.openai.com";
+const OPENAI_CODEX_API_HOST = "chatgpt.com";
 const AGENT_UPSTREAM_TIMEOUT_MS = 45_000;
 
 function resolveClaudeApiUrl(env: unknown, path: "/v1/agents" | "/v1/messages"): string {
@@ -82,6 +83,22 @@ function resolveOpenAiApiUrl(env: unknown, path: "/v1/responses"): string {
   const url = new URL(`https://${OPENAI_API_HOST}`);
   url.pathname = path;
   return url.toString();
+}
+
+function resolveOpenAiCodexApiUrl(env: unknown): string {
+  const override =
+    typeof env === "object" &&
+    env !== null &&
+    "OPENAI_CODEX_API_BASE" in env &&
+    typeof env.OPENAI_CODEX_API_BASE === "string"
+      ? env.OPENAI_CODEX_API_BASE.trim()
+      : "";
+  const defaultBase = new URL(`https://${OPENAI_CODEX_API_HOST}`);
+  defaultBase.pathname = "/backend-api";
+  const base = (override || defaultBase.toString()).replace(/\/+$/, "");
+  if (base.endsWith("/codex/responses")) return base;
+  if (base.endsWith("/codex")) return `${base}/responses`;
+  return `${base}/codex/responses`;
 }
 
 interface AgentRow {
@@ -911,7 +928,7 @@ async function runAgent(params: {
       })
     : null;
 
-  const accountProvider =
+  let accountProvider =
     provider === "claude" || provider === "cloudflare" || provider === "openai"
       ? await resolveDecryptedProviderCredential({
           sql: storage.sql,
@@ -919,6 +936,7 @@ async function runAgent(params: {
           userId,
           selfOrigin,
           id: provider,
+          fetchImpl,
         })
       : null;
 
@@ -962,97 +980,176 @@ async function runAgent(params: {
   }
 
   const accountSecrets = await collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin);
-  const allSecrets = collectRedactionPatterns(
+  let allSecrets = collectRedactionPatterns(
     [],
-    [...accountSecrets, scopedMcpToken, ...(providerSecret ? [providerSecret] : [])],
+    [
+      ...accountSecrets,
+      scopedMcpToken,
+      ...(providerSecret ? [providerSecret] : []),
+      ...(accountProvider?.authType === "oauth" ? [accountProvider.refreshToken] : []),
+    ],
   );
 
   const effectiveSystem = buildEffectiveSystemPrompt(row);
   const skills = parseStringArrayJson(row.skills_json);
   const runId = crypto.randomUUID();
 
-  let targetUrl: string;
-  let headers: Record<string, string>;
-  let body: Record<string, unknown>;
+  const buildUpstreamRequest = (
+    cred: typeof accountProvider,
+    secretVal: string | null,
+  ): {
+    targetUrl: string;
+    headers: Record<string, string>;
+    body: Record<string, unknown>;
+  } => {
+    if (provider === "claude") {
+      const isOAuth = cred?.authType === "oauth";
+      return {
+        targetUrl: effectiveEndpointUrl ?? resolveClaudeApiUrl(params.env, "/v1/messages"),
+        headers: isOAuth
+          ? {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${secretVal ?? ""}`,
+              "anthropic-version": "2023-06-01",
+              "anthropic-beta": "oauth-2025-04-20,mcp-client-2025-04-04",
+            }
+          : {
+              "Content-Type": "application/json",
+              "x-api-key": secretVal ?? "",
+              "anthropic-version": "2023-06-01",
+              "anthropic-beta": "mcp-client-2025-04-04",
+            },
+        body: {
+          model: row.model,
+          max_tokens: 2048,
+          ...(effectiveSystem ? { system: effectiveSystem } : {}),
+          messages: [{ role: "user", content: input.prompt }],
+          mcp_servers: [
+            {
+              type: "url",
+              name: "mcpfs",
+              url: mcpUrl,
+              authorization_token: scopedMcpToken,
+            },
+          ],
+        },
+      };
+    }
 
-  if (provider === "claude") {
-    targetUrl = effectiveEndpointUrl ?? resolveClaudeApiUrl(params.env, "/v1/messages");
-    headers = {
-      "Content-Type": "application/json",
-      "x-api-key": providerSecret ?? "",
-      "anthropic-version": "2023-06-01",
-      "anthropic-beta": "mcp-client-2025-04-04",
-    };
-    body = {
-      model: row.model,
-      max_tokens: 2048,
-      ...(effectiveSystem ? { system: effectiveSystem } : {}),
-      messages: [{ role: "user", content: input.prompt }],
-      mcp_servers: [
-        {
-          type: "url",
-          name: "mcpfs",
-          url: mcpUrl,
-          authorization_token: scopedMcpToken,
+    if (provider === "openai") {
+      const isOAuth = cred?.authType === "oauth";
+      return {
+        targetUrl:
+          effectiveEndpointUrl ??
+          (isOAuth
+            ? resolveOpenAiCodexApiUrl(params.env)
+            : resolveOpenAiApiUrl(params.env, "/v1/responses")),
+        headers: isOAuth
+          ? {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${secretVal ?? ""}`,
+              ...(cred.accountId ? { "chatgpt-account-id": cred.accountId } : {}),
+              "OpenAI-Beta": "responses=experimental",
+            }
+          : {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${secretVal ?? ""}`,
+            },
+        body: {
+          model: row.model,
+          ...(effectiveSystem ? { instructions: effectiveSystem } : {}),
+          input: input.prompt,
+          tools: [
+            {
+              type: "mcp",
+              server_label: "mcpfs",
+              server_url: mcpUrl,
+              headers: { Authorization: `Bearer ${scopedMcpToken}` },
+              require_approval: "never",
+            },
+          ],
         },
-      ],
-    };
-  } else if (provider === "openai") {
-    targetUrl = effectiveEndpointUrl ?? resolveOpenAiApiUrl(params.env, "/v1/responses");
-    headers = {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${providerSecret ?? ""}`,
-    };
-    body = {
-      model: row.model,
-      ...(effectiveSystem ? { instructions: effectiveSystem } : {}),
-      input: input.prompt,
-      tools: [
-        {
-          type: "mcp",
-          server_label: "mcpfs",
-          server_url: mcpUrl,
-          headers: { Authorization: `Bearer ${scopedMcpToken}` },
-          require_approval: "never",
-        },
-      ],
-    };
-  } else {
-    targetUrl = effectiveEndpointUrl ?? "";
-    headers = {
-      "Content-Type": "application/json",
-      ...(providerSecret ? { Authorization: `Bearer ${providerSecret}` } : {}),
-    };
-    body = {
-      runId,
-      agentId: row.remote_agent_id ?? row.id,
-      name: row.name,
-      provider,
-      model: row.model,
-      systemPrompt: effectiveSystem,
-      prompt: input.prompt,
-      skills,
-      workspace: row.workspace,
-      mcpServers: [
-        {
-          name: "mcpfs",
-          url: mcpUrl,
-          authorization: `Bearer ${scopedMcpToken}`,
-        },
-      ],
-    };
-  }
+      };
+    }
 
+    return {
+      targetUrl: effectiveEndpointUrl ?? "",
+      headers: {
+        "Content-Type": "application/json",
+        ...(secretVal ? { Authorization: `Bearer ${secretVal}` } : {}),
+      },
+      body: {
+        runId,
+        agentId: row.remote_agent_id ?? row.id,
+        name: row.name,
+        provider,
+        model: row.model,
+        systemPrompt: effectiveSystem,
+        prompt: input.prompt,
+        skills,
+        workspace: row.workspace,
+        mcpServers: [
+          {
+            name: "mcpfs",
+            url: mcpUrl,
+            authorization: `Bearer ${scopedMcpToken}`,
+          },
+        ],
+      },
+    };
+  };
+
+  let upstream = buildUpstreamRequest(accountProvider, providerSecret);
   let res: Response;
   try {
     res = await fetchWithTimeout(
-      targetUrl,
-      { method: "POST", headers, body: JSON.stringify(body) },
+      upstream.targetUrl,
+      { method: "POST", headers: upstream.headers, body: JSON.stringify(upstream.body) },
       fetchImpl,
     );
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     throw new HttpError(502, `Agent dispatch failed: ${redactString(rawMsg, allSecrets)}`);
+  }
+
+  // On 401 with an OAuth-paired provider, force-refresh tokens once and retry.
+  if (
+    res.status === 401 &&
+    accountProvider?.authType === "oauth" &&
+    (provider === "claude" || provider === "openai")
+  ) {
+    await res.body?.cancel().catch(() => undefined);
+    const refreshed = await resolveDecryptedProviderCredential({
+      sql: storage.sql,
+      env,
+      userId,
+      selfOrigin,
+      id: provider,
+      fetchImpl,
+      forceRefresh: true,
+    });
+    if (refreshed) {
+      accountProvider = refreshed;
+      allSecrets = collectRedactionPatterns(
+        [],
+        [
+          ...allSecrets,
+          refreshed.secret,
+          ...(refreshed.authType === "oauth" ? [refreshed.refreshToken] : []),
+        ],
+      );
+      upstream = buildUpstreamRequest(refreshed, refreshed.secret);
+      try {
+        res = await fetchWithTimeout(
+          upstream.targetUrl,
+          { method: "POST", headers: upstream.headers, body: JSON.stringify(upstream.body) },
+          fetchImpl,
+        );
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        throw new HttpError(502, `Agent dispatch failed: ${redactString(rawMsg, allSecrets)}`);
+      }
+    }
   }
 
   if (res.status >= 300 && res.status < 400) {
