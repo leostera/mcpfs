@@ -7,6 +7,7 @@ export interface ControlPlaneAuthEnv {
   readonly MCPFS_ADMIN_TOKEN?: string;
   readonly MCPFS_ENABLE_FIXTURE?: string;
   readonly MCPFS_MASTER_KEY?: string;
+  readonly MCPFS_EMAIL_FROM?: string;
 }
 
 export interface ControlPlaneIdentity {

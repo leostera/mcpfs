@@ -1,0 +1,251 @@
+// Formal specification of DirectoryDO email magic-link authentication,
+// loopback redirect protection, and atomic unique username claiming:
+// 1. Single-use 6-digit codes: once verified, a code is consumed and cannot be replayed.
+// 2. Attempt limit: after MAX_ATTEMPTS (5) failed verify attempts, the challenge is
+//    invalidated and even the original code is rejected.
+// 3. Unique username claiming: atomic claim ensures two users can never own the
+//    same username; a 409 conflict preserves the caller's claim token.
+// 4. Open-redirect prevention: /api/auth/start and /auth/click reject any
+//    non-loopback callback URL (400) and never issue an off-host redirect.
+
+const MAX_ATTEMPTS: Int;
+const SINGLE_USE_CODE: Bool;
+const ENFORCE_ATTEMPT_LIMIT: Bool;
+const ATOMIC_UNIQUE_USERNAME: Bool;
+const STRICT_LOOPBACK_ONLY: Bool;
+
+type AttemptCount = 0..=MAX_ATTEMPTS;
+type ChallengeStatus = | Absent | Active(AttemptCount) | Exhausted | Consumed
+type ClaimStatus = | NoClaim | Issued | Claimed
+type UsernameOwner = | Unclaimed | Alice | Bob | Conflict
+type RedirectOutcome = | Idle | LoopbackOk | Rejected | OpenRedirect
+
+struct State {
+    alice_challenge: ChallengeStatus,
+    alice_claim: ClaimStatus,
+    bob_claim: ClaimStatus,
+    handle_owner: UsernameOwner,
+    redirect: RedirectOutcome,
+    reused_code_accepted: Bool,
+    lockout_bypassed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            alice_challenge: Absent,
+            alice_claim: NoClaim,
+            bob_claim: NoClaim,
+            handle_owner: Unclaimed,
+            redirect: Idle,
+            reused_code_accepted: false,
+            lockout_bypassed: false,
+        }
+    }
+
+    // POST /api/auth/start for Alice with a validated loopback callbackUrl.
+    action start_alice(self) -> State {
+        require self.alice_challenge == Absent;
+        Self {
+            ..self,
+            alice_challenge: Active(0),
+        }
+    }
+
+    // GET /auth/click with a valid loopback callback (127.0.0.1 / localhost).
+    action click_loopback(self) -> State {
+        require self.alice_challenge != Absent;
+        Self {
+            ..self,
+            redirect: LoopbackOk,
+        }
+    }
+
+    // POST /api/auth/start or GET /auth/click with a non-loopback or tricked callback.
+    action click_non_loopback(self) -> State {
+        Self {
+            ..self,
+            redirect: if STRICT_LOOPBACK_ONLY { Rejected } else { OpenRedirect },
+        }
+    }
+
+    // POST /api/auth/complete (Step A) with a wrong 6-digit code.
+    action verify_alice_wrong(self) -> State {
+        require let Active(attempts) = self.alice_challenge;
+        require attempts < MAX_ATTEMPTS;
+        let next_attempts = attempts + 1;
+        let next_challenge = if next_attempts >= MAX_ATTEMPTS {
+            if ENFORCE_ATTEMPT_LIMIT { Exhausted } else { Active(next_attempts) }
+        } else {
+            Active(next_attempts)
+        };
+        Self {
+            ..self,
+            alice_challenge: next_challenge,
+        }
+    }
+
+    // POST /api/auth/complete (Step A) with the correct 6-digit code.
+    action verify_alice_ok(self) -> State {
+        require let Active(attempts) = self.alice_challenge;
+        require attempts < MAX_ATTEMPTS;
+        let next_challenge = if SINGLE_USE_CODE { Consumed } else { Active(attempts) };
+        let next_claim = if self.alice_claim == NoClaim { Issued } else { self.alice_claim };
+        Self {
+            ..self,
+            alice_challenge: next_challenge,
+            alice_claim: next_claim,
+        }
+    }
+
+    // Replaying an already-used code must be rejected (401).
+    action replay_alice_code(self) -> State {
+        require self.alice_claim != NoClaim;
+        let accepted = match self.alice_challenge {
+            Active(_) => !SINGLE_USE_CODE,
+            _ => false,
+        };
+        Self {
+            ..self,
+            reused_code_accepted: self.reused_code_accepted || accepted,
+        }
+    }
+
+    // Presenting the original code after MAX_ATTEMPTS failed tries must fail (401).
+    action verify_alice_after_lockout(self) -> State {
+        require self.alice_challenge == Exhausted || self.alice_challenge == Active(MAX_ATTEMPTS);
+        let bypassed = match self.alice_challenge {
+            Active(_) => !ENFORCE_ATTEMPT_LIMIT,
+            _ => false,
+        };
+        Self {
+            ..self,
+            lockout_bypassed: self.lockout_bypassed || bypassed,
+        }
+    }
+
+    // Bob completes Step A for his own email and receives a username claim token.
+    action issue_bob_claim(self) -> State {
+        require self.bob_claim == NoClaim;
+        Self {
+            ..self,
+            bob_claim: Issued,
+        }
+    }
+
+    // POST /api/auth/complete (Step B) — Alice claims the target username.
+    action claim_username_alice(self) -> State {
+        require self.alice_claim == Issued;
+        match self.handle_owner {
+            Unclaimed => Self {
+                ..self,
+                handle_owner: Alice,
+                alice_claim: Claimed,
+            },
+            _ => if ATOMIC_UNIQUE_USERNAME {
+                // 409 Conflict: ownership stays intact and claim token remains usable.
+                self
+            } else {
+                Self {
+                    ..self,
+                    handle_owner: Conflict,
+                    alice_claim: Claimed,
+                }
+            },
+        }
+    }
+
+    // POST /api/auth/complete (Step B) — Bob attempts to claim the same username.
+    action claim_username_bob(self) -> State {
+        require self.bob_claim == Issued;
+        match self.handle_owner {
+            Unclaimed => Self {
+                ..self,
+                handle_owner: Bob,
+                bob_claim: Claimed,
+            },
+            _ => if ATOMIC_UNIQUE_USERNAME {
+                // 409 Conflict: Bob's claim fails cleanly without overwriting Alice.
+                self
+            } else {
+                Self {
+                    ..self,
+                    handle_owner: Conflict,
+                    bob_claim: Claimed,
+                }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_alice(),
+            self.click_loopback(),
+            self.click_non_loopback(),
+            self.verify_alice_wrong(),
+            self.verify_alice_ok(),
+            self.replay_alice_code(),
+            self.verify_alice_after_lockout(),
+            self.issue_bob_claim(),
+            self.claim_username_alice(),
+            self.claim_username_bob(),
+        }
+    }
+
+    fn no_code_reuse(self) -> Bool {
+        !self.reused_code_accepted
+    }
+
+    fn attempt_limit_enforced(self) -> Bool {
+        !self.lockout_bypassed
+    }
+
+    fn unique_username_ownership(self) -> Bool {
+        self.handle_owner != Conflict
+    }
+
+    fn no_open_redirect(self) -> Bool {
+        self.redirect != OpenRedirect
+    }
+}
+
+model safe {
+    const MAX_ATTEMPTS = 5;
+    const SINGLE_USE_CODE = true;
+    const ENFORCE_ATTEMPT_LIMIT = true;
+    const ATOMIC_UNIQUE_USERNAME = true;
+    const STRICT_LOOPBACK_ONLY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_code_reuse,
+        State::attempt_limit_enforced,
+        State::unique_username_ownership,
+        State::no_open_redirect,
+    ];
+    deadlock = false;
+}
+
+model bug_reusable_code {
+    ..safe;
+    const SINGLE_USE_CODE = false;
+    expect = invariant(State::no_code_reuse);
+}
+
+model bug_unlimited_attempts {
+    ..safe;
+    const ENFORCE_ATTEMPT_LIMIT = false;
+    expect = invariant(State::attempt_limit_enforced);
+}
+
+model bug_duplicate_username_claim {
+    ..safe;
+    const ATOMIC_UNIQUE_USERNAME = false;
+    expect = invariant(State::unique_username_ownership);
+}
+
+model bug_open_redirect {
+    ..safe;
+    const STRICT_LOOPBACK_ONLY = false;
+    expect = invariant(State::no_open_redirect);
+}

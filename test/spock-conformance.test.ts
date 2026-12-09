@@ -470,4 +470,259 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       requireAllFields: true,
     });
   });
+
+  test("real DirectoryDO email magic-link signup, username claiming, returning login, tenant 403, and open-redirect 400 conform to specs/email_auth_claim.spock", async () => {
+    const trace = createTrace({
+      alice_challenge: "Absent",
+      alice_claim: "NoClaim",
+      bob_claim: "NoClaim",
+      handle_owner: "Unclaimed",
+      redirect: "Idle",
+      reused_code_accepted: false,
+      lockout_bypassed: false,
+    });
+
+    // 1. Open-redirect attempts on BOTH /api/auth/start and /auth/click MUST return 400
+    const badStart = await rawFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "alice@example.com",
+        callbackUrl: "https://evil.example.com/callback",
+      }),
+    });
+    expect(badStart.status).toBe(400);
+
+    const badClick = await fetch(
+      `${BASE_URL}/auth/click?code=123456&callback=${encodeURIComponent("http://127.0.0.1@evil.example.com/callback")}`,
+      { redirect: "manual", headers: { Connection: "close" } },
+    );
+    expect(badClick.status).toBe(400);
+    expect(badClick.headers.get("Location")).toBeNull();
+    trace.step("click_non_loopback", { redirect: "Rejected" });
+
+    // 2. First-time signup: POST /api/auth/start for Alice with valid loopback callbackUrl
+    const callbackUrl = "http://127.0.0.1:45678/callback";
+    const startAlice = await jsonFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "Alice@Example.com",
+        callbackUrl,
+        state: "state-alice-1",
+      }),
+    });
+    expect(startAlice.ok).toBe(true);
+    expect(startAlice.expiresInSeconds).toBe(600);
+    const aliceCode = requireString(startAlice, "devCode");
+    expect(aliceCode).toMatch(/^\d{6}$/);
+    trace.step("start_alice", { alice_challenge: { Active: 0 } });
+
+    // Immediate duplicate POST /api/auth/start hits per-email cooldown (429)
+    const rateLimited = await rawFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
+    expect(rateLimited.status).toBe(429);
+
+    // 3. GET /auth/click validates loopback callback and issues 302 redirect
+    const clickRes = await fetch(
+      `${BASE_URL}/auth/click?code=${encodeURIComponent(aliceCode)}&callback=${encodeURIComponent(callbackUrl)}&state=state-alice-1`,
+      { redirect: "manual", headers: { Connection: "close" } },
+    );
+    expect(clickRes.status).toBe(302);
+    expect(clickRes.headers.get("Location")).toBe(
+      `${callbackUrl}?code=${aliceCode}&state=state-alice-1`,
+    );
+    trace.step("click_loopback", { redirect: "LoopbackOk" });
+
+    // 4. Step A: POST /api/auth/complete with Alice's code -> needs_username
+    const stepA = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com", code: aliceCode, deviceName: "alice-mac" }),
+    });
+    expect(stepA.status).toBe("needs_username");
+    expect(stepA.email).toBe("alice@example.com");
+    const aliceClaimToken = requireString(stepA, "claimToken");
+    expect(requireString(stepA, "suggestedUsername")).toBe("alice");
+    trace.step("verify_alice_ok", {
+      alice_challenge: "Consumed",
+      alice_claim: "Issued",
+    });
+
+    // Replaying the already-used 6-digit code MUST fail with 401
+    const replayRes = await rawFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com", code: aliceCode }),
+    });
+    expect(replayRes.status).toBe(401);
+    trace.step("replay_alice_code", { reused_code_accepted: replayRes.status === 200 });
+
+    // Invalid username MUST fail with 400 (without consuming claimToken)
+    const badUsername = await rawFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ claimToken: aliceClaimToken, username: "Bad_User!" }),
+    });
+    expect(badUsername.status).toBe(400);
+
+    // 5. Step B: Alice claims username "alice" -> authenticated
+    const stepB = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        claimToken: aliceClaimToken,
+        username: "alice",
+        deviceName: "alice-mac",
+      }),
+    });
+    expect(stepB.status).toBe("authenticated");
+    expect(stepB.username).toBe("alice");
+    expect(stepB.accountUrl).toBe(`${BASE_URL}/u/alice`);
+    expect(stepB.apiBase).toBe(`${BASE_URL}/u/alice/api`);
+    expect(stepB.servers).toEqual([]);
+    const aliceToken = requireString(stepB, "token");
+    expect(requireString(stepB, "expiresAt").length).toBeGreaterThan(0);
+    trace.step("claim_username_alice", {
+      handle_owner: "Alice",
+      alice_claim: "Claimed",
+    });
+
+    // Alice uses /u/alice/api/bootstrap and /u/alice/api/whoami
+    const aliceWhoami = await jsonFetch("/u/alice/api/whoami", {
+      headers: bearerHeaders(aliceToken),
+    });
+    expect(aliceWhoami.userId).toBe("alice");
+    const aliceBoot = await jsonFetch("/u/alice/api/bootstrap", {
+      headers: bearerHeaders(aliceToken),
+    });
+    expect(aliceBoot.userId).toBe("alice");
+
+    // Add a server under /u/alice/api/servers/demo so returning login verifies servers list
+    await jsonFetch("/u/alice/api/servers/demo", {
+      method: "POST",
+      headers: bearerHeaders(aliceToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?v=1`,
+        sync: false,
+      }),
+    });
+
+    // 6. Returning user login: Alice signs in again -> skips username prompt, returns servers
+    const startAliceReturn = await jsonFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
+    const returnCode = requireString(startAliceReturn, "devCode");
+    const returnComplete = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com", code: returnCode, deviceName: "alice-ssh" }),
+    });
+    expect(returnComplete.status).toBe("authenticated");
+    expect(returnComplete.username).toBe("alice");
+    expect(returnComplete.apiBase).toBe(`${BASE_URL}/u/alice/api`);
+    expect(Array.isArray(returnComplete.servers) && returnComplete.servers.length === 1).toBe(true);
+
+    // 7. Second user Bob starts signup, tries to take "alice" -> 409, then claims "bob"
+    const startBob = await jsonFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "bob@example.com" }),
+    });
+    const bobStepA = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "bob@example.com", code: requireString(startBob, "devCode") }),
+    });
+    expect(bobStepA.status).toBe("needs_username");
+    const bobClaimToken = requireString(bobStepA, "claimToken");
+    trace.step("issue_bob_claim", { bob_claim: "Issued" });
+
+    const takenRes = await rawFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ claimToken: bobClaimToken, username: "alice" }),
+    });
+    expect(takenRes.status).toBe(409);
+    trace.step("claim_username_bob", { handle_owner: "Alice", bob_claim: "Issued" });
+
+    // Bob's claimToken is still valid and lets Bob claim "bob"
+    const bobStepB = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ claimToken: bobClaimToken, username: "bob" }),
+    });
+    expect(bobStepB.status).toBe("authenticated");
+    const bobToken = requireString(bobStepB, "token");
+
+    // 8. Cross-tenant isolation: Bob's token hitting /u/alice/api/* MUST return 403
+    for (const [method, path] of [
+      ["GET", "/u/alice/api/bootstrap"],
+      ["GET", "/u/alice/api/whoami"],
+      ["GET", "/u/alice/api/servers"],
+      ["POST", "/u/alice/api/rpc"],
+    ] as const) {
+      const res = await rawFetch(path, {
+        method,
+        headers: bearerHeaders(bobToken, { "Content-Type": "application/json" }),
+        ...(method === "POST"
+          ? { body: JSON.stringify({ server: "demo", tool: "echo", arguments: { message: "hi" } }) }
+          : {}),
+      });
+      expect(res.status, `Bob accessing ${method} ${path} must be 403`).toBe(403);
+    }
+
+    await expect(trace).toConformTo("specs/email_auth_claim.spock", { model: "safe" });
+  });
+
+  test("real DirectoryDO 5-attempt lockout conforms to specs/email_auth_claim.spock", async () => {
+    const trace = createTrace({
+      alice_challenge: "Absent",
+      alice_claim: "NoClaim",
+      bob_claim: "NoClaim",
+      handle_owner: "Unclaimed",
+      redirect: "Idle",
+      reused_code_accepted: false,
+      lockout_bypassed: false,
+    });
+
+    const startRes = await jsonFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "lockout@example.com" }),
+    });
+    const realCode = requireString(startRes, "devCode");
+    const wrongCode = realCode === "000000" ? "111111" : "000000";
+    trace.step("start_alice", { alice_challenge: { Active: 0 } });
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const res = await rawFetch("/api/auth/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "lockout@example.com", code: wrongCode }),
+      });
+      expect(res.status).toBe(401);
+      trace.step("verify_alice_wrong", {
+        alice_challenge: attempt === 5 ? "Exhausted" : { Active: attempt },
+      });
+    }
+
+    // 6th attempt with the REAL code MUST STILL fail with 401 because challenge is invalidated
+    const afterLockout = await rawFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "lockout@example.com", code: realCode }),
+    });
+    expect(afterLockout.status).toBe(401);
+    trace.step("verify_alice_after_lockout", {
+      lockout_bypassed: afterLockout.status === 200,
+    });
+
+    await expect(trace).toConformTo("specs/email_auth_claim.spock", { model: "safe" });
+  });
 });

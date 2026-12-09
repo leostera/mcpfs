@@ -1,0 +1,480 @@
+import { base64UrlEncode, sha256Hex } from "./secrets";
+import { HttpError, isRecord } from "./types";
+
+export const AUTH_CODE_TTL_SECONDS = 600;
+export const AUTH_CODE_TTL_MS = AUTH_CODE_TTL_SECONDS * 1000;
+export const CLAIM_TOKEN_TTL_MS = 600_000;
+export const MAX_VERIFY_ATTEMPTS = 5;
+export const SEND_COOLDOWN_MS = 30_000;
+export const DEFAULT_EMAIL_FROM = "noreply@mcpfs.dev";
+
+export const VALID_USERNAME_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
+export const VALID_CODE_RE = /^\d{6}$/;
+
+const EMAIL_LOCAL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
+const EMAIL_DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const LOOPBACK_CALLBACK_RAW_RE = /^http:\/\/(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})(\/.*)?$/i;
+const SAFE_CALLBACK_PATH_RE = /^\/[A-Za-z0-9._/-]*$/;
+
+export interface AuthStartInput {
+  readonly email: string;
+  readonly callbackUrl?: string;
+  readonly state?: string;
+}
+
+export type AuthCompleteInput =
+  | {
+      readonly step: "verify_code";
+      readonly email: string;
+      readonly code: string;
+      readonly deviceName: string;
+    }
+  | {
+      readonly step: "claim_username";
+      readonly claimToken: string;
+      readonly username: string;
+      readonly deviceName: string;
+    };
+
+export interface AuthEmailMessage {
+  readonly from: { readonly email: string; readonly name: string };
+  readonly to: string;
+  readonly subject: string;
+  readonly text: string;
+  readonly html: string;
+}
+
+export interface EmailSender {
+  send(message: AuthEmailMessage): Promise<unknown>;
+}
+
+/**
+ * Parse and normalize an email address (trimmed + lowercase).
+ * Rejects control characters, whitespace, malformed local parts, and invalid domains.
+ */
+export function parseNormalizedEmail(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'email' must be a string");
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized.length < 3 ||
+    normalized.length > 254 ||
+    /[\s\r\n\0]/.test(normalized)
+  ) {
+    throw new HttpError(400, "Invalid email address");
+  }
+
+  const atIdx = normalized.indexOf("@");
+  if (atIdx <= 0 || atIdx !== normalized.lastIndexOf("@")) {
+    throw new HttpError(400, "Invalid email address");
+  }
+
+  const local = normalized.slice(0, atIdx);
+  const domain = normalized.slice(atIdx + 1);
+  if (
+    local.length === 0 ||
+    local.length > 64 ||
+    local.startsWith(".") ||
+    local.endsWith(".") ||
+    local.includes("..") ||
+    !EMAIL_LOCAL_RE.test(local)
+  ) {
+    throw new HttpError(400, "Invalid email address");
+  }
+
+  if (domain.length < 3 || domain.length > 253 || !domain.includes(".")) {
+    throw new HttpError(400, "Invalid email address");
+  }
+  const labels = domain.split(".");
+  if (labels.some((label) => !EMAIL_DOMAIN_LABEL_RE.test(label))) {
+    throw new HttpError(400, "Invalid email address");
+  }
+  const tld = labels[labels.length - 1] ?? "";
+  if (tld.length < 2) {
+    throw new HttpError(400, "Invalid email address");
+  }
+
+  return normalized;
+}
+
+/**
+ * Parse and validate a public username (`/^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/`).
+ */
+export function parseUsername(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'username' must be a string");
+  }
+  if (!VALID_USERNAME_RE.test(raw)) {
+    throw new HttpError(
+      400,
+      "Invalid username: must be 3-32 lowercase letters, digits, or hyphens, starting and ending with a letter or digit",
+    );
+  }
+  return raw;
+}
+
+/**
+ * Parse a 6-digit numeric sign-in code.
+ */
+export function parseAuthCode(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'code' must be a 6-digit numeric string");
+  }
+  const trimmed = raw.trim();
+  if (!VALID_CODE_RE.test(trimmed)) {
+    throw new HttpError(400, "Field 'code' must be a 6-digit numeric string");
+  }
+  return trimmed;
+}
+
+/**
+ * Parse an optional OAuth-like CSRF `state` string.
+ */
+export function parseAuthState(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'state' must be a string");
+  }
+  if (raw.length === 0) {
+    return undefined;
+  }
+  if (raw.length > 256 || /[\r\n\0]/.test(raw)) {
+    throw new HttpError(400, "Field 'state' must be 1..256 printable characters");
+  }
+  return raw;
+}
+
+/**
+ * Strictly validate a loopback-only callback URL to prevent open redirects.
+ *
+ * Security invariants:
+ * - Scheme MUST be `http:` (never `https:`, `javascript:`, `data:`, etc.).
+ * - Hostname MUST be strictly `127.0.0.1` or `localhost` (never arbitrary hosts,
+ *   subdomains like `localhost.evil.com`, or non-loopback IPs).
+ * - Explicit numeric port in `1..65535` is required.
+ * - Userinfo (`user@`), backslashes (`\`, `%5c`), query strings, fragments,
+ *   double slashes (`//`), and path traversal (`..`, `%2e`, `%2f`) are rejected.
+ * - Reconstructs the canonical URL from validated components so parser
+ *   differentials cannot smuggle redirects.
+ */
+export function parseLoopbackCallbackUrl(
+  raw: unknown,
+  opts: { readonly requireCallbackPath?: boolean } = {},
+): string {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Callback URL must be a string");
+  }
+  if (
+    raw.length === 0 ||
+    raw.length > 2048 ||
+    /[\s\r\n\0\\@]/.test(raw) ||
+    /%5c|%2e|%2f/i.test(raw)
+  ) {
+    throw new HttpError(400, "Invalid loopback callback URL");
+  }
+
+  const rawMatch = LOOPBACK_CALLBACK_RAW_RE.exec(raw);
+  if (!rawMatch) {
+    throw new HttpError(
+      400,
+      "Callback URL must use http://127.0.0.1:<port>/... or http://localhost:<port>/...",
+    );
+  }
+
+  const host = (rawMatch[1] ?? "").toLowerCase();
+  const portNum = Number.parseInt(rawMatch[2] ?? "", 10);
+  const rawPath = rawMatch[3] ?? "";
+
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new HttpError(400, "Callback URL port must be between 1 and 65535");
+  }
+
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.includes("//") ||
+    rawPath.includes("..") ||
+    !SAFE_CALLBACK_PATH_RE.test(rawPath)
+  ) {
+    throw new HttpError(400, "Callback URL has an invalid path");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new HttpError(400, "Invalid loopback callback URL");
+  }
+
+  if (
+    parsed.protocol !== "http:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") ||
+    parsed.hostname !== host ||
+    parsed.pathname !== rawPath
+  ) {
+    throw new HttpError(400, "Invalid loopback callback URL");
+  }
+
+  if (opts.requireCallbackPath && parsed.pathname !== "/callback") {
+    throw new HttpError(
+      400,
+      "Callback URL must be http://127.0.0.1:<port>/callback or http://localhost:<port>/callback",
+    );
+  }
+
+  return `http://${host}:${portNum}${rawPath}`;
+}
+
+export function parseAuthStartInput(rawBody: unknown): AuthStartInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const email = parseNormalizedEmail(rawBody.email);
+  const callbackUrl =
+    rawBody.callbackUrl !== undefined
+      ? parseLoopbackCallbackUrl(rawBody.callbackUrl, { requireCallbackPath: true })
+      : undefined;
+  const state = parseAuthState(rawBody.state);
+
+  return {
+    email,
+    ...(callbackUrl !== undefined ? { callbackUrl } : {}),
+    ...(state !== undefined ? { state } : {}),
+  };
+}
+
+export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+
+  const deviceName = parseOptionalDeviceName(rawBody.deviceName);
+  const hasClaimFields = rawBody.claimToken !== undefined || rawBody.username !== undefined;
+  const hasCodeFields = rawBody.email !== undefined || rawBody.code !== undefined;
+
+  if (hasClaimFields && hasCodeFields) {
+    throw new HttpError(
+      400,
+      "Provide either { email, code } or { claimToken, username }, not both",
+    );
+  }
+
+  if (hasClaimFields) {
+    if (typeof rawBody.claimToken !== "string" || rawBody.claimToken.trim().length === 0) {
+      throw new HttpError(400, "Field 'claimToken' must be a non-empty string");
+    }
+    const claimToken = rawBody.claimToken.trim();
+    if (claimToken.length > 256 || /[\s\r\n\0]/.test(claimToken)) {
+      throw new HttpError(400, "Field 'claimToken' is malformed");
+    }
+    const username = parseUsername(rawBody.username);
+    return {
+      step: "claim_username",
+      claimToken,
+      username,
+      deviceName,
+    };
+  }
+
+  const email = parseNormalizedEmail(rawBody.email);
+  const code = parseAuthCode(rawBody.code);
+  return {
+    step: "verify_code",
+    email,
+    code,
+    deviceName,
+  };
+}
+
+function parseOptionalDeviceName(raw: unknown): string {
+  if (raw === undefined || raw === null) {
+    return "default";
+  }
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'deviceName' must be a string");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
+    throw new HttpError(400, "Field 'deviceName' must be 1..128 printable characters");
+  }
+  return trimmed;
+}
+
+/**
+ * Generate a cryptographically unbiased 6-digit numeric code (`000000`..`999999`).
+ */
+export function generateSixDigitCode(): string {
+  const range = 1_000_000;
+  const maxUnbiased = Math.floor(0x1_0000_0000 / range) * range;
+  const buf = new Uint32Array(1);
+  while (true) {
+    crypto.getRandomValues(buf);
+    const val = buf[0] ?? 0;
+    if (val < maxUnbiased) {
+      return String(val % range).padStart(6, "0");
+    }
+  }
+}
+
+/**
+ * Generate a single-use random username-claim token (256 bits of entropy).
+ */
+export function generateClaimToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return `mcpfs_claim_${base64UrlEncode(bytes)}`;
+}
+
+export async function hashAuthCode(email: string, code: string): Promise<string> {
+  return sha256Hex(`mcpfs:auth-code:v1:${email}:${code}`);
+}
+
+export async function hashClaimToken(claimToken: string): Promise<string> {
+  return sha256Hex(`mcpfs:claim-token:v1:${claimToken}`);
+}
+
+/**
+ * Constant-time comparison of two equal-length hex digests.
+ */
+export function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Derive a valid base username suggestion from a normalized email address.
+ * Always returns a string satisfying `VALID_USERNAME_RE`.
+ */
+export function deriveBaseUsername(email: string): string {
+  const local = email.split("@")[0] ?? "user";
+  let cleaned = local
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-")
+    .slice(0, 28)
+    .replace(/-+$/, "");
+
+  if (cleaned.length === 0) {
+    cleaned = "user";
+  } else if (cleaned.length < 3) {
+    cleaned = `${cleaned}-user`;
+  }
+
+  return VALID_USERNAME_RE.test(cleaned) ? cleaned : "user1";
+}
+
+export function buildMagicLinkUrl(
+  origin: string,
+  code: string,
+  callbackUrl: string,
+  state?: string,
+): string {
+  const params = new URLSearchParams();
+  params.set("code", code);
+  params.set("callback", callbackUrl);
+  if (state !== undefined) {
+    params.set("state", state);
+  }
+  return `${origin}/auth/click?${params.toString()}`;
+}
+
+export function buildSignInEmail(params: {
+  readonly to: string;
+  readonly from: string;
+  readonly code: string;
+  readonly magicLink?: string;
+  readonly expiresMinutes?: number;
+}): AuthEmailMessage {
+  const expiresMinutes = params.expiresMinutes ?? Math.floor(AUTH_CODE_TTL_SECONDS / 60);
+  const subject = `Your mcpfs sign-in code: ${params.code}`;
+
+  const textLines = [
+    "Hi,",
+    "",
+    `Your mcpfs sign-in code is: ${params.code}`,
+    "",
+  ];
+  if (params.magicLink) {
+    textLines.push("Or sign in with one click:", params.magicLink, "");
+  }
+  textLines.push(
+    `This code expires in ${expiresMinutes} minutes and can only be used once.`,
+    "If you didn't request this sign-in, you can safely ignore this email.",
+  );
+
+  const safeCode = escapeHtml(params.code);
+  const magicButtonHtml = params.magicLink
+    ? `<p style="margin:24px 0;">
+        <a href="${escapeHtml(params.magicLink)}" style="display:inline-block;padding:12px 20px;background:#111827;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:15px;">Sign in to mcpfs</a>
+      </p>
+      <p style="margin:0 0 20px;color:#4b5563;font-size:13px;">Or enter this code manually in your terminal:</p>`
+    : `<p style="margin:0 0 16px;color:#4b5563;font-size:14px;">Enter this code in your terminal to finish signing in:</p>`;
+
+  const html = `<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:32px 16px;background:#f9fafb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
+    <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:12px;padding:32px;">
+      <h1 style="margin:0 0 12px;font-size:20px;font-weight:600;">Sign in to mcpfs</h1>
+      ${magicButtonHtml}
+      <div style="display:inline-block;padding:14px 22px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:700;letter-spacing:6px;color:#111827;">${safeCode}</div>
+      <p style="margin:24px 0 0;color:#6b7280;font-size:13px;line-height:1.5;">This code expires in ${expiresMinutes} minutes and can only be used once. If you did not request this email, you can safely ignore it.</p>
+    </div>
+  </body>
+</html>`;
+
+  return {
+    from: { email: params.from, name: "mcpfs" },
+    to: params.to,
+    subject,
+    text: textLines.join("\n"),
+    html,
+  };
+}
+
+export function renderAuthClickHtml(code: string): string {
+  const safeCode = escapeHtml(code);
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>mcpfs sign-in code</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f9fafb; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      main { max-width: 420px; margin: 16px; padding: 32px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; text-align: center; }
+      h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; }
+      p { margin: 0 0 20px; color: #4b5563; font-size: 14px; line-height: 1.5; }
+      .code { display: inline-block; padding: 14px 24px; background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; font-weight: 700; letter-spacing: 6px; user-select: all; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Your mcpfs sign-in code</h1>
+      <p>Paste this code into your terminal to finish signing in.</p>
+      <div class="code">${safeCode}</div>
+    </main>
+  </body>
+</html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}

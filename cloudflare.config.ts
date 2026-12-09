@@ -12,9 +12,12 @@ export default defineConfig({
     env: {
       ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
       ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "AccountDO" }),
+      DIRECTORY: bindings.durableObject({ worker: "mcpfs", exportName: "DirectoryDO" }),
+      EMAIL: bindings.sendEmail(),
     },
     exports: {
       AccountDO: exports.durableObject({ storage: "sqlite" }),
+      DirectoryDO: exports.durableObject({ storage: "sqlite" }),
     },
   },
 });

@@ -363,6 +363,69 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
     const afterRevoke = await rawFetch("/api/whoami", { headers: authHeaders(deviceToken) });
     assert.equal(afterRevoke.status, 401, "Revoked device token must be rejected with 401");
 
+    console.log("10) Testing email magic-link signup, /auth/click, username claim, /u/:username/api/* & open-redirect guard...");
+    const evilCallback = ["https:", "", "evil.example.com", "steal"].join("/");
+    const badRedirect = await fetch(
+      `${BASE_URL}/auth/click?code=123456&callback=${encodeURIComponent(evilCallback)}`,
+      { redirect: "manual", headers: { Connection: "close" } },
+    );
+    assert.equal(badRedirect.status, 400, "Open redirect must be rejected with 400");
+
+    const callbackUrl = "http://127.0.0.1:49152/callback";
+    const authStart = await jsonFetch("/api/auth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "smoke-alice@example.com",
+        callbackUrl,
+        state: "smoke-state",
+      }),
+    });
+    assert.equal(authStart.ok, true);
+    const devCode = requireStr(authStart, "devCode");
+
+    const clickRedirect = await fetch(
+      `${BASE_URL}/auth/click?code=${encodeURIComponent(devCode)}&callback=${encodeURIComponent(callbackUrl)}&state=smoke-state`,
+      { redirect: "manual", headers: { Connection: "close" } },
+    );
+    assert.equal(clickRedirect.status, 302);
+    assert.equal(
+      clickRedirect.headers.get("Location"),
+      `${callbackUrl}?code=${devCode}&state=smoke-state`,
+    );
+
+    const stepA = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "smoke-alice@example.com", code: devCode }),
+    });
+    assert.equal(stepA.status, "needs_username");
+    const claimToken = requireStr(stepA, "claimToken");
+
+    const stepB = await jsonFetch("/api/auth/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        claimToken,
+        username: "smoke-alice",
+        deviceName: "smoke-e2e-email",
+      }),
+    });
+    assert.equal(stepB.status, "authenticated");
+    assert.equal(stepB.username, "smoke-alice");
+    assert.equal(stepB.apiBase, `${BASE_URL}/u/smoke-alice/api`);
+    const aliceToken = requireStr(stepB, "token");
+
+    const tenantBoot = await jsonFetch("/u/smoke-alice/api/bootstrap", {
+      headers: authHeaders(aliceToken),
+    });
+    assert.equal(tenantBoot.userId, "smoke-alice");
+
+    const crossTenant = await rawFetch("/u/other-user/api/bootstrap", {
+      headers: authHeaders(aliceToken),
+    });
+    assert.equal(crossTenant.status, 403, "Cross-tenant request must be rejected with 403");
+
     console.log("\nALL V2 E2E CHECKS PASSED!");
   } catch (err) {
     console.error("--- cf dev logs ---\n" + server.getLogs());
