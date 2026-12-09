@@ -1,5 +1,6 @@
 mod cli_daemon;
 mod cli_migrate;
+mod cli_uninstall;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,11 +18,13 @@ use cli_daemon::{
     DaemonCmdArgs, DaemonRefreshOutcome, cmd_daemon, cmd_daemon_restart, cmd_daemon_start,
     cmd_daemon_stop, cmd_logs, cmd_status, ensure_daemon_running, ensure_mountpoint_dir,
     install_launch_agent, notify_daemon_refresh, stop_running_daemon_quiet,
+    uninstall_launch_agent,
 };
 use cli_migrate::{MigrateArgs, cmd_migrate, maybe_offer_setup_migration};
+use cli_uninstall::{UninstallArgs, cmd_uninstall};
 use mcpfs::auth_flow::{
     CallbackHandoff, LoopbackAuthListener, McpAuthPollConfig, McpAuthPollOutcome, StdinLineReader,
-    poll_mcp_auth_status, wait_for_auth_code,
+    normalize_pasted_code, poll_mcp_auth_status, wait_for_auth_code,
 };
 use mcpfs::client::{
     AddServerRequest, ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse,
@@ -66,6 +69,12 @@ struct SetupArgs {
     /// Email address to sign in with
     #[arg(long)]
     email: Option<String>,
+    /// Send a sign-in code to --email and exit (step 1 of non-interactive setup)
+    #[arg(long, conflicts_with = "code")]
+    send_code: bool,
+    /// Complete sign-in with an email verification code without prompting (step 2)
+    #[arg(long)]
+    code: Option<String>,
     /// Username to claim for a new account
     #[arg(long)]
     username: Option<String>,
@@ -180,6 +189,8 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Unmount and remove local service, config, cache, credentials, and skills
+    Uninstall(UninstallArgs),
     /// Manage the background mount service (start, stop, restart, status, logs)
     #[command(alias = "_daemon")]
     Daemon(Box<DaemonCmdArgs>),
@@ -281,6 +292,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Status => cmd_status().await,
         Commands::Whoami => cmd_whoami().await,
         Commands::Logout { all } => cmd_logout(all).await,
+        Commands::Uninstall(args) => cmd_uninstall(args).await,
         Commands::Daemon(args) => cmd_daemon(*args).await,
         Commands::Start { mountpoint } => cmd_daemon_start(mountpoint).await,
         Commands::Stop => cmd_daemon_stop().await,
@@ -391,6 +403,7 @@ impl SetupInput {
         &mut self,
         username_flag: &mut Option<String>,
         suggested: &str,
+        used_suggested_fallback: &mut bool,
     ) -> Result<Option<String>> {
         if let Some(u) = username_flag.take().map(|s| s.trim().to_string())
             && !u.is_empty()
@@ -409,6 +422,10 @@ impl SetupInput {
                     format!("Choose a username [{suggested}]: ")
                 };
                 let Some(line) = prompt_line(stdin, &prompt).await? else {
+                    if !*used_suggested_fallback && !suggested.is_empty() {
+                        *used_suggested_fallback = true;
+                        return Ok(Some(suggested.to_string()));
+                    }
                     bail!("username required (pass --username <name> in non-interactive mode)");
                 };
                 let trimmed = line.trim();
@@ -431,9 +448,14 @@ impl SetupInput {
         username_flag: &mut Option<String>,
         ctx: UsernameClaimContext<'_>,
     ) -> Result<AuthCompleteResponse> {
+        let mut used_suggested_fallback = false;
         loop {
             let Some(candidate) = self
-                .next_username_candidate(username_flag, ctx.suggested_username)
+                .next_username_candidate(
+                    username_flag,
+                    ctx.suggested_username,
+                    &mut used_suggested_fallback,
+                )
                 .await?
             else {
                 continue;
@@ -480,6 +502,11 @@ impl SetupInput {
             .await?;
 
         ui.info("Check your inbox — click the sign-in link or paste the code below.");
+        if matches!(self, Self::Piped(_)) {
+            ui.remark(&format!(
+                "Or complete in a separate command: mcpfs setup --email {email} --code <CODE>"
+            ));
+        }
         if let Some(dev_code) = start_res
             .dev_code
             .as_deref()
@@ -771,7 +798,12 @@ async fn try_reuse_existing_session(
     args: &SetupArgs,
     server_origin: &str,
 ) -> Result<bool> {
-    if args.reauth || args.email.is_some() || args.username.is_some() {
+    if args.reauth
+        || args.send_code
+        || args.code.is_some()
+        || args.email.is_some()
+        || args.username.is_some()
+    {
         return Ok(false);
     }
     let Ok(mut cfg) = load_config() else {
@@ -833,6 +865,71 @@ async fn try_reuse_existing_session(
     Ok(true)
 }
 
+async fn cmd_setup_send_code(
+    ui: CliUi,
+    server_origin: &str,
+    email_arg: Option<String>,
+) -> Result<()> {
+    let email = email_arg
+        .map(|s| s.trim().to_string())
+        .filter(|s| looks_like_email(s))
+        .ok_or_else(|| anyhow::anyhow!("--email <address> is required with --send-code"))?;
+    let client = ApiClient::new(server_origin, "", None)?;
+    let start_res = client.auth_start(&email, None, None).await?;
+    let expires_mins = start_res.expires_in_seconds.max(60).div_ceil(60);
+    ui.success(&format!(
+        "Sign-in code sent to {email} (expires in {expires_mins}m)"
+    ));
+    if let Some(dev_code) = start_res
+        .dev_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ui.remark(&format!("(local dev code: {dev_code})"));
+    }
+    ui.step(&format!(
+        "Next: run `mcpfs setup --email {email} --code <CODE>`"
+    ));
+    ui.outro("Check your inbox for the code");
+    Ok(())
+}
+
+struct ResolvedSetupAuth {
+    email: String,
+    auth_code: SetupAuthCode,
+}
+
+async fn resolve_setup_auth_code(
+    ui: CliUi,
+    client: &ApiClient,
+    input: &mut SetupInput,
+    email_arg: Option<String>,
+    code_arg: Option<String>,
+) -> Result<ResolvedSetupAuth> {
+    if let Some(raw_code) = code_arg {
+        let email = email_arg
+            .map(|s| s.trim().to_string())
+            .filter(|s| looks_like_email(s))
+            .ok_or_else(|| anyhow::anyhow!("--email <address> is required with --code"))?;
+        let code = normalize_pasted_code(&raw_code);
+        if code.is_empty() {
+            bail!("--code must not be empty");
+        }
+        return Ok(ResolvedSetupAuth {
+            email,
+            auth_code: SetupAuthCode {
+                code,
+                handoff: None,
+            },
+        });
+    }
+    let listener = LoopbackAuthListener::bind().await?;
+    let email = input.resolve_email(email_arg).await?;
+    let auth_code = input.wait_for_code(ui, client, listener, &email).await?;
+    Ok(ResolvedSetupAuth { email, auth_code })
+}
+
 async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs");
@@ -841,12 +938,16 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     if try_reuse_existing_session(ui, &args, &server_origin).await? {
         return Ok(());
     }
-    let listener = LoopbackAuthListener::bind().await?;
-    let mut input = SetupInput::open(ui);
-    let email = input.resolve_email(args.email.take()).await?;
+
+    if args.send_code {
+        return cmd_setup_send_code(ui, &server_origin, args.email.take()).await;
+    }
 
     let client = ApiClient::new(&server_origin, "", None)?;
-    let auth_code = input.wait_for_code(ui, &client, listener, &email).await?;
+    let mut input = SetupInput::open(ui);
+    let ResolvedSetupAuth { email, auth_code } =
+        resolve_setup_auth_code(ui, &client, &mut input, args.email.take(), args.code.take())
+            .await?;
 
     let dev_name = default_device_name(args.device_name.take());
     let mut auth_res = client
@@ -1567,6 +1668,7 @@ async fn cmd_whoami() -> Result<()> {
 }
 
 async fn cmd_logout(all: bool) -> Result<()> {
+    let _ = uninstall_launch_agent();
     if let Ok(rec) = load_daemon_record()
         && is_daemon_alive(&rec)
     {

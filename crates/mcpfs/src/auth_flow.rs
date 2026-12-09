@@ -669,7 +669,11 @@ fn poll_stdin_ready(timeout_ms: i32) -> io::Result<bool> {
         }
         return Err(err);
     }
-    Ok(rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+    Ok(
+        rc > 0
+            && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

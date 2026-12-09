@@ -88,7 +88,9 @@ and hyphens for workspace names.
 Install globally with `npm install -g mcpfs-cli` or `cargo install mcpfs`.
 
 ```text
-mcpfs setup [--no-mount] [--no-skill] [--no-migrate]  Sign in and mount /Volumes/mcpfs
+mcpfs setup --email <email> --send-code               Step 1: send sign-in code (non-interactive)
+mcpfs setup --email <email> --code <CODE>             Step 2: finish sign-in & mount (non-interactive)
+mcpfs setup [--email <email>] [--mountpoint <dir>]    Sign in and mount /Volumes/mcpfs
 mcpfs migrate [--dry-run] [--yes] [--from <path>]     Import MCP servers from editor configs
 mcpfs add <name> <url> [--auth] [--header]            Connect an MCP server
 mcpfs ls                                              List connected MCP servers
@@ -97,6 +99,7 @@ mcpfs sync                                            Sync servers and update /V
 mcpfs status                                          Show mount, account, and workspaces
 mcpfs workspace ls | create | rm                      Manage workspaces
 mcpfs skill [--install]                               Print or install this agent skill
+mcpfs uninstall [--yes] [--keep-skills] [--all]       Unmount and remove local service, config & cache
 ```
 
 If a newly added server is missing or a tool signature changed, run `mcpfs sync`.

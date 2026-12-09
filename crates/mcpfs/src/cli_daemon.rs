@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
@@ -11,10 +11,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use mcpfs::config::{
-    CliConfig, DaemonLifecycleLock, DaemonRecord, daemon_log_path, dashboard_url_for_config,
-    default_mount_point, default_socket_path, is_daemon_alive, launch_agent_path, load_config,
-    load_daemon_record, remove_daemon_record_if_pid, render_launch_agent_plist, save_config,
-    servers_cache_dir, worktrees_root_dir,
+    CliConfig, DaemonLifecycleLock, DaemonRecord, LAUNCH_AGENT_LABEL, daemon_log_path,
+    dashboard_url_for_config, default_mount_point, default_socket_path, is_daemon_alive,
+    launch_agent_path, load_config, load_daemon_record, remove_daemon_record_if_pid,
+    render_launch_agent_plist, save_config, servers_cache_dir, worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::{DEFAULT_WRITE_DEBOUNCE, redact_url_credentials};
@@ -318,6 +318,32 @@ pub(crate) fn install_launch_agent(target: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn uninstall_launch_agent() -> Result<bool> {
+    if !cfg!(target_os = "macos") {
+        return Ok(false);
+    }
+    // SAFETY: getuid is an always-safe POSIX syscall with no pointer arguments.
+    let uid = unsafe { libc::getuid() };
+    let target = format!("gui/{uid}/{LAUNCH_AGENT_LABEL}");
+    let booted_out = Command::new("launchctl")
+        .args(["bootout", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let plist_path = launch_agent_path()?;
+    let removed_plist = match fs::remove_file(&plist_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err).with_context(|| format!("remove {}", plist_path.display()));
+        }
+    };
+    Ok(booted_out || removed_plist)
+}
+
 pub(crate) fn ensure_mountpoint_dir(target: &Path) -> Result<()> {
     if fs::create_dir_all(target).is_ok() {
         return Ok(());
@@ -332,6 +358,23 @@ pub(crate) fn ensure_mountpoint_dir(target: &Path) -> Result<()> {
     let uid = unsafe { libc::getuid() }.to_string();
     // SAFETY: getgid is an always-safe POSIX syscall with no pointer arguments.
     let gid = unsafe { libc::getgid() }.to_string();
+    if !io::stdin().is_terminal() {
+        let status = Command::new("sudo")
+            .args(["-n", "install", "-d", "-o", &uid, "-g", &gid, "-m", "755"])
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+        bail!(
+            "cannot create {} without administrator privileges in non-interactive mode — pass --mountpoint ~/mcpfs or run: sudo install -d -o {uid} -g {gid} -m 755 {}",
+            target.display(),
+            target.display()
+        );
+    }
     println!(
         "Creating {} (requires administrator privileges once)...",
         target.display()

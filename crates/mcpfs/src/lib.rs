@@ -12,3 +12,4 @@ pub mod secrets_input;
 pub mod socket;
 pub mod sync_core;
 pub mod ui;
+pub mod uninstall;
