@@ -120,6 +120,9 @@ function makeFakeAgentStorage() {
         const nowMs = Number(args[1]);
         return wrap(row && row.expires_at_ms > nowMs ? [{ expires_at_ms: row.expires_at_ms }] : []);
       }
+      if (q.startsWith("UPDATE call_log")) {
+        return wrap([]);
+      }
       if (q.startsWith("DELETE FROM device_sessions WHERE device_id = ?")) {
         sessions.delete(String(args[0]));
         return wrap([]);

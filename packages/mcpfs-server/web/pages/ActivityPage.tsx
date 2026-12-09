@@ -12,6 +12,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   apiRequest,
+  formatAuditDeviceLabel,
   formatExactTimestamp,
   formatRelativeTime,
   type AuditEntry,
@@ -134,10 +135,6 @@ function matchesAllSearchTerms(
     if (!matchesSearchTerm(entry, term)) return false;
   }
   return true;
-}
-
-function shortDeviceId(deviceId: string): string {
-  return deviceId.length > 14 ? `${deviceId.slice(0, 12)}…` : deviceId;
 }
 
 function sessionKindLabel(kind: SessionKind | undefined): {
@@ -329,7 +326,7 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
             const detailHref = `/activity/${encodeURIComponent(entry.id)}`;
             const kind = sessionKindLabel(entry.sessionKind);
             const KindIcon = kind?.icon;
-            const deviceLabel = entry.deviceName ?? shortDeviceId(entry.deviceId);
+            const deviceLabel = formatAuditDeviceLabel(entry.deviceName);
             return (
               <a
                 key={entry.id}
@@ -370,7 +367,7 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
                     <ServerIcon size={11} aria-hidden="true" />
                     <span>{entry.server}</span>
                   </span>
-                  <span className="audit-chip audit-chip-device" title={entry.deviceId}>
+                  <span className="audit-chip audit-chip-device" title={deviceLabel}>
                     <LaptopIcon size={11} aria-hidden="true" />
                     <span>{deviceLabel}</span>
                   </span>

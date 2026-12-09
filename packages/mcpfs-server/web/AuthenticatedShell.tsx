@@ -197,7 +197,6 @@ export function AuthenticatedShell({
             <ActivityDetailPage
               activityId={extractActivityDetailId(pathname) ?? ""}
               onNavigate={(to) => onNavigate(to)}
-              onNotify={showToast}
             />
           ) : pathname === "/settings" ? (
             <SettingsPage

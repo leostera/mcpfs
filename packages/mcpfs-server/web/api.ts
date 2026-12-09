@@ -360,6 +360,15 @@ export function formatExactTimestamp(iso: string | undefined): string {
   });
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function formatAuditDeviceLabel(deviceName: string | undefined): string {
+  const trimmed = deviceName?.trim() ?? "";
+  if (trimmed && !UUID_RE.test(trimmed)) return trimmed;
+  return "Removed device";
+}
+
 export function summarizeUserAgent(ua: string | undefined): string | null {
   if (!ua) return null;
   const browser = /Edg\//.test(ua)

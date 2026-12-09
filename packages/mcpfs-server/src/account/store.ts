@@ -635,8 +635,106 @@ export function touchDeviceSessionLastSeen(
   return true;
 }
 
+export function backfillCallLogForDeviceId(sql: SqlExecLike, deviceId: string): void {
+  sql.exec(
+    `UPDATE call_log
+     SET device_name = COALESCE(
+           device_name,
+           (SELECT device_name FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         ),
+         session_kind = COALESCE(
+           session_kind,
+           (SELECT kind FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         )
+     WHERE device_id = ?
+       AND (device_name IS NULL OR session_kind IS NULL)`,
+    deviceId,
+  );
+}
+
+export function backfillCallLogForDedupedSessions(
+  sql: SqlExecLike,
+  kind: SessionKind,
+  deviceName: string,
+): void {
+  sql.exec(
+    `UPDATE call_log
+     SET device_name = COALESCE(
+           device_name,
+           (SELECT device_name FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         ),
+         session_kind = COALESCE(
+           session_kind,
+           (SELECT kind FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         )
+     WHERE (device_name IS NULL OR session_kind IS NULL)
+       AND device_id IN (
+         SELECT device_id FROM device_sessions
+         WHERE kind = ? AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))
+       )`,
+    kind,
+    deviceName,
+  );
+}
+
+export function backfillCallLogForAllSessions(
+  sql: SqlExecLike,
+  exceptDeviceId?: string,
+): void {
+  if (exceptDeviceId) {
+    sql.exec(
+      `UPDATE call_log
+       SET device_name = COALESCE(
+             device_name,
+             (SELECT device_name FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+           ),
+           session_kind = COALESCE(
+             session_kind,
+             (SELECT kind FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+           )
+       WHERE (device_name IS NULL OR session_kind IS NULL)
+         AND device_id != ?
+         AND device_id IN (SELECT device_id FROM device_sessions)`,
+      exceptDeviceId,
+    );
+    return;
+  }
+  sql.exec(
+    `UPDATE call_log
+     SET device_name = COALESCE(
+           device_name,
+           (SELECT device_name FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         ),
+         session_kind = COALESCE(
+           session_kind,
+           (SELECT kind FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         )
+     WHERE (device_name IS NULL OR session_kind IS NULL)
+       AND device_id IN (SELECT device_id FROM device_sessions)`,
+  );
+}
+
+export function backfillCallLogForExpiredSessions(sql: SqlExecLike, nowMs: number): void {
+  sql.exec(
+    `UPDATE call_log
+     SET device_name = COALESCE(
+           device_name,
+           (SELECT device_name FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         ),
+         session_kind = COALESCE(
+           session_kind,
+           (SELECT kind FROM device_sessions WHERE device_sessions.device_id = call_log.device_id)
+         )
+     WHERE (device_name IS NULL OR session_kind IS NULL)
+       AND device_id IN (
+         SELECT device_id FROM device_sessions WHERE expires_at_ms <= ?
+       )`,
+    nowMs,
+  );
+}
+
 export function insertDeviceSessionAtomic(
-  storage: DurableObjectStorage,
+  storage: { readonly sql: SqlExecLike; transactionSync<T>(fn: () => T): T },
   row: {
     readonly deviceId: string;
     readonly deviceName: string;
@@ -650,6 +748,7 @@ export function insertDeviceSessionAtomic(
 ): void {
   storage.transactionSync(() => {
     if (row.kind !== "web") {
+      backfillCallLogForDedupedSessions(storage.sql, row.kind, row.deviceName);
       // Enforce at most one active grant per (kind, device_name) per account so
       // re-running CLI setup or re-authorizing an OAuth client replaces its own
       // previous grant atomically without evicting sessions of another kind
@@ -684,11 +783,12 @@ export function insertDeviceSessionAtomic(
 }
 
 export function revokeSessionAndPauseAgentAtomic(
-  storage: DurableObjectStorage,
+  storage: { readonly sql: SqlExecLike; transactionSync<T>(fn: () => T): T },
   deviceId: string,
   nowIso: string,
 ): boolean {
   return storage.transactionSync(() => {
+    backfillCallLogForDeviceId(storage.sql, deviceId);
     const rows = storage.sql
       .exec<{ [key: string]: SqlStorageValue; device_id: string }>(
         "DELETE FROM device_sessions WHERE device_id = ? RETURNING device_id",
@@ -708,11 +808,12 @@ export function revokeSessionAndPauseAgentAtomic(
 }
 
 export function revokeAllSessionsAndPauseAgentsAtomic(
-  storage: DurableObjectStorage,
+  storage: { readonly sql: SqlExecLike; transactionSync<T>(fn: () => T): T },
   nowIso: string,
   exceptDeviceId?: string,
 ): number {
   return storage.transactionSync(() => {
+    backfillCallLogForAllSessions(storage.sql, exceptDeviceId);
     if (exceptDeviceId) {
       const countRows = storage.sql
         .exec<{ [key: string]: SqlStorageValue; count: number }>(
@@ -749,11 +850,12 @@ export function revokeAllSessionsAndPauseAgentsAtomic(
 }
 
 export function pruneExpiredSessionsAndPauseAgentsAtomic(
-  storage: DurableObjectStorage,
+  storage: { readonly sql: SqlExecLike; transactionSync<T>(fn: () => T): T },
   nowMs: number,
 ): void {
   const nowIso = new Date(nowMs).toISOString();
   storage.transactionSync(() => {
+    backfillCallLogForExpiredSessions(storage.sql, nowMs);
     storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", nowMs);
     storage.sql.exec(
       `UPDATE agents
@@ -895,6 +997,7 @@ export function consumeAndExchangeOAuthCodeAtomic(
       return { ok: false as const, reason: "Invalid PKCE code_verifier" };
     }
 
+    backfillCallLogForDedupedSessions(storage.sql, "oauth", row.client_name);
     storage.sql.exec(
       `DELETE FROM device_sessions
        WHERE kind = 'oauth' AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,

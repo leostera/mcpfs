@@ -35,6 +35,7 @@ import {
   resolveDecryptedProviderCredential,
 } from "./providers";
 import {
+  backfillCallLogForDeviceId,
   ensureAccountMetaRow,
   normalizeAllowedServers,
   queryEarliestSessionExpiry,
@@ -750,6 +751,7 @@ async function updateAgent(params: {
     storage.transactionSync(() => {
       if (nextStatus === "paused") {
         if (current.session_device_id) {
+          backfillCallLogForDeviceId(storage.sql, current.session_device_id);
           storage.sql.exec(
             "DELETE FROM device_sessions WHERE device_id = ?",
             current.session_device_id,
@@ -759,6 +761,7 @@ async function updateAgent(params: {
         nextMcpTokenEnc = null;
       } else if (minted) {
         if (current.session_device_id) {
+          backfillCallLogForDeviceId(storage.sql, current.session_device_id);
           storage.sql.exec(
             "DELETE FROM device_sessions WHERE device_id = ?",
             current.session_device_id,
@@ -839,6 +842,7 @@ async function deleteAgent(params: {
     }
     storage.transactionSync(() => {
       if (existing.session_device_id) {
+        backfillCallLogForDeviceId(storage.sql, existing.session_device_id);
         storage.sql.exec(
           "DELETE FROM device_sessions WHERE device_id = ?",
           existing.session_device_id,

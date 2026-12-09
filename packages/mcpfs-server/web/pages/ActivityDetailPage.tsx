@@ -4,8 +4,6 @@ import {
   ArrowUpRightIcon,
   BotIcon,
   CheckCircle2Icon,
-  CheckIcon,
-  CopyIcon,
   GlobeIcon,
   LaptopIcon,
   ShieldCheckIcon,
@@ -14,6 +12,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
   apiRequest,
+  formatAuditDeviceLabel,
   formatExactTimestamp,
   formatRelativeTime,
   summarizeUserAgent,
@@ -25,7 +24,6 @@ import {
 interface ActivityDetailPageProps {
   readonly activityId: string;
   readonly onNavigate: (to: string) => void;
-  readonly onNotify: (msg: string) => void;
 }
 
 function sessionKindMeta(kind: SessionKind | undefined): {
@@ -50,13 +48,11 @@ function quoteFilterValue(raw: string): string {
 export function ActivityDetailPage({
   activityId,
   onNavigate,
-  onNotify,
 }: ActivityDetailPageProps) {
   const [entry, setEntry] = useState<AuditEntry | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState(false);
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
@@ -84,18 +80,6 @@ export function ActivityDetailPage({
     void loadDetail();
   }, [loadDetail]);
 
-  async function handleCopyId() {
-    if (!entry) return;
-    try {
-      await navigator.clipboard.writeText(entry.id);
-      setCopiedId(true);
-      onNotify("Copied activity ID");
-      window.setTimeout(() => setCopiedId(false), 1800);
-    } catch {
-      onNotify("Could not copy to clipboard");
-    }
-  }
-
   function handleNavClick(e: React.MouseEvent, to: string) {
     if (!isPlainLeftClick(e)) return;
     e.preventDefault();
@@ -104,12 +88,15 @@ export function ActivityDetailPage({
 
   const kindMeta = sessionKindMeta(entry?.sessionKind);
   const KindIcon = kindMeta?.icon;
+  const deviceLabel = formatAuditDeviceLabel(entry?.deviceName);
   const deviceFilterQuery = entry
-    ? `device:${quoteFilterValue(entry.deviceName ?? entry.deviceId)}`
+    ? `device:${quoteFilterValue(entry.deviceName?.trim() || entry.deviceId)}`
     : "";
   const deviceFilterHref = `/activity?q=${encodeURIComponent(deviceFilterQuery)}`;
   const agentHref = entry?.agentId ? `/agents/${encodeURIComponent(entry.agentId)}` : "/agents";
   const uaSummary = summarizeUserAgent(entry?.userAgent);
+  const hasLocationOrIp = Boolean(entry?.location || entry?.ip);
+  const hasUserAgent = Boolean(uaSummary || entry?.userAgent);
 
   return (
     <section className="page-container activity-detail-page" aria-label="Activity detail">
@@ -192,26 +179,8 @@ export function ActivityDetailPage({
             <dl className="activity-meta-list">
               <div className="activity-meta-row">
                 <dt className="activity-meta-label">Activity ID</dt>
-                <dd className="activity-meta-value activity-id-value">
+                <dd className="activity-meta-value">
                   <code className="mono activity-code-break">{entry.id}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost-sm activity-copy-btn"
-                    onClick={() => void handleCopyId()}
-                    aria-label="Copy activity ID"
-                  >
-                    {copiedId ? (
-                      <>
-                        <CheckIcon size={13} aria-hidden="true" />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <CopyIcon size={13} aria-hidden="true" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
                 </dd>
               </div>
 
@@ -237,20 +206,14 @@ export function ActivityDetailPage({
               </div>
 
               <div className="activity-meta-row">
-                <dt className="activity-meta-label">Machine / Device</dt>
-                <dd className="activity-meta-value activity-device-value">
-                  <div className="activity-device-lines">
-                    {entry.deviceName ? (
-                      <span className="activity-device-primary">{entry.deviceName}</span>
-                    ) : null}
-                    <code className="mono activity-device-id">{entry.deviceId}</code>
-                  </div>
+                <dt className="activity-meta-label">Device</dt>
+                <dd className="activity-meta-value">
                   <a
                     href={deviceFilterHref}
                     className="activity-inline-link"
                     onClick={(e) => handleNavClick(e, deviceFilterHref)}
                   >
-                    <span>Filter activity</span>
+                    <span>{deviceLabel}</span>
                     <ArrowUpRightIcon size={13} aria-hidden="true" />
                   </a>
                 </dd>
@@ -273,41 +236,40 @@ export function ActivityDetailPage({
                 </div>
               ) : null}
 
-              <div className="activity-meta-row">
-                <dt className="activity-meta-label">Session type</dt>
-                <dd className="activity-meta-value">
-                  {kindMeta && KindIcon ? (
+              {kindMeta && KindIcon ? (
+                <div className="activity-meta-row">
+                  <dt className="activity-meta-label">Session type</dt>
+                  <dd className="activity-meta-value">
                     <span className={`kind-badge kind-${entry.sessionKind}`}>
                       <KindIcon size={12} aria-hidden="true" style={{ marginRight: 4 }} />
                       {kindMeta.label}
                     </span>
-                  ) : (
-                    <span className="muted-sm">Unknown</span>
-                  )}
-                </dd>
-              </div>
+                  </dd>
+                </div>
+              ) : null}
 
-              <div className="activity-meta-row">
-                <dt className="activity-meta-label">Location &amp; IP</dt>
-                <dd className="activity-meta-value activity-location-value">
-                  {entry.location ? <span>{entry.location}</span> : null}
-                  {entry.ip ? <code className="mono">{entry.ip}</code> : null}
-                  {!entry.location && !entry.ip ? <span className="muted-sm">—</span> : null}
-                </dd>
-              </div>
+              {hasLocationOrIp ? (
+                <div className="activity-meta-row">
+                  <dt className="activity-meta-label">Location &amp; IP</dt>
+                  <dd className="activity-meta-value activity-location-value">
+                    {entry.location ? <span>{entry.location}</span> : null}
+                    {entry.ip ? <code className="mono">{entry.ip}</code> : null}
+                  </dd>
+                </div>
+              ) : null}
 
-              <div className="activity-meta-row">
-                <dt className="activity-meta-label">Client / User-Agent</dt>
-                <dd className="activity-meta-value">
-                  {uaSummary ? (
-                    <span title={entry.userAgent}>{uaSummary}</span>
-                  ) : entry.userAgent ? (
-                    <span className="activity-code-break">{entry.userAgent}</span>
-                  ) : (
-                    <span className="muted-sm">—</span>
-                  )}
-                </dd>
-              </div>
+              {hasUserAgent ? (
+                <div className="activity-meta-row">
+                  <dt className="activity-meta-label">Client / User-Agent</dt>
+                  <dd className="activity-meta-value">
+                    {uaSummary ? (
+                      <span title={entry.userAgent}>{uaSummary}</span>
+                    ) : (
+                      <span className="activity-code-break">{entry.userAgent}</span>
+                    )}
+                  </dd>
+                </div>
+              ) : null}
 
               <div className="activity-meta-row">
                 <dt className="activity-meta-label">Recorded at</dt>

@@ -31,6 +31,7 @@ import {
 } from "./account/mcp-oauth-as";
 import {
   allocateNextOAuthGeneration,
+  backfillCallLogForExpiredSessions,
   bumpAccountConfigVersion,
   consumeAndExchangeOAuthCodeAtomic,
   consumeWebHandoffRow,
@@ -1906,7 +1907,9 @@ async function reconcileAccountDurability(
   const isImminentWakeup = alarmAt !== null && alarmAt >= now - 60_000 && alarmAt <= now + 5_000;
   if (alarmAt === null || alarmAt < now - 60_000) {
     // Immediately purge already-expired rows that missed their alarm during an outage/eviction,
+    // preserving human device names in historical call_log rows before deleting sessions,
     // and clear any wedged past physical alarm so DurabilityScheduler re-arms a fresh future alarm.
+    backfillCallLogForExpiredSessions(storage.sql, now);
     storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", now);
     storage.sql.exec("DELETE FROM call_log WHERE at_ms <= ?", now - CALL_LOG_RETENTION_MS);
     pruneExpiredPendingOAuthRows(storage.sql, now);

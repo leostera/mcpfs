@@ -18,8 +18,11 @@ import { runAuditedRpcCall } from "../src/account/repos";
 import {
   ensureAccountSchema,
   getAuditCallOrThrow,
+  insertDeviceSessionAtomic,
+  pruneExpiredSessionsAndPauseAgentsAtomic,
   queryAuditCalls,
   readAuditCallById,
+  revokeSessionAndPauseAgentAtomic,
   shouldRefreshSessionActivity,
   type SqlExecLike,
 } from "../src/account/store";
@@ -1106,7 +1109,9 @@ function makeRealSqliteStorage(): { db: DatabaseSync; sql: SqlExecLike } {
       );
       const upper = trimmed.toUpperCase();
       const rawRows: unknown[] =
-        upper.startsWith("SELECT") || upper.startsWith("PRAGMA")
+        upper.startsWith("SELECT") ||
+        upper.startsWith("PRAGMA") ||
+        upper.includes(" RETURNING ")
           ? stmt.all(...params)
           : (stmt.run(...params), []);
       const rows: T[] = [];
@@ -1322,6 +1327,109 @@ describe("activity IDs, metadata enrichment, backfill, and routes", () => {
 
     expect(readAuditCallById(sql, "legacy-uuid-1234")).toEqual(listed[0]);
     expect(readAuditCallById(sql, "act_nonexistent00000000000")).toBeNull();
+  });
+
+  it("backfills call_log.device_name and session_kind before revoking, deduping, or pruning device_sessions", () => {
+    const { sql } = makeRealSqliteStorage();
+    ensureAccountSchema(sql);
+    const storage = {
+      sql,
+      transactionSync: <T,>(fn: () => T): T => fn(),
+    };
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // 1. Revoking a session preserves device_name and session_kind on legacy call_log rows
+    sql.exec(
+      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      "dev-revoke-1",
+      "Mac Studio",
+      "device",
+      "hash-revoke",
+      nowIso,
+      nowMs + 60_000,
+    );
+    sql.exec(
+      `INSERT INTO call_log (id, device_id, server, tool, duration_ms, is_error, at_ms, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "act_revoke00000000000000",
+      "dev-revoke-1",
+      "github",
+      "list_prs",
+      15,
+      0,
+      nowMs,
+      nowIso,
+    );
+    expect(revokeSessionAndPauseAgentAtomic(storage, "dev-revoke-1", nowIso)).toBe(true);
+    const afterRevoke = readAuditCallById(sql, "act_revoke00000000000000");
+    expect(afterRevoke?.deviceName).toBe("Mac Studio");
+    expect(afterRevoke?.sessionKind).toBe("cli");
+
+    // 2. Re-logging (dedup) preserves device_name and session_kind before replacing the old session
+    sql.exec(
+      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      "dev-dedup-old",
+      "Work Laptop",
+      "cli",
+      "hash-dedup-old",
+      nowIso,
+      nowMs + 60_000,
+    );
+    sql.exec(
+      `INSERT INTO call_log (id, device_id, server, tool, duration_ms, is_error, at_ms, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "act_dedup000000000000000",
+      "dev-dedup-old",
+      "linear",
+      "list_issues",
+      22,
+      0,
+      nowMs,
+      nowIso,
+    );
+    insertDeviceSessionAtomic(storage, {
+      deviceId: "dev-dedup-new",
+      deviceName: "Work Laptop",
+      kind: "cli",
+      tokenHash: "hash-dedup-new",
+      createdAt: nowIso,
+      expiresAtMs: nowMs + 120_000,
+      allowedServersJson: null,
+    });
+    const afterDedup = readAuditCallById(sql, "act_dedup000000000000000");
+    expect(afterDedup?.deviceName).toBe("Work Laptop");
+    expect(afterDedup?.sessionKind).toBe("cli");
+
+    // 3. Pruning expired sessions preserves device_name and session_kind before deleting
+    sql.exec(
+      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      "dev-expired-1",
+      "Claude Code",
+      "oauth",
+      "hash-exp",
+      nowIso,
+      nowMs - 1_000,
+    );
+    sql.exec(
+      `INSERT INTO call_log (id, device_id, server, tool, duration_ms, is_error, at_ms, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "act_expired0000000000000",
+      "dev-expired-1",
+      "mcpfs",
+      "search_tools",
+      11,
+      0,
+      nowMs - 5_000,
+      nowIso,
+    );
+    pruneExpiredSessionsAndPauseAgentsAtomic(storage, nowMs);
+    const afterPrune = readAuditCallById(sql, "act_expired0000000000000");
+    expect(afterPrune?.deviceName).toBe("Claude Code");
+    expect(afterPrune?.sessionKind).toBe("oauth");
   });
 
   it("serves GET /api/audit/:id (200, 404, 403 scoped) and /activity/* SPA routes", async () => {
