@@ -1,6 +1,6 @@
 /**
- * Interactive /Volumes/mcpfs/ file-tree viewer + editor, folder guide, secret-safety summary,
- * and comparison table shown on mcpfs.leostera.dev.
+ * Interactive macOS Finder lookalike for /Volumes/mcpfs/, folder guide, secret-safety summary,
+ * and comparison table shown on mcpfs.xyz.
  */
 import { esc } from './html.ts';
 import { paintCode } from './sessions.ts';
@@ -27,8 +27,10 @@ export interface CapabilityRow {
 export interface TreeFile {
   readonly id: string;
   readonly name: string;
+  readonly folder: 'servers' | 'skills' | 'workspace';
   readonly path: string;
-  readonly mode: 'read-only' | 'read-write';
+  readonly kindLabel: string;
+  readonly mode: 'Read-only' | 'Read-write';
   readonly depth: number;
   readonly content: string;
 }
@@ -41,8 +43,10 @@ export const TREE_FILES: readonly TreeFile[] = [
   {
     id: 'linear-index',
     name: 'index.ts',
+    folder: 'servers',
     path: '/Volumes/mcpfs/servers/linear/index.ts',
-    mode: 'read-only',
+    kindLabel: 'TypeScript',
+    mode: 'Read-only',
     depth: 2,
     content: `export { listIssues } from "./listIssues.ts";
 export { createIssue } from "./createIssue.ts";
@@ -55,8 +59,10 @@ export default { listIssues, createIssue };`,
   {
     id: 'linear-list',
     name: 'listIssues.ts',
+    folder: 'servers',
     path: '/Volumes/mcpfs/servers/linear/listIssues.ts',
-    mode: 'read-only',
+    kindLabel: 'TypeScript',
+    mode: 'Read-only',
     depth: 2,
     content: `import { callTool } from "../../client.ts";
 
@@ -80,8 +86,10 @@ export async function listIssues(input: ListIssuesInput): Promise<Issue[]> {
   {
     id: 'linear-create',
     name: 'createIssue.ts',
+    folder: 'servers',
     path: '/Volumes/mcpfs/servers/linear/createIssue.ts',
-    mode: 'read-only',
+    kindLabel: 'TypeScript',
+    mode: 'Read-only',
     depth: 2,
     content: `import { callTool } from "../../client.ts";
 
@@ -99,8 +107,10 @@ export async function createIssue(input: CreateIssueInput) {
   {
     id: 'cfdocs-index',
     name: 'index.ts',
+    folder: 'servers',
     path: '/Volumes/mcpfs/servers/cfdocs/index.ts',
-    mode: 'read-only',
+    kindLabel: 'TypeScript',
+    mode: 'Read-only',
     depth: 2,
     content: `import { callTool } from "../../client.ts";
 
@@ -113,8 +123,10 @@ export default { searchDocs };`,
   {
     id: 'skill-md',
     name: 'SKILL.md',
+    folder: 'skills',
     path: '/Volumes/mcpfs/skills/triage-urgent/SKILL.md',
-    mode: 'read-write',
+    kindLabel: 'Markdown',
+    mode: 'Read-write',
     depth: 2,
     content: `# Triage Urgent Issues
 
@@ -127,8 +139,10 @@ Use this skill whenever asked to review urgent engineering work.
   {
     id: 'skill-run',
     name: 'run.ts',
+    folder: 'skills',
     path: '/Volumes/mcpfs/skills/triage-urgent/run.ts',
-    mode: 'read-write',
+    kindLabel: 'TypeScript',
+    mode: 'Read-write',
     depth: 2,
     content: `import { writeFile } from "node:fs/promises";
 import linear from "../../servers/linear";
@@ -142,8 +156,10 @@ await writeFile("/Volumes/mcpfs/workspace/eng-sprint-42/digest.md", md);`,
   {
     id: 'ws-digest',
     name: 'digest.md',
+    folder: 'workspace',
     path: '/Volumes/mcpfs/workspace/eng-sprint-42/digest.md',
-    mode: 'read-write',
+    kindLabel: 'Markdown',
+    mode: 'Read-write',
     depth: 2,
     content: `# ENG Sprint 42 — Urgent Issues
 
@@ -154,8 +170,10 @@ await writeFile("/Volumes/mcpfs/workspace/eng-sprint-42/digest.md", md);`,
   {
     id: 'ws-timeline',
     name: 'timeline.md',
+    folder: 'workspace',
     path: '/Volumes/mcpfs/workspace/incident-881/timeline.md',
-    mode: 'read-write',
+    kindLabel: 'Markdown',
+    mode: 'Read-write',
     depth: 2,
     content: `# Incident 881 Timeline
 
@@ -172,21 +190,21 @@ function byId(id: string): TreeFile {
 }
 
 export const TREE_ENTRIES: readonly TreeEntry[] = [
-  { kind: 'dir', name: 'servers/', depth: 0 },
-  { kind: 'dir', name: 'linear/', depth: 1 },
+  { kind: 'dir', name: 'servers', depth: 0 },
+  { kind: 'dir', name: 'linear', depth: 1 },
   { kind: 'file', file: byId('linear-index') },
   { kind: 'file', file: byId('linear-list') },
   { kind: 'file', file: byId('linear-create') },
-  { kind: 'dir', name: 'cfdocs/', depth: 1 },
+  { kind: 'dir', name: 'cfdocs', depth: 1 },
   { kind: 'file', file: byId('cfdocs-index') },
-  { kind: 'dir', name: 'skills/', depth: 0 },
-  { kind: 'dir', name: 'triage-urgent/', depth: 1 },
+  { kind: 'dir', name: 'skills', depth: 0 },
+  { kind: 'dir', name: 'triage-urgent', depth: 1 },
   { kind: 'file', file: byId('skill-md') },
   { kind: 'file', file: byId('skill-run') },
-  { kind: 'dir', name: 'workspace/', depth: 0 },
-  { kind: 'dir', name: 'eng-sprint-42/', depth: 1 },
+  { kind: 'dir', name: 'workspace', depth: 0 },
+  { kind: 'dir', name: 'eng-sprint-42', depth: 1 },
   { kind: 'file', file: byId('ws-digest') },
-  { kind: 'dir', name: 'incident-881/', depth: 1 },
+  { kind: 'dir', name: 'incident-881', depth: 1 },
   { kind: 'file', file: byId('ws-timeline') },
 ];
 
@@ -232,49 +250,71 @@ export const CAPABILITIES: readonly CapabilityRow[] = [
   { capability: 'No per-agent MCP config required', mounted: 'yes', cloned: 'yes', direct: 'no' },
 ];
 
-function renderNumberedCode(content: string): string {
-  const highlighted = paintCode(content).split('\n');
-  return highlighted
+function renderCodeLines(content: string): string {
+  return paintCode(content)
+    .split('\n')
     .map(
       (line, index) =>
-        `<span class="code-line"><span class="ln" aria-hidden="true">${index + 1}</span><span>${line || ' '}</span></span>`,
+        `<div class="ql-line"><span class="ln" aria-hidden="true">${index + 1}</span><span class="src">${line || ' '}</span></div>`,
     )
-    .join('\n');
+    .join('');
+}
+
+function renderPathSegments(path: string): string {
+  return path
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((segment) => `<span>${esc(segment)}</span>`)
+    .join('<span class="sep" aria-hidden="true">›</span>');
 }
 
 export function renderFileExplorer(): string {
   const defaultId = 'linear-list';
-  const sidebarItems = TREE_ENTRIES.map((entry) => {
+  const activeFile = byId(defaultId);
+
+  const listItems = TREE_ENTRIES.map((entry) => {
     if (entry.kind === 'dir') {
-      return `        <div class="tree-dir d${entry.depth}" aria-hidden="true"><span class="chev">▾</span>${esc(entry.name)}</div>`;
+      return `          <div class="finder-dir d${entry.depth}" aria-hidden="true"><span class="chev">▾</span><span class="ico-folder"></span><span>${esc(entry.name)}</span></div>`;
     }
     const { file } = entry;
     const selected = file.id === defaultId;
-    return `        <button type="button" class="tree-file d${file.depth}" role="tab" id="file-tab-${file.id}" aria-controls="file-panel-${file.id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}" data-file-path="${esc(file.path)}" data-file-mode="${esc(file.mode)}">${esc(file.name)}</button>`;
+    return `          <button type="button" class="finder-file d${file.depth}" role="tab" id="file-tab-${file.id}" aria-controls="file-panel-${file.id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}" data-file-path="${esc(file.path)}" data-file-name="${esc(file.name)}" data-file-kind="${esc(file.kindLabel)}" data-file-mode="${esc(file.mode)}" data-file-folder="${file.folder}"><span class="ico-file" aria-hidden="true"></span><span>${esc(file.name)}</span></button>`;
   }).join('\n');
-
-  const activeFile = byId(defaultId);
 
   const panels = TREE_FILES.map((file) => {
     const selected = file.id === defaultId;
-    return `        <pre class="tree-code" role="tabpanel" id="file-panel-${file.id}" aria-labelledby="file-tab-${file.id}"${selected ? '' : ' hidden'}><code>${renderNumberedCode(file.content)}</code></pre>`;
+    return `          <div class="ql-code" role="tabpanel" id="file-panel-${file.id}" aria-labelledby="file-tab-${file.id}"${selected ? '' : ' hidden'}>${renderCodeLines(file.content)}</div>`;
   }).join('\n');
 
-  return `    <div class="tree-viewer">
-      <div class="tree-bar">
-        <div class="tree-bar-dots" aria-hidden="true"><i></i><i></i><i></i></div>
-        <span class="tree-path" data-tree-path>${esc(activeFile.path)}</span>
-        <span class="tree-mode" data-tree-mode>${esc(activeFile.mode)}</span>
+  return `    <div class="finder">
+      <div class="finder-toolbar">
+        <div class="finder-lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+        <span class="finder-title">mcpfs</span>
+        <span class="finder-perm" data-finder-mode>${esc(activeFile.mode)}</span>
       </div>
-      <div class="tree-body">
-        <div class="tree-sidebar" role="tablist" aria-orientation="vertical" aria-label="/Volumes/mcpfs/ files">
-          <div class="tree-root" aria-hidden="true">/Volumes/mcpfs/</div>
-${sidebarItems}
+      <div class="finder-body">
+        <aside class="finder-sidebar" aria-label="Finder locations">
+          <div class="finder-group">Locations</div>
+          <div class="finder-loc active"><span class="ico-vol" aria-hidden="true"></span><span>mcpfs</span></div>
+          <div class="finder-group">Folders</div>
+          <button type="button" class="finder-jump active" data-jump-file="file-tab-linear-list" data-jump-folder="servers"><span class="ico-folder" aria-hidden="true"></span><span>servers</span></button>
+          <button type="button" class="finder-jump" data-jump-file="file-tab-skill-md" data-jump-folder="skills"><span class="ico-folder" aria-hidden="true"></span><span>skills</span></button>
+          <button type="button" class="finder-jump" data-jump-file="file-tab-ws-digest" data-jump-folder="workspace"><span class="ico-folder" aria-hidden="true"></span><span>workspace</span></button>
+        </aside>
+        <div class="finder-list" role="tablist" aria-orientation="vertical" aria-label="/Volumes/mcpfs/ files">
+${listItems}
         </div>
-        <div class="tree-editor">
+        <div class="finder-preview">
+          <div class="ql-head">
+            <strong data-finder-name>${esc(activeFile.name)}</strong>
+            <span data-finder-kind>${esc(activeFile.kindLabel)}</span>
+          </div>
+          <div class="ql-body">
 ${panels}
+          </div>
         </div>
       </div>
+      <div class="finder-pathbar" data-finder-pathbar>${renderPathSegments(activeFile.path)}</div>
     </div>`;
 }
 

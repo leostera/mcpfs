@@ -26,7 +26,7 @@ for (const button of document.querySelectorAll('[data-copy]')) {
   });
 }
 
-// Generic accessible vertical tablist helper (used by both the walkthrough and file explorer).
+// Generic accessible vertical tablist helper (used by both the walkthrough and Finder view).
 function bindTablist(selector, onSelect) {
   const tabs = [...document.querySelectorAll(selector)];
   function show(tab) {
@@ -54,13 +54,48 @@ function bindTablist(selector, onSelect) {
       next.focus();
     });
   }
+  return show;
 }
 
 bindTablist('.steps [role="tab"]');
 
-const treePath = document.querySelector('[data-tree-path]');
-const treeMode = document.querySelector('[data-tree-mode]');
-bindTablist('.tree-sidebar [role="tab"]', (tab) => {
-  if (treePath && tab.dataset.filePath) treePath.textContent = tab.dataset.filePath;
-  if (treeMode && tab.dataset.fileMode) treeMode.textContent = tab.dataset.fileMode;
+const finderMode = document.querySelector('[data-finder-mode]');
+const finderName = document.querySelector('[data-finder-name]');
+const finderKind = document.querySelector('[data-finder-kind]');
+const finderPathbar = document.querySelector('[data-finder-pathbar]');
+const finderJumps = [...document.querySelectorAll('[data-jump-file]')];
+
+function renderPathbar(path) {
+  if (!finderPathbar) return;
+  finderPathbar.replaceChildren();
+  const parts = path.replace(/^\/+/, '').split('/');
+  parts.forEach((part, index) => {
+    if (index > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'sep';
+      sep.setAttribute('aria-hidden', 'true');
+      sep.textContent = '›';
+      finderPathbar.append(sep);
+    }
+    const span = document.createElement('span');
+    span.textContent = part;
+    finderPathbar.append(span);
+  });
+}
+
+const selectFinderTab = bindTablist('.finder-list [role="tab"]', (tab) => {
+  if (finderMode && tab.dataset.fileMode) finderMode.textContent = tab.dataset.fileMode;
+  if (finderName && tab.dataset.fileName) finderName.textContent = tab.dataset.fileName;
+  if (finderKind && tab.dataset.fileKind) finderKind.textContent = tab.dataset.fileKind;
+  if (tab.dataset.filePath) renderPathbar(tab.dataset.filePath);
+  for (const jump of finderJumps) {
+    jump.classList.toggle('active', jump.dataset.jumpFolder === tab.dataset.fileFolder);
+  }
 });
+
+for (const jump of finderJumps) {
+  jump.addEventListener('click', () => {
+    const target = jump.dataset.jumpFile ? document.getElementById(jump.dataset.jumpFile) : null;
+    if (target) selectFinderTab(target);
+  });
+}

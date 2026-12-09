@@ -1,5 +1,5 @@
 /**
- * /llms.txt (text version of mcpfs.leostera.dev with full product info) and /setup.md
+ * /llms.txt (text version of mcpfs.xyz with full product info) and /setup.md
  * (step-by-step setup instructions read by coding agents via "Onboard your agent").
  */
 import siteConfig from './site.config.json' with { type: 'json' };
@@ -28,6 +28,7 @@ machines, and all your secrets safe on the cloud.
 
 ## Links
 
+- Website: ${ORIGIN}
 - Setup guide for agents: ${ORIGIN}/setup.md
 - Install script: ${ORIGIN}/install.sh
 - GitHub: ${REPO_URL}
@@ -98,7 +99,7 @@ mcpfs setup
 Guide the user through the interactive prompts:
 1. Enter their email address.
 2. Click the sign-in link sent to their email, or paste the 6-digit code.
-3. On first sign-in, choose a username to claim \`${ORIGIN}/u/<username>\`.
+3. On first sign-in, choose a username to claim \`https://<username>.mcpfs.xyz\`.
 4. Confirm \`/Volumes/mcpfs/\` is mounted and ready (\`mcpfs status\`).
 
 ## 2. Connect an MCP server
@@ -130,7 +131,7 @@ const open = (await linear.listIssues({ team: "ENG" }))
 
 ## Useful commands
 
-- \`npx mcpfs-cli setup\` — sign in by email, claim \`${ORIGIN}/u/<username>\`, and mount \`/Volumes/mcpfs/\`
+- \`npx mcpfs-cli setup\` — sign in by email, claim \`https://<username>.mcpfs.xyz\`, and mount \`/Volumes/mcpfs/\`
 - \`mcpfs add <name> <mcp-url>\` — connect an MCP server and generate \`/Volumes/mcpfs/servers/<name>/\`
 - \`mcpfs ls\` — list connected MCP servers and sync status
 - \`mcpfs sync\` — refresh upstream tool definitions and commit any TypeScript diffs

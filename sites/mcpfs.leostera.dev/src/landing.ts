@@ -88,7 +88,7 @@ export function landing(): string {
 <main>
   <section class="section" aria-labelledby="quickstart">
     <h2 id="quickstart">Two commands, then write TypeScript</h2>
-    <p>Sign in with your email, claim your username at <code>${ORIGIN}/u/&lt;username&gt;</code>, and add an MCP server.</p>
+    <p>Sign in with your email, claim your username at <code>https://&lt;username&gt;.mcpfs.xyz</code>, and add an MCP server.</p>
     <pre class="code"><code>${renderQuickstartCommands()}</code></pre>
     <p>Then any coding agent imports typed modules straight from <code>/Volumes/mcpfs/servers/</code>:</p>
     <pre class="code"><code>${renderQuickstartTs()}</code></pre>

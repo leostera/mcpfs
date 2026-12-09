@@ -27,7 +27,7 @@ Email: leo@example.com
 Code: 482-917
 ✓ Signed in as leo@example.com
 Choose your username: leostera
-✓ Claimed https://mcpfs.leostera.dev/u/leostera
+✓ Claimed https://leostera.mcpfs.xyz
 ✓ Mounted /Volumes/mcpfs — ready for your agents
 
 $ mcpfs add linear https://mcp.linear.app/mcp
@@ -84,7 +84,7 @@ $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
     name: 'Zero secrets on disk',
     caption: 'agents only ever see typed schemas; your OAuth tokens and API keys stay off your machine.',
     text: `$ mcpfs status
-  account  https://mcpfs.leostera.dev/u/leostera
+  account  https://leostera.mcpfs.xyz
   volume   /Volumes/mcpfs (mounted)
   servers  linear (18 tools)
   skills   synced

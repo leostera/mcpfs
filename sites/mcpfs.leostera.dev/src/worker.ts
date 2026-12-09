@@ -1,6 +1,7 @@
 /**
- * The mcpfs website at mcpfs.leostera.dev: the landing page, /llms.txt (text version of the
- * site), /setup.md (agent setup instructions), and static assets.
+ * The mcpfs website at mcpfs.xyz (and mcpfs.leostera.dev): the landing page, /llms.txt (text
+ * version of the site), /setup.md (agent setup instructions), static assets, and /api/* + /auth/*
+ * proxy to the mcpfs backend Worker.
  */
 import { landing } from './landing.ts';
 import { llmsTxt, setupMd } from './onboarding.ts';
@@ -37,6 +38,16 @@ const PAGES: Record<string, PageSpec> = {
   '/setup.md': { body: () => setupMd, headers: MARKDOWN_HEADERS },
 };
 
+/** Returns true when the request should be forwarded to the mcpfs backend Worker. */
+export function isApiPath(pathname: string): boolean {
+  return (
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname === '/auth' ||
+    pathname.startsWith('/auth/')
+  );
+}
+
 /** Route worker-rendered pages; returns null so static assets handle everything else. */
 export function handle(request: Request): Response | null {
   const { pathname } = new URL(request.url);
@@ -48,8 +59,26 @@ export function handle(request: Request): Response | null {
   return new Response(request.method === 'HEAD' ? null : page.body(), { headers: page.headers });
 }
 
+export interface Fetchable {
+  fetch(request: Request): Promise<Response>;
+}
+
+export interface SiteEnv {
+  readonly API: Fetchable;
+  readonly ASSETS: Fetchable;
+}
+
+/** Route all requests: proxy /api/* and /auth/* to API, serve site pages, or fall back to ASSETS. */
+export async function route(request: Request, env: SiteEnv): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  if (isApiPath(pathname)) {
+    return env.API.fetch(request);
+  }
+  return handle(request) ?? env.ASSETS.fetch(request);
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
-    return handle(request) ?? env.ASSETS.fetch(request);
+    return route(request, env);
   },
 } satisfies ExportedHandler<Env>;

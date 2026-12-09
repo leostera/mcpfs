@@ -15,7 +15,7 @@ import { esc } from '../src/html.ts';
 import { QUICKSTART_COMMANDS, SETUP_COMMAND } from '../src/landing.ts';
 import { NPM_PACKAGE, onboardPrompt, ORIGIN, REPO_URL } from '../src/onboarding.ts';
 import { paint, SESSIONS } from '../src/sessions.ts';
-import { handle } from '../src/worker.ts';
+import { handle, isApiPath, route, type SiteEnv } from '../src/worker.ts';
 
 const FORBIDDEN_V1_TERMS = /\b(bundles?|packs?)\b/i;
 const INTERNAL_INFRA_JARGON =
@@ -27,7 +27,9 @@ function mustRespond(request: Request): Response {
   return response;
 }
 
-test('the landing page uses the exact tagline, description, official GitHub mark, /setup.md onboarding, and interactive file viewer', async () => {
+test('the landing page uses mcpfs.xyz, exact hero copy, official GitHub mark, /setup.md onboarding, and macOS Finder preview', async () => {
+  expect(ORIGIN).toBe('https://mcpfs.xyz');
+
   const response = mustRespond(new Request(`${ORIGIN}/`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/html');
@@ -43,12 +45,11 @@ test('the landing page uses the exact tagline, description, official GitHub mark
   expect(page).toContain('src="/github.svg"');
   expect(page).not.toContain('<svg ');
   expect(page).toContain('src="/mcpfs.svg"');
-  expect(page).toContain(`${ORIGIN}/setup.md`);
-  expect(onboardPrompt).toContain(`${ORIGIN}/setup.md`);
-  expect(onboardPrompt).not.toContain('llms.txt');
+  expect(page).toContain('https://mcpfs.xyz/setup.md');
+  expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.xyz/setup.md to set up mcpfs.');
+  expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz');
   expect(page).toContain('/Volumes/mcpfs/');
   expect(page).toContain('git clone');
-  expect(page).toContain(`${ORIGIN}/u/`);
   expect(page).toContain(REPO_URL);
   expect(page).toContain(`https://www.npmjs.com/package/${NPM_PACKAGE}`);
   expect(page).toContain(SETUP_COMMAND);
@@ -65,7 +66,7 @@ test('the landing page uses the exact tagline, description, official GitHub mark
     'import</span> linear <span class="kw">from</span> <span class="s">&quot;/Volumes/mcpfs/servers/linear&quot;</span>',
   );
 
-  // Interactive walkthrough steps & file explorer tabs.
+  // Interactive walkthrough steps & Finder preview tabs.
   for (const session of SESSIONS) {
     expect(page).toContain(`id="tab-${session.id}"`);
     expect(page).toContain(`role="tabpanel" id="shot-${session.id}"`);
@@ -94,7 +95,7 @@ test('the landing page uses the exact tagline, description, official GitHub mark
   expect(page).not.toContain('class="small"');
 });
 
-test('user-facing CLI walkthrough outputs show email -> code -> username -> mount with zero infra jargon', () => {
+test('user-facing CLI walkthrough outputs show email -> code -> username.mcpfs.xyz -> mount with zero infra jargon', () => {
   const setupSession = SESSIONS.find((s) => s.id === 'setup');
   expect(setupSession).toBeDefined();
   if (!setupSession) return;
@@ -103,7 +104,7 @@ test('user-facing CLI walkthrough outputs show email -> code -> username -> moun
   expect(setupSession.text).toContain('Email:');
   expect(setupSession.text).toContain('Click the link in your email, or paste the code below.');
   expect(setupSession.text).toContain('Choose your username:');
-  expect(setupSession.text).toContain(`${ORIGIN}/u/leostera`);
+  expect(setupSession.text).toContain('https://leostera.mcpfs.xyz');
   expect(setupSession.text).toContain('/Volumes/mcpfs');
   expect(setupSession.text).toContain('$ mcpfs add linear https://mcp.linear.app/mcp');
 
@@ -113,7 +114,7 @@ test('user-facing CLI walkthrough outputs show email -> code -> username -> moun
   }
 });
 
-test('llms.txt is a complete plain-text version of the site linking to /setup.md', async () => {
+test('llms.txt is a complete plain-text version of the site pointing to mcpfs.xyz and /setup.md', async () => {
   const response = mustRespond(new Request(`${ORIGIN}/llms.txt`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/plain');
@@ -121,11 +122,8 @@ test('llms.txt is a complete plain-text version of the site linking to /setup.md
 
   const text = await response.text();
   expect(text).toContain('> cloudflare-native mcpfs for all your agents');
-  expect(text).toContain(
-    'Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across',
-  );
-  expect(text).toContain(`${ORIGIN}/setup.md`);
-  expect(text).toContain(`${ORIGIN}/install.sh`);
+  expect(text).toContain('https://mcpfs.xyz/setup.md');
+  expect(text).toContain('https://mcpfs.xyz/install.sh');
   expect(text).toContain('## What lives in /Volumes/mcpfs/');
   expect(text).toContain('## Schemas for agents, secrets for humans');
   expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
@@ -133,7 +131,7 @@ test('llms.txt is a complete plain-text version of the site linking to /setup.md
   expect(text).not.toContain('/Users/');
 });
 
-test('setup.md provides step-by-step agent onboarding instructions', async () => {
+test('setup.md provides step-by-step agent onboarding instructions for mcpfs.xyz', async () => {
   const response = mustRespond(new Request(`${ORIGIN}/setup.md`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/markdown');
@@ -143,19 +141,49 @@ test('setup.md provides step-by-step agent onboarding instructions', async () =>
   expect(text).toContain('# Set up mcpfs');
   expect(text).toContain('npx mcpfs-cli setup');
   expect(text).toContain('mcpfs add linear https://mcp.linear.app/mcp');
-  expect(text).toContain(`${ORIGIN}/u/<username>`);
+  expect(text).toContain('https://<username>.mcpfs.xyz');
   expect(text).toContain('import linear from "/Volumes/mcpfs/servers/linear";');
-  expect(text).toContain(`${ORIGIN}/install.sh`);
+  expect(text).toContain('https://mcpfs.xyz/install.sh');
   expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
   expect(text).not.toMatch(INTERNAL_INFRA_JARGON);
   expect(text).not.toContain('/Users/');
 });
 
-test('static assets pass through and pages only allow GET and HEAD', async () => {
-  expect(handle(new Request(`${ORIGIN}/site.css`))).toBeNull();
-  expect(handle(new Request(`${ORIGIN}/install.sh`))).toBeNull();
-  expect(handle(new Request(`${ORIGIN}/github.svg`))).toBeNull();
-  expect(handle(new Request(`${ORIGIN}/mcpfs.svg`))).toBeNull();
+test('worker proxies /api/* and /auth/* directly to env.API and serves static assets otherwise', async () => {
+  expect(isApiPath('/api')).toBe(true);
+  expect(isApiPath('/api/bootstrap')).toBe(true);
+  expect(isApiPath('/auth')).toBe(true);
+  expect(isApiPath('/auth/start')).toBe(true);
+  expect(isApiPath('/apiv2')).toBe(false);
+  expect(isApiPath('/authors')).toBe(false);
+  expect(isApiPath('/')).toBe(false);
+
+  const apiCalls: string[] = [];
+  const assetCalls: string[] = [];
+  const env: SiteEnv = {
+    API: {
+      fetch: async (req: Request) => {
+        apiCalls.push(`${req.method} ${new URL(req.url).pathname}`);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    },
+    ASSETS: {
+      fetch: async (req: Request) => {
+        assetCalls.push(new URL(req.url).pathname);
+        return new Response('asset', { status: 200 });
+      },
+    },
+  };
+
+  const apiRes = await route(new Request(`${ORIGIN}/api/rpc`, { method: 'POST' }), env);
+  expect(apiRes.status).toBe(200);
+  const authRes = await route(new Request(`${ORIGIN}/auth/verify`, { method: 'POST' }), env);
+  expect(authRes.status).toBe(200);
+  const assetRes = await route(new Request(`${ORIGIN}/github.svg`), env);
+  expect(assetRes.status).toBe(200);
+
+  expect(apiCalls).toEqual(['POST /api/rpc', 'POST /auth/verify']);
+  expect(assetCalls).toEqual(['/github.svg']);
 
   const post = mustRespond(new Request(`${ORIGIN}/setup.md`, { method: 'POST' }));
   expect(post.status).toBe(405);
@@ -183,9 +211,11 @@ test('paint escapes HTML and highlights prompts, checkmarks, diffs, comments, TS
   );
 });
 
-test('interactive file explorer, folders, safety list, and comparison table render cleanly', () => {
+test('macOS Finder explorer, folders, safety list, and comparison table render cleanly without double-spaced pre lines', () => {
   const explorer = renderFileExplorer();
-  expect(explorer).toContain('class="tree-viewer"');
+  expect(explorer).toContain('class="finder"');
+  expect(explorer).toContain('class="finder-sidebar"');
+  expect(explorer).toContain('class="finder-pathbar"');
   expect(explorer).toContain('/Volumes/mcpfs/servers/linear/listIssues.ts');
   expect(explorer).toContain('SKILL.md');
   expect(explorer).toContain('digest.md');
@@ -193,6 +223,8 @@ test('interactive file explorer, folders, safety list, and comparison table rend
   expect(explorer).toContain('role="tablist"');
   expect(explorer).toContain('role="tabpanel"');
   expect(explorer).not.toContain('class="del"');
+  // Must use div lines rather than newline-joined flex spans inside <pre>.
+  expect(explorer).not.toContain('<pre');
 
   const folders = renderFolders();
   expect(folders).toContain('servers/');
@@ -230,11 +262,12 @@ test('public/github.svg is the official octicons mark-github-24 asset and instal
   expect(script).not.toMatch(FORBIDDEN_V1_TERMS);
 });
 
-test('cloudflare.config.ts disables workers.dev & preview URLs and routes /, /llms.txt, and /setup.md', () => {
+test('cloudflare.config.ts routes mcpfs.xyz + mcpfs.leostera.dev, binds API worker, and disables workers.dev', () => {
   const config = readFileSync(join(import.meta.dir, '../cloudflare.config.ts'), 'utf8');
   expect(config).toContain('workersDev: false');
   expect(config).toContain('previewUrls: false');
-  expect(config).toContain("domains: local ? [] : ['mcpfs.leostera.dev']");
-  expect(config).toContain("runWorkerFirst: ['/', '/llms.txt', '/setup.md']");
+  expect(config).toContain("domains: local ? [] : ['mcpfs.xyz', 'mcpfs.leostera.dev']");
+  expect(config).toContain("runWorkerFirst: ['/', '/llms.txt', '/setup.md', '/api/*', '/auth/*']");
   expect(config).toContain('ASSETS: bindings.assets()');
+  expect(config).toContain("API: bindings.worker({ worker: 'mcpfs' })");
 });
