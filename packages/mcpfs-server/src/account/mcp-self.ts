@@ -224,7 +224,7 @@ export async function handleSelfMcpRequest(
     return jsonRpcResult(id, {
       protocolVersion,
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: "mcpfs", version: "0.2.0" },
+      serverInfo: { name: "mcpfs", version: "0.3.0" },
       instructions:
         "Use search_tools to find tools across connected MCP servers, describe_tool to inspect a tool's schema, and call_tool to execute it.",
     });

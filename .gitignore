@@ -5,3 +5,4 @@ node_modules/
 bin/
 target/
 __pycache__/
+.scout/
