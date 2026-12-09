@@ -44,24 +44,23 @@ Read the specific tool file to see its parameter and return types:
 cat /Volumes/mcpfs/servers/<server>/<tool>.ts
 ```
 
-### 3. Call tools from Node 22+ TypeScript and filter in code
+### 3. Call tools via `codemode` and filter in code
 
-Run TypeScript directly with Node 22+ and do loops, pagination, aggregation, and
-filtering inside your script so raw API payloads do not bloat your context:
+Use your `codemode` code-execution tool to import modules directly from
+`/Volumes/mcpfs/servers/<server>/index.ts` and do loops, pagination, aggregation,
+and filtering inside code so raw API payloads do not bloat your context:
 
-```sh
-node -e '
+```ts
 import srv from "/Volumes/mcpfs/servers/<server>/index.ts";
 
 const items = await srv.<tool>({ /* typed arguments */ });
 const summary = items.filter((item) => item.active).slice(0, 10);
-console.log(JSON.stringify(summary, null, 2));
-'
+return summary;
 ```
 
-Prefer printing compact JSON or short summaries rather than dumping raw records.
-For multi-step workflows, write a short `.ts` script in a workspace and run it
-with `node /Volumes/mcpfs/workspace/<task>/run.ts`.
+Prefer returning compact JSON or short summaries rather than dumping raw records.
+For multi-step workflows, save reusable helper scripts in `/Volumes/mcpfs/workspace/<task>/`
+or `/Volumes/mcpfs/skills/` and import them from `codemode`.
 
 ### 4. Save reusable skills and helper scripts
 

@@ -927,6 +927,8 @@ fn cli_skill_prints_and_installs_clean_agent_skill() {
     assert!(skill_md.contains("/Volumes/mcpfs/servers"));
     assert!(skill_md.contains("/Volumes/mcpfs/skills/"));
     assert!(skill_md.contains("/Volumes/mcpfs/workspace/"));
+    assert!(skill_md.contains("codemode"));
+    assert!(!skill_md.contains("node -e"));
     let lower = skill_md.to_ascii_lowercase();
     for forbidden in [
         "cloudflare",
