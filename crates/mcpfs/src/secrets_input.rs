@@ -106,9 +106,8 @@ pub fn is_sensitive_header_name(key: &str) -> bool {
 
 pub fn prompt_hidden_tty(prompt: &str) -> Result<String> {
     let clean_prompt = prompt.trim_end().trim_end_matches(':');
-    dialoguer::Password::new()
-        .with_prompt(clean_prompt)
-        .allow_empty_password(true)
+    cliclack::password(clean_prompt)
+        .allow_empty()
         .interact()
         .map_err(|e| {
             anyhow::anyhow!(

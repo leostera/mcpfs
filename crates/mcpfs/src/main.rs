@@ -8,9 +8,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use console::{Term, style};
-use dialoguer::Input;
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use url::Url;
 
 use mcpfs::auth_flow::{LoopbackAuthListener, StdinLineReader, wait_for_auth_code};
@@ -33,6 +30,7 @@ use mcpfs::secrets_input::{
     HeaderCollectionOptions, collect_server_headers, default_op_read, prompt_hidden_tty,
 };
 use mcpfs::socket::SocketClient;
+use mcpfs::ui::CliUi;
 
 const BUNDLED_SKILL_MD: &str = include_str!("../skills/mcpfs/SKILL.md");
 
@@ -321,32 +319,20 @@ fn looks_like_email(s: &str) -> bool {
     !local.is_empty() && !domain.is_empty() && !domain.contains('@')
 }
 
-fn tty_spinner(message: impl Into<String>) -> ProgressBar {
-    if !Term::stderr().is_term() {
-        return ProgressBar::hidden();
-    }
-    let pb = ProgressBar::new_spinner();
-    pb.set_draw_target(ProgressDrawTarget::stderr());
-    if let Ok(pb_style) = ProgressStyle::with_template("{spinner:.cyan} {msg}") {
-        pb.set_style(pb_style.tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]));
-    }
-    pb.set_message(message.into());
-    pb.enable_steady_tick(Duration::from_millis(80));
-    pb
-}
-
-fn check_mark() -> console::StyledObject<&'static str> {
-    style("✓").green().bold()
-}
-
 enum SetupInput {
     InteractiveTty,
     Piped(StdinLineReader),
 }
 
+struct UsernameClaimContext<'a> {
+    claim_token: &'a str,
+    suggested_username: &'a str,
+    dev_name: &'a str,
+}
+
 impl SetupInput {
-    fn open() -> Self {
-        if io::stdin().is_terminal() {
+    fn open(ui: CliUi) -> Self {
+        if ui.is_rich() && io::stdin().is_terminal() {
             Self::InteractiveTty
         } else {
             Self::Piped(StdinLineReader::spawn_stdin())
@@ -422,40 +408,39 @@ impl SetupInput {
 
     async fn complete_username_claim(
         &mut self,
+        ui: CliUi,
         client: &ApiClient,
         username_flag: &mut Option<String>,
-        claim_token: &str,
-        suggested_username: &str,
-        dev_name: &str,
+        ctx: UsernameClaimContext<'_>,
     ) -> Result<AuthCompleteResponse> {
         loop {
             let Some(candidate) = self
-                .next_username_candidate(username_flag, suggested_username)
+                .next_username_candidate(username_flag, ctx.suggested_username)
                 .await?
             else {
                 continue;
             };
             let req = UsernameClaimCompletion {
-                claim_token,
+                claim_token: ctx.claim_token,
                 username: &candidate,
-                device_name: Some(dev_name),
+                device_name: Some(ctx.dev_name),
             };
             match client.auth_complete_username(req).await {
                 Ok(completed) => return Ok(completed),
                 Err(err) => {
                     if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
                         if http_err.status == 409 {
-                            println!(
+                            ui.step(&format!(
                                 "Username {:?} is already taken — please choose another.",
                                 candidate
-                            );
+                            ));
                             continue;
                         }
                         if http_err.status == 400 {
-                            println!(
+                            ui.step(&format!(
                                 "Invalid username: {} — please try another.",
                                 http_err.message
-                            );
+                            ));
                             continue;
                         }
                     }
@@ -467,6 +452,7 @@ impl SetupInput {
 
     async fn wait_for_code(
         &mut self,
+        ui: CliUi,
         client: &ApiClient,
         listener: LoopbackAuthListener,
         email: &str,
@@ -475,17 +461,21 @@ impl SetupInput {
             .auth_start(email, Some(listener.callback_url()), Some(listener.state()))
             .await?;
 
-        println!("Check your inbox — click the sign-in link or paste the code below.");
+        ui.info("Check your inbox — click the sign-in link or paste the code below.");
         if let Some(dev_code) = start_res
             .dev_code
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            println!("  (local dev code: {dev_code})");
+            ui.remark(&format!("(local dev code: {dev_code})"));
         }
 
-        print!("Code: ");
+        if ui.is_rich() {
+            print!("│  Code: ");
+        } else {
+            print!("Code: ");
+        }
         io::stdout().flush()?;
         let timeout = Duration::from_secs(if start_res.expires_in_seconds > 0 {
             start_res.expires_in_seconds
@@ -496,7 +486,7 @@ impl SetupInput {
         let code_source = match self {
             Self::InteractiveTty => {
                 // Spawn cancellable stdin poller ONLY for the loopback-vs-paste race
-                // and stop it immediately afterward so TTY is free for dialoguer/sudo.
+                // and stop it immediately afterward so TTY is free for cliclack/sudo.
                 let mut race_stdin = StdinLineReader::spawn_stdin();
                 let res = tokio::select! {
                     res = wait_for_auth_code(listener, &mut race_stdin, timeout) => res,
@@ -537,16 +527,16 @@ async fn prompt_line(stdin: &mut StdinLineReader, prompt: &str) -> Result<Option
 
 async fn prompt_tty_email() -> Result<String> {
     tokio::task::spawn_blocking(|| {
-        let raw: String = Input::new()
-            .with_prompt("Email")
-            .validate_with(|input: &String| {
+        let raw: String = cliclack::input("Email")
+            .placeholder("you@example.com")
+            .validate(|input: &String| {
                 if looks_like_email(input) {
                     Ok(())
                 } else {
                     Err("Please enter a valid email address.")
                 }
             })
-            .interact_text()
+            .interact()
             .map_err(|_| anyhow::anyhow!("sign-in cancelled"))?;
         Ok(raw.trim().to_string())
     })
@@ -556,19 +546,19 @@ async fn prompt_tty_email() -> Result<String> {
 
 async fn prompt_tty_username(suggested: String) -> Result<String> {
     tokio::task::spawn_blocking(move || {
-        let mut prompt = Input::<String>::new().with_prompt("Choose a username");
+        let mut prompt = cliclack::input("Choose a username");
         if !suggested.is_empty() {
-            prompt = prompt.default(suggested);
+            prompt = prompt.default_input(&suggested);
         }
-        let raw = prompt
-            .validate_with(|input: &String| {
+        let raw: String = prompt
+            .validate(|input: &String| {
                 if input.trim().is_empty() {
                     Err("Please enter a username.")
                 } else {
                     Ok(())
                 }
             })
-            .interact_text()
+            .interact()
             .map_err(|_| anyhow::anyhow!("sign-in cancelled"))?;
         Ok(raw.trim().to_string())
     })
@@ -577,6 +567,7 @@ async fn prompt_tty_username(suggested: String) -> Result<String> {
 }
 
 async fn finalize_setup_mount(
+    ui: CliUi,
     cfg: &CliConfig,
     target_mount: &Path,
     no_launchagent: bool,
@@ -590,22 +581,23 @@ async fn finalize_setup_mount(
         tracing::warn!("install launch agent failed: {err:#}");
     }
 
-    let spinner = tty_spinner(format!("Mounting {}...", target_mount.display()));
+    let spinner = ui.spinner(&format!("Mounting {}...", target_mount.display()));
     let mount_res = ensure_daemon_running(cfg).await;
-    spinner.finish_and_clear();
     if let Err(err) = mount_res {
-        eprintln!("Could not mount {}: {err:#}", target_mount.display());
-        eprintln!("Try again with: mcpfs setup --mountpoint ~/mcpfs");
+        spinner.stop_error(&format!("Could not mount {}", target_mount.display()));
+        ui.warning(&format!("Could not mount {}: {err:#}", target_mount.display()));
+        ui.warning("Try again with: mcpfs setup --mountpoint ~/mcpfs");
+        ui.outro_cancel("Setup finished without mounting");
         return Ok(());
     }
 
     let server_names: Vec<&str> = servers.iter().map(AuthServerEntry::name).collect();
     if server_names.is_empty() {
-        println!(
-            "{} Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
-            check_mark(),
+        spinner.stop_success(&format!(
+            "Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
             target_mount.display()
-        );
+        ));
+        ui.outro("You're all set! Run `mcpfs add <name> <url>` to connect your first server.");
         return Ok(());
     }
     let noun = if server_names.len() == 1 {
@@ -613,14 +605,17 @@ async fn finalize_setup_mount(
     } else {
         "servers"
     };
-    println!(
-        "{} Mounted {} ({} {} ready: {})",
-        check_mark(),
+    spinner.stop_success(&format!(
+        "Mounted {} ({} {} ready: {})",
         target_mount.display(),
         server_names.len(),
         noun,
         server_names.join(", ")
-    );
+    ));
+    ui.outro(&format!(
+        "You're all set — explore {}/servers",
+        target_mount.display()
+    ));
     Ok(())
 }
 
@@ -640,6 +635,7 @@ impl InstalledSkills {
 }
 
 fn persist_setup_config(
+    ui: CliUi,
     cfg: &CliConfig,
     token: String,
     username: &str,
@@ -653,18 +649,21 @@ fn persist_setup_config(
         )
         .context("save sign-in credentials")?;
     save_config(cfg.clone())?;
-    println!("{} Signed in as {} ({})", check_mark(), username, account_url);
+    ui.success(&format!("Signed in as {username} ({account_url})"));
     Ok(())
 }
 
 async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
+    let ui = CliUi::detect();
+    ui.intro("mcpfs");
+
     let server_origin = validate_server_url(&args.server)?;
     let listener = LoopbackAuthListener::bind().await?;
-    let mut input = SetupInput::open();
+    let mut input = SetupInput::open(ui);
     let email = input.resolve_email(args.email.take()).await?;
 
     let client = ApiClient::new(&server_origin, "", None)?;
-    let code = input.wait_for_code(&client, listener, &email).await?;
+    let code = input.wait_for_code(ui, &client, listener, &email).await?;
 
     let dev_name = default_device_name(args.device_name.take());
     let mut auth_res = client
@@ -683,11 +682,14 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     {
         auth_res = input
             .complete_username_claim(
+                ui,
                 &client,
                 &mut args.username,
-                &claim_token,
-                &suggested_username,
-                &dev_name,
+                UsernameClaimContext {
+                    claim_token: &claim_token,
+                    suggested_username: &suggested_username,
+                    dev_name: &dev_name,
+                },
             )
             .await?;
     }
@@ -729,14 +731,15 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         mount_point: Some(target_mount.to_string_lossy().to_string()),
     };
 
-    persist_setup_config(&cfg, token, &username, &resolved_account_url)?;
+    persist_setup_config(ui, &cfg, token, &username, &resolved_account_url)?;
     if !args.no_skill {
-        install_and_report_agent_skill();
+        install_and_report_agent_skill(ui);
     }
     if args.no_mount {
+        ui.outro("Signed in");
         return Ok(());
     }
-    finalize_setup_mount(&cfg, &target_mount, args.no_launchagent, &servers).await
+    finalize_setup_mount(ui, &cfg, &target_mount, args.no_launchagent, &servers).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -777,14 +780,13 @@ fn install_agent_skills() -> Result<InstalledSkills> {
     Ok(InstalledSkills { home, paths })
 }
 
-fn install_and_report_agent_skill() {
+fn install_and_report_agent_skill(ui: CliUi) {
     match install_agent_skills() {
         Ok(installed) => {
-            println!(
-                "{} Installed agent skill ({})",
-                check_mark(),
+            ui.success(&format!(
+                "Installed agent skill ({})",
                 installed.formatted_paths()
-            );
+            ));
         }
         Err(err) => {
             tracing::warn!("install agent skill failed: {err:#}");
@@ -799,12 +801,14 @@ fn cmd_skill(mode: SkillMode) -> Result<()> {
             Ok(())
         }
         SkillMode::Install => {
+            let ui = CliUi::detect();
+            ui.intro("mcpfs skill");
             let installed = install_agent_skills()?;
-            println!(
-                "{} Installed agent skill ({})",
-                check_mark(),
+            ui.success(&format!(
+                "Installed agent skill ({})",
                 installed.formatted_paths()
-            );
+            ));
+            ui.outro("Skill ready");
             Ok(())
         }
     }
@@ -1029,40 +1033,52 @@ fn print_server_sign_in_prompt(worker_url: &str, name: &str, sign_in_url: Option
 }
 
 async fn poll_mcp_auth_flow(
+    ui: CliUi,
     client: &ApiClient,
     name: &str,
     mcp_url: &str,
     flow_id: &str,
     timeout: Duration,
 ) -> Result<()> {
-    let spinner = tty_spinner("Waiting for sign-in...");
+    let spinner = ui.spinner("Waiting for sign-in...");
     let poll_interval = mcp_auth_poll_interval();
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    let outcome = loop {
+    loop {
         match client.mcp_auth_status(flow_id).await {
             Ok(status) => match status.flow_state {
-                McpAuthFlowState::Ready => break Ok(()),
+                McpAuthFlowState::Ready => {
+                    spinner.clear();
+                    return Ok(());
+                }
                 McpAuthFlowState::Pending => {}
                 McpAuthFlowState::Expired => {
-                    break Err(anyhow::anyhow!(
-                        "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
+                    spinner.stop_error("Sign-in timed out");
+                    ui.outro_cancel(&format!(
+                        "Run `mcpfs add {name} {mcp_url}` to try again"
                     ));
+                    bail!(
+                        "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
+                    );
                 }
                 McpAuthFlowState::Failed => {
                     let detail = status.error_detail().unwrap_or("authorization failed");
-                    break Err(anyhow::anyhow!("sign-in failed for {name}: {detail}"));
+                    spinner.stop_error(&format!("Sign-in failed: {detail}"));
+                    ui.outro_cancel(&format!("{name} was not added"));
+                    bail!("sign-in failed for {name}: {detail}");
                 }
             },
             Err(err) => {
                 if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
                     && matches!(http_err.status, 400 | 401 | 403 | 404 | 410)
                 {
-                    break Err(anyhow::anyhow!(
+                    spinner.stop_error("Sign-in expired");
+                    ui.outro_cancel(&format!("{name} was not added"));
+                    bail!(
                         "sign-in expired or failed for {name}: {}",
                         http_err.message
-                    ));
+                    );
                 }
                 tracing::debug!("transient error polling auth status for {name}: {err:#}");
             }
@@ -1070,22 +1086,24 @@ async fn poll_mcp_auth_flow(
 
         tokio::select! {
             () = &mut deadline => {
-                break Err(anyhow::anyhow!(
+                spinner.stop_error("Sign-in timed out");
+                ui.outro_cancel(&format!("Run `mcpfs add {name} {mcp_url}` to try again"));
+                bail!(
                     "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
-                ));
+                );
             }
             _ = tokio::signal::ctrl_c() => {
-                break Err(anyhow::anyhow!("sign-in cancelled — {name} was not added"));
+                spinner.cancel("Sign-in cancelled");
+                ui.outro_cancel(&format!("{name} was not added"));
+                bail!("sign-in cancelled — {name} was not added");
             }
             () = tokio::time::sleep(poll_interval) => {}
         }
-    };
-
-    spinner.finish_and_clear();
-    outcome
+    }
 }
 
 async fn handle_pending_server_sign_in(
+    ui: CliUi,
     client: &ApiClient,
     cfg: &CliConfig,
     pending: PendingServerSignIn<'_>,
@@ -1095,49 +1113,46 @@ async fn handle_pending_server_sign_in(
         .map(|raw| resolve_server_url(ServerOrigin(&cfg.worker_url), raw));
     match resolved_url.as_deref() {
         Some(url) => {
-            println!("Sign in to connect {}: {url}", pending.name);
+            ui.info(&format!("Sign in to connect {}: {url}", pending.name));
             open_url_in_browser(url);
         }
         None => {
-            println!("Sign in required to connect {}.", pending.name);
+            ui.info(&format!("Sign in required to connect {}.", pending.name));
         }
     }
 
     let Some(flow_id) = pending.flow_id else {
-        println!("Once you finish signing in, run `mcpfs sync` to load its tools.");
+        ui.remark("Once you finish signing in, run `mcpfs sync` to load its tools.");
+        ui.outro("Waiting for sign-in in browser");
         return Ok(());
     };
 
     let timeout = Duration::from_secs(pending.expires_in_seconds.unwrap_or(300));
-    poll_mcp_auth_flow(client, pending.name, pending.mcp_url, flow_id, timeout).await?;
+    poll_mcp_auth_flow(ui, client, pending.name, pending.mcp_url, flow_id, timeout).await?;
 
     if let Some(mount_point) = notify_daemon_refresh().await {
-        println!(
-            "{} Added {} — {mount_point}/servers/{} ready",
-            check_mark(),
-            pending.name,
-            pending.name
-        );
+        ui.success(&format!(
+            "Added {} — {mount_point}/servers/{} ready",
+            pending.name, pending.name
+        ));
     } else {
-        println!("{} Added {} ({})", check_mark(), pending.name, pending.mcp_url);
+        ui.success(&format!("Added {} ({})", pending.name, pending.mcp_url));
     }
+    ui.outro("Server ready");
     Ok(())
 }
 
-async fn print_server_added(name: &str, url: &str, has_headers: bool, no_sync: bool) {
+async fn print_server_added(ui: CliUi, name: &str, url: &str, has_headers: bool, no_sync: bool) {
     let auth_tag = if has_headers { " [auth]" } else { "" };
     if no_sync {
-        println!("{} Added {} ({}){}", check_mark(), name, url, auth_tag);
-        println!("  Run `mcpfs sync` when ready to fetch its tools.");
+        ui.success(&format!("Added {name} ({url}){auth_tag}"));
+        ui.remark("Run `mcpfs sync` when ready to fetch its tools.");
     } else if let Some(mount_point) = notify_daemon_refresh().await {
-        println!(
-            "{} Added {} — {mount_point}/servers/{name} ready",
-            check_mark(),
-            name
-        );
+        ui.success(&format!("Added {name} — {mount_point}/servers/{name} ready"));
     } else {
-        println!("{} Added {} ({}){}", check_mark(), name, url, auth_tag);
+        ui.success(&format!("Added {name} ({url}){auth_tag}"));
     }
+    ui.outro("Done");
 }
 
 async fn cmd_add(
@@ -1149,6 +1164,9 @@ async fn cmd_add(
     no_sync: bool,
 ) -> Result<()> {
     validate_name(ResourceKind::Server, name)?;
+    let ui = CliUi::detect();
+    ui.intro("mcpfs add");
+
     let stdin = io::stdin();
     let headers = collect_server_headers(
         header_flags,
@@ -1168,69 +1186,59 @@ async fn cmd_add(
     } else {
         SyncPolicy::SyncNow
     };
-    let res = match client
-        .add_server(AddServerRequest {
-            name,
-            server_url: mcp_url,
-            headers: &headers,
-            sync_policy,
-        })
-        .await
-    {
+    let req = AddServerRequest {
+        name,
+        server_url: mcp_url,
+        headers: &headers,
+        sync_policy,
+    };
+    let res = match client.add_server(req).await {
         Ok(r) => r,
         Err(err) => {
             if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
                 && http_err.needs_sign_in()
             {
-                return handle_pending_server_sign_in(
-                    &client,
-                    &cfg,
-                    PendingServerSignIn {
-                        name,
-                        mcp_url,
-                        sign_in_url: http_err.sign_in_url.as_deref(),
-                        flow_id: http_err.clean_flow_id(),
-                        expires_in_seconds: None,
-                    },
-                )
-                .await;
+                let pending = PendingServerSignIn {
+                    name,
+                    mcp_url,
+                    sign_in_url: http_err.sign_in_url.as_deref(),
+                    flow_id: http_err.clean_flow_id(),
+                    expires_in_seconds: None,
+                };
+                return handle_pending_server_sign_in(ui, &client, &cfg, pending).await;
             }
+            ui.outro_cancel("Could not add server");
             return Err(err);
         }
     };
 
     if res.needs_sign_in() {
-        let srv_name = res.server.as_ref().map(|s| s.name.as_str()).unwrap_or(name);
-        let srv_url = res.server.as_ref().map(|s| s.url.as_str()).unwrap_or(mcp_url);
-        return handle_pending_server_sign_in(
-            &client,
-            &cfg,
-            PendingServerSignIn {
-                name: srv_name,
-                mcp_url: srv_url,
-                sign_in_url: res.clean_sign_in_url(),
-                flow_id: res.clean_flow_id(),
-                expires_in_seconds: res.expires_in_seconds,
-            },
-        )
-        .await;
+        let pending = PendingServerSignIn {
+            name: res.server.as_ref().map(|s| s.name.as_str()).unwrap_or(name),
+            mcp_url: res.server.as_ref().map(|s| s.url.as_str()).unwrap_or(mcp_url),
+            sign_in_url: res.clean_sign_in_url(),
+            flow_id: res.clean_flow_id(),
+            expires_in_seconds: res.expires_in_seconds,
+        };
+        return handle_pending_server_sign_in(ui, &client, &cfg, pending).await;
     }
 
     let (srv_name, srv_url, has_headers) = match &res.server {
         Some(srv) => (srv.name.as_str(), srv.url.as_str(), srv.has_headers),
         None => (name, mcp_url, !headers.is_empty()),
     };
-    print_server_added(srv_name, srv_url, has_headers, no_sync).await;
+    print_server_added(ui, srv_name, srv_url, has_headers, no_sync).await;
     Ok(())
 }
 
 async fn cmd_remove(name: &str) -> Result<()> {
     validate_name(ResourceKind::Server, name)?;
+    let ui = CliUi::detect();
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
     let _ = client.remove_server(name).await?;
     let _ = notify_daemon_refresh().await;
-    println!("✓ Removed {name}");
+    ui.success(&format!("Removed {name}"));
     Ok(())
 }
 
@@ -1264,6 +1272,8 @@ async fn cmd_list() -> Result<()> {
 }
 
 async fn cmd_sync(async_mode: bool) -> Result<()> {
+    let ui = CliUi::detect();
+    ui.intro("mcpfs sync");
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
     let mode = if async_mode {
@@ -1271,12 +1281,12 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
     } else {
         SyncMode::Blocking
     };
-    let spinner = tty_spinner("Syncing tools...");
+    let spinner = ui.spinner("Syncing tools...");
     let sync_res = client.sync(mode).await;
     let res = match sync_res {
         Ok(r) => r,
         Err(err) => {
-            spinner.finish_and_clear();
+            spinner.clear();
             if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
                 && http_err.needs_sign_in()
             {
@@ -1285,27 +1295,30 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
                     "your server",
                     http_err.sign_in_url.as_deref(),
                 );
+                ui.outro_cancel("Sign-in required");
                 return Ok(());
             }
+            ui.outro_cancel("Sync failed");
             return Err(err);
         }
     };
     if let Some(op_id) = &res.operation_id
         && !op_id.is_empty()
     {
-        spinner.finish_and_clear();
-        println!("Sync started in the background.");
+        spinner.stop_success("Sync started in the background.");
+        ui.outro("Done");
         return Ok(());
     }
     let mount_point = notify_daemon_refresh().await;
-    spinner.finish_and_clear();
     let changed = res.changed.unwrap_or(false);
-    match (mount_point, changed) {
-        (Some(mp), true) => println!("{} Synced {mp} — tools updated.", check_mark()),
-        (Some(mp), false) => println!("{} Synced {mp} — already up to date.", check_mark()),
-        (None, true) => println!("{} Tools updated.", check_mark()),
-        (None, false) => println!("{} Tools are already up to date.", check_mark()),
-    }
+    let msg = match (mount_point, changed) {
+        (Some(mp), true) => format!("Synced {mp} — tools updated."),
+        (Some(mp), false) => format!("Synced {mp} — already up to date."),
+        (None, true) => "Tools updated.".to_string(),
+        (None, false) => "Tools are already up to date.".to_string(),
+    };
+    spinner.stop_success(&msg);
+    ui.outro("Done");
     Ok(())
 }
 
