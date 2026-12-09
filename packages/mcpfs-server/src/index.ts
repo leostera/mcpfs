@@ -7,6 +7,7 @@ import { FAVICON_SVG } from "./routes/favicon";
 import { handleFixtureMcp, handleFixtureOAuth } from "./account/fixture-mcp";
 import { McpRpcError } from "./mcp-client";
 import { createAgentsRoutes } from "./routes/agents";
+import { CDN_HOSTNAME, handleCdnRequest, type CdnBucket, type CdnObject } from "./routes/cdn";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
 import { createFilesRoutes } from "./routes/files";
@@ -366,6 +367,10 @@ export async function handleWorkerRequest(
   options?: WorkerRuntimeOptions,
 ): Promise<Response> {
   try {
+    const url = new URL(request.url);
+    if (url.hostname.toLowerCase() === CDN_HOSTNAME) {
+      return await handleCdnRequest(request, options?.cdn);
+    }
     const app = buildHonoApp(authEnv, resolveAccountStub, options);
     return await app.fetch(request);
   } catch (err) {
@@ -383,6 +388,7 @@ export function createMcpfsWorker(
   return {
     async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
       const assets = extractAssetsFetcher(env);
+      const cdn = extractCdnBucket(env);
       return handleWorkerRequest(
         request,
         extractAuthEnv(env),
@@ -392,6 +398,7 @@ export function createMcpfsWorker(
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),
           ...(assets ? { assets } : {}),
+          ...(cdn ? { cdn } : {}),
         },
       );
     },
@@ -412,6 +419,21 @@ function extractAssetsFetcher(env: Env): AssetsFetcher | undefined {
     return {
       fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
         return Reflect.apply(fetchFn, candidate, [input, init]);
+      },
+    };
+  }
+  return undefined;
+}
+
+function extractCdnBucket(env: Env): CdnBucket | undefined {
+  const raw: unknown = env;
+  if (!isRecord(raw)) return undefined;
+  const candidate = raw.CDN;
+  if (isRecord(candidate) && typeof candidate.get === "function") {
+    const getFn = candidate.get;
+    return {
+      get(key: string): Promise<CdnObject | null> {
+        return Reflect.apply(getFn, candidate, [key]);
       },
     };
   }

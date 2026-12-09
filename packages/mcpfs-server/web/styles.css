@@ -538,6 +538,21 @@ body,
   height: 20px;
 }
 
+.app-icon-logo {
+  background: #ffffff;
+  border: 1px solid var(--hair);
+  padding: 5px;
+  overflow: hidden;
+}
+
+.app-icon-logo img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  border-radius: 4px;
+}
+
 .app-card-body {
   display: flex;
   flex-direction: column;

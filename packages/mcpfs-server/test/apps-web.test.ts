@@ -458,7 +458,82 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(loginSpaRes.headers.get("Content-Type")).toContain("text/html");
     expect(loginSpaRes.headers.get("Cache-Control")).toBe("no-store");
 
-    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(150);
+    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(380);
+  });
+
+  it("serves catalog logos from cdn.mcpfs.xyz backed by R2 with ETag/304 and path validation", async () => {
+    const stub = makeStub({});
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const cdnGet = vi.fn(async (key: string) =>
+      key === "logos/cloudflare.png"
+        ? {
+            body: fakePng,
+            httpEtag: '"cf-logo-v1"',
+            size: fakePng.byteLength,
+            httpMetadata: { contentType: "image/png" },
+          }
+        : null,
+    );
+    const cdn = { get: cdnGet };
+
+    const okRes = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png"),
+      {},
+      () => stub,
+      { cdn },
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("Content-Type")).toBe("image/png");
+    expect(okRes.headers.get("Cache-Control")).toContain("immutable");
+    expect(okRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(okRes.headers.get("ETag")).toBe('"cf-logo-v1"');
+    expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(fakePng);
+
+    const notModified = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png", {
+        headers: { "If-None-Match": '"cf-logo-v1"' },
+      }),
+      {},
+      () => stub,
+      { cdn },
+    );
+    expect(notModified.status).toBe(304);
+
+    const headRes = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png", { method: "HEAD" }),
+      {},
+      () => stub,
+      { cdn },
+    );
+    expect(headRes.status).toBe(200);
+    expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+
+    const postRes = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/cloudflare.png", { method: "POST" }),
+      {},
+      () => stub,
+      { cdn },
+    );
+    expect(postRes.status).toBe(405);
+
+    cdnGet.mockClear();
+    const badPath = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/private.json"),
+      {},
+      () => stub,
+      { cdn },
+    );
+    expect(badPath.status).toBe(404);
+    expect(cdnGet).not.toHaveBeenCalled();
+
+    const traversal = await handleWorkerRequest(
+      new Request("https://cdn.mcpfs.xyz/logos/%2e%2e/secret.png"),
+      {},
+      () => stub,
+      { cdn },
+    );
+    expect(traversal.status).toBe(404);
+    expect(cdnGet).not.toHaveBeenCalled();
   });
 
   it("maintains a deduplicated, well-formed remote MCP catalog across all categories", () => {
@@ -485,6 +560,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       expect(entry.description.length, `description length for ${entry.id}`).toBeLessThanOrEqual(120);
       expect(entry.description.includes("\n"), `single-line description for ${entry.id}`).toBe(false);
       expect(entry.iconSvg.startsWith("<svg "), `iconSvg for ${entry.id}`).toBe(true);
+      expect(entry.logoUrl).toBe(`https://cdn.mcpfs.xyz/logos/${entry.id}.png`);
 
       const url = buildCatalogServerUrl(entry);
       const parsed = new URL(url);

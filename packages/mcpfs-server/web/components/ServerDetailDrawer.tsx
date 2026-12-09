@@ -35,6 +35,7 @@ import {
   type ToolSummary,
   type UpsertServerResponse,
 } from "../api";
+import { AppLogo } from "./AppLogo";
 
 export interface AppCardModel {
   readonly id: string;
@@ -458,14 +459,13 @@ export function ServerDetailDrawer({
           <div className="drawer-inner">
             <div className="drawer-header">
               <div className="drawer-title-row">
-                <span
-                  className="app-icon-badge app-icon-lg"
-                  style={iconColor ? { backgroundColor: iconColor, color: "#ffffff" } : undefined}
-                  aria-hidden="true"
-                  dangerouslySetInnerHTML={iconSvg ? { __html: iconSvg } : undefined}
-                >
-                  {iconSvg ? undefined : app.title.slice(0, 2).toUpperCase()}
-                </span>
+                <AppLogo
+                  curated={app.curated}
+                  fallbackColor={iconColor}
+                  fallbackSvg={iconSvg}
+                  title={app.title}
+                  size="lg"
+                />
                 <div>
                   <DrawerTitle className="drawer-title">{app.title}</DrawerTitle>
                   <p className="drawer-url mono">{app.url}</p>

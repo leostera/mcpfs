@@ -35,6 +35,7 @@ export default defineConfig(({ mode }) => {
       },
       env: {
         ASSETS: bindings.assets(),
+        CDN: bindings.r2({ name: "mcpfs-cdn" }),
         ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
         ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "AccountDO" }),
         DIRECTORY: bindings.durableObject({ worker: "mcpfs", exportName: "DirectoryDO" }),

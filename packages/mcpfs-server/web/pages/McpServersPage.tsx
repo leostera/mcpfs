@@ -13,6 +13,7 @@ import {
   type ConnectorTemplatesResponse,
   type ServerInfo,
 } from "../api";
+import { AppLogo } from "../components/AppLogo";
 import type { AppCardModel } from "../components/ServerDetailDrawer";
 
 const ServerDetailDrawer = lazy(() =>
@@ -435,14 +436,12 @@ export function McpServersPage({
                   onClick={() => setSelectedId(model.id)}
                 >
                   <div className="app-card-head">
-                    <span
-                      className="app-icon-badge"
-                      style={iconColor ? { backgroundColor: iconColor, color: "#ffffff" } : undefined}
-                      aria-hidden="true"
-                      dangerouslySetInnerHTML={iconSvg ? { __html: iconSvg } : undefined}
-                    >
-                      {iconSvg ? undefined : model.title.slice(0, 2).toUpperCase()}
-                    </span>
+                    <AppLogo
+                      curated={model.curated}
+                      fallbackColor={iconColor}
+                      fallbackSvg={iconSvg}
+                      title={model.title}
+                    />
 
                     {connCount > 0 ? (
                       <span
