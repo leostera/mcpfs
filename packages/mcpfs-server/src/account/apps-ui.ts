@@ -1533,7 +1533,7 @@ const APPS_CLIENT_JS = `
     try {
       await api("POST", "/api/auth/logout");
     } finally {
-      window.location.assign("/apps");
+      window.location.assign("/auth/login");
     }
   }
 

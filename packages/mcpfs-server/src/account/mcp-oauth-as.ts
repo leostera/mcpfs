@@ -648,14 +648,29 @@ export function renderOAuthConsentHtml(opts: {
 </html>`;
 }
 
+export function renderWebSignInHtml(opts: {
+  readonly returnTo: string;
+  readonly tenantSubdomain: string | null;
+}): string {
+  return renderOAuthSignInHtml({
+    client: null,
+    returnTo: opts.returnTo,
+    tenantSubdomain: opts.tenantSubdomain,
+  });
+}
+
 export function renderOAuthSignInHtml(opts: {
-  readonly client: RegisteredOAuthClient;
+  readonly client: RegisteredOAuthClient | null;
   readonly returnTo: string;
   readonly tenantSubdomain: string | null;
 }): string {
   const safeReturn = sanitizeWebReturnTo(opts.returnTo) ?? "/apps";
+  const clientName = opts.client?.clientName ?? null;
+  const pageTitle = clientName
+    ? `Sign in to authorize ${escapeHtml(clientName)} · mcpfs`
+    : "Sign in · mcpfs";
   const payload = JSON.stringify({
-    clientName: opts.client.clientName,
+    clientName,
     returnTo: safeReturn,
     tenant: opts.tenantSubdomain,
   })
@@ -668,7 +683,7 @@ export function renderOAuthSignInHtml(opts: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Sign in to authorize ${escapeHtml(opts.client.clientName)} · mcpfs</title>
+<title>${pageTitle}</title>
 <style>${OAUTH_UI_CSS}</style>
 </head>
 <body>
@@ -698,9 +713,13 @@ export function renderOAuthSignInHtml(opts: {
     var errHtml = st.err ? '<div class="alert err">' + esc(st.err) + '</div>' : '';
     var header = '<div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>';
     if (st.step === "email") {
+      var heading = boot.clientName ? ('Sign in to authorize ' + esc(boot.clientName)) : 'Sign in to mcpfs';
+      var subtitle = boot.clientName
+        ? ('Sign in to your mcpfs account' + (boot.tenant ? ' (<strong>@' + esc(boot.tenant) + '</strong>)' : '') + ' to review and approve this connection.')
+        : ('Enter your email' + (boot.tenant ? ' for <strong>@' + esc(boot.tenant) + '</strong>' : '') + ' to get a sign-in link and 6-digit code.');
       root.innerHTML = header
-        + '<h1>Sign in to authorize ' + esc(boot.clientName) + '</h1>'
-        + '<p class="desc">Sign in to your mcpfs account' + (boot.tenant ? ' (<strong>@' + esc(boot.tenant) + '</strong>)' : '') + ' to review and approve this connection.</p>'
+        + '<h1>' + heading + '</h1>'
+        + '<p class="desc">' + subtitle + '</p>'
         + errHtml
         + '<form id="f-email"><div class="field"><label for="i-email">Email address</label>'
         + '<input id="i-email" type="email" required autocomplete="email" placeholder="you@example.com" value="' + esc(st.email) + '" /></div>'
@@ -743,9 +762,12 @@ export function renderOAuthSignInHtml(opts: {
         st.busy = false; render();
       });
     } else {
+      var claimDesc = boot.clientName
+        ? ('Finish creating your mcpfs account to authorize <strong>' + esc(boot.clientName) + '</strong>.')
+        : 'Pick a username to finish creating your mcpfs account.';
       root.innerHTML = header
         + '<h1>Pick your username</h1>'
-        + '<p class="desc">Finish creating your mcpfs account to authorize <strong>' + esc(boot.clientName) + '</strong>.</p>'
+        + '<p class="desc">' + claimDesc + '</p>'
         + errHtml
         + '<form id="f-claim"><div class="field"><label for="i-user">Username</label>'
         + '<input id="i-user" type="text" required minlength="2" maxlength="32" value="' + esc(st.username) + '" /></div>'

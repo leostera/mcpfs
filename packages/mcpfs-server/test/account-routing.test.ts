@@ -464,7 +464,7 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       account: "leo",
     });
 
-    // Browser Accept: text/html on GET / (apex & tenant subdomain) -> 302 /apps
+    // Unauthenticated browser Accept: text/html on GET / -> 302 /auth/login?next=%2Fapps
     const browserApex = await handleWorkerRequest(
       new Request("https://mcpfs.xyz/", {
         headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
@@ -473,7 +473,7 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       resolve,
     );
     expect(browserApex.status).toBe(302);
-    expect(browserApex.headers.get("Location")).toBe("/apps");
+    expect(browserApex.headers.get("Location")).toBe("/auth/login?next=%2Fapps");
     expect(browserApex.headers.get("Vary")).toBe("Accept");
 
     const browserTenant = await handleWorkerRequest(
@@ -484,7 +484,28 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       resolve,
     );
     expect(browserTenant.status).toBe(302);
-    expect(browserTenant.headers.get("Location")).toBe("/apps");
+    expect(browserTenant.headers.get("Location")).toBe("/auth/login?next=%2Fapps");
+
+    // Authenticated browser Accept: text/html on GET / -> 302 /apps
+    const webToken = generateDeviceToken("leo");
+    const authedStub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok: string) =>
+        tok === webToken ? { deviceId: "web-1", deviceName: "Web browser", userId: "leo" } : null,
+      ),
+    });
+    const browserAuthed = await handleWorkerRequest(
+      new Request("https://leo.mcpfs.xyz/", {
+        headers: {
+          Accept: "text/html",
+          Cookie: `mcpfs_session=${webToken}`,
+        },
+      }),
+      {},
+      () => authedStub,
+    );
+    expect(browserAuthed.status).toBe(302);
+    expect(browserAuthed.headers.get("Location")).toBe("/apps");
+    expect(browserAuthed.headers.get("Vary")).toBe("Accept");
 
     // Nested invalid subdomain on GET /: rejected with 403 even with Accept: text/html
     const nestedRes = await handleWorkerRequest(

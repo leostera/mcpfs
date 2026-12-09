@@ -119,13 +119,18 @@ export function buildWebHandoffUrl(
 export function sanitizeWebReturnTo(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (trimmed === "/apps") return "/apps";
   if (
-    trimmed.startsWith("/oauth/authorize?") &&
-    trimmed.length <= 4096 &&
-    !trimmed.startsWith("//") &&
-    !/[\r\n\0\\]/.test(trimmed)
+    trimmed.length === 0 ||
+    trimmed.length > 4096 ||
+    trimmed.startsWith("//") ||
+    /[\r\n\0\\]/.test(trimmed)
   ) {
+    return null;
+  }
+  if (trimmed === "/apps" || trimmed.startsWith("/apps?")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/oauth/authorize?")) {
     return trimmed;
   }
   return null;

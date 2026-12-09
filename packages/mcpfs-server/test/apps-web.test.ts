@@ -339,18 +339,61 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       ),
     });
 
-    // Unauthenticated /apps renders sign-in HTML
-    const anonRes = await handleWorkerRequest(
-      new Request("https://mcpfs.xyz/apps"),
+    // Unauthenticated /apps redirects 302 to /auth/login?next=/apps (preserving query string)
+    const anonAppsRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/apps?tab=devices"),
       {},
       () => stub,
     );
-    expect(anonRes.status).toBe(200);
-    expect(anonRes.headers.get("Content-Type")).toContain("text/html");
-    expect(anonRes.headers.get("Cache-Control")).toBe("no-store");
-    const anonHtml = await anonRes.text();
-    expect(anonHtml).toContain('"authenticated":false');
-    expect(anonHtml).toContain("Sign in to mcpfs");
+    expect(anonAppsRes.status).toBe(302);
+    expect(anonAppsRes.headers.get("Location")).toBe("/auth/login?next=%2Fapps%3Ftab%3Ddevices");
+    expect(anonAppsRes.headers.get("Cache-Control")).toBe("no-store");
+
+    // Unauthenticated /auth/login renders sign-in HTML and preserves safe ?next= (rejecting open redirects)
+    const loginRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/auth/login?next=%2Foauth%2Fauthorize%3Fclient_id%3Dc1"),
+      {},
+      () => stub,
+    );
+    expect(loginRes.status).toBe(200);
+    expect(loginRes.headers.get("Content-Type")).toContain("text/html");
+    expect(loginRes.headers.get("Cache-Control")).toBe("no-store");
+    const loginHtml = await loginRes.text();
+    expect(loginHtml).toContain("Sign in to mcpfs");
+    expect(loginHtml).toContain("/oauth/authorize?client_id=c1");
+
+    // Open redirect attempt on /auth/login?next=https://evil.com falls back to /apps
+    const evilNextRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/auth/login?next=https://evil.com"),
+      {},
+      () => stub,
+    );
+    expect(evilNextRes.status).toBe(200);
+    const evilHtml = await evilNextRes.text();
+    expect(evilHtml).toContain('"returnTo":"/apps"');
+    expect(evilHtml).not.toContain("evil.com");
+
+    // Already signed in on /auth/login redirects 302 to next (default /apps)
+    const authedLoginRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/auth/login?next=%2Foauth%2Fauthorize%3Fclient_id%3Dc1", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(authedLoginRes.status).toBe(302);
+    expect(authedLoginRes.headers.get("Location")).toBe("/oauth/authorize?client_id=c1");
+    expect(authedLoginRes.headers.get("Cache-Control")).toBe("no-store");
+
+    const authedLoginDefault = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/auth/login", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(authedLoginDefault.status).toBe(302);
+    expect(authedLoginDefault.headers.get("Location")).toBe("/apps");
 
     // Authenticated on <username>.mcpfs.xyz/apps renders dashboard + personal MCP URL + all curated apps
     const authedRes = await handleWorkerRequest(

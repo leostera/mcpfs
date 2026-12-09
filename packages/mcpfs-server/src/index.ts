@@ -21,6 +21,7 @@ import {
   renderOAuthConsentHtml,
   renderOAuthErrorHtml,
   renderOAuthSignInHtml,
+  renderWebSignInHtml,
   withMcpCors,
 } from "./account/mcp-oauth-as";
 import { handleSelfMcpRequest } from "./account/mcp-self";
@@ -173,7 +174,7 @@ export async function handleWorkerRequest(
     if (fixtureResp) return fixtureResp;
 
     if (url.pathname === "/" && request.method === "GET") {
-      return buildRootWelcome(request, url);
+      return await handleRootRequest(request, url, resolveAccountStub);
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
@@ -202,6 +203,13 @@ export async function handleWorkerRequest(
       (request.method === "POST" || request.method === "GET" || request.method === "DELETE")
     ) {
       return await handleMcpEndpoint(request, url, resolveAccountStub);
+    }
+
+    if (
+      (url.pathname === "/auth/login" || url.pathname === "/auth/login/") &&
+      request.method === "GET"
+    ) {
+      return await handleAuthLoginPage(request, url, resolveAccountStub);
     }
 
     if ((url.pathname === "/apps" || url.pathname === "/apps/") && request.method === "GET") {
@@ -859,10 +867,11 @@ async function handleWebSessionRedeem(
     throw new HttpError(500, "Unexpected web handoff redemption result");
   }
   const isHttps = url.protocol === "https:";
+  const safeNext = sanitizeWebReturnTo(url.searchParams.get("next")) ?? "/apps";
   return new Response(null, {
     status: 302,
     headers: {
-      Location: "/apps",
+      Location: safeNext,
       "Set-Cookie": buildSessionCookie(redeemed.token, isHttps),
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
@@ -904,56 +913,123 @@ async function handleWebLogout(
   );
 }
 
+type ResolvedWebSession =
+  | { readonly authenticated: false }
+  | {
+      readonly authenticated: true;
+      readonly username: string;
+      readonly deviceId: string;
+      readonly handoffRedirectUrl: string | null;
+    };
+
+async function resolveWebSessionForPage(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  nextPath: string,
+): Promise<ResolvedWebSession> {
+  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  if (!cookieToken || !isDeviceTokenFormat(cookieToken)) {
+    return { authenticated: false };
+  }
+  const parsed = parseDeviceToken(cookieToken);
+  if (!parsed) return { authenticated: false };
+  const tenant = extractTenantSubdomain(url.hostname);
+  if (tenant !== null && tenant !== parsed.userId) {
+    return { authenticated: false };
+  }
+  const stub = resolveAccountStub(parsed.userId);
+  const verified = await stub.verifyDeviceToken(parsed.fullToken);
+  if (!verified || verified.allowedServers !== undefined) {
+    return { authenticated: false };
+  }
+  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  let handoffRedirectUrl: string | null = null;
+  if (tenant === null && isPublicDomainHost(url.hostname)) {
+    const handoff = unwrapDoResult(
+      await stub.webHandoff(verified.userId, {
+        mode: "create",
+        selfOrigin: url.origin,
+        hostname: url.hostname,
+      }),
+    );
+    if ("webLoginUrl" in handoff) {
+      const target = new URL(handoff.webLoginUrl);
+      if (nextPath !== "/apps") {
+        target.searchParams.set("next", nextPath);
+      }
+      handoffRedirectUrl = target.toString();
+    }
+  }
+  return {
+    authenticated: true,
+    username: verified.userId,
+    deviceId: verified.deviceId,
+    handoffRedirectUrl,
+  };
+}
+
+function buildLoginRedirectUrl(nextPath: string): string {
+  const safeNext = sanitizeWebReturnTo(nextPath) ?? "/apps";
+  return `/auth/login?next=${encodeURIComponent(safeNext)}`;
+}
+
+async function handleAuthLoginPage(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  const tenant = extractTenantSubdomain(url.hostname);
+  const safeNext = sanitizeWebReturnTo(url.searchParams.get("next")) ?? "/apps";
+  const session = await resolveWebSessionForPage(request, url, resolveAccountStub, safeNext);
+  if (session.authenticated) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: session.handoffRedirectUrl ?? safeNext,
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+  const html = renderWebSignInHtml({
+    returnTo: safeNext,
+    tenantSubdomain: tenant,
+  });
+  return renderOAuthPage(200, html);
+}
+
 async function handleAppsPage(
   request: Request,
   url: URL,
   resolveAccountStub: AccountStubResolver,
 ): Promise<Response> {
-  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
-  let authenticated = false;
-  let username: string | null = null;
-  let deviceId: string | null = null;
-
-  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
-    const parsed = parseDeviceToken(cookieToken);
-    if (parsed) {
-      const tenant = extractTenantSubdomain(url.hostname);
-      if (tenant === null || tenant === parsed.userId) {
-        const stub = resolveAccountStub(parsed.userId);
-        const verified = await stub.verifyDeviceToken(parsed.fullToken);
-        if (verified && verified.allowedServers === undefined) {
-          assertSubdomainMatchesUser(url.hostname, verified.userId);
-          if (tenant === null && isPublicDomainHost(url.hostname)) {
-            const handoff = unwrapDoResult(
-              await stub.webHandoff(verified.userId, {
-                mode: "create",
-                selfOrigin: url.origin,
-                hostname: url.hostname,
-              }),
-            );
-            if ("webLoginUrl" in handoff) {
-              return new Response(null, {
-                status: 302,
-                headers: {
-                  Location: handoff.webLoginUrl,
-                  "Cache-Control": "no-store",
-                },
-              });
-            }
-          }
-          authenticated = true;
-          username = verified.userId;
-          deviceId = verified.deviceId;
-        }
-      }
-    }
+  extractTenantSubdomain(url.hostname);
+  const currentPath = sanitizeWebReturnTo(`/apps${url.search}`) ?? "/apps";
+  const session = await resolveWebSessionForPage(request, url, resolveAccountStub, currentPath);
+  if (!session.authenticated) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: buildLoginRedirectUrl(currentPath),
+        "Cache-Control": "no-store",
+      },
+    });
   }
-
+  if (session.handoffRedirectUrl) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: session.handoffRedirectUrl,
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+  const { username, deviceId } = session;
   const rawTab = url.searchParams.get("tab");
   const initialTab = rawTab === "devices" || rawTab === "activity" ? rawTab : "apps";
-  const webOrigin = username ? resolveAccountWebOrigin(url.origin, url.hostname, username) : null;
+  const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, username);
   const html = renderAppsHtml({
-    authenticated,
+    authenticated: true,
     username,
     deviceId,
     mcpUrl: webOrigin ? `${webOrigin}/mcp` : null,
@@ -1280,6 +1356,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/oauth/token": ["POST", "OPTIONS"],
   "/apps": ["GET"],
   "/apps/": ["GET"],
+  "/auth/login": ["GET"],
+  "/auth/login/": ["GET"],
   "/api/auth/start": ["POST"],
   "/auth/click": ["GET"],
   "/auth/session": ["GET"],
@@ -1680,10 +1758,10 @@ async function handleMcpEndpoint(
       return Response.json(
         {
           error: "authentication_required",
-          error_description: `Authenticate via MCP OAuth 2.1 using resource_metadata, or sign in at ${url.origin}/apps.`,
+          error_description: `Authenticate via MCP OAuth 2.1 using resource_metadata, or sign in at ${url.origin}/auth/login.`,
           resource_metadata: `${url.origin}/.well-known/oauth-protected-resource/mcp`,
           authorization_server: `${url.origin}/.well-known/oauth-authorization-server`,
-          login_url: `${url.origin}/apps`,
+          login_url: `${url.origin}/auth/login`,
         },
         {
           status: 401,
@@ -1699,14 +1777,22 @@ async function handleMcpEndpoint(
   }
 }
 
-function buildRootWelcome(request: Request, url: URL): Response {
+async function handleRootRequest(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
   const account = extractTenantSubdomain(url.hostname);
   const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
   if (accept.includes("text/html")) {
+    const session = await resolveWebSessionForPage(request, url, resolveAccountStub, "/apps");
+    const location = session.authenticated
+      ? (session.handoffRedirectUrl ?? "/apps")
+      : buildLoginRedirectUrl("/apps");
     return new Response(null, {
       status: 302,
       headers: {
-        Location: "/apps",
+        Location: location,
         Vary: "Accept",
         "Cache-Control": "no-store",
       },
