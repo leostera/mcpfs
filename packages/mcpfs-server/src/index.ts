@@ -1,4 +1,15 @@
+import { renderAppsHtml } from "./account/apps-ui";
 import { handleSelfMcpRequest } from "./account/mcp-self";
+import {
+  assertCookieCsrf,
+  buildSessionCookie,
+  clearSessionCookie,
+  parseWebHandoffToken,
+  resolveAccountWebOrigin,
+  sanitizeWebReturnTo,
+  SESSION_COOKIE_NAME,
+  WEB_SESSION_TTL_SECONDS,
+} from "./account/web-auth";
 import { AccountDO, type DoResult } from "./account-do";
 import {
   authenticateControlPlane,
@@ -11,13 +22,16 @@ import { DirectoryDO } from "./directory-do";
 import {
   buildMagicLinkUrl,
   buildSignInEmail,
+  buildWebMagicLinkUrl,
   DEFAULT_EMAIL_FROM,
   extractTenantSubdomain,
+  isPublicDomainHost,
   parseAuthCode,
   parseAuthCompleteInput,
   parseAuthStartInput,
   parseAuthState,
   parseLoopbackCallbackUrl,
+  parseNormalizedEmail,
   renderAuthClickHtml,
   resolveAccountUrl,
   type AuthEmailMessage,
@@ -59,6 +73,8 @@ export type AccountStub = Pick<
   AccountDO,
   | "login"
   | "verifyDeviceToken"
+  | "listSessions"
+  | "webHandoff"
   | "revokeSession"
   | "revokeAllSessions"
   | "bootstrap"
@@ -96,7 +112,7 @@ export interface WorkerRuntimeOptions {
 
 export interface AuthenticatedContext {
   readonly userId: string;
-  readonly authMode: "device-token" | "cloudflare-access" | "bearer" | "local-dev";
+  readonly authMode: "device-token" | "web-cookie" | "cloudflare-access" | "bearer" | "local-dev";
   readonly deviceId?: string;
   readonly allowedServers?: readonly string[];
   readonly stub: AccountStub;
@@ -137,6 +153,10 @@ export async function handleWorkerRequest(
 
     if (url.pathname === "/mcp" && request.method === "POST") {
       return await handleMcpEndpoint(request, url, resolveAccountStub);
+    }
+
+    if ((url.pathname === "/apps" || url.pathname === "/apps/") && request.method === "GET") {
+      return await handleAppsPage(request, url, resolveAccountStub);
     }
 
     const authResp = await tryHandleAuthRoutes(request, url, authEnv, resolveAccountStub, options);
@@ -185,7 +205,16 @@ async function tryHandleAuthRoutes(
     return handleAuthStart(request, url, authEnv, options);
   }
   if (url.pathname === "/auth/click" && request.method === "GET") {
-    return handleAuthClick(url);
+    return handleAuthClick(url, resolveAccountStub, options);
+  }
+  if (url.pathname === "/auth/session" && request.method === "GET") {
+    return handleWebSessionRedeem(url, resolveAccountStub);
+  }
+  if (url.pathname === "/api/auth/web-handoff" && request.method === "POST") {
+    return handleWebHandoffCreate(request, url, authEnv, resolveAccountStub);
+  }
+  if (url.pathname === "/api/auth/logout" && request.method === "POST") {
+    return handleWebLogout(request, url, authEnv, resolveAccountStub);
   }
   if (url.pathname === "/api/auth/complete" && request.method === "POST") {
     return handleAuthComplete(request, url, resolveAccountStub, options);
@@ -323,9 +352,13 @@ async function tryHandleServerRoutes(
     const serverName = parseServerPathParam(oauthClientMatch[1]);
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
     assertUnscopedDeviceSession(auth);
-    const input = parseOAuthClientInput(await readJsonBody(request));
+    const rawBody = await readJsonBody(request);
+    const input = parseOAuthClientInput(rawBody);
+    const returnTo = isRecord(rawBody) ? sanitizeWebReturnTo(rawBody.returnTo) : null;
     return Response.json(
-      unwrapDoResult(await auth.stub.setServerOAuthClient(auth.userId, serverName, input, url.origin)),
+      unwrapDoResult(
+        await auth.stub.setServerOAuthClient(auth.userId, serverName, input, url.origin, returnTo),
+      ),
     );
   }
 
@@ -334,8 +367,10 @@ async function tryHandleServerRoutes(
     const serverName = parseServerPathParam(signInMatch[1]);
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
     assertUnscopedDeviceSession(auth);
+    const rawBody = await readOptionalJsonBody(request);
+    const returnTo = isRecord(rawBody) ? sanitizeWebReturnTo(rawBody.returnTo) : null;
     return Response.json(
-      unwrapDoResult(await auth.stub.prepareServerSignIn(auth.userId, serverName, url.origin)),
+      unwrapDoResult(await auth.stub.prepareServerSignIn(auth.userId, serverName, url.origin, returnTo)),
     );
   }
 
@@ -423,6 +458,12 @@ async function tryHandleSessionRoutes(
   authEnv: ControlPlaneAuthEnv,
   resolveAccountStub: AccountStubResolver,
 ): Promise<Response | null> {
+  if (url.pathname === "/api/sessions" && request.method === "GET") {
+    const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    return Response.json(await auth.stub.listSessions());
+  }
+
   if (url.pathname === "/api/sessions" && request.method === "DELETE") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
     assertUnscopedDeviceSession(auth);
@@ -538,10 +579,35 @@ async function handleMcpOAuthCallback(
     ...(oauthError ? { oauthError } : {}),
   });
   if (!result.ok) {
+    const returnTo =
+      result.extra && typeof result.extra.returnTo === "string"
+        ? sanitizeWebReturnTo(result.extra.returnTo)
+        : null;
+    if (returnTo === "/apps") {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: `/apps?error=${encodeURIComponent(result.error)}`,
+          "Set-Cookie": clearCookie,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
     return oauthHtmlResponse(result.status, clearCookie, {
       ok: false,
       title: oauthError ? "Sign-in cancelled" : "Sign-in failed",
       message: result.error,
+    });
+  }
+
+  if (sanitizeWebReturnTo(result.value.returnTo) === "/apps") {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: `/apps?connected=${encodeURIComponent(result.value.serverName)}`,
+        "Set-Cookie": clearCookie,
+        "Cache-Control": "no-store",
+      },
     });
   }
 
@@ -583,7 +649,9 @@ async function handleAuthStart(
 
   const magicLink = input.callbackUrl
     ? buildMagicLinkUrl(url.origin, challenge.code, input.callbackUrl, input.state)
-    : undefined;
+    : input.web
+      ? buildWebMagicLinkUrl(url.origin, challenge.email, challenge.code)
+      : undefined;
   const fromAddr = authEnv.MCPFS_EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
   const message = buildSignInEmail({
     to: challenge.email,
@@ -610,7 +678,11 @@ async function handleAuthStart(
   });
 }
 
-function handleAuthClick(url: URL): Response {
+async function handleAuthClick(
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  options?: WorkerRuntimeOptions,
+): Promise<Response> {
   const code = parseAuthCode(url.searchParams.get("code"));
   const rawCallback = url.searchParams.get("callback");
   const state = parseAuthState(url.searchParams.get("state"));
@@ -634,6 +706,28 @@ function handleAuthClick(url: URL): Response {
     });
   }
 
+  const rawEmail = url.searchParams.get("email");
+  if (rawEmail !== null && rawEmail.trim() !== "") {
+    const email = parseNormalizedEmail(rawEmail);
+    const directory = requireDirectoryStub(options);
+    const verified = unwrapDoResult(await directory.verifyChallenge(email, code));
+    if (verified.status === "needs_username") {
+      const qs = new URLSearchParams({
+        claim: verified.claimToken,
+        suggested: verified.suggestedUsername,
+      });
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: `/apps?${qs.toString()}`,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+    return redirectOrSetWebSession(url, resolveAccountStub, verified.username);
+  }
+
   return new Response(renderAuthClickHtml(code), {
     status: 200,
     headers: {
@@ -642,6 +736,249 @@ function handleAuthClick(url: URL): Response {
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
     },
   });
+}
+
+async function handleWebHandoffCreate(
+  request: Request,
+  url: URL,
+  authEnv: ControlPlaneAuthEnv,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+  assertUnscopedDeviceSession(auth);
+  const result = unwrapDoResult(
+    await auth.stub.webHandoff(auth.userId, {
+      mode: "create",
+      selfOrigin: url.origin,
+      hostname: url.hostname,
+    }),
+  );
+  if (!("webLoginUrl" in result)) {
+    throw new HttpError(500, "Unexpected web handoff result");
+  }
+  return Response.json(result);
+}
+
+async function handleWebSessionRedeem(
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  const rawToken = url.searchParams.get("t") ?? "";
+  const parsed = parseWebHandoffToken(rawToken);
+  if (!parsed) {
+    throw new HttpError(401, "Web sign-in link is invalid, expired, or already used");
+  }
+  assertSubdomainMatchesUser(url.hostname, parsed.userId);
+  const stub = resolveAccountStub(parsed.userId);
+  const redeemed = unwrapDoResult(
+    await stub.webHandoff(parsed.userId, {
+      mode: "redeem",
+      handoffToken: parsed.fullToken,
+      deviceName: "Web browser",
+    }),
+  );
+  if (!("token" in redeemed)) {
+    throw new HttpError(500, "Unexpected web handoff redemption result");
+  }
+  const isHttps = url.protocol === "https:";
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: "/apps",
+      "Set-Cookie": buildSessionCookie(redeemed.token, isHttps),
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+async function handleWebLogout(
+  request: Request,
+  url: URL,
+  authEnv: ControlPlaneAuthEnv,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  const isHttps = url.protocol === "https:";
+  const clearCookie = clearSessionCookie(isHttps);
+  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
+    assertCookieCsrf(request, url);
+  }
+  try {
+    const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    if (auth.deviceId) {
+      await auth.stub.revokeSession(auth.deviceId);
+    }
+  } catch (err) {
+    if (!(err instanceof HttpError) || err.status !== 401) {
+      throw err;
+    }
+  }
+  return Response.json(
+    { ok: true },
+    {
+      headers: {
+        "Set-Cookie": clearCookie,
+        "Cache-Control": "no-store",
+      },
+    },
+  );
+}
+
+async function handleAppsPage(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  let authenticated = false;
+  let username: string | null = null;
+  let deviceId: string | null = null;
+
+  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
+    const parsed = parseDeviceToken(cookieToken);
+    if (parsed) {
+      const tenant = extractTenantSubdomain(url.hostname);
+      if (tenant === null || tenant === parsed.userId) {
+        const stub = resolveAccountStub(parsed.userId);
+        const verified = await stub.verifyDeviceToken(parsed.fullToken);
+        if (verified && verified.allowedServers === undefined) {
+          assertSubdomainMatchesUser(url.hostname, verified.userId);
+          if (tenant === null && isPublicDomainHost(url.hostname)) {
+            const handoff = unwrapDoResult(
+              await stub.webHandoff(verified.userId, {
+                mode: "create",
+                selfOrigin: url.origin,
+                hostname: url.hostname,
+              }),
+            );
+            if ("webLoginUrl" in handoff) {
+              return new Response(null, {
+                status: 302,
+                headers: {
+                  Location: handoff.webLoginUrl,
+                  "Cache-Control": "no-store",
+                },
+              });
+            }
+          }
+          authenticated = true;
+          username = verified.userId;
+          deviceId = verified.deviceId;
+        }
+      }
+    }
+  }
+
+  const rawTab = url.searchParams.get("tab");
+  const initialTab = rawTab === "devices" || rawTab === "activity" ? rawTab : "apps";
+  const webOrigin = username ? resolveAccountWebOrigin(url.origin, url.hostname, username) : null;
+  const html = renderAppsHtml({
+    authenticated,
+    username,
+    deviceId,
+    mcpUrl: webOrigin ? `${webOrigin}/mcp` : null,
+    origin: url.origin,
+    initialTab,
+    initialConnected: url.searchParams.get("connected"),
+    initialError: url.searchParams.get("error"),
+    initialClaimToken: url.searchParams.get("claim"),
+    initialSuggestedUsername: url.searchParams.get("suggested"),
+  });
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy":
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+    },
+  });
+}
+
+async function redirectOrSetWebSession(
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  username: string,
+): Promise<Response> {
+  const stub = resolveAccountStub(username);
+  const tenant = extractTenantSubdomain(url.hostname);
+  if (isPublicDomainHost(url.hostname) && tenant !== username) {
+    const handoff = unwrapDoResult(
+      await stub.webHandoff(username, {
+        mode: "create",
+        selfOrigin: url.origin,
+        hostname: url.hostname,
+      }),
+    );
+    if ("webLoginUrl" in handoff) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: handoff.webLoginUrl,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+  }
+
+  const session = unwrapDoResult(
+    await stub.login(username, "Web browser", WEB_SESSION_TTL_SECONDS, undefined, "web"),
+  );
+  const isHttps = url.protocol === "https:";
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: "/apps",
+      "Set-Cookie": buildSessionCookie(session.token, isHttps),
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+async function finishWebAuthComplete(
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  username: string,
+): Promise<Response> {
+  const stub = resolveAccountStub(username);
+  const tenant = extractTenantSubdomain(url.hostname);
+  if (isPublicDomainHost(url.hostname) && tenant !== username) {
+    const handoff = unwrapDoResult(
+      await stub.webHandoff(username, {
+        mode: "create",
+        selfOrigin: url.origin,
+        hostname: url.hostname,
+      }),
+    );
+    if ("webLoginUrl" in handoff) {
+      return Response.json({
+        status: "authenticated",
+        username,
+        redirectUrl: handoff.webLoginUrl,
+      });
+    }
+  }
+  const session = unwrapDoResult(
+    await stub.login(username, "Web browser", WEB_SESSION_TTL_SECONDS, undefined, "web"),
+  );
+  const isHttps = url.protocol === "https:";
+  return Response.json(
+    {
+      status: "authenticated",
+      username,
+      redirectUrl: "/apps",
+    },
+    {
+      headers: {
+        "Set-Cookie": buildSessionCookie(session.token, isHttps),
+        "Cache-Control": "no-store",
+      },
+    },
+  );
 }
 
 async function handleAuthComplete(
@@ -665,6 +1002,10 @@ async function handleAuthComplete(
       });
     }
 
+    if (input.web) {
+      return finishWebAuthComplete(url, resolveAccountStub, verified.username);
+    }
+
     const stub = resolveAccountStub(verified.username);
     const session = unwrapDoResult(
       await stub.login(verified.username, input.deviceName, undefined, input.allowedServers),
@@ -683,6 +1024,10 @@ async function handleAuthComplete(
   }
 
   const claimed = unwrapDoResult(await directory.claimUsername(input.claimToken, input.username));
+  if (input.web) {
+    return finishWebAuthComplete(url, resolveAccountStub, claimed.username);
+  }
+
   const stub = resolveAccountStub(claimed.username);
   const session = unwrapDoResult(
     await stub.login(claimed.username, input.deviceName, undefined, input.allowedServers),
@@ -771,6 +1116,32 @@ async function authenticateDeviceToken(
   };
 }
 
+async function authenticateWebCookie(
+  request: Request,
+  cookieToken: string,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<AuthenticatedContext> {
+  assertCookieCsrf(request, url);
+  const parsed = parseDeviceToken(cookieToken);
+  if (!parsed) {
+    throw new HttpError(401, "Invalid web session cookie");
+  }
+  const stub = resolveAccountStub(parsed.userId);
+  const verified = await stub.verifyDeviceToken(parsed.fullToken);
+  if (!verified) {
+    throw new HttpError(401, "Invalid, expired, or revoked web session");
+  }
+  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  return {
+    userId: verified.userId,
+    authMode: "web-cookie",
+    deviceId: verified.deviceId,
+    ...(verified.allowedServers !== undefined ? { allowedServers: verified.allowedServers } : {}),
+    stub,
+  };
+}
+
 async function authenticateDeviceOrControlPlane(
   request: Request,
   authEnv: ControlPlaneAuthEnv,
@@ -780,6 +1151,10 @@ async function authenticateDeviceOrControlPlane(
   const bearer = extractBearerToken(request);
   if (bearer && isDeviceTokenFormat(bearer)) {
     return authenticateDeviceToken(request, url, resolveAccountStub);
+  }
+  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
+    return authenticateWebCookie(request, cookieToken, url, resolveAccountStub);
   }
   const identity = await authenticateControlPlane(request, authEnv, url);
   assertSubdomainMatchesUser(url.hostname, identity.user);
@@ -799,8 +1174,13 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/": ["GET"],
   "/health": ["GET"],
   "/mcp": ["POST"],
+  "/apps": ["GET"],
+  "/apps/": ["GET"],
   "/api/auth/start": ["POST"],
   "/auth/click": ["GET"],
+  "/auth/session": ["GET"],
+  "/api/auth/web-handoff": ["POST"],
+  "/api/auth/logout": ["POST"],
   "/api/auth/complete": ["POST"],
   "/auth/mcp/start": ["GET"],
   "/auth/mcp/callback": ["GET"],
@@ -813,7 +1193,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],
   "/api/workspaces": ["GET"],
-  "/api/sessions": ["DELETE"],
+  "/api/sessions": ["GET", "DELETE"],
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [

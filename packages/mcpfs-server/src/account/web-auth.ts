@@ -1,0 +1,124 @@
+import { DEFAULT_PUBLIC_DOMAIN } from "../email-auth";
+import { base64UrlDecode, base64UrlEncode } from "../secrets";
+import { HttpError } from "../types";
+
+export const SESSION_COOKIE_NAME = "mcpfs_session";
+export const WEB_HANDOFF_TTL_MS = 60_000;
+export const WEB_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+const HANDOFF_PREFIX = "mcpfs_handoff_";
+const HANDOFF_SECRET_BYTES = 32;
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+
+export interface ParsedWebHandoffToken {
+  readonly userId: string;
+  readonly fullToken: string;
+}
+
+export function generateWebHandoffToken(userId: string): string {
+  const userPart = base64UrlEncode(encoder.encode(userId));
+  const secretBytes = new Uint8Array(HANDOFF_SECRET_BYTES);
+  crypto.getRandomValues(secretBytes);
+  return `${HANDOFF_PREFIX}${userPart}.${base64UrlEncode(secretBytes)}`;
+}
+
+export function parseWebHandoffToken(token: string): ParsedWebHandoffToken | null {
+  if (!token.startsWith(HANDOFF_PREFIX)) return null;
+  const body = token.slice(HANDOFF_PREFIX.length);
+  const dot = body.indexOf(".");
+  if (dot <= 0 || dot === body.length - 1 || body.indexOf(".", dot + 1) !== -1) {
+    return null;
+  }
+  const userPart = body.slice(0, dot);
+  const secretPart = body.slice(dot + 1);
+  if (!BASE64URL_RE.test(userPart) || !BASE64URL_RE.test(secretPart) || secretPart.length < 32) {
+    return null;
+  }
+  try {
+    const userBytes = base64UrlDecode(userPart);
+    if (userBytes.length === 0) return null;
+    const userId = decoder.decode(userBytes).trim();
+    if (!userId) return null;
+    return { userId, fullToken: token };
+  } catch {
+    return null;
+  }
+}
+
+export function buildSessionCookie(
+  token: string,
+  isHttps: boolean,
+  maxAgeSeconds = WEB_SESSION_TTL_SECONDS,
+): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${token}`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/",
+    `Max-Age=${Math.max(0, Math.trunc(maxAgeSeconds))}`,
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function clearSessionCookie(isHttps: boolean): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/",
+    "Max-Age=0",
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+/**
+ * Same-origin CSRF guard for cookie-authenticated API mutations:
+ * - Rejects whenever Origin is present and does not match the request origin.
+ * - Requires X-Requested-With: mcpfs-web OR a matching Origin header on mutating methods.
+ */
+export function assertCookieCsrf(request: Request, url: URL): void {
+  const origin = request.headers.get("Origin")?.trim();
+  if (origin && origin !== url.origin) {
+    throw new HttpError(403, "Cross-origin cookie request blocked (CSRF protection)");
+  }
+  if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
+  const requestedWith = request.headers.get("X-Requested-With")?.trim();
+  if (requestedWith === "mcpfs-web" || origin === url.origin) {
+    return;
+  }
+  throw new HttpError(403, "Missing CSRF header (X-Requested-With: mcpfs-web or matching Origin)");
+}
+
+export function resolveAccountWebOrigin(origin: string, hostname: string, userId: string): string {
+  const host = hostname.toLowerCase();
+  if (host === DEFAULT_PUBLIC_DOMAIN || host.endsWith(`.${DEFAULT_PUBLIC_DOMAIN}`)) {
+    return `https://${userId}.${DEFAULT_PUBLIC_DOMAIN}`;
+  }
+  return origin;
+}
+
+export function buildWebHandoffUrl(
+  origin: string,
+  hostname: string,
+  userId: string,
+  handoffToken: string,
+): string {
+  const base = resolveAccountWebOrigin(origin, hostname, userId);
+  return `${base}/auth/session?t=${encodeURIComponent(handoffToken)}`;
+}
+
+export function sanitizeWebReturnTo(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed === "/apps") return "/apps";
+  return null;
+}

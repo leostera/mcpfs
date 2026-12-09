@@ -16,6 +16,8 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
   return {
     login: unimplemented,
     verifyDeviceToken: unimplemented,
+    listSessions: unimplemented,
+    webHandoff: unimplemented,
     revokeSession: unimplemented,
     revokeAllSessions: unimplemented,
     bootstrap: unimplemented,

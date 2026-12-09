@@ -3,6 +3,7 @@ export interface ServerUpsertInput {
   readonly url: string;
   readonly headers?: Record<string, string>;
   readonly sync: boolean;
+  readonly returnTo?: string;
 }
 
 export type ServerConnectionStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
@@ -15,8 +16,25 @@ export interface PublicServerInfo {
   readonly status?: ServerConnectionStatus;
   readonly oauthGeneration?: number;
   readonly hasOAuth?: boolean;
+  readonly toolsCount?: number;
   readonly lastError?: string | null;
   readonly signInUrl?: string | null;
+}
+
+export type SessionKind = "device" | "web";
+
+export interface PublicSessionInfo {
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly kind: SessionKind;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly allowedServers?: readonly string[];
+}
+
+export interface WebHandoffResult {
+  readonly webLoginUrl: string;
+  readonly expiresAt: string;
 }
 
 export interface OAuthClientInput {
@@ -292,11 +310,14 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
     sync = rawBody.sync;
   }
 
+  const returnTo = rawBody.returnTo === "/apps" ? "/apps" : undefined;
+
   return {
     name,
     url: parsedUrl.toString(),
     ...(headers ? { headers } : {}),
     sync,
+    ...(returnTo ? { returnTo } : {}),
   };
 }
 

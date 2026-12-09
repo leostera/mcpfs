@@ -36,6 +36,7 @@ export interface AuthStartInput {
   readonly email: string;
   readonly callbackUrl?: string;
   readonly state?: string;
+  readonly web?: boolean;
 }
 
 export type AuthCompleteInput =
@@ -45,6 +46,7 @@ export type AuthCompleteInput =
       readonly code: string;
       readonly deviceName: string;
       readonly allowedServers?: readonly string[];
+      readonly web?: boolean;
     }
   | {
       readonly step: "claim_username";
@@ -52,6 +54,7 @@ export type AuthCompleteInput =
       readonly username: string;
       readonly deviceName: string;
       readonly allowedServers?: readonly string[];
+      readonly web?: boolean;
     };
 
 export interface AuthEmailMessage {
@@ -315,11 +318,13 @@ export function parseAuthStartInput(rawBody: unknown): AuthStartInput {
       ? parseLoopbackCallbackUrl(rawBody.callbackUrl, { requireCallbackPath: true })
       : undefined;
   const state = parseAuthState(rawBody.state);
+  const web = rawBody.web === true;
 
   return {
     email,
     ...(callbackUrl !== undefined ? { callbackUrl } : {}),
     ...(state !== undefined ? { state } : {}),
+    ...(web ? { web: true } : {}),
   };
 }
 
@@ -330,6 +335,7 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
 
   const deviceName = parseOptionalDeviceName(rawBody.deviceName);
   const allowedServers = parseOptionalAllowedServers(rawBody.allowedServers);
+  const web = rawBody.web === true;
   const hasClaimFields = rawBody.claimToken !== undefined || rawBody.username !== undefined;
   const hasCodeFields = rawBody.email !== undefined || rawBody.code !== undefined;
 
@@ -355,6 +361,7 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
       username,
       deviceName,
       ...(allowedServers !== undefined ? { allowedServers } : {}),
+      ...(web ? { web: true } : {}),
     };
   }
 
@@ -366,6 +373,7 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
     code,
     deviceName,
     ...(allowedServers !== undefined ? { allowedServers } : {}),
+    ...(web ? { web: true } : {}),
   };
 }
 
@@ -468,6 +476,13 @@ export function buildMagicLinkUrl(
   return `${origin}/auth/click?${params.toString()}`;
 }
 
+export function buildWebMagicLinkUrl(origin: string, email: string, code: string): string {
+  const params = new URLSearchParams();
+  params.set("email", email);
+  params.set("code", code);
+  return `${origin}/auth/click?${params.toString()}`;
+}
+
 export function buildSignInEmail(params: {
   readonly to: string;
   readonly from: string;
@@ -547,7 +562,7 @@ export function renderAuthClickHtml(code: string): string {
 </html>`;
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

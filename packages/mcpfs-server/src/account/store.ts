@@ -15,7 +15,9 @@ import {
   type McpTool,
   type PendingOAuthFlowStatus,
   type PublicServerInfo,
+  type PublicSessionInfo,
   type ServerConnectionStatus,
+  type SessionKind,
   type SyncRecord,
   type ToolSearchHit,
 } from "../types";
@@ -68,6 +70,7 @@ export interface OAuthFlowRow {
   redeemed: number;
   created_at_ms: number;
   expires_at_ms: number;
+  return_to: string | null;
 }
 
 export interface PendingOAuthServerRow {
@@ -85,6 +88,23 @@ export interface PendingOAuthServerRow {
   error: string | null;
   created_at_ms: number;
   expires_at_ms: number;
+  return_to: string | null;
+}
+
+interface SessionListRow {
+  [key: string]: SqlStorageValue;
+  device_id: string;
+  device_name: string;
+  kind: string;
+  created_at: string;
+  expires_at_ms: number;
+  allowed_servers_json: string | null;
+}
+
+interface ServerToolCountRow {
+  [key: string]: SqlStorageValue;
+  server_name: string;
+  tool_count: number;
 }
 
 export interface CallLogRow {
@@ -165,11 +185,19 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     CREATE TABLE IF NOT EXISTS device_sessions (
       device_id TEXT PRIMARY KEY,
       device_name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'device',
       token_hash TEXT NOT NULL UNIQUE,
       created_at TEXT NOT NULL,
       expires_at_ms INTEGER NOT NULL,
       allowed_servers_json TEXT
     );
+    CREATE TABLE IF NOT EXISTS web_handoffs (
+      token_hash TEXT PRIMARY KEY,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_web_handoffs_expires
+      ON web_handoffs (expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_device_sessions_expires
       ON device_sessions (expires_at_ms);
     CREATE TABLE IF NOT EXISTS oauth_flows (
@@ -181,7 +209,8 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       opened INTEGER NOT NULL DEFAULT 0,
       redeemed INTEGER NOT NULL DEFAULT 0,
       created_at_ms INTEGER NOT NULL,
-      expires_at_ms INTEGER NOT NULL
+      expires_at_ms INTEGER NOT NULL,
+      return_to TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_oauth_flows_expires
       ON oauth_flows (expires_at_ms);
@@ -198,7 +227,8 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       tools_count INTEGER,
       error TEXT,
       created_at_ms INTEGER NOT NULL,
-      expires_at_ms INTEGER NOT NULL
+      expires_at_ms INTEGER NOT NULL,
+      return_to TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_pending_oauth_servers_expires
       ON pending_oauth_servers (expires_at_ms);
@@ -256,7 +286,10 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     "ALTER TABLE servers ADD COLUMN oauth_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE servers ADD COLUMN oauth_expires_at_ms INTEGER",
     "ALTER TABLE device_sessions ADD COLUMN allowed_servers_json TEXT",
+    "ALTER TABLE device_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'device'",
     "ALTER TABLE oauth_flows ADD COLUMN flow_id TEXT",
+    "ALTER TABLE oauth_flows ADD COLUMN return_to TEXT",
+    "ALTER TABLE pending_oauth_servers ADD COLUMN return_to TEXT",
   ];
   for (const stmt of migrations) {
     try {
@@ -413,12 +446,64 @@ export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRo
   const rows = sql
     .exec<OAuthFlowRow>(
       `SELECT flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash,
-              opened, redeemed, created_at_ms, expires_at_ms
+              opened, redeemed, created_at_ms, expires_at_ms, return_to
        FROM oauth_flows WHERE flow_hash = ?`,
       flowHash,
     )
     .toArray();
   return rows[0] ?? null;
+}
+
+export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessionInfo[] {
+  const rows = sql
+    .exec<SessionListRow>(
+      `SELECT device_id, device_name, kind, created_at, expires_at_ms, allowed_servers_json
+       FROM device_sessions
+       WHERE expires_at_ms > ?
+       ORDER BY created_at DESC`,
+      nowMs,
+    )
+    .toArray();
+  return rows.map((row) => {
+    const allowed = parseStoredAllowedServers(row.allowed_servers_json);
+    const kind: SessionKind = row.kind === "web" ? "web" : "device";
+    return {
+      deviceId: row.device_id,
+      deviceName: row.device_name,
+      kind,
+      createdAt: row.created_at,
+      expiresAt: new Date(row.expires_at_ms).toISOString(),
+      ...(allowed !== undefined ? { allowedServers: allowed } : {}),
+    };
+  });
+}
+
+export function insertWebHandoffRow(
+  sql: SqlStorage,
+  tokenHash: string,
+  nowMs: number,
+  expiresAtMs: number,
+): void {
+  sql.exec(
+    `INSERT INTO web_handoffs (token_hash, created_at_ms, expires_at_ms)
+     VALUES (?, ?, ?)`,
+    tokenHash,
+    nowMs,
+    expiresAtMs,
+  );
+}
+
+export function consumeWebHandoffRow(sql: SqlStorage, tokenHash: string, nowMs: number): boolean {
+  const rows = sql
+    .exec<{ [key: string]: SqlStorageValue; token_hash: string }>(
+      `DELETE FROM web_handoffs
+       WHERE token_hash = ? AND expires_at_ms > ?
+       RETURNING token_hash`,
+      tokenHash,
+      nowMs,
+    )
+    .toArray();
+  return rows.length > 0;
 }
 
 export function parsePendingOAuthStatus(raw: string | null | undefined): PendingOAuthFlowStatus {
@@ -439,15 +524,16 @@ export function insertPendingOAuthServerRow(
     readonly clientEnc: string | null;
     readonly createdAtMs: number;
     readonly expiresAtMs: number;
+    readonly returnTo?: string | null;
   },
 ): void {
   sql.exec(
     `INSERT INTO pending_oauth_servers (
        flow_id, flow_hash, server_name, url, headers_enc, has_headers,
        oauth_discovery_json, oauth_client_enc, status, tools_count, error,
-       created_at_ms, expires_at_ms
+       created_at_ms, expires_at_ms, return_to
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)`,
     row.flowId,
     row.flowHash,
     row.serverName,
@@ -458,6 +544,7 @@ export function insertPendingOAuthServerRow(
     row.clientEnc,
     row.createdAtMs,
     row.expiresAtMs,
+    row.returnTo ?? null,
   );
 }
 
@@ -469,7 +556,7 @@ export function readPendingOAuthServerByFlowId(
     .exec<PendingOAuthServerRow>(
       `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
               oauth_discovery_json, oauth_client_enc, status, tools_count, error,
-              created_at_ms, expires_at_ms
+              created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers WHERE flow_id = ?`,
       flowId,
     )
@@ -485,7 +572,7 @@ export function readPendingOAuthServerByFlowHash(
     .exec<PendingOAuthServerRow>(
       `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
               oauth_discovery_json, oauth_client_enc, status, tools_count, error,
-              created_at_ms, expires_at_ms
+              created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers WHERE flow_hash = ?`,
       flowHash,
     )
@@ -502,7 +589,7 @@ export function readLatestPendingOAuthServerByName(
     .exec<PendingOAuthServerRow>(
       `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
               oauth_discovery_json, oauth_client_enc, status, tools_count, error,
-              created_at_ms, expires_at_ms
+              created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers
        WHERE server_name = ? AND status = 'pending' AND expires_at_ms > ?
        ORDER BY created_at_ms DESC
@@ -604,22 +691,25 @@ export function promotePendingOAuthServerAtomic(
 }
 
 export function queryEarliestPendingOAuthExpiry(sql: SqlStorage): number | null {
-  const p = sql
-    .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM pending_oauth_servers")
-    .toArray()[0]?.min_val;
-  const f = sql
-    .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM oauth_flows")
-    .toArray()[0]?.min_val;
-  const pNum = typeof p === "number" ? p : null;
-  const fNum = typeof f === "number" ? f : null;
-  if (pNum === null) return fNum;
-  if (fNum === null) return pNum;
-  return Math.min(pNum, fNum);
+  const candidates = [
+    sql
+      .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM pending_oauth_servers")
+      .toArray()[0]?.min_val,
+    sql
+      .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM oauth_flows")
+      .toArray()[0]?.min_val,
+    sql
+      .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM web_handoffs")
+      .toArray()[0]?.min_val,
+  ].filter((v): v is number => typeof v === "number");
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
 }
 
 export function pruneExpiredPendingOAuthRows(sql: SqlStorage, nowMs: number): void {
   sql.exec("DELETE FROM pending_oauth_servers WHERE expires_at_ms <= ?", nowMs);
   sql.exec("DELETE FROM oauth_flows WHERE expires_at_ms <= ?", nowMs);
+  sql.exec("DELETE FROM web_handoffs WHERE expires_at_ms <= ?", nowMs);
 }
 
 export function replaceToolCatalogAtomic(
@@ -957,7 +1047,7 @@ export function parseServerStatus(raw: string): ServerConnectionStatus {
   return "ready";
 }
 
-export function toPublicServerInfo(row: ServerRow): PublicServerInfo {
+export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicServerInfo {
   return {
     name: row.name,
     url: row.url,
@@ -966,6 +1056,7 @@ export function toPublicServerInfo(row: ServerRow): PublicServerInfo {
     status: parseServerStatus(row.status),
     oauthGeneration: row.oauth_generation,
     hasOAuth: Boolean(row.oauth_grant_enc),
+    ...(toolsCount !== undefined ? { toolsCount } : {}),
     ...(row.last_error !== null ? { lastError: row.last_error } : {}),
   };
 }
@@ -975,11 +1066,26 @@ export function requirePublicServerInfo(sql: SqlStorage, name: string): PublicSe
   if (!row) {
     throw new HttpError(404, `Unknown MCP server "${name}"`);
   }
-  return toPublicServerInfo(row);
+  const countRow = sql
+    .exec<{ [key: string]: SqlStorageValue; count: number }>(
+      "SELECT COUNT(*) AS count FROM tool_catalog WHERE server_name = ?",
+      name,
+    )
+    .toArray()[0];
+  return toPublicServerInfo(row, countRow?.count);
 }
 
 export function readPublicServers(sql: SqlStorage): PublicServerInfo[] {
-  return readServerRows(sql).map(toPublicServerInfo);
+  const counts = new Map<string, number>();
+  const countRows = sql
+    .exec<ServerToolCountRow>(
+      "SELECT server_name, COUNT(*) AS tool_count FROM tool_catalog GROUP BY server_name",
+    )
+    .toArray();
+  for (const r of countRows) {
+    counts.set(r.server_name, r.tool_count);
+  }
+  return readServerRows(sql).map((row) => toPublicServerInfo(row, counts.get(row.name) ?? 0));
 }
 
 export function markServerNeedsSignInRow(

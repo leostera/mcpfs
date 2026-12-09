@@ -23,10 +23,12 @@ import {
 import {
   allocateNextOAuthGeneration,
   bumpAccountConfigVersion,
+  consumeWebHandoffRow,
   decryptStoredOAuthClient,
   decryptStoredOAuthGrant,
   deleteServerRowAtomic,
   ensureAccountSchema,
+  insertWebHandoffRow,
   markServerNeedsSignInRow,
   normalizeAllowedServers,
   parseCatalogRowToTool,
@@ -48,6 +50,7 @@ import {
   readPendingOAuthServerByFlowHash,
   readPendingOAuthServerByFlowId,
   readPublicServers,
+  readPublicSessions,
   readServerRow,
   readServerRows,
   readSingleToolCatalogRow,
@@ -65,6 +68,13 @@ import {
   type SessionLookupRow,
   type WorkspaceRow,
 } from "./account/store";
+import { ensureAccountCoreRepos, runAuditedRpcCall } from "./account/repos";
+import {
+  buildWebHandoffUrl,
+  generateWebHandoffToken,
+  WEB_HANDOFF_TTL_MS,
+  WEB_SESSION_TTL_SECONDS,
+} from "./account/web-auth";
 import {
   deleteArtifactsRepo,
   ensureRepoWithSeed,
@@ -133,16 +143,19 @@ import {
   type OAuthClientInput,
   type OAuthFlowStatusResponse,
   type PublicServerInfo,
+  type PublicSessionInfo,
   type RpcCallInput,
   type ServerConnectionStatus,
   type ServerUpsertInput,
   type ServerUpsertResult,
+  type SessionKind,
   type SetOAuthClientResult,
   type SyncRecord,
   type ToolCatalogQuery,
   type ToolCatalogResult,
   type UpstreamServerConfig,
   type VerifiedDeviceSession,
+  type WebHandoffResult,
   type WorkspaceRepoInfo,
 } from "./types";
 
@@ -310,11 +323,12 @@ export class AccountDO extends DurableObject<Env> {
     deviceName: string,
     ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
     allowedServers?: readonly string[],
+    kind: SessionKind = "device",
   ): Promise<DoResult<DeviceSessionLogin>> {
     return captureDoResult(async () => {
       const validTtl = validateSessionTtlSeconds(ttlSeconds);
       const normalizedAllowed = normalizeAllowedServers(allowedServers);
-      await this.ensureCoreRepos(userId);
+      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
 
       const deviceId = crypto.randomUUID();
       const token = generateDeviceToken(userId);
@@ -335,10 +349,11 @@ export class AccountDO extends DurableObject<Env> {
         }
 
         this.ctx.storage.sql.exec(
-          `INSERT INTO device_sessions (device_id, device_name, token_hash, created_at, expires_at_ms, allowed_servers_json)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
           deviceId,
           deviceName,
+          kind,
           tokenHash,
           new Date(now).toISOString(),
           expiresAtMs,
@@ -355,6 +370,54 @@ export class AccountDO extends DurableObject<Env> {
         };
       });
     });
+  }
+
+  async listSessions(): Promise<{ sessions: PublicSessionInfo[] }> {
+    return { sessions: readPublicSessions(this.ctx.storage.sql, Date.now()) };
+  }
+
+  async webHandoff(
+    userId: string,
+    action:
+      | { readonly mode: "create"; readonly selfOrigin: string; readonly hostname: string }
+      | { readonly mode: "redeem"; readonly handoffToken: string; readonly deviceName?: string },
+  ): Promise<DoResult<WebHandoffResult | DeviceSessionLogin>> {
+    if (action.mode === "create") {
+      return captureDoResult(async () => {
+        await ensureAccountMetaRow(this.ctx.storage.sql, userId, action.selfOrigin);
+        const now = Date.now();
+        const expiresAtMs = now + WEB_HANDOFF_TTL_MS;
+        const handoffToken = generateWebHandoffToken(userId);
+        const tokenHash = await sha256Hex(handoffToken);
+        await armPendingOAuthPruneAlarm(
+          this.ctx.storage.sql,
+          (atMs) => this.alarms.prunePendingOAuth(atMs),
+          expiresAtMs,
+          now,
+        );
+        this.ctx.storage.transactionSync(() => {
+          pruneExpiredPendingOAuthRows(this.ctx.storage.sql, now);
+          insertWebHandoffRow(this.ctx.storage.sql, tokenHash, now, expiresAtMs);
+        });
+        return {
+          webLoginUrl: buildWebHandoffUrl(action.selfOrigin, action.hostname, userId, handoffToken),
+          expiresAt: new Date(expiresAtMs).toISOString(),
+        };
+      });
+    }
+
+    const tokenHash = await sha256Hex(action.handoffToken);
+    const consumed = consumeWebHandoffRow(this.ctx.storage.sql, tokenHash, Date.now());
+    if (!consumed) {
+      return { ok: false, status: 401, error: "Web sign-in link is invalid, expired, or already used" };
+    }
+    return this.login(
+      userId,
+      action.deviceName ?? "Web browser",
+      WEB_SESSION_TTL_SECONDS,
+      undefined,
+      "web",
+    );
   }
 
   async verifyDeviceToken(fullToken: string): Promise<VerifiedDeviceSession | null> {
@@ -418,7 +481,7 @@ export class AccountDO extends DurableObject<Env> {
 
   async bootstrap(userId: string): Promise<DoResult<BootstrapPayload>> {
     return captureDoResult(async () => {
-      const repos = await this.ensureCoreRepos(userId);
+      const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
       const lastSync = readSyncStateRow(this.ctx.storage.sql);
       const servers = readPublicServers(this.ctx.storage.sql);
       const workspaceRows = readWorkspaceRows(this.ctx.storage.sql);
@@ -524,6 +587,7 @@ export class AccountDO extends DurableObject<Env> {
               hasHeaders,
               selfOrigin,
               wwwAuthenticate: err.wwwAuthenticate,
+              returnTo: input.returnTo ?? null,
             });
           }
           throw redactError(err, probePatterns);
@@ -573,6 +637,8 @@ export class AccountDO extends DurableObject<Env> {
             name,
             selfOrigin,
             err.wwwAuthenticate,
+            undefined,
+            input.returnTo ?? null,
           );
           return {
             status: prep.signInUrl ? "pending_auth" : "needs_client",
@@ -618,6 +684,7 @@ export class AccountDO extends DurableObject<Env> {
     rawName: string,
     clientInput: OAuthClientInput,
     selfOrigin: string,
+    returnTo?: string | null,
   ): Promise<DoResult<SetOAuthClientResult>> {
     return captureDoResult(async () => {
       const name = parseValidName(rawName, "server name");
@@ -651,6 +718,8 @@ export class AccountDO extends DurableObject<Env> {
           name,
           selfOrigin,
           null,
+          undefined,
+          returnTo ?? null,
         );
         if (!prep.signInUrl) {
           throw new HttpError(502, `Failed to prepare OAuth sign-in URL for server "${name}"`);
@@ -679,16 +748,18 @@ export class AccountDO extends DurableObject<Env> {
         expiresAtMs,
         now,
       );
+      const effectiveReturnTo = returnTo ?? pending.return_to ?? null;
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
-          `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
-           VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+          `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms, return_to)
+           VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
           flowHash,
           pending.flow_id,
           name,
           codeVerifier,
           now,
           expiresAtMs,
+          effectiveReturnTo,
         );
         updatePendingOAuthServerClient(this.ctx.storage.sql, {
           flowId: pending.flow_id,
@@ -711,6 +782,7 @@ export class AccountDO extends DurableObject<Env> {
     userId: string,
     rawName: string,
     selfOrigin: string,
+    returnTo?: string | null,
   ): Promise<DoResult<{ status: ServerConnectionStatus; signInUrl: string | null; flowId: string }>> {
     return captureDoResult(async () => {
       const name = parseValidName(rawName, "server name");
@@ -726,6 +798,8 @@ export class AccountDO extends DurableObject<Env> {
         name,
         selfOrigin,
         null,
+        undefined,
+        returnTo ?? null,
       );
     });
   }
@@ -841,7 +915,7 @@ export class AccountDO extends DurableObject<Env> {
       readonly selfOrigin: string;
       readonly oauthError?: string;
     },
-  ): Promise<DoResult<{ serverName: string; generation: number; toolsCount?: number }>> {
+  ): Promise<DoResult<{ serverName: string; generation: number; toolsCount?: number; returnTo?: string }>> {
     return captureDoResult(async () => {
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, params.selfOrigin);
       const now = Date.now();
@@ -867,6 +941,7 @@ export class AccountDO extends DurableObject<Env> {
 
       const pending = readPendingOAuthServerByFlowHash(this.ctx.storage.sql, params.flowHash);
       const flowId = pending?.flow_id ?? flow.flow_id;
+      const returnTo = flow.return_to ?? pending?.return_to ?? null;
 
       if (params.oauthError) {
         const errMsg = `The MCP provider declined sign-in (${params.oauthError}).`;
@@ -877,7 +952,13 @@ export class AccountDO extends DurableObject<Env> {
             { flowId, status: "failed", error: errMsg, nowMs: now },
           );
         }
-        throw new HttpError(400, errMsg);
+        throw new HttpError(
+          400,
+          errMsg,
+          undefined,
+          "oauth_declined",
+          returnTo ? { returnTo } : undefined,
+        );
       }
 
       const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
@@ -1006,6 +1087,7 @@ export class AccountDO extends DurableObject<Env> {
         serverName: flow.server_name,
         generation,
         ...(toolsCount !== undefined ? { toolsCount } : {}),
+        ...(returnTo ? { returnTo } : {}),
       };
     });
   }
@@ -1167,12 +1249,12 @@ export class AccountDO extends DurableObject<Env> {
     selfOrigin: string,
     caller?: RpcCallerContext,
   ): Promise<DoResult<McpToolCallResult>> {
-    return captureDoResult(async () => {
-      const deviceId = caller?.deviceId ?? "unknown";
-      return this.rpcLimiter.run(deviceId, () =>
-        this.executeAuditedRpc(userId, input, selfOrigin, deviceId, caller?.allowedServers),
-      );
-    });
+    const deviceId = caller?.deviceId ?? "unknown";
+    return captureDoResult(() =>
+      this.rpcLimiter.run(deviceId, () =>
+        this.runAuditedToolCall(userId, input, selfOrigin, deviceId, caller?.allowedServers),
+      ),
+    );
   }
 
   async listAuditCalls(
@@ -1253,60 +1335,22 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
-  private async executeAuditedRpc(
+  private async runAuditedToolCall(
     userId: string,
     input: RpcCallInput,
     selfOrigin: string,
     deviceId: string,
     allowedServers?: readonly string[],
   ): Promise<McpToolCallResult> {
-    const startMs = Date.now();
-    let isError = false;
-    try {
-      if (allowedServers !== undefined && !allowedServers.includes(input.server)) {
-        throw new HttpError(
-          403,
-          `Device session is not allowed to access server "${input.server}"`,
-          undefined,
-          "server_not_allowed",
-          { server: input.server },
-        );
-      }
-      const result = await this.executeUpstreamToolCall(userId, input, selfOrigin);
-      isError = result.isError === true;
-      return result;
-    } catch (err) {
-      isError = true;
-      throw err;
-    } finally {
-      const durationMs = Math.max(0, Date.now() - startMs);
-      await this.auditLock.runExclusive(async () => {
-        const now = Date.now();
-        // Arm the 30-day retention prune alarm BEFORE inserting the call_log row
-        // so a storage fault cannot leave audit entries permanently unpruned.
-        const prevEarliest = queryEarliestCallLogAt(this.ctx.storage.sql);
-        const targetRetention = computeEarliestPruneTarget(
-          prevEarliest !== null ? prevEarliest + CALL_LOG_RETENTION_MS : null,
-          startMs + CALL_LOG_RETENTION_MS,
-        );
-        const alarmAt = computeNextPruneAlarmTime(targetRetention, now);
-        if (alarmAt !== null) {
-          await this.alarms.pruneCallLog(alarmAt);
-        }
-        this.ctx.storage.sql.exec(
-          `INSERT INTO call_log (id, device_id, server, tool, at, at_ms, duration_ms, is_error)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          crypto.randomUUID(),
-          deviceId,
-          input.server,
-          input.tool,
-          new Date(startMs).toISOString(),
-          startMs,
-          durationMs,
-          isError ? 1 : 0,
-        );
-      });
-    }
+    return runAuditedRpcCall({
+      sql: this.ctx.storage.sql,
+      auditLock: this.auditLock,
+      armPruneCallLog: (atMs) => this.alarms.pruneCallLog(atMs),
+      input,
+      deviceId,
+      allowedServers,
+      executeUpstream: () => this.executeUpstreamToolCall(userId, input, selfOrigin),
+    });
   }
 
   private async executeUpstreamToolCall(
@@ -1501,7 +1545,10 @@ export class AccountDO extends DurableObject<Env> {
     const inFlight = this.refreshing.get(dedupeKey);
     if (inFlight) return inFlight;
 
-    const attempt = this.executeSingleOAuthRefresh({
+    const attempt = executeSingleOAuthRefresh({
+      sql: this.ctx.storage.sql,
+      alarms: this.alarms,
+      env: this.env,
       userId,
       serverName: row.name,
       generation,
@@ -1519,66 +1566,13 @@ export class AccountDO extends DurableObject<Env> {
     }
   }
 
-  private async executeSingleOAuthRefresh(params: {
-    readonly userId: string;
-    readonly serverName: string;
-    readonly generation: number;
-    readonly discovery: OAuthDiscovery;
-    readonly client: OAuthClient;
-    readonly refreshToken: string;
-    readonly masterKey: string;
-    readonly selfOrigin: string;
-  }): Promise<OAuthGrant | null> {
-    try {
-      const renewed = await refreshOAuthToken({
-        discovery: params.discovery,
-        client: params.client,
-        refreshToken: params.refreshToken,
-        fetchImpl: createOAuthFetch(params.selfOrigin, extractAuthEnv(this.env)),
-      });
-      const grantEnc = await encryptJsonEnvelope({
-        payload: renewed,
-        purpose: "oauth-grant",
-        accountId: params.userId,
-        serverName: params.serverName,
-        masterKeyMaterial: params.masterKey,
-      });
-      // Monotonic generation guard: never overwrite a grant from a newer sign-in.
-      const landed = this.ctx.storage.sql
-        .exec<{ [key: string]: SqlStorageValue; name: string }>(
-          `UPDATE servers
-           SET oauth_grant_enc = ?, oauth_expires_at_ms = ?, status = 'ready', last_error = NULL, updated_at = ?
-           WHERE name = ? AND oauth_generation = ?
-           RETURNING name`,
-          grantEnc,
-          renewed.expiresAtMs,
-          new Date().toISOString(),
-          params.serverName,
-          params.generation,
-        )
-        .toArray();
-      await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
-      return landed.length > 0 ? renewed : null;
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : "OAuth grant refresh failed";
-      markServerNeedsSignInRow(
-        this.ctx.storage.sql,
-        params.serverName,
-        params.generation,
-        reason.slice(0, 256),
-      );
-      await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
-      return null;
-    }
-  }
-
   private async executeSyncSerialized(
     userId: string,
     selfOrigin: string,
     chase = 0,
     onDiscovered?: (servers: readonly DiscoveredServer[]) => void,
   ): Promise<SyncRecord> {
-    const repos = await this.ensureCoreRepos(userId);
+    const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
     const version = metaBefore?.config_version ?? 0;
 
@@ -1667,101 +1661,62 @@ export class AccountDO extends DurableObject<Env> {
     return record;
   }
 
-  private async ensureCoreRepos(userId: string): Promise<{
-    serversRepo: string;
-    serversRemote: string;
-    skillsRepo: string;
-    skillsRemote: string;
-  }> {
-    const existing = readAccountMetaRow(this.ctx.storage.sql);
-    if (
-      existing?.servers_repo &&
-      existing.servers_remote &&
-      existing.skills_repo &&
-      existing.skills_remote
-    ) {
-      return {
-        serversRepo: existing.servers_repo,
-        serversRemote: existing.servers_remote,
-        skillsRepo: existing.skills_repo,
-        skillsRemote: existing.skills_remote,
-      };
-    }
+}
 
-    return this.repoInitLock.runExclusive(async () => {
-      const meta = await ensureAccountMetaRow(this.ctx.storage.sql, userId);
-      if (meta.servers_repo && meta.servers_remote && meta.skills_repo && meta.skills_remote) {
-        return {
-          serversRepo: meta.servers_repo,
-          serversRemote: meta.servers_remote,
-          skillsRepo: meta.skills_repo,
-          skillsRemote: meta.skills_remote,
-        };
-      }
-
-      const serversRepo = `u-${meta.user_slug}-servers`;
-      const skillsRepo = `u-${meta.user_slug}-skills`;
-      const emptyProjection = projectCodeMode({ servers: [] });
-
-      const [serversSeeded, skillsSeeded] = await Promise.all([
-        ensureRepoWithSeed({
-          artifacts: this.env.ARTIFACTS,
-          repoName: serversRepo,
-          description: `mcpfs code-mode servers for ${userId}`,
-          seedFiles: emptyProjection.files,
-          commitMessage: "mcpfs: initialize code-mode servers repo",
-        }),
-        ensureRepoWithSeed({
-          artifacts: this.env.ARTIFACTS,
-          repoName: skillsRepo,
-          description: `mcpfs agent skills for ${userId}`,
-          seedFiles: [
-            {
-              path: "README.md",
-              content: encoder.encode(
-                "# mcpfs skills\n\nAgent-authored reusable TypeScript scripts and `SKILL.md` modules.\n",
-              ),
-              executable: false,
-            },
-          ],
-          commitMessage: "mcpfs: initialize skills repo",
-        }),
-      ]);
-
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          `UPDATE account_meta
-           SET servers_repo = ?, servers_remote = ?, skills_repo = ?, skills_remote = ?
-           WHERE id = 1`,
-          serversRepo,
-          serversSeeded.remote,
-          skillsRepo,
-          skillsSeeded.remote,
-        );
-
-        if (!readSyncStateRow(this.ctx.storage.sql)) {
-          // Empty seed projection only represents configVersion 0, never any already-saved servers.
-          writeSyncStateRow(this.ctx.storage.sql, {
-            repo: serversRepo,
-            remote: serversSeeded.remote,
-            commit: serversSeeded.commit,
-            configVersion: 0,
-            changed: serversSeeded.created,
-            syncedAt: new Date().toISOString(),
-            summary: emptyProjection.summary,
-          });
-        }
-      });
-
-      return {
-        serversRepo,
-        serversRemote: serversSeeded.remote,
-        skillsRepo,
-        skillsRemote: skillsSeeded.remote,
-      };
+async function executeSingleOAuthRefresh(params: {
+  readonly sql: SqlStorage;
+  readonly alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>;
+  readonly env: Env;
+  readonly userId: string;
+  readonly serverName: string;
+  readonly generation: number;
+  readonly discovery: OAuthDiscovery;
+  readonly client: OAuthClient;
+  readonly refreshToken: string;
+  readonly masterKey: string;
+  readonly selfOrigin: string;
+}): Promise<OAuthGrant | null> {
+  try {
+    const renewed = await refreshOAuthToken({
+      discovery: params.discovery,
+      client: params.client,
+      refreshToken: params.refreshToken,
+      fetchImpl: createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env)),
     });
+    const grantEnc = await encryptJsonEnvelope({
+      payload: renewed,
+      purpose: "oauth-grant",
+      accountId: params.userId,
+      serverName: params.serverName,
+      masterKeyMaterial: params.masterKey,
+    });
+    // Monotonic generation guard: never overwrite a grant from a newer sign-in.
+    const landed = params.sql
+      .exec<{ [key: string]: SqlStorageValue; name: string }>(
+        `UPDATE servers
+         SET oauth_grant_enc = ?, oauth_expires_at_ms = ?, status = 'ready', last_error = NULL, updated_at = ?
+         WHERE name = ? AND oauth_generation = ?
+         RETURNING name`,
+        grantEnc,
+        renewed.expiresAtMs,
+        new Date().toISOString(),
+        params.serverName,
+        params.generation,
+      )
+      .toArray();
+    await rescheduleAccountAlarms(params.sql, params.alarms, "oauth");
+    return landed.length > 0 ? renewed : null;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "OAuth grant refresh failed";
+    markServerNeedsSignInRow(
+      params.sql,
+      params.serverName,
+      params.generation,
+      reason.slice(0, 256),
+    );
+    await rescheduleAccountAlarms(params.sql, params.alarms, "oauth");
+    return null;
   }
-
 }
 
 async function backfillMissingToolCatalog(params: {

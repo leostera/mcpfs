@@ -141,6 +141,7 @@ export async function stagePendingOAuthServer(params: {
   readonly hasHeaders: boolean;
   readonly selfOrigin: string;
   readonly wwwAuthenticate: string | null;
+  readonly returnTo?: string | null;
 }): Promise<{
   readonly status: "pending_auth" | "needs_client";
   readonly server: string;
@@ -200,17 +201,19 @@ export async function stagePendingOAuthServer(params: {
       clientEnc,
       createdAtMs: now,
       expiresAtMs,
+      returnTo: params.returnTo ?? null,
     });
     if (flowHash && codeVerifier) {
       params.storage.sql.exec(
-        `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
-         VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+        `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms, return_to)
+         VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
         flowHash,
         flowId,
         params.serverName,
         codeVerifier,
         now,
         expiresAtMs,
+        params.returnTo ?? null,
       );
     }
   });
@@ -232,6 +235,7 @@ export async function prepareOAuthForServerRow(
   selfOrigin: string,
   wwwAuthenticate: string | null,
   expectedGeneration?: number,
+  returnTo?: string | null,
 ): Promise<{ status: ServerConnectionStatus; signInUrl: string | null; flowId: string }> {
   const sql = storage.sql;
   const row = readServerRow(sql, serverName);
@@ -320,16 +324,18 @@ export async function prepareOAuthForServerRow(
       clientEnc,
       createdAtMs: now,
       expiresAtMs,
+      returnTo: returnTo ?? null,
     });
     sql.exec(
-      `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
-       VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+      `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms, return_to)
+       VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
       flowHash,
       flowId,
       serverName,
       codeVerifier,
       now,
       expiresAtMs,
+      returnTo ?? null,
     );
   });
   return { status: "needs_sign_in", signInUrl: buildOAuthStartUrl(selfOrigin, flowToken), flowId };

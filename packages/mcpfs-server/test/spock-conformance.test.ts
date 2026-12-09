@@ -1160,4 +1160,90 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       headers: bearerHeaders(ownerToken),
     });
   });
+
+  test("supports web handoff, HttpOnly cookie auth + CSRF guard, /apps UI, /api/sessions, and logout end-to-end", async () => {
+    const loginRes = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "web-handoff-cli" }),
+    });
+    const cliToken = requireString(loginRes, "token");
+    const cliDeviceId = requireString(loginRes, "deviceId");
+
+    // 1. Mint single-use web handoff URL
+    const handoffRes = await jsonFetch("/api/auth/web-handoff", {
+      method: "POST",
+      headers: bearerHeaders(cliToken),
+    });
+    const webLoginUrl = requireString(handoffRes, "webLoginUrl");
+
+    // 2. Redeem once -> 302 /apps + Set-Cookie: mcpfs_session=... (HttpOnly; SameSite=Lax)
+    const redeemRes = await fetch(webLoginUrl, { redirect: "manual" });
+    expect(redeemRes.status).toBe(302);
+    expect(redeemRes.headers.get("location")).toBe("/apps");
+    const setCookie = redeemRes.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("mcpfs_session=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    const sessionCookiePair = setCookie.split(";")[0] ?? "";
+
+    // 3. Replaying the same handoff link fails with 401
+    const replayRes = await fetch(webLoginUrl, { redirect: "manual" });
+    expect(replayRes.status).toBe(401);
+
+    // 4. GET /apps with session cookie renders authenticated dashboard HTML
+    const appsRes = await rawFetch("/apps", { headers: { Cookie: sessionCookiePair } });
+    expect(appsRes.status).toBe(200);
+    expect(appsRes.text).toContain('"authenticated":true');
+    expect(appsRes.text).toContain('"name":"cloudflare"');
+
+    // 5. GET /api/sessions with session cookie lists both CLI device and web browser sessions (no token hashes)
+    const sessionsRes = await jsonFetch("/api/sessions", {
+      headers: { Cookie: sessionCookiePair },
+    });
+    const sessions = Array.isArray(sessionsRes.sessions) ? sessionsRes.sessions : [];
+    expect(sessions.some((s) => isRecord(s) && s.deviceId === cliDeviceId && s.kind === "device")).toBe(true);
+    expect(sessions.some((s) => isRecord(s) && s.kind === "web")).toBe(true);
+    expect(JSON.stringify(sessions)).not.toContain("tokenHash");
+    expect(JSON.stringify(sessions)).not.toContain("token_hash");
+
+    // 6. Cookie-authenticated mutation without CSRF header fails with 403, succeeds with X-Requested-With: mcpfs-web
+    const blockedSync = await rawFetch("/api/sync", {
+      method: "POST",
+      headers: { Cookie: sessionCookiePair },
+    });
+    expect(blockedSync.status).toBe(403);
+
+    const allowedSync = await rawFetch("/api/sync", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookiePair,
+        "X-Requested-With": "mcpfs-web",
+      },
+    });
+    expect(allowedSync.status).toBe(200);
+
+    // 7. POST /api/auth/logout revokes the web session and clears the cookie
+    const logoutRes = await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookiePair,
+        "X-Requested-With": "mcpfs-web",
+      },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("set-cookie") ?? "").toContain("Max-Age=0");
+
+    // Revoked web cookie is now rejected with 401
+    const afterLogout = await rawFetch("/api/sessions", {
+      headers: { Cookie: sessionCookiePair },
+    });
+    expect(afterLogout.status).toBe(401);
+
+    // Cleanup CLI session
+    await jsonFetch(`/api/sessions/${encodeURIComponent(cliDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(cliToken),
+    });
+  });
 });
