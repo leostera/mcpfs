@@ -19,18 +19,23 @@ import {
   renderOAuthConsentHtml,
   renderOAuthErrorHtml,
   renderOAuthSignInHtml,
+  sealOAuthClient,
+  unsealOAuthClient,
+  type RegisteredOAuthClient,
 } from "../account/mcp-oauth-as";
 import { extractSessionRequestMeta } from "../account/web-auth";
+import { isLoopbackHost } from "../auth";
 import { extractTenantSubdomain } from "../email-auth";
 import { readCookieValue } from "../mcp-oauth";
+import { resolveMasterKeyMaterial } from "../secrets";
 import { HttpError } from "../types";
 import {
   readAuthenticatedWebCookie,
   readJsonBody,
   renderOAuthPage,
-  requireDirectoryStub,
   unwrapDoResult,
   type McpfsAppEnv,
+  type WorkerRuntimeOptions,
 } from "./context";
 import { servePublicCachedResponse } from "./edge-cache";
 
@@ -81,11 +86,35 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
   app.get("/.well-known/oauth-authorization-server/mcp", (c) => serveAuthServer(c));
   app.get("/.well-known/openid-configuration", (c) => serveAuthServer(c));
 
+  const lookupOAuthClient = async (
+    clientId: string,
+    url: URL,
+    options: WorkerRuntimeOptions | undefined,
+  ): Promise<RegisteredOAuthClient | null> => {
+    if (clientId.startsWith("mcpfs_c1_")) {
+      const masterKey = resolveMasterKeyMaterial(options?.masterKey, url.hostname);
+      const sealed = await unsealOAuthClient(clientId, masterKey);
+      if (sealed) {
+        return sealed;
+      }
+    }
+    if (options?.resolveDirectoryStub) {
+      return options.resolveDirectoryStub().getOAuthClient(clientId);
+    }
+    return null;
+  };
+
   app.post("/oauth/register", async (c) => {
     try {
+      const url = c.get("reqUrl");
+      const options = c.get("runtimeOptions");
       const body = await readJsonBody(c.req.raw);
-      const directory = requireDirectoryStub(c.get("runtimeOptions"));
-      const registered = unwrapDoResult(await directory.registerOAuthClient(body));
+      const canSealStateless = Boolean(options?.masterKey) || isLoopbackHost(url.hostname);
+      const registered = canSealStateless
+        ? await sealOAuthClient(body, resolveMasterKeyMaterial(options?.masterKey, url.hostname))
+        : options?.resolveDirectoryStub
+          ? unwrapDoResult(await options.resolveDirectoryStub().registerOAuthClient(body))
+          : await sealOAuthClient(body, resolveMasterKeyMaterial(options?.masterKey, url.hostname));
       return Response.json(
         {
           client_id: registered.clientId,
@@ -129,8 +158,7 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
       );
     }
 
-    const directory = requireDirectoryStub(options);
-    const client = await directory.getOAuthClient(params.clientId);
+    const client = await lookupOAuthClient(params.clientId, url, options);
     if (!client || !client.redirectUris.includes(params.redirectUri)) {
       return renderOAuthPage(
         400,
@@ -203,8 +231,7 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
       return renderOAuthPage(400, renderOAuthErrorHtml("Invalid request", msg));
     }
 
-    const directory = requireDirectoryStub(options);
-    const client = await directory.getOAuthClient(params.clientId);
+    const client = await lookupOAuthClient(params.clientId, url, options);
     if (!client || !client.redirectUris.includes(params.redirectUri)) {
       return renderOAuthPage(
         400,

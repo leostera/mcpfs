@@ -18,6 +18,9 @@ export const OAUTH_CLIENT_TTL_MS = 90 * 24 * 60 * 60_000;
 export const OAUTH_CSRF_COOKIE_NAME = "mcpfs_oauth_csrf";
 
 const OAUTH_CODE_PREFIX = "mcpfs_code_";
+const OAUTH_SEALED_CLIENT_PREFIX = "mcpfs_c1_";
+const OAUTH_CLIENT_HKDF_INFO = "mcpfs:oauth-dcr-client:v1";
+const OAUTH_CLIENT_AAD = "mcpfs:oauth-dcr-client:v1";
 const OAUTH_CODE_SECRET_BYTES = 32;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const PKCE_RE = /^[A-Za-z0-9._~-]{43,128}$/;
@@ -213,6 +216,121 @@ export function parseOAuthRegisterInput(rawBody: unknown): {
   return { clientName, redirectUris };
 }
 
+async function deriveOAuthClientKey(masterKeyMaterial: string): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(masterKeyMaterial),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: encoder.encode("mcpfs:oauth-dcr"),
+      info: encoder.encode(OAUTH_CLIENT_HKDF_INFO),
+    },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/**
+ * Stateless OAuth 2.1 Dynamic Client Registration: seals the immutable client
+ * metadata directly into an authenticated AES-256-GCM `client_id` (`mcpfs_c1_...`).
+ * Zero Durable Objects, zero storage, zero alarms.
+ */
+export async function sealOAuthClient(
+  rawInput: unknown,
+  masterKeyMaterial: string,
+  nowMs = Date.now(),
+): Promise<RegisteredOAuthClient> {
+  const parsed = parseOAuthRegisterInput(rawInput);
+  const expiresAtMs = nowMs + OAUTH_CLIENT_TTL_MS;
+  const key = await deriveOAuthClientKey(masterKeyMaterial);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const plaintext = encoder.encode(
+    JSON.stringify({
+      n: parsed.clientName,
+      r: parsed.redirectUris,
+      c: nowMs,
+      e: expiresAtMs,
+    }),
+  );
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: encoder.encode(OAUTH_CLIENT_AAD) },
+    key,
+    plaintext,
+  );
+  const ct = new Uint8Array(ctBuf);
+  const combined = new Uint8Array(iv.byteLength + ct.byteLength);
+  combined.set(iv, 0);
+  combined.set(ct, iv.byteLength);
+  const clientId = `${OAUTH_SEALED_CLIENT_PREFIX}${base64UrlEncode(combined)}`;
+  return {
+    clientId,
+    clientName: parsed.clientName,
+    redirectUris: parsed.redirectUris,
+    createdAtMs: nowMs,
+    expiresAtMs,
+  };
+}
+
+export async function unsealOAuthClient(
+  clientId: string,
+  masterKeyMaterial: string,
+  nowMs = Date.now(),
+): Promise<RegisteredOAuthClient | null> {
+  if (!clientId.startsWith(OAUTH_SEALED_CLIENT_PREFIX)) {
+    return null;
+  }
+  const encoded = clientId.slice(OAUTH_SEALED_CLIENT_PREFIX.length);
+  if (!encoded || !BASE64URL_RE.test(encoded)) {
+    return null;
+  }
+  try {
+    const combined = base64UrlDecode(encoded);
+    if (combined.byteLength <= 12 + 16) {
+      return null;
+    }
+    const iv = combined.slice(0, 12);
+    const ct = combined.slice(12);
+    const key = await deriveOAuthClientKey(masterKeyMaterial);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: encoder.encode(OAUTH_CLIENT_AAD) },
+      key,
+      ct,
+    );
+    const raw: unknown = JSON.parse(decoder.decode(new Uint8Array(plainBuf)));
+    if (
+      !isRecord(raw) ||
+      typeof raw.n !== "string" ||
+      !Array.isArray(raw.r) ||
+      !raw.r.every((u): u is string => typeof u === "string") ||
+      typeof raw.c !== "number" ||
+      typeof raw.e !== "number"
+    ) {
+      return null;
+    }
+    if (raw.e <= nowMs) {
+      return null;
+    }
+    return {
+      clientId,
+      clientName: raw.n,
+      redirectUris: raw.r,
+      createdAtMs: raw.c,
+      expiresAtMs: raw.e,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function generateOAuthClientId(): string {
   const bytes = new Uint8Array(18);
   crypto.getRandomValues(bytes);
@@ -295,7 +413,7 @@ export function parseAuthorizeParams(params: URLSearchParams): OAuthAuthorizePar
       "invalid_request",
     );
   }
-  if (checked.data.client_id.length > 128) {
+  if (checked.data.client_id.length > 4096) {
     throw new HttpError(400, "Missing or invalid client_id", undefined, "invalid_request");
   }
   if (!BASE64URL_RE.test(checked.data.code_challenge)) {

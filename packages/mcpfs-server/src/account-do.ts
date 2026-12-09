@@ -59,16 +59,10 @@ import {
   WS_PING_TEXT,
   WS_PONG_TEXT,
 } from "./account/mcp/ws-events-hub";
+import { claimAccountOwnershipCas, ensureAccountOwnerSchema, readAccountOwnerProfile, releaseUnlinkedAccountOwnershipCas, type AccountOwnerProfile, type ClaimOwnershipResult } from "./account/ownership";
 import { executeAccountProviderAction } from "./account/providers";
-import {
-  enrichWorkspacesWithSummaries,
-  executeAccountRepoFileAction,
-} from "./account/repo-files";
-import {
-  generateOAuthAuthCode,
-  hashOAuthAuthCode,
-  OAUTH_CODE_TTL_MS,
-} from "./account/mcp-oauth-as";
+import { enrichWorkspacesWithSummaries, executeAccountRepoFileAction } from "./account/repo-files";
+import { generateOAuthAuthCode, hashOAuthAuthCode, OAUTH_CODE_TTL_MS } from "./account/mcp-oauth-as";
 import {
   allocateNextOAuthGeneration,
   backfillCallLogForExpiredSessions,
@@ -247,18 +241,8 @@ interface CountRow {
   count: number;
 }
 
-/**
- * SQLite-backed per-user Durable Object for mcpfs v2, built on `durability`:
- * - One `DurabilityScheduler` (alarmConcurrency: 1) owns the physical alarm.
- * - `AsyncMutex` serializes Artifacts syncs and session mutations.
- * - `DurabilityAlarms` runs session expiry pruning, proactive OAuth token refresh
- *   (5 min before expiry, guarded by monotonic `oauth_generation`), and 30-day
- *   metadata-only audit log retention pruning.
- * - Upstream MCP credentials and OAuth tokens are AES-256-GCM envelope encrypted
- *   at rest; all RPC results and errors pass through Varlock redaction.
- * - Per-device server allowlists and concurrent RPC caps protect upstream calls.
- */
-export class McpfsAccount extends DurableObject<Env> {
+/** SQLite-backed per-user Durable Object (`Account.getByName(username)`). */
+export class Account extends DurableObject<Env> {
   private readonly alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>;
   private readonly runtime: {
     readonly locks: {
@@ -380,6 +364,7 @@ export class McpfsAccount extends DurableObject<Env> {
 
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
+      ensureAccountOwnerSchema(this.ctx.storage.sql);
       await reconcileAccountDurability(this.ctx.storage, this.alarms, this.runtime.ops);
     });
   }
@@ -1990,8 +1975,17 @@ export class McpfsAccount extends DurableObject<Env> {
     return record;
   }
 
+  async claimOwnership(rawEmail: string, createdAt?: string): Promise<DoResult<ClaimOwnershipResult>> {
+    return captureDoResult(async () => claimAccountOwnershipCas(this.ctx.storage.sql, rawEmail, createdAt));
+  }
+
+  async releaseUnlinkedOwnership(rawEmail: string): Promise<boolean> {
+    return releaseUnlinkedAccountOwnershipCas(this.ctx.storage.sql, rawEmail);
+  }
+
+  async getOwnerProfile(username: string): Promise<AccountOwnerProfile | null> {
+    return readAccountOwnerProfile(this.ctx.storage.sql, username);
+  }
 }
-
-
 
 function ignoreError(): void {}

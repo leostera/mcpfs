@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { McpfsAccount } from "./account-do";
+import { Account } from "./account-do";
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth";
 import {
   McpfsToolBridge,
@@ -8,6 +8,8 @@ import {
   type CodemodeLoader,
 } from "./codemode-runner";
 import { McpfsDirectory } from "./account/directory-do";
+import { Identity } from "./account/identity-do";
+import { backfillLegacyDirectoryUsers } from "./account/sharded-auth";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   parseAccountHintCookie,
@@ -49,6 +51,7 @@ import {
   type AuthenticatedContext,
   type DirectoryStub,
   type DirectoryStubResolver,
+  type IdentityStubResolver,
   type McpfsAppEnv,
   type WorkerRuntimeOptions,
 } from "./routes/context";
@@ -56,7 +59,7 @@ import { createMcpRoutes } from "./routes/mcp";
 import { createOAuthRoutes } from "./routes/oauth";
 import { HttpError, isRecord } from "./types";
 
-export { McpfsAccount, McpfsDirectory, McpfsToolBridge, executeCodemode, runAccountCodemode };
+export { Account, Identity, McpfsDirectory, McpfsToolBridge, executeCodemode, runAccountCodemode };
 export type {
   AccountStub,
   AccountStubResolver,
@@ -65,6 +68,7 @@ export type {
   CodemodeLoader,
   DirectoryStub,
   DirectoryStubResolver,
+  IdentityStubResolver,
   WorkerRuntimeOptions,
 };
 
@@ -496,6 +500,8 @@ export interface CreateMcpfsWorkerOptions {
   readonly emailSender?: EmailSender;
 }
 
+let legacyBackfillTriggered = false;
+
 export function createMcpfsWorker(
   workerOptions?: CreateMcpfsWorkerOptions,
 ): ExportedHandler<Env> {
@@ -505,12 +511,32 @@ export function createMcpfsWorker(
       const cdn = extractCdnBucket(env);
       const loader = extractWorkerLoader(env);
       const cache = resolveDefaultEdgeCache();
+      const masterKey = extractMasterKey(env);
+      const resolveAccount = (userId: string) => ctx.exports.Account.getByName(userId);
+      const resolveIdentity = (email: string) => ctx.exports.Identity.getByName(email);
+      const resolveLegacyDirectory = () => ctx.exports.McpfsDirectory.getByName("global");
+
+      if (!legacyBackfillTriggered) {
+        legacyBackfillTriggered = true;
+        ctx.waitUntil(
+          backfillLegacyDirectoryUsers({
+            resolveIdentity,
+            resolveAccount,
+            resolveLegacyDirectory,
+          }).catch(() => {
+            legacyBackfillTriggered = false;
+          }),
+        );
+      }
+
       return handleWorkerRequest(
         request,
         extractAuthEnv(env),
-        (userId) => ctx.exports.McpfsAccount.getByName(userId),
+        resolveAccount,
         {
-          resolveDirectoryStub: () => ctx.exports.McpfsDirectory.getByName("global"),
+          resolveIdentityStub: resolveIdentity,
+          resolveDirectoryStub: resolveLegacyDirectory,
+          ...(masterKey ? { masterKey } : {}),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),
           waitUntil: (promise) => ctx.waitUntil(promise),
@@ -525,6 +551,14 @@ export function createMcpfsWorker(
 }
 
 export default createMcpfsWorker();
+
+function extractMasterKey(env: Env): string | undefined {
+  const raw: unknown = env;
+  if (!isRecord(raw)) return undefined;
+  return typeof raw.MCPFS_MASTER_KEY === "string" && raw.MCPFS_MASTER_KEY.trim() !== ""
+    ? raw.MCPFS_MASTER_KEY.trim()
+    : undefined;
+}
 
 function extractAssetsFetcher(env: Env): AssetsFetcher | undefined {
   const raw: unknown = env;

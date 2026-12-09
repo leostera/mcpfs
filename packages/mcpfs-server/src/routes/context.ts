@@ -1,5 +1,6 @@
 import type { Context } from "hono";
-import type { McpfsAccount, DoResult } from "../account-do";
+import type { Account, DoResult } from "../account-do";
+import type { IdentityStub } from "../account/sharded-auth";
 import {
   applyThemeCookieToHtml,
   assertCookieCsrf,
@@ -29,7 +30,7 @@ import type { CodemodeLoader } from "../codemode-runner";
 export const DEFAULT_APP_PATH = "/mcp_servers";
 
 export type AccountStub = Pick<
-  McpfsAccount,
+  Account,
   | "login"
   | "verifyDeviceToken"
   | "listSessions"
@@ -60,7 +61,10 @@ export type AccountStub = Pick<
   | "getAuditCall"
   | "queryToolCatalog"
 > & {
-  readonly fetch?: McpfsAccount["fetch"];
+  readonly fetch?: Account["fetch"];
+  readonly claimOwnership?: Account["claimOwnership"];
+  readonly releaseUnlinkedOwnership?: Account["releaseUnlinkedOwnership"];
+  readonly getOwnerProfile?: Account["getOwnerProfile"];
 };
 
 export type DirectoryStub = Pick<
@@ -72,17 +76,22 @@ export type DirectoryStub = Pick<
   | "getOAuthClient"
 > & {
   readonly getAccountProfile?: McpfsDirectory["getAccountProfile"];
+  readonly findUserByEmail?: McpfsDirectory["findUserByEmail"];
+  readonly listAllUsersForMigration?: McpfsDirectory["listAllUsersForMigration"];
 };
 
 export type AccountStubResolver = (userId: string) => AccountStub;
 export type DirectoryStubResolver = () => DirectoryStub;
+export type IdentityStubResolver = (normalizedEmail: string) => IdentityStub;
 
 export interface AssetsFetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
 export interface WorkerRuntimeOptions {
+  readonly resolveIdentityStub?: IdentityStubResolver;
   readonly resolveDirectoryStub?: DirectoryStubResolver;
+  readonly masterKey?: string;
   readonly emailSender?: EmailSender;
   readonly assets?: AssetsFetcher;
   readonly connectorEnv?: Readonly<Record<string, string | undefined>>;

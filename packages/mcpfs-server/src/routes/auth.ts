@@ -1,5 +1,12 @@
 import { Hono } from "hono";
 import {
+  claimUsernameSharded,
+  startChallengeSharded,
+  verifyChallengeSharded,
+  type AccountOwnershipStub,
+  type ShardedAuthDeps,
+} from "../account/sharded-auth";
+import {
   appendClearWebSessionCookies,
   appendWebSessionCookies,
   applyThemeCookieToHtml,
@@ -60,6 +67,7 @@ import {
   unwrapDoResult,
   type AccountStubResolver,
   type McpfsAppEnv,
+  type WorkerRuntimeOptions,
 } from "./context";
 
 async function deliverAuthEmail(
@@ -265,17 +273,59 @@ async function finishWebAuthComplete(
   );
 }
 
+function buildShardedAuthDeps(
+  options: WorkerRuntimeOptions | undefined,
+  resolveAccountStub: AccountStubResolver,
+): ShardedAuthDeps | null {
+  if (!options?.resolveIdentityStub) {
+    return null;
+  }
+  const resolveIdentity = options.resolveIdentityStub;
+  return {
+    resolveIdentity,
+    resolveAccount: (username: string): AccountOwnershipStub => {
+      const stub = resolveAccountStub(username);
+      return {
+        claimOwnership: (rawEmail, createdAt) => {
+          if (!stub.claimOwnership) {
+            throw new HttpError(500, "Account stub does not support sharded ownership");
+          }
+          return stub.claimOwnership(rawEmail, createdAt);
+        },
+        releaseUnlinkedOwnership: (rawEmail) => {
+          if (!stub.releaseUnlinkedOwnership) {
+            throw new HttpError(500, "Account stub does not support sharded ownership");
+          }
+          return stub.releaseUnlinkedOwnership(rawEmail);
+        },
+        getOwnerProfile: (name) => {
+          if (!stub.getOwnerProfile) {
+            throw new HttpError(500, "Account stub does not support sharded ownership");
+          }
+          return stub.getOwnerProfile(name);
+        },
+      };
+    },
+    ...(options.resolveDirectoryStub
+      ? { resolveLegacyDirectory: options.resolveDirectoryStub }
+      : {}),
+  };
+}
+
 export function createAuthRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
 
   app.post("/api/auth/start", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
     const body = await readJsonBody(c.req.raw);
     const input = parseAuthStartInput(body);
-    const directory = requireDirectoryStub(options);
-    const challenge = unwrapDoResult(await directory.createChallenge(input.email));
+    const sharded = buildShardedAuthDeps(options, resolveAccountStub);
+    const challenge = sharded
+      ? await startChallengeSharded(input.email, sharded)
+      : unwrapDoResult(await requireDirectoryStub(options).createChallenge(input.email));
 
     const safeReturnTo = normalizeAppReturnTo(input.returnTo);
     const magicLink = input.callbackUrl
@@ -339,8 +389,10 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const rawEmail = url.searchParams.get("email");
     if (rawEmail !== null && rawEmail.trim() !== "") {
       const email = parseNormalizedEmail(rawEmail);
-      const directory = requireDirectoryStub(options);
-      const verified = unwrapDoResult(await directory.verifyChallenge(email, code));
+      const sharded = buildShardedAuthDeps(options, resolveAccountStub);
+      const verified = sharded
+        ? await verifyChallengeSharded(email, code, sharded)
+        : unwrapDoResult(await requireDirectoryStub(options).verifyChallenge(email, code));
       const safeReturnTo = normalizeAppReturnTo(url.searchParams.get("return_to"));
       if (verified.status === "needs_username") {
         const qs = new URLSearchParams({
@@ -480,11 +532,15 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const options = c.get("runtimeOptions");
     const body = await readJsonBody(c.req.raw);
     const input = parseAuthCompleteInput(body);
-    const directory = requireDirectoryStub(options);
+    const sharded = buildShardedAuthDeps(options, resolveAccountStub);
     const meta = extractSessionRequestMeta(c.req.raw);
 
     if (input.step === "verify_code") {
-      const verified = unwrapDoResult(await directory.verifyChallenge(input.email, input.code));
+      const verified = sharded
+        ? await verifyChallengeSharded(input.email, input.code, sharded)
+        : unwrapDoResult(
+            await requireDirectoryStub(options).verifyChallenge(input.email, input.code),
+          );
       if (verified.status === "needs_username") {
         return Response.json({
           status: "needs_username",
@@ -528,7 +584,11 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       });
     }
 
-    const claimed = unwrapDoResult(await directory.claimUsername(input.claimToken, input.username));
+    const claimed = sharded
+      ? await claimUsernameSharded(input.claimToken, input.username, sharded)
+      : unwrapDoResult(
+          await requireDirectoryStub(options).claimUsername(input.claimToken, input.username),
+        );
     if (input.web) {
       return finishWebAuthComplete(
         c.req.raw,

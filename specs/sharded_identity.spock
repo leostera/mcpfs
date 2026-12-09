@@ -1,0 +1,320 @@
+// Formal specification of singleton-free sharded Identity(email) <-> Account(username)
+// ownership claiming using Durable Object ID uniqueness + strict CAS semantics:
+//
+// 1. Account(u).claimOwnership(email) is a strict CAS/if-unclaimed operation:
+//    - Unclaimed -> Owned(email)
+//    - Owned(email) -> idempotent OK (enables crash recovery on retry)
+//    - Owned(other) -> 409 Conflict (never overwrites!)
+// 2. Identity(email) records `pending` write-ahead BEFORE calling Account(u).claimOwnership.
+// 3. If a worker crashes after Account(u).claimOwnership succeeded but before
+//    Identity(email).linkAccount(u), the user can either:
+//    - Retry `u`: idempotent CAS succeeds and finishes linkAccount(u).
+//    - Switch to `u2`: Identity calls guarded Account(u).releaseUnlinkedOwnership(email),
+//      which ONLY succeeds if owner == email AND the account is not yet active (0 sessions).
+// 4. Invariants proven across all interleavings of Alice & Bob racing for Handle1 & Handle2:
+//    - No two emails ever link to the same username (mutual exclusion).
+//    - Every linked Identity(e) -> u is backed by Account(u).owner == e (referential integrity).
+//    - An active Account (sessions > 0) can never lose or change its owner.
+//    - A non-CAS overwrite bug or unguarded release bug is caught immediately.
+
+const STRICT_CAS_CLAIM: Bool;
+const GUARDED_RELEASE: Bool;
+
+type Email = | Alice | Bob
+type Handle = | H1 | H2
+type OptEmail = | NoOwner | Owner(Email) | SplitBrain
+type OptHandle = | NoHandle | SomeHandle(Handle)
+
+struct IdentityState {
+    pending: OptHandle,
+    linked: OptHandle,
+}
+
+struct AccountState {
+    owner: OptEmail,
+    active: Bool,
+}
+
+struct State {
+    id_alice: IdentityState,
+    id_bob: IdentityState,
+    acc_h1: AccountState,
+    acc_h2: AccountState,
+    active_stolen: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            id_alice: IdentityState { pending: NoHandle, linked: NoHandle },
+            id_bob: IdentityState { pending: NoHandle, linked: NoHandle },
+            acc_h1: AccountState { owner: NoOwner, active: false },
+            acc_h2: AccountState { owner: NoOwner, active: false },
+            active_stolen: false,
+        }
+    }
+
+    // Step 1: Identity(email).beginClaim(h) writes `pending = h` write-ahead.
+    // Can only start a new pending handle if not already linked AND no un-released
+    // different pending handle is held.
+    action alice_begin_h1(self) -> State {
+        require self.id_alice.linked == NoHandle;
+        require self.id_alice.pending == NoHandle || self.id_alice.pending == SomeHandle(H1);
+        Self {
+            ..self,
+            id_alice: IdentityState { pending: SomeHandle(H1), linked: NoHandle },
+        }
+    }
+
+    action alice_begin_h2(self) -> State {
+        require self.id_alice.linked == NoHandle;
+        require self.id_alice.pending == NoHandle || self.id_alice.pending == SomeHandle(H2);
+        Self {
+            ..self,
+            id_alice: IdentityState { pending: SomeHandle(H2), linked: NoHandle },
+        }
+    }
+
+    action bob_begin_h1(self) -> State {
+        require self.id_bob.linked == NoHandle;
+        require self.id_bob.pending == NoHandle || self.id_bob.pending == SomeHandle(H1);
+        Self {
+            ..self,
+            id_bob: IdentityState { pending: SomeHandle(H1), linked: NoHandle },
+        }
+    }
+
+    action bob_begin_h2(self) -> State {
+        require self.id_bob.linked == NoHandle;
+        require self.id_bob.pending == NoHandle || self.id_bob.pending == SomeHandle(H2);
+        Self {
+            ..self,
+            id_bob: IdentityState { pending: SomeHandle(H2), linked: NoHandle },
+        }
+    }
+
+    // Step 2: Account(h).claimOwnership(email) — strict CAS / if-unclaimed!
+    action alice_claim_h1(self) -> State {
+        require self.id_alice.pending == SomeHandle(H1);
+        require self.id_alice.linked == NoHandle;
+        let next_owner = match self.acc_h1.owner {
+            NoOwner => Owner(Alice),
+            Owner(Alice) => Owner(Alice),
+            Owner(Bob) => if STRICT_CAS_CLAIM { Owner(Bob) } else { SplitBrain },
+            SplitBrain => SplitBrain,
+        };
+        let stole = self.acc_h1.active && self.acc_h1.owner == Owner(Bob) && !STRICT_CAS_CLAIM;
+        Self {
+            ..self,
+            acc_h1: AccountState { owner: next_owner, active: self.acc_h1.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+
+    action alice_claim_h2(self) -> State {
+        require self.id_alice.pending == SomeHandle(H2);
+        require self.id_alice.linked == NoHandle;
+        let next_owner = match self.acc_h2.owner {
+            NoOwner => Owner(Alice),
+            Owner(Alice) => Owner(Alice),
+            Owner(Bob) => if STRICT_CAS_CLAIM { Owner(Bob) } else { SplitBrain },
+            SplitBrain => SplitBrain,
+        };
+        let stole = self.acc_h2.active && self.acc_h2.owner == Owner(Bob) && !STRICT_CAS_CLAIM;
+        Self {
+            ..self,
+            acc_h2: AccountState { owner: next_owner, active: self.acc_h2.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+
+    action bob_claim_h1(self) -> State {
+        require self.id_bob.pending == SomeHandle(H1);
+        require self.id_bob.linked == NoHandle;
+        let next_owner = match self.acc_h1.owner {
+            NoOwner => Owner(Bob),
+            Owner(Bob) => Owner(Bob),
+            Owner(Alice) => if STRICT_CAS_CLAIM { Owner(Alice) } else { SplitBrain },
+            SplitBrain => SplitBrain,
+        };
+        let stole = self.acc_h1.active && self.acc_h1.owner == Owner(Alice) && !STRICT_CAS_CLAIM;
+        Self {
+            ..self,
+            acc_h1: AccountState { owner: next_owner, active: self.acc_h1.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+
+    action bob_claim_h2(self) -> State {
+        require self.id_bob.pending == SomeHandle(H2);
+        require self.id_bob.linked == NoHandle;
+        let next_owner = match self.acc_h2.owner {
+            NoOwner => Owner(Bob),
+            Owner(Bob) => Owner(Bob),
+            Owner(Alice) => if STRICT_CAS_CLAIM { Owner(Alice) } else { SplitBrain },
+            SplitBrain => SplitBrain,
+        };
+        let stole = self.acc_h2.active && self.acc_h2.owner == Owner(Alice) && !STRICT_CAS_CLAIM;
+        Self {
+            ..self,
+            acc_h2: AccountState { owner: next_owner, active: self.acc_h2.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+
+    // Step 3: Identity(email).linkAccount(h) — only called after CAS succeeded!
+    action alice_link_h1(self) -> State {
+        require self.id_alice.pending == SomeHandle(H1);
+        require self.id_alice.linked == NoHandle;
+        require self.acc_h1.owner == Owner(Alice);
+        Self {
+            ..self,
+            id_alice: IdentityState { pending: NoHandle, linked: SomeHandle(H1) },
+            acc_h1: AccountState { owner: Owner(Alice), active: true },
+        }
+    }
+
+    action alice_link_h2(self) -> State {
+        require self.id_alice.pending == SomeHandle(H2);
+        require self.id_alice.linked == NoHandle;
+        require self.acc_h2.owner == Owner(Alice);
+        Self {
+            ..self,
+            id_alice: IdentityState { pending: NoHandle, linked: SomeHandle(H2) },
+            acc_h2: AccountState { owner: Owner(Alice), active: true },
+        }
+    }
+
+    action bob_link_h1(self) -> State {
+        require self.id_bob.pending == SomeHandle(H1);
+        require self.id_bob.linked == NoHandle;
+        require self.acc_h1.owner == Owner(Bob);
+        Self {
+            ..self,
+            id_bob: IdentityState { pending: NoHandle, linked: SomeHandle(H1) },
+            acc_h1: AccountState { owner: Owner(Bob), active: true },
+        }
+    }
+
+    action bob_link_h2(self) -> State {
+        require self.id_bob.pending == SomeHandle(H2);
+        require self.id_bob.linked == NoHandle;
+        require self.acc_h2.owner == Owner(Bob);
+        Self {
+            ..self,
+            id_bob: IdentityState { pending: NoHandle, linked: SomeHandle(H2) },
+            acc_h2: AccountState { owner: Owner(Bob), active: true },
+        }
+    }
+
+    // Recovery: if a crash happened between Step 2 and Step 3 (or claim returned 409),
+    // the user can switch handles by releasing their unlinked pending reservation
+    // (guarded: only succeeds if owner == caller AND account is not active).
+    action alice_release_pending_h1(self) -> State {
+        require self.id_alice.linked == NoHandle;
+        require self.id_alice.pending == SomeHandle(H1);
+        let can_clear = self.acc_h1.owner == Owner(Alice) && (!GUARDED_RELEASE || !self.acc_h1.active);
+        let next_owner = if can_clear { NoOwner } else { self.acc_h1.owner };
+        let stole = can_clear && self.acc_h1.active;
+        Self {
+            ..self,
+            id_alice: IdentityState { pending: NoHandle, linked: NoHandle },
+            acc_h1: AccountState { owner: next_owner, active: self.acc_h1.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+
+    action bob_release_pending_h1(self) -> State {
+        require self.id_bob.linked == NoHandle;
+        require self.id_bob.pending == SomeHandle(H1);
+        let can_clear = self.acc_h1.owner == Owner(Bob) && (!GUARDED_RELEASE || !self.acc_h1.active);
+        let next_owner = if can_clear { NoOwner } else { self.acc_h1.owner };
+        let stole = can_clear && self.acc_h1.active;
+        Self {
+            ..self,
+            id_bob: IdentityState { pending: NoHandle, linked: NoHandle },
+            acc_h1: AccountState { owner: next_owner, active: self.acc_h1.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+
+    // Stale/malicious release attempt against an already-active account (tests GUARDED_RELEASE).
+    action stale_release_active_h1(self) -> State {
+        require self.acc_h1.active;
+        require self.acc_h1.owner == Owner(Alice);
+        let next_owner = if GUARDED_RELEASE { Owner(Alice) } else { NoOwner };
+        let stole = !GUARDED_RELEASE;
+        Self {
+            ..self,
+            acc_h1: AccountState { owner: next_owner, active: self.acc_h1.active },
+            active_stolen: self.active_stolen || stole,
+        }
+    }
+    action next(self) -> State {
+        any {
+            self.alice_begin_h1(),
+            self.alice_begin_h2(),
+            self.bob_begin_h1(),
+            self.bob_begin_h2(),
+            self.alice_claim_h1(),
+            self.alice_claim_h2(),
+            self.bob_claim_h1(),
+            self.bob_claim_h2(),
+            self.alice_link_h1(),
+            self.alice_link_h2(),
+            self.bob_link_h1(),
+            self.bob_link_h2(),
+            self.alice_release_pending_h1(),
+            self.bob_release_pending_h1(),
+            self.stale_release_active_h1(),
+        }
+    }
+
+    fn no_split_brain(self) -> Bool {
+        self.acc_h1.owner != SplitBrain && self.acc_h2.owner != SplitBrain
+    }
+
+    fn exclusive_handle_links(self) -> Bool {
+        !(self.id_alice.linked == SomeHandle(H1) && self.id_bob.linked == SomeHandle(H1))
+            && !(self.id_alice.linked == SomeHandle(H2) && self.id_bob.linked == SomeHandle(H2))
+    }
+
+    fn linked_matches_account_owner(self) -> Bool {
+        (self.id_alice.linked != SomeHandle(H1) || self.acc_h1.owner == Owner(Alice))
+            && (self.id_alice.linked != SomeHandle(H2) || self.acc_h2.owner == Owner(Alice))
+            && (self.id_bob.linked != SomeHandle(H1) || self.acc_h1.owner == Owner(Bob))
+            && (self.id_bob.linked != SomeHandle(H2) || self.acc_h2.owner == Owner(Bob))
+    }
+
+    fn active_account_never_stolen_or_cleared(self) -> Bool {
+        !self.active_stolen
+            && (!self.acc_h1.active || self.acc_h1.owner != NoOwner)
+            && (!self.acc_h2.active || self.acc_h2.owner != NoOwner)
+    }
+}
+
+model safe {
+    const STRICT_CAS_CLAIM = true;
+    const GUARDED_RELEASE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_split_brain,
+        State::exclusive_handle_links,
+        State::active_account_never_stolen_or_cleared,
+        State::linked_matches_account_owner,
+    ];
+    deadlock = false;
+}
+
+model bug_non_cas_claim {
+    ..safe;
+    const STRICT_CAS_CLAIM = false;
+    expect = invariant(State::no_split_brain);
+}
+
+model bug_unguarded_release {
+    ..safe;
+    const GUARDED_RELEASE = false;
+    expect = invariant(State::active_account_never_stolen_or_cleared);
+}

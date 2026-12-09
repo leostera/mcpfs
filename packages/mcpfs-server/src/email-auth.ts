@@ -1,4 +1,4 @@
-import { base64UrlEncode, sha256Hex } from "./secrets";
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from "./secrets";
 import {
   AuthCodeSchema,
   AuthCompleteBodySchema,
@@ -443,11 +443,42 @@ export function generateSixDigitCode(): string {
 
 /**
  * Generate a single-use random username-claim token (256 bits of entropy).
+ * When `email` is provided, embeds the base64url-encoded normalized email so
+ * `POST /api/auth/complete` routes directly to `Identity.getByName(email)` in O(1)
+ * without any global directory lookup.
  */
-export function generateClaimToken(): string {
+export function generateClaimToken(email?: string): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
+  if (email !== undefined) {
+    const normalized = parseNormalizedEmail(email);
+    const encodedEmail = base64UrlEncode(new TextEncoder().encode(normalized));
+    return `mcpfs_claim_${encodedEmail}.${base64UrlEncode(bytes)}`;
+  }
   return `mcpfs_claim_${base64UrlEncode(bytes)}`;
+}
+
+/**
+ * Extract the normalized email embedded in a sharded claim token, or `null` if
+ * the token uses the legacy opaque format or is malformed.
+ */
+export function extractEmailFromClaimToken(claimToken: string): string | null {
+  if (!claimToken.startsWith("mcpfs_claim_")) {
+    return null;
+  }
+  const rest = claimToken.slice("mcpfs_claim_".length);
+  const dot = rest.indexOf(".");
+  if (dot <= 0) {
+    return null;
+  }
+  try {
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+      base64UrlDecode(rest.slice(0, dot)),
+    );
+    return parseNormalizedEmail(raw);
+  } catch {
+    return null;
+  }
 }
 
 export async function hashAuthCode(email: string, code: string): Promise<string> {

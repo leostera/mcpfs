@@ -590,6 +590,34 @@ export class McpfsDirectory extends DurableObject<Env> {
     };
   }
 
+  async findUserByEmail(
+    rawEmail: string,
+  ): Promise<{ readonly username: string; readonly email: string; readonly createdAt: string } | null> {
+    const email = parseNormalizedEmail(rawEmail);
+    const row = this.ctx.storage.sql
+      .exec<UserRow>("SELECT username, email, created_at FROM users WHERE email = ?", email)
+      .toArray()[0];
+    if (!row) return null;
+    return {
+      username: row.username,
+      email: row.email,
+      createdAt: row.created_at,
+    };
+  }
+
+  async listAllUsersForMigration(): Promise<
+    readonly { readonly username: string; readonly email: string; readonly createdAt: string }[]
+  > {
+    return this.ctx.storage.sql
+      .exec<UserRow>("SELECT username, email, created_at FROM users ORDER BY created_at ASC")
+      .toArray()
+      .map((row) => ({
+        username: row.username,
+        email: row.email,
+        createdAt: row.created_at,
+      }));
+  }
+
   private async pruneExpiredAuthNow(): Promise<void> {
     await this.authLock.runExclusive(async () => {
       const now = Date.now();
