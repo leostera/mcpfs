@@ -293,7 +293,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
       });
       await loadSkills(path);
       await loadFile(path);
-      onNotify(res.changed ? `Saved ${path}` : "No changes to commit");
+      onNotify(res.changed ? `Saved ${path}` : "No changes");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
@@ -463,7 +463,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
             </div>
           ) : filteredSkills.length === 0 && otherFiles.length === 0 ? (
             <div className="repo-tree-empty">
-              <p>No skills yet.</p>
+              <p>No skills yet</p>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -472,14 +472,14 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
                   setNewSkillOpen(true);
                 }}
               >
-                Create your first skill
+                New skill
               </button>
             </div>
           ) : (
             <>
               {filteredSkills.length > 0 ? (
                 <div className="repo-section">
-                  <div className="repo-section-label">SKILL PACKAGES</div>
+                  <div className="repo-section-label">SKILLS</div>
                   <div className="repo-list">
                     {filteredSkills.map((skill) => (
                       <SkillTreeGroup
@@ -558,9 +558,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
           <div className="dialog-header">
             <div>
               <DialogTitle className="dialog-title">New skill</DialogTitle>
-              <DialogDescription className="dialog-desc">
-                Creates <code>&lt;name&gt;/SKILL.md</code> in your synced skills repository.
-              </DialogDescription>
+              <DialogDescription className="sr-only">Create a new skill</DialogDescription>
             </div>
             <DialogClose className="icon-btn" aria-label="Close">
               <XIcon size={16} />
@@ -605,10 +603,8 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
         <DialogContent className="dialog-content">
           <div className="dialog-header">
             <div>
-              <DialogTitle className="dialog-title">New file in skills</DialogTitle>
-              <DialogDescription className="dialog-desc">
-                Specify a relative path inside your skills repo.
-              </DialogDescription>
+              <DialogTitle className="dialog-title">New file</DialogTitle>
+              <DialogDescription className="sr-only">Create a new skill file</DialogDescription>
             </div>
             <DialogClose className="icon-btn" aria-label="Close">
               <XIcon size={16} />

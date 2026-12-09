@@ -188,10 +188,8 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
             <DialogTitle className="dialog-title">
               {needsClientServer ? `OAuth credentials for ${needsClientServer}` : "Add custom MCP"}
             </DialogTitle>
-            <DialogDescription className="dialog-desc">
-              {needsClientServer
-                ? "This server requires a registered OAuth client ID before signing in."
-                : "Connect any Streamable HTTP MCP server. OAuth discovery runs automatically."}
+            <DialogDescription className="sr-only">
+              {needsClientServer ? "Enter OAuth client credentials" : "Add a custom MCP server"}
             </DialogDescription>
           </div>
           <DialogClose className="icon-btn" aria-label="Close">
@@ -220,13 +218,13 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
               />
             </label>
             <label className="field-group">
-              <span className="field-label">Client secret (optional)</span>
+              <span className="field-label">Client secret</span>
               <input
                 className="field-input"
                 type="password"
                 value={clientSecret}
                 onChange={(e) => setClientSecret(e.target.value)}
-                placeholder="Leave blank for public PKCE clients"
+                placeholder="Optional"
               />
             </label>
             <div className="dialog-actions">
@@ -272,7 +270,7 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
 
             <div className="headers-section">
               <div className="headers-section-head">
-                <span className="field-label">Custom headers (optional)</span>
+                <span className="field-label">Headers</span>
                 <button
                   type="button"
                   className="btn-ghost-sm"

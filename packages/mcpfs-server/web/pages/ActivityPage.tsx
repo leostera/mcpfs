@@ -225,13 +225,7 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
   return (
     <section className="page-container" aria-label="Activity">
       <div className="page-head">
-        <div>
-          <h1 className="page-title">Activity</h1>
-          <p className="page-sub">
-            Recent tool calls across your MCP servers. Metadata only — arguments and outputs are
-            never stored.
-          </p>
-        </div>
+        <h1 className="page-title">Activity</h1>
         <button
           type="button"
           className="btn-secondary"
@@ -304,13 +298,8 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
       ) : filteredCalls.length === 0 ? (
         <div className="empty-state">
           <h2 className="empty-title">
-            {calls.length === 0 ? "No tool calls recorded yet" : "No matching activity"}
+            {calls.length === 0 ? "No activity yet" : "No matching activity"}
           </h2>
-          <p className="muted-sm">
-            {calls.length === 0
-              ? "Calls made through mcpfs CLI, agents, or OAuth clients will appear here."
-              : "Try clearing or broadening your search filter (e.g. device:, server:, tool:, agent:, status:)."}
-          </p>
           {query.trim() ? (
             <div style={{ marginTop: 12 }}>
               <button type="button" className="btn-secondary" onClick={() => updateQuery("")}>

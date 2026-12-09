@@ -283,11 +283,7 @@ export function AgentDetailDrawer({
                     aria-label="Task prompt"
                   />
                   <div className="agent-run-bar">
-                    <span className="field-hint">
-                      {agent.hasCredentials
-                        ? "Provider credentials configured (encrypted)."
-                        : "No provider key saved — connect externally via scoped MCP token."}
-                    </span>
+                    <span />
                     <button
                       type="submit"
                       className="btn btn-primary btn-sm"
@@ -320,7 +316,7 @@ export function AgentDetailDrawer({
               <section className="drawer-section">
                 <div className="drawer-section-head">
                   <h3 className="drawer-section-title">
-                    <KeyRoundIcon size={13} aria-hidden="true" /> Scoped MCP connection
+                    <KeyRoundIcon size={13} aria-hidden="true" /> MCP connection
                   </h3>
                   {agent.status === "active" ? (
                     <button
@@ -349,7 +345,7 @@ export function AgentDetailDrawer({
 
                 {rotatedConn ? (
                   <div className="one-time-box">
-                    <p className="one-time-label">New scoped Bearer token (shown once):</p>
+                    <p className="one-time-label">New token (shown once):</p>
                     <div className="code-copy-row">
                       <code className="code-copy-value">{rotatedConn.token}</code>
                       <button
@@ -384,7 +380,7 @@ export function AgentDetailDrawer({
                 </div>
 
                 {servers.length === 0 ? (
-                  <p className="field-hint">No MCP servers connected yet.</p>
+                  <p className="field-hint">No servers connected</p>
                 ) : (
                   <div className="check-grid">
                     {servers.map((srv) => {
@@ -413,9 +409,9 @@ export function AgentDetailDrawer({
                   <ActivityIcon size={13} aria-hidden="true" /> Recent tool calls
                 </h3>
                 {auditLoading ? (
-                  <p className="field-hint">Loading recent calls…</p>
+                  <p className="field-hint">Loading…</p>
                 ) : auditCalls.length === 0 ? (
-                  <p className="field-hint">No tool calls recorded for this agent session yet.</p>
+                  <p className="field-hint">No tool calls yet</p>
                 ) : (
                   <ul className="repo-commits-list">
                     {auditCalls.map((call) => (

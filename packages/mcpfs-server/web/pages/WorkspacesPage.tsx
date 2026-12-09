@@ -202,7 +202,7 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
       );
       await loadTree(selectedWs, path);
       await loadFile(selectedWs, path);
-      onNotify(res.changed ? `Saved ${path}` : "No changes to commit");
+      onNotify(res.changed ? `Saved ${path}` : "No changes");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
@@ -268,7 +268,7 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
   };
 
   const handleDeleteWorkspace = async (wsName: string) => {
-    if (!window.confirm(`Permanently delete workspace "${wsName}" and its Git repository?`)) {
+    if (!window.confirm(`Delete workspace "${wsName}"?`)) {
       return;
     }
     setDeleting(true);
@@ -346,14 +346,14 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
         </div>
 
         <div className="repo-section">
-          <div className="repo-section-label">REPOSITORIES</div>
+          <div className="repo-section-label">WORKSPACES</div>
           {wsLoading && workspaces.length === 0 ? (
             <div className="repo-tree-skeleton" aria-busy="true">
               <div className="skeleton-line skeleton-title" />
             </div>
           ) : workspaces.length === 0 ? (
             <div className="repo-tree-empty">
-              <p>No workspaces yet.</p>
+              <p>No workspaces yet</p>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -362,7 +362,7 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
                   setNewWsOpen(true);
                 }}
               >
-                Create workspace
+                New workspace
               </button>
             </div>
           ) : (
@@ -433,7 +433,7 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
                 </div>
               ) : filteredFiles.length === 0 ? (
                 <div className="repo-tree-empty">
-                  <p>No files match.</p>
+                  <p>No files match</p>
                 </div>
               ) : (
                 <div className="repo-list">
@@ -480,10 +480,7 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
           <div className="dialog-header">
             <div>
               <DialogTitle className="dialog-title">New workspace</DialogTitle>
-              <DialogDescription className="dialog-desc">
-                Provisions an isolated Git workspace synced under{" "}
-                <code>/Volumes/mcpfs/workspaces/</code>.
-              </DialogDescription>
+              <DialogDescription className="sr-only">Create a new workspace</DialogDescription>
             </div>
             <DialogClose className="icon-btn" aria-label="Close">
               <XIcon size={16} />
@@ -519,9 +516,7 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
           <div className="dialog-header">
             <div>
               <DialogTitle className="dialog-title">New file in {selectedWs}</DialogTitle>
-              <DialogDescription className="dialog-desc">
-                Specify a relative path inside this workspace repository.
-              </DialogDescription>
+              <DialogDescription className="sr-only">Create a new workspace file</DialogDescription>
             </div>
             <DialogClose className="icon-btn" aria-label="Close">
               <XIcon size={16} />

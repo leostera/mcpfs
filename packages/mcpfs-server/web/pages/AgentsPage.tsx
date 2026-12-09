@@ -200,7 +200,7 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   };
 
   const handleQuickRevoke = async (agent: AgentInfo) => {
-    if (!window.confirm(`Revoke scoped MCP access and remove agent "${agent.name}"?`)) return;
+    if (!window.confirm(`Revoke access and delete "${agent.name}"?`)) return;
     setBusyId(agent.id);
     try {
       await apiRequest("DELETE", `/api/agents/${encodeURIComponent(agent.id)}`);
@@ -225,13 +225,7 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   return (
     <div className="page-container agents-page">
       <div className="page-head">
-        <div>
-          <h1 className="page-title">Agents</h1>
-          <p className="page-sub">
-            Connect Cloudflare Managed Agents, Claude Managed Agents, or custom remote runtimes
-            with least-privilege, revocable MCP sessions.
-          </p>
-        </div>
+        <h1 className="page-title">Agents</h1>
         <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
           <PlusIcon size={14} aria-hidden="true" />
           <span>New agent</span>
@@ -309,11 +303,7 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
       ) : filteredAgents.length === 0 ? (
         <div className="repo-card repo-empty">
           <BotIcon size={24} aria-hidden="true" className="repo-empty-icon" />
-          <p className="repo-empty-title">No cloud agents yet</p>
-          <p className="repo-muted-note">
-            Create an agent to mint a dedicated, revocable MCP token scoped only to the servers and
-            skills it needs.
-          </p>
+          <p className="repo-empty-title">No agents yet</p>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
             <PlusIcon size={13} aria-hidden="true" />
             <span>New agent</span>

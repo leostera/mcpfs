@@ -89,10 +89,7 @@ export function SettingsPage({
   return (
     <div className="page-container settings-page">
       <div className="page-head">
-        <div>
-          <h1 className="page-title">Settings</h1>
-          <p className="page-sub">Account details, personal MCP endpoints, and session security.</p>
-        </div>
+        <h1 className="page-title">Settings</h1>
       </div>
 
       {error ? (
@@ -112,7 +109,7 @@ export function SettingsPage({
         <div className="settings-card-head">
           <UserIcon size={15} aria-hidden="true" />
           <h2 id="settings-account-heading" className="settings-card-title">
-            Account &amp; Endpoints
+            Account
           </h2>
         </div>
 
@@ -179,7 +176,7 @@ export function SettingsPage({
         <div className="settings-card-head">
           <ShieldCheckIcon size={15} aria-hidden="true" />
           <h2 id="settings-security-heading" className="settings-card-title">
-            Security &amp; Access
+            Security
           </h2>
         </div>
 
@@ -187,9 +184,6 @@ export function SettingsPage({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">Active devices &amp; OAuth clients</span>
-              <span className="settings-desc">
-                Inspect connected Macs, browser sessions, and per-server OAuth tokens.
-              </span>
             </div>
             <a
               href="/devices"
@@ -208,9 +202,6 @@ export function SettingsPage({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">Sign out all other sessions</span>
-              <span className="settings-desc">
-                Immediately revokes every CLI, OAuth, and browser session except this one.
-              </span>
             </div>
             <button
               type="button"
@@ -226,9 +217,6 @@ export function SettingsPage({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">Sync all MCP tools</span>
-              <span className="settings-desc">
-                Refreshes connected MCP tools and updates your mounted folders.
-              </span>
             </div>
             <button
               type="button"
@@ -258,10 +246,6 @@ export function SettingsPage({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">Sign out everywhere</span>
-              <span className="settings-desc">
-                Revokes all active sessions across every device, including this browser, and
-                redirects to sign-in.
-              </span>
             </div>
             {confirmSignOutAll ? (
               <div className="repo-delete-confirm">

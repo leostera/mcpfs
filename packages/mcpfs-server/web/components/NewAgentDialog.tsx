@@ -29,34 +29,30 @@ interface NewAgentDialogProps {
 const PROVIDERS: ReadonlyArray<{
   readonly id: AgentProvider;
   readonly title: string;
-  readonly desc: string;
   readonly defaultModel: string;
   readonly endpointPlaceholder: string;
   readonly secretPlaceholder: string;
 }> = [
   {
     id: "cloudflare",
-    title: "Cloudflare Managed Agents",
-    desc: "Workers & Agents SDK runtime with scoped mcpfs MCP access.",
+    title: "Cloudflare",
     defaultModel: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    endpointPlaceholder: "my-agent.workers.dev/run (HTTPS)",
-    secretPlaceholder: "Bearer token (encrypted at rest)",
+    endpointPlaceholder: "my-agent.workers.dev/run",
+    secretPlaceholder: "Bearer token",
   },
   {
     id: "claude",
-    title: "Claude Managed Agents",
-    desc: "Anthropic Messages & Managed Agents with remote MCP connector.",
+    title: "Claude",
     defaultModel: "claude-sonnet-4-5",
-    endpointPlaceholder: "Optional override (defaults to api.anthropic.com)",
-    secretPlaceholder: "sk-ant-… (encrypted at rest)",
+    endpointPlaceholder: "api.anthropic.com",
+    secretPlaceholder: "sk-ant-…",
   },
   {
     id: "custom",
-    title: "Custom Remote Agent",
-    desc: "Any remote runtime or webhook connecting via scoped MCP token.",
+    title: "Custom",
     defaultModel: "custom",
-    endpointPlaceholder: "Optional HTTPS run webhook URL",
-    secretPlaceholder: "Optional bearer token (encrypted at rest)",
+    endpointPlaceholder: "Optional",
+    secretPlaceholder: "Optional",
   },
 ];
 
@@ -148,11 +144,8 @@ export function NewAgentDialog({
       <DialogContent className="dialog-content dialog-wide">
         <div className="dialog-header">
           <div>
-            <DialogTitle className="dialog-title">New cloud agent</DialogTitle>
-            <DialogDescription className="dialog-desc">
-              Mints a dedicated, least-privilege <code>mcpfs</code> session scoped strictly to the
-              servers you allow.
-            </DialogDescription>
+            <DialogTitle className="dialog-title">New agent</DialogTitle>
+            <DialogDescription className="sr-only">Create a new agent</DialogDescription>
           </div>
           <DialogClose className="icon-btn" aria-label="Close">
             <XIcon size={16} />
@@ -179,7 +172,6 @@ export function NewAgentDialog({
                     <Icon size={14} aria-hidden="true" />
                     <span>{p.title}</span>
                   </span>
-                  <span className="provider-option-desc">{p.desc}</span>
                 </button>
               );
             })}
@@ -223,11 +215,9 @@ export function NewAgentDialog({
           </label>
 
           <div className="field">
-            <span className="field-label">Allowed MCP servers (least privilege)</span>
+            <span className="field-label">Allowed MCP servers</span>
             {servers.length === 0 ? (
-              <p className="field-hint">
-                No connected MCP servers yet — this agent will start with zero server access.
-              </p>
+              <p className="field-hint">No servers connected</p>
             ) : (
               <div className="check-grid">
                 {servers.map((srv) => {
@@ -253,7 +243,7 @@ export function NewAgentDialog({
 
           {skills.length > 0 ? (
             <div className="field">
-              <span className="field-label">Attach skills (optional)</span>
+              <span className="field-label">Skills</span>
               <div className="check-grid">
                 {skills.map((skill) => {
                   const checked = selectedSkills.includes(skill.id);
@@ -278,7 +268,7 @@ export function NewAgentDialog({
 
           {workspaces.length > 0 ? (
             <label className="field">
-              <span className="field-label">Workspace (optional)</span>
+              <span className="field-label">Workspace</span>
               <select
                 className="field-input"
                 value={workspace}
@@ -297,7 +287,7 @@ export function NewAgentDialog({
           <div className="form-row-2">
             <label className="field">
               <span className="field-label">
-                {provider === "cloudflare" ? "Managed Agent Endpoint URL" : "Endpoint URL (optional)"}
+                {provider === "cloudflare" ? "Endpoint URL" : "Endpoint URL (optional)"}
               </span>
               <input
                 type="url"
@@ -310,7 +300,7 @@ export function NewAgentDialog({
 
             <label className="field">
               <span className="field-label">
-                <LockIcon size={11} aria-hidden="true" /> Provider credential (encrypted)
+                <LockIcon size={11} aria-hidden="true" /> Provider credential
               </span>
               <input
                 type="password"

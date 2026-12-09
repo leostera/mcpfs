@@ -208,7 +208,7 @@ function MarkdownPreview({ content }: { readonly content: string }) {
       {blocks.length > 0 ? (
         blocks
       ) : (
-        <p className="repo-muted-note">Empty file — switch to Edit to write content.</p>
+        <p className="repo-muted-note">Empty file</p>
       )}
     </div>
   );
@@ -265,7 +265,7 @@ export function RepoFileEditor({
           <AlertTriangleIcon size={15} aria-hidden="true" className="repo-alert-icon" />
           <div className="repo-alert-body">
             <strong>
-              {error.code === "secret_detected" ? "Secret scan blocked commit" : "Action failed"}
+              {error.code === "secret_detected" ? "Secret detected" : "Action failed"}
             </strong>
             <p>{error.message}</p>
           </div>
@@ -289,11 +289,7 @@ export function RepoFileEditor({
       ) : !file ? (
         <div className="repo-card repo-empty">
           <FileCode2Icon size={24} aria-hidden="true" className="repo-empty-icon" />
-          <p className="repo-empty-title">Select a file to view or edit</p>
-          <p className="repo-muted-note">
-            Choose any file from the left rail, or create a new one. Every save runs pre-commit
-            secret scanning before pushing to Git.
-          </p>
+          <p className="repo-empty-title">Select a file</p>
         </div>
       ) : (
         <div className="repo-card">
@@ -381,8 +377,7 @@ export function RepoFileEditor({
           {file.isBinary ? (
             <div className="repo-binary-notice">
               <p>
-                Binary file ({formatBytes(file.size)}). Inline editing is disabled for binary
-                assets; manage binary files via your local mount at <code>{syncHint}</code>.
+                Binary file ({formatBytes(file.size)}) · <code>{syncHint}</code>
               </p>
             </div>
           ) : mode === "preview" && canPreview ? (
@@ -411,10 +406,10 @@ export function RepoFileEditor({
                   className="field-input repo-commit-input"
                   value={commitMessage}
                   onChange={(e) => setCommitMessage(e.target.value)}
-                  placeholder={`Commit message (default: Update ${file.path})`}
-                  aria-label="Commit message"
+                  placeholder="Change note (optional)"
+                  aria-label="Change note"
                 />
-                <span className="repo-kbd-hint">⌘S to commit</span>
+                <span className="repo-kbd-hint">⌘S to save</span>
               </div>
             </div>
           )}
@@ -422,10 +417,10 @@ export function RepoFileEditor({
       )}
 
       {commits.length > 0 ? (
-        <section className="repo-commits-strip" aria-label="Recent commits">
+        <section className="repo-commits-strip" aria-label="History">
           <div className="repo-commits-head">
             <GitCommitHorizontalIcon size={14} aria-hidden="true" />
-            <span>Recent commits</span>
+            <span>History</span>
           </div>
           <ul className="repo-commits-list">
             {commits.slice(0, 6).map((c) => (

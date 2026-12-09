@@ -87,12 +87,7 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
   return (
     <section className="page-container" aria-label="Devices">
       <div className="page-head">
-        <div>
-          <h1 className="page-title">Devices</h1>
-          <p className="page-sub">
-            Active CLI mounts, OAuth MCP clients, and browser sessions with access to your account.
-          </p>
-        </div>
+        <h1 className="page-title">Devices</h1>
         <button
           type="button"
           className="btn-secondary"
@@ -118,8 +113,7 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
         </div>
       ) : sessions.length === 0 ? (
         <div className="empty-state">
-          <h2 className="empty-title">No active sessions</h2>
-          <p className="muted-sm">Signed-in devices and OAuth clients will appear here.</p>
+          <h2 className="empty-title">No devices</h2>
         </div>
       ) : (
         <div className="list-surface">

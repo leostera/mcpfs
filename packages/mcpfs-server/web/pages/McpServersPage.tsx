@@ -121,7 +121,7 @@ export function McpServersPage({
         id: `custom:${normalizedUrl}`,
         baseName: first.name,
         title: connections.length === 1 ? first.name : host,
-        description: `Custom MCP server at ${host}.`,
+        description: host,
         url: first.url,
         normalizedUrl,
         host,
@@ -272,14 +272,7 @@ export function McpServersPage({
           </div>
         ) : visibleModels.length === 0 ? (
           <div className="empty-state">
-            <h2 className="empty-title">No matching MCP servers</h2>
-            <p className="muted-sm">
-              {query
-                ? `Nothing matched "${query}".`
-                : category === "custom"
-                  ? "Add any Streamable HTTP MCP endpoint to make it available across your agents."
-                  : "No servers in this view yet."}
-            </p>
+            <h2 className="empty-title">No matching servers</h2>
             <div className="empty-actions">
               {query || category !== "all" ? (
                 <button

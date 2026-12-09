@@ -114,7 +114,7 @@ function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
               ))}
             </ul>
           ) : (
-            <p className="muted-sm">No tools synced yet. Run Sync to discover tools.</p>
+            <p className="muted-sm">No tools yet</p>
           )}
         </div>
       </CollapsiblePanel>
@@ -311,9 +311,6 @@ export function ServerDetailDrawer({
 
               {app.connections.length === 0 ? (
                 <div className="drawer-empty-connect">
-                  <p className="muted-sm">
-                    Not connected yet. Connect to expose {app.title} tools to all your agents.
-                  </p>
                   <button
                     type="button"
                     className="btn-primary"
@@ -522,7 +519,7 @@ export function ServerDetailDrawer({
                       }}
                     >
                       <PlusIcon size={14} aria-hidden="true" />
-                      <span>Add another account / profile</span>
+                      <span>Add profile</span>
                     </button>
                   )}
                 </div>

@@ -8,7 +8,6 @@ import {
   CopyIcon,
   GlobeIcon,
   LaptopIcon,
-  LockIcon,
   ShieldCheckIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -133,18 +132,14 @@ export function ActivityDetailPage({
         </div>
       ) : notFound ? (
         <div className="empty-state">
-          <h1 className="empty-title">Activity record not found</h1>
-          <p className="muted-sm">
-            No call log entry matched <code className="mono">{activityId}</code>. Activity records
-            are retained for 30 days.
-          </p>
+          <h1 className="empty-title">Activity not found</h1>
           <div style={{ marginTop: 14 }}>
             <a
               href="/activity"
               className="btn-secondary"
               onClick={(e) => handleNavClick(e, "/activity")}
             >
-              Return to Activity
+              Back to Activity
             </a>
           </div>
         </div>
@@ -182,16 +177,16 @@ export function ActivityDetailPage({
 
           {entry.isError ? (
             <div className="alert-banner alert-error activity-detail-error-card" role="status">
-              <div className="activity-detail-error-label">Error summary (redacted)</div>
+              <div className="activity-detail-error-label">Error</div>
               <div className="activity-detail-error-msg">
-                {entry.errorSummary ?? "Tool call returned an error."}
+                {entry.errorSummary ?? "Tool call failed."}
               </div>
             </div>
           ) : null}
 
           <div className="settings-card">
             <div className="settings-card-head">
-              <h2 className="settings-card-title">Call metadata</h2>
+              <h2 className="settings-card-title">Details</h2>
             </div>
 
             <dl className="activity-meta-list">
@@ -323,13 +318,6 @@ export function ActivityDetailPage({
               </div>
             </dl>
           </div>
-
-          <p className="activity-privacy-note">
-            <LockIcon size={13} aria-hidden="true" />
-            <span>
-              Metadata only — mcpfs never stores tool arguments, outputs, payloads, or secrets.
-            </span>
-          </p>
         </>
       ) : null}
     </section>

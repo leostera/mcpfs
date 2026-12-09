@@ -116,8 +116,6 @@ export function LoginPage({ search }: LoginPageProps) {
     }
   }
 
-  const previewName = (username.trim() || "you").toLowerCase();
-
   return (
     <main className="login-wrap">
       <section className="login-card">
@@ -134,11 +132,7 @@ export function LoginPage({ search }: LoginPageProps) {
 
         {step === "email" ? (
           <>
-            <h1 className="login-title">Sign in / Get started</h1>
-            <p className="login-desc">
-              Enter your email{tenantSubdomain ? ` for @${tenantSubdomain}` : ""} to sign in or
-              create your account. We’ll send a one-click link and 6-digit code.
-            </p>
+            <h1 className="login-title">Sign in{tenantSubdomain ? ` to @${tenantSubdomain}` : ""}</h1>
             <form className="form-stack" onSubmit={handleEmailSubmit}>
               <label className="field-group">
                 <span className="field-label">Email address</span>
@@ -160,9 +154,9 @@ export function LoginPage({ search }: LoginPageProps) {
           </>
         ) : step === "code" ? (
           <>
-            <h1 className="login-title">Enter your 6-digit code</h1>
+            <h1 className="login-title">Enter code</h1>
             <p className="login-desc">
-              We sent a sign-in link and code to <strong>{email}</strong>.
+              Sent to <strong>{email}</strong>
             </p>
             {devCode ? (
               <div className="alert-banner alert-ok">
@@ -207,11 +201,7 @@ export function LoginPage({ search }: LoginPageProps) {
           </>
         ) : (
           <>
-            <h1 className="login-title">Choose your username</h1>
-            <p className="login-desc">
-              Your personal mcpfs space will live at{" "}
-              <strong className="mono">{previewName}.mcpfs.xyz</strong>.
-            </p>
+            <h1 className="login-title">Choose username</h1>
             <form className="form-stack" onSubmit={handleClaimSubmit}>
               <label className="field-group">
                 <span className="field-label">Username</span>

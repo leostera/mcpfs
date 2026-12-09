@@ -25,9 +25,7 @@ export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps
         <div className="dialog-header">
           <div>
             <DialogTitle className="dialog-title">Onboard your agent</DialogTitle>
-            <DialogDescription className="dialog-desc">
-              Connect cloud agents over remote MCP or mount your tools locally with the CLI.
-            </DialogDescription>
+            <DialogDescription className="sr-only">Connect via remote MCP or local CLI</DialogDescription>
           </div>
           <DialogClose className="icon-btn" aria-label="Close">
             <XIcon size={16} aria-hidden="true" />
@@ -40,10 +38,6 @@ export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps
               <GlobeIcon size={15} aria-hidden="true" />
               <span className="onboard-block-title">Remote MCP</span>
             </div>
-            <p className="onboard-block-desc">
-              Paste this URL into ChatGPT, Claude, Cursor, or any MCP client. OAuth sign-in starts
-              automatically.
-            </p>
             <div className="code-copy-row">
               <code className="mono code-copy-value">{mcpUrl}</code>
               <CopyButton value={mcpUrl} ariaLabel="Copy remote MCP URL" />
@@ -55,10 +49,6 @@ export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps
               <TerminalIcon size={15} aria-hidden="true" />
               <span className="onboard-block-title">Local CLI</span>
             </div>
-            <p className="onboard-block-desc">
-              Mount typed TypeScript wrappers, skills, and synced workspaces at{" "}
-              <code className="mono">/Volumes/mcpfs</code>.
-            </p>
             <div className="code-copy-row">
               <code className="mono code-copy-value">{cliCommand}</code>
               <CopyButton value={cliCommand} ariaLabel="Copy local CLI setup command" />
