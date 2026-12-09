@@ -404,7 +404,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
           }),
       ),
     };
-    for (const path of ["/mcp_servers", "/devices", "/activity", "/auth/login"]) {
+    for (const path of ["/mcp_servers", "/devices", "/activity"]) {
       const spaRes = await handleWorkerRequest(
         new Request(`https://alice.mcpfs.xyz${path}`),
         {},
@@ -413,8 +413,18 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       );
       expect(spaRes.status, `SPA route ${path} must return 200`).toBe(200);
       expect(spaRes.headers.get("Content-Type")).toContain("text/html");
-      expect(spaRes.headers.get("Cache-Control")).toBe("no-store");
+      expect(spaRes.headers.get("Cache-Control")).toBe("private, no-cache");
     }
+
+    const loginSpaRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/auth/login"),
+      {},
+      () => stub,
+      { assets: mockAssets },
+    );
+    expect(loginSpaRes.status).toBe(200);
+    expect(loginSpaRes.headers.get("Content-Type")).toContain("text/html");
+    expect(loginSpaRes.headers.get("Cache-Control")).toBe("no-store");
 
     expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(8);
   });

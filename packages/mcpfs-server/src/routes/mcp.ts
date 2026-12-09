@@ -28,7 +28,10 @@ async function handleMcpEndpoint(
         endpointUrl: `${url.origin}/mcp`,
         account,
       });
-      return renderOAuthPage(200, html, { Vary: "Accept" });
+      return renderOAuthPage(200, html, {
+        Vary: "Accept",
+        "Cache-Control": "private, no-cache",
+      });
     }
   }
   try {

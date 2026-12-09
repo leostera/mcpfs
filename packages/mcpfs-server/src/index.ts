@@ -126,6 +126,7 @@ async function serveSpaIndex(
   request: Request,
   url: URL,
   assets: AssetsFetcher | undefined,
+  cacheControl: "no-store" | "private, no-cache",
 ): Promise<Response> {
   if (assets) {
     const assetReq = new Request(new URL("/index.html", url.origin), {
@@ -134,7 +135,7 @@ async function serveSpaIndex(
     });
     const res = await assets.fetch(assetReq);
     const headers = new Headers(res.headers);
-    headers.set("Cache-Control", "no-store");
+    headers.set("Cache-Control", cacheControl);
     return new Response(res.body, {
       status: res.status,
       statusText: res.statusText,
@@ -147,7 +148,7 @@ async function serveSpaIndex(
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
+        "Cache-Control": cacheControl,
       },
     },
   );
@@ -262,13 +263,19 @@ function buildHonoApp(
     "/devices/",
     "/activity",
     "/activity/",
-    "/auth/login",
-    "/auth/login/",
   ]) {
     app.get(spaPath, async (c) => {
       const url = c.get("reqUrl");
       extractTenantSubdomain(url.hostname);
-      return serveSpaIndex(c.req.raw, url, options?.assets);
+      return serveSpaIndex(c.req.raw, url, options?.assets, "private, no-cache");
+    });
+  }
+
+  for (const authSpaPath of ["/auth/login", "/auth/login/"]) {
+    app.get(authSpaPath, async (c) => {
+      const url = c.get("reqUrl");
+      extractTenantSubdomain(url.hostname);
+      return serveSpaIndex(c.req.raw, url, options?.assets, "no-store");
     });
   }
 
