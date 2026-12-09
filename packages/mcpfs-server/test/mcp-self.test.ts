@@ -8,8 +8,10 @@ vi.mock("cloudflare:workers", () => ({
 import { searchToolCatalogRows, type ToolCatalogRow } from "../src/account/store";
 import {
   McpfsToolBridge,
+  applyOutputBudget,
   executeCodemode,
   parseCodeRunInput,
+  utf8ByteLength,
   type CodemodeLoader,
 } from "../src/codemode-runner";
 import { handleWorkerRequest, type AccountStub } from "../src/index";
@@ -421,6 +423,7 @@ function createTestCodemodeLoader(options?: {
                 debug: emitLog,
               };
 
+              const inflightCalls: Array<Promise<unknown>> = [];
               const makeServerProxy = (serverName: string) =>
                 new Proxy(
                   {},
@@ -429,14 +432,18 @@ function createTestCodemodeLoader(options?: {
                       if (typeof toolName !== "string" || toolName === "then") {
                         return undefined;
                       }
-                      return async (input: unknown = {}) => {
-                        await flushLogs();
-                        const raw = await bridge.callTool(
-                          serverName,
-                          toolName,
-                          JSON.stringify(input ?? {}),
-                        );
-                        return JSON.parse(raw);
+                      return (input: unknown = {}) => {
+                        const callPromise = (async () => {
+                          await flushLogs();
+                          const raw = await bridge.callTool(
+                            serverName,
+                            toolName,
+                            JSON.stringify(input ?? {}),
+                          );
+                          return JSON.parse(raw);
+                        })();
+                        inflightCalls.push(callPromise);
+                        return callPromise;
                       };
                     },
                   },
@@ -506,6 +513,10 @@ function createTestCodemodeLoader(options?: {
                   error: rawMsg,
                   errorKind: isSyntax ? "syntax_error" : "runtime_error",
                 };
+              } finally {
+                for (const p of inflightCalls) {
+                  void p.catch(() => {});
+                }
               }
             },
           };
@@ -969,5 +980,155 @@ describe("Cloud Code Mode (run_code) via Dynamic Workers", () => {
     expect(noLoader.status).toBe(503);
     const noLoaderJson: unknown = await noLoader.json();
     expect(isRecord(noLoaderJson) && noLoaderJson.code).toBe("loader_unavailable");
+  });
+
+  it("assigns a distinct ephemeral isolate ID on every run even for identical code", async () => {
+    const { loader, recorded } = createTestCodemodeLoader();
+    const input = parseCodeRunInput({ code: "return 42;" });
+    await executeCodemode({ loader, input, caller: async () => ({}) });
+    await executeCodemode({ loader, input, caller: async () => ({}) });
+
+    expect(recorded).toHaveLength(2);
+    expect(typeof recorded[0]?.name).toBe("string");
+    expect(typeof recorded[1]?.name).toBe("string");
+    expect(recorded[0]?.name).not.toBe(recorded[1]?.name);
+  });
+
+  it("enforces exact maxOutputBytes envelope ceiling across adversarial escaped JSON, Unicode, and failure paths", async () => {
+    const adversarialPayloads: unknown[] = [
+      { quotes: '"'.repeat(4000) },
+      { slashes: "\\".repeat(4000) },
+      { controls: "\u0000\u0007\n\r\t".repeat(1000) },
+      { emojis: "🔥🚀👨‍👩‍👧‍👦".repeat(600) },
+      Array.from({ length: 120 }, (_, i) => ({ k: `a"b\\c\nd🔥${i}` })),
+    ];
+
+    for (const budget of [1024, 2048, 4096]) {
+      for (const payload of adversarialPayloads) {
+        const logs = Array.from({ length: 20 }, (_, i) => `log-"${i}"-\\-🔥-${"x".repeat(60)}`);
+        const out = applyOutputBudget(payload, logs, budget, false);
+        expect(out.truncated).toBe(true);
+        const finalBytes = utf8ByteLength(JSON.stringify({ result: out.result, logs: out.logs }));
+        expect(finalBytes).toBeLessThanOrEqual(budget);
+      }
+    }
+
+    // Failure path (huge error + huge logs) must ALSO stay strictly within maxOutputBytes!
+    const { loader } = createTestCodemodeLoader();
+    const failOutcome = await executeCodemode({
+      loader,
+      input: parseCodeRunInput({
+        maxOutputBytes: 1024,
+        code: `
+          for (let i = 0; i < 30; i++) console.log("err-log-" + i + "-" + '"'.repeat(50));
+          throw new Error('huge-error-' + '"\\\\🔥'.repeat(800));
+        `,
+      }),
+      caller: async () => ({}),
+    });
+    expect(failOutcome.ok).toBe(false);
+    if (!failOutcome.ok) {
+      expect(failOutcome.truncated).toBe(true);
+      const failEnvelopeBytes = utf8ByteLength(
+        JSON.stringify({ error: failOutcome.error, logs: failOutcome.logs }),
+      );
+      expect(failEnvelopeBytes).toBeLessThanOrEqual(1024);
+    }
+  });
+
+  it("enforces maxConcurrentCalls semaphore, rejects Promise.all oversubscription past maxToolCalls, and drains in-flight calls", async () => {
+    const { loader } = createTestCodemodeLoader();
+    let currentConcurrent = 0;
+    let peakConcurrent = 0;
+    let totalStarted = 0;
+
+    const outcome = await executeCodemode({
+      loader,
+      input: parseCodeRunInput({
+        maxToolCalls: 5,
+        code: `
+          await Promise.all(
+            Array.from({ length: 8 }, (_, i) => mcpfs.cf.work({ i })),
+          );
+          return "done";
+        `,
+      }),
+      caller: async (_srv, _tool, _args, run) => {
+        totalStarted++;
+        currentConcurrent++;
+        peakConcurrent = Math.max(peakConcurrent, currentConcurrent);
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, 15);
+            run.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                reject(new Error("aborted"));
+              },
+              { once: true },
+            );
+          });
+          return { ok: true };
+        } finally {
+          currentConcurrent--;
+        }
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe("max_tool_calls_exceeded");
+      expect(peakConcurrent).toBeLessThanOrEqual(4);
+      expect(totalStarted).toBeLessThanOrEqual(5);
+      expect(currentConcurrent).toBe(0);
+    }
+  });
+
+  it("rejects scripts that return while tool calls are still unawaited and aborts in-flight work", async () => {
+    const { loader } = createTestCodemodeLoader();
+    let abortedInFlight = false;
+
+    const outcome = await executeCodemode({
+      loader,
+      input: parseCodeRunInput({
+        code: `
+          mcpfs.slow.hang({});
+          return "returned-too-early";
+        `,
+      }),
+      caller: async (_srv, _tool, _args, run) =>
+        new Promise((_resolve, reject) => {
+          run.signal.addEventListener(
+            "abort",
+            () => {
+              abortedInFlight = true;
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        }),
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe("unawaited_tool_calls");
+      expect(abortedInFlight).toBe(true);
+    }
+  });
+
+  it("accepts single arrow functions with trailing comments", async () => {
+    const { loader } = createTestCodemodeLoader();
+    const outcome = await executeCodemode({
+      loader,
+      input: parseCodeRunInput({
+        code: `async () => { return 99; } // trailing comment`,
+      }),
+      caller: async () => ({}),
+    });
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.result).toBe(99);
+    }
   });
 });

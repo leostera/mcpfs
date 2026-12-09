@@ -1,20 +1,25 @@
 // Formal specification of mcpfs Cloud Code Mode (Dynamic Workers `run_code`):
-// - Strict isolate isolation (globalOutbound = null, empty env)
+// - Strict isolate isolation (globalOutbound = null, empty env, ephemeral per-run isolate ID)
 // - Least-privilege allowedServers enforcement in McpfsToolBridge
 // - Monotonic maxToolCalls budget with terminal latch (caught errors cannot bypass)
 // - Concurrency bound (active_calls <= MAX_CONCURRENT)
 // - Monotonic timeout / cancellation bounds and clean teardown before completion
+// - Exact output byte budget bound (no envelope overflow)
+// - Rejection of unawaited in-flight tool calls on return
 
 const MAX_TOOL_CALLS: Int;
 const MAX_CONCURRENT: Int;
 const MAX_TICKS: Int;
 const GLOBAL_OUTBOUND_NULL: Bool;
 const EMPTY_ISOLATE_ENV: Bool;
+const EPHEMERAL_ISOLATE_ID: Bool;
 const ENFORCE_ALLOWED_SERVERS: Bool;
 const ENFORCE_MAX_TOOL_CALLS: Bool;
 const ENFORCE_TIMEOUT: Bool;
 const ENFORCE_CLOSE_GATE: Bool;
 const TERMINAL_LIMIT_LATCH: Bool;
+const BOUND_OUTPUT_BYTES: Bool;
+const REJECT_UNAWAITED_RETURN: Bool;
 
 type RunPhase = | Idle | Running | TimedOut | BudgetExceeded | Closed
 type CallCount = 0..=10;
@@ -29,8 +34,11 @@ struct State {
     limit_broken: Bool,
     outbound_egress: Bool,
     env_secret_leak: Bool,
+    cross_run_state_leak: Bool,
     scope_violation: Bool,
     dispatch_after_close: Bool,
+    output_overflow: Bool,
+    unawaited_success: Bool,
 }
 
 impl State {
@@ -44,8 +52,11 @@ impl State {
             limit_broken: false,
             outbound_egress: false,
             env_secret_leak: false,
+            cross_run_state_leak: false,
             scope_violation: false,
             dispatch_after_close: false,
+            output_overflow: false,
+            unawaited_success: false,
         }
     }
 
@@ -56,6 +67,7 @@ impl State {
             ..self,
             phase: Running,
             env_secret_leak: !EMPTY_ISOLATE_ENV,
+            cross_run_state_leak: !EPHEMERAL_ISOLATE_ID,
         }
     }
 
@@ -142,6 +154,33 @@ impl State {
         }
     }
 
+    // Script attempts to return oversized payload/logs exceeding maxOutputBytes.
+    action emit_oversized_output(self) -> State {
+        require self.phase == Running;
+        if BOUND_OUTPUT_BYTES {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                output_overflow: true,
+            }
+        }
+    }
+
+    // Script attempts to return success while tool calls are still pending/unawaited.
+    action return_with_unawaited_calls(self) -> State {
+        require self.phase == Running;
+        require self.active_calls > 0;
+        if REJECT_UNAWAITED_RETURN {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                unawaited_success: true,
+            }
+        }
+    }
+
     // Monotonic clock tick advances while running; triggers timeout at MAX_TICKS.
     action tick_clock(self) -> State {
         require self.phase == Running;
@@ -200,6 +239,8 @@ impl State {
             self.call_allowed_tool(),
             self.catch_budget_error_and_retry(),
             self.complete_tool_call(),
+            self.emit_oversized_output(),
+            self.return_with_unawaited_calls(),
             self.tick_clock(),
             self.attempt_dispatch_after_end(),
             self.close_run(),
@@ -212,6 +253,10 @@ impl State {
 
     fn no_env_secret_leak(self) -> Bool {
         !self.env_secret_leak
+    }
+
+    fn no_cross_run_state_leak(self) -> Bool {
+        !self.cross_run_state_leak
     }
 
     fn no_allowed_servers_bypass(self) -> Bool {
@@ -231,27 +276,30 @@ impl State {
     }
 
     fn running_before_timeout(self) -> Bool {
-        self.phase != Running || self.elapsed_ticks < MAX_TICKS
+        (self.phase != Idle || (self.elapsed_ticks == 0 && !self.limit_broken))
+            && (self.phase != Running || self.elapsed_ticks < MAX_TICKS)
     }
 
     fn no_dispatch_after_end(self) -> Bool {
         !self.dispatch_after_close
     }
 
+    fn output_within_budget(self) -> Bool {
+        !self.output_overflow
+    }
+
+    fn no_unawaited_success(self) -> Bool {
+        !self.unawaited_success
+    }
+
     fn closed_means_drained(self) -> Bool {
         self.phase != Closed || self.active_calls == 0
     }
 
-    fn idle_is_clean(self) -> Bool {
-        self.phase != Idle || (self.elapsed_ticks == 0 && !self.limit_broken)
-    }
-
     fn calls_monotonic(self, next: State) -> Bool {
-        next.admitted_calls >= self.admitted_calls && next.dispatched_calls >= self.dispatched_calls
-    }
-
-    fn clock_monotonic(self, next: State) -> Bool {
-        next.elapsed_ticks >= self.elapsed_ticks
+        next.admitted_calls >= self.admitted_calls
+            && next.dispatched_calls >= self.dispatched_calls
+            && next.elapsed_ticks >= self.elapsed_ticks
     }
 
     fn limit_latch_monotonic(self, next: State) -> Bool {
@@ -265,28 +313,32 @@ model safe {
     const MAX_TICKS = 3;
     const GLOBAL_OUTBOUND_NULL = true;
     const EMPTY_ISOLATE_ENV = true;
+    const EPHEMERAL_ISOLATE_ID = true;
     const ENFORCE_ALLOWED_SERVERS = true;
     const ENFORCE_MAX_TOOL_CALLS = true;
     const ENFORCE_TIMEOUT = true;
     const ENFORCE_CLOSE_GATE = true;
     const TERMINAL_LIMIT_LATCH = true;
+    const BOUND_OUTPUT_BYTES = true;
+    const REJECT_UNAWAITED_RETURN = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::no_outbound_egress,
         State::no_env_secret_leak,
+        State::no_cross_run_state_leak,
         State::no_allowed_servers_bypass,
         State::tool_calls_within_budget,
         State::concurrency_bounded,
         State::timeout_bounded,
         State::running_before_timeout,
         State::no_dispatch_after_end,
+        State::output_within_budget,
+        State::no_unawaited_success,
         State::closed_means_drained,
-        State::idle_is_clean,
     ];
     step_properties = [
         State::calls_monotonic,
-        State::clock_monotonic,
         State::limit_latch_monotonic,
     ];
     deadlock = false;
@@ -302,6 +354,12 @@ model bug_env_secret_leak {
     ..safe;
     const EMPTY_ISOLATE_ENV = false;
     expect = invariant(State::no_env_secret_leak);
+}
+
+model bug_shared_isolate_state_leak {
+    ..safe;
+    const EPHEMERAL_ISOLATE_ID = false;
+    expect = invariant(State::no_cross_run_state_leak);
 }
 
 model bug_allowed_servers_bypass {
@@ -334,6 +392,18 @@ model bug_caught_limit_reset {
     expect = step_property(State::limit_latch_monotonic);
 }
 
+model bug_output_budget_overflow {
+    ..safe;
+    const BOUND_OUTPUT_BYTES = false;
+    expect = invariant(State::output_within_budget);
+}
+
+model bug_unawaited_return_accepted {
+    ..safe;
+    const REJECT_UNAWAITED_RETURN = false;
+    expect = invariant(State::no_unawaited_success);
+}
+
 fn valid_bounds() -> Bool {
     MAX_TOOL_CALLS >= 1 && MAX_TOOL_CALLS <= 5 && MAX_CONCURRENT >= 1 && MAX_CONCURRENT <= 4 && MAX_TICKS >= 1 && MAX_TICKS <= 5
 }
@@ -341,29 +411,33 @@ fn valid_bounds() -> Bool {
 model safe_unbounded {
     const GLOBAL_OUTBOUND_NULL = true;
     const EMPTY_ISOLATE_ENV = true;
+    const EPHEMERAL_ISOLATE_ID = true;
     const ENFORCE_ALLOWED_SERVERS = true;
     const ENFORCE_MAX_TOOL_CALLS = true;
     const ENFORCE_TIMEOUT = true;
     const ENFORCE_CLOSE_GATE = true;
     const TERMINAL_LIMIT_LATCH = true;
+    const BOUND_OUTPUT_BYTES = true;
+    const REJECT_UNAWAITED_RETURN = true;
     assumptions = [valid_bounds];
     init = State::init;
     next = State::next;
     invariants = [
         State::no_outbound_egress,
         State::no_env_secret_leak,
+        State::no_cross_run_state_leak,
         State::no_allowed_servers_bypass,
         State::tool_calls_within_budget,
         State::concurrency_bounded,
         State::timeout_bounded,
         State::running_before_timeout,
         State::no_dispatch_after_end,
+        State::output_within_budget,
+        State::no_unawaited_success,
         State::closed_means_drained,
-        State::idle_is_clean,
     ];
     step_properties = [
         State::calls_monotonic,
-        State::clock_monotonic,
         State::limit_latch_monotonic,
     ];
     deadlock = false;

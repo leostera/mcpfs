@@ -68,5 +68,6 @@ deny = [
   "require-redaction-on-socket-errors-in-mount",
   "require-global-outbound-null-in-codemode",
   "require-allowed-servers-in-codemode-bridge",
+  "require-ephemeral-isolate-id-in-codemode",
 ]
 off = []

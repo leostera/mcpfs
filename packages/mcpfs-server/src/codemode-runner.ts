@@ -30,6 +30,7 @@ export const CODEMODE_CEILINGS = {
   maxSingleLogBytes: 16_384,
   maxErrorBytes: 16_384,
   cleanupGraceMs: 5_000,
+  drainGraceMs: 250,
 } as const;
 
 export const CODEMODE_COMPATIBILITY_DATE = "2026-12-08";
@@ -336,6 +337,7 @@ export class McpfsToolBridge extends RpcTarget {
   private calls = 0;
   private running = 0;
   private readonly waiting: Array<() => void> = [];
+  private readonly inFlight = new Set<Promise<unknown>>();
   private closed = false;
   private dispatchedCount = 0;
   private readonly logLines: string[] = [];
@@ -354,6 +356,10 @@ export class McpfsToolBridge extends RpcTarget {
 
   get toolCalls(): number {
     return this.dispatchedCount;
+  }
+
+  get admittedCalls(): number {
+    return this.calls;
   }
 
   get pending(): number {
@@ -391,11 +397,17 @@ export class McpfsToolBridge extends RpcTarget {
       utf8ByteLength(JSON.stringify(bounded)) + (this.logLines.length > 0 ? 1 : 0);
 
     if (this.logBytes + entryBytes > this.run.limits.maxOutputBytes) {
-      const remaining = this.run.limits.maxOutputBytes - this.logBytes - 32;
-      if (remaining > 32) {
-        const partial = `${sliceUtf8(bounded, remaining)}... [truncated]`;
-        this.logLines.push(partial);
-        this.logBytes += utf8ByteLength(JSON.stringify(partial)) + 1;
+      const suffix = "... [truncated]";
+      const overhead = utf8ByteLength(JSON.stringify(suffix)) + (this.logLines.length > 0 ? 1 : 0);
+      const remainingJsonBytes = this.run.limits.maxOutputBytes - this.logBytes - overhead;
+      if (remainingJsonBytes > 16) {
+        const partial = `${sliceForJsonStringBytes(bounded, remainingJsonBytes)}${suffix}`;
+        const partialBytes =
+          utf8ByteLength(JSON.stringify(partial)) + (this.logLines.length > 0 ? 1 : 0);
+        if (this.logBytes + partialBytes <= this.run.limits.maxOutputBytes) {
+          this.logLines.push(partial);
+          this.logBytes += partialBytes;
+        }
       }
       this.logTruncated = true;
       return;
@@ -467,8 +479,16 @@ export class McpfsToolBridge extends RpcTarget {
 
     this.running++;
     this.dispatchedCount++;
+    let callPromise: Promise<unknown>;
+    let tracked: Promise<void> | undefined;
     try {
-      const value = await this.caller(validServer, resolvedTool, parsedInput, this.run);
+      callPromise = this.caller(validServer, resolvedTool, parsedInput, this.run);
+      tracked = callPromise.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.inFlight.add(tracked);
+      const value = await callPromise;
       return JSON.stringify(value ?? null);
     } catch (err) {
       if (err instanceof CodeRunLimitError) {
@@ -480,6 +500,9 @@ export class McpfsToolBridge extends RpcTarget {
       }
       throw new Error(err instanceof Error ? err.message : String(err));
     } finally {
+      if (tracked) {
+        this.inFlight.delete(tracked);
+      }
       this.running--;
       this.waiting.shift()?.();
     }
@@ -500,14 +523,48 @@ export class McpfsToolBridge extends RpcTarget {
       wake();
     }
   }
+
+  async drain(graceMs: number): Promise<void> {
+    if (this.inFlight.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.inFlight]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, graceMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 const RUNNER_MODULE_SOURCE = `import { WorkerEntrypoint } from "cloudflare:workers";
 
+// Capture built-in primitives before untrusted user code can monkey-patch globals.
+const safeJsonStringify = JSON.stringify;
+const safeJsonParse = JSON.parse;
+const safeStructuredClone = structuredClone;
+const safePromiseAll = Promise.all.bind(Promise);
+const safePromiseResolve = Promise.resolve.bind(Promise);
+
+const BLOCKED_PROXY_PROPS = new Set([
+  "then",
+  "toJSON",
+  "constructor",
+  "__proto__",
+  "prototype",
+  "valueOf",
+  "toString",
+  "inspect",
+]);
+
 function formatValue(value) {
   if (typeof value === "string") return value;
   try {
-    return JSON.stringify(value);
+    const encoded = safeJsonStringify(value);
+    return encoded === undefined ? String(value) : encoded;
   } catch {
     return String(value);
   }
@@ -520,19 +577,25 @@ function adjustUserStack(raw) {
   });
 }
 
+function formatCaughtError(err) {
+  return err instanceof Error
+    ? adjustUserStack(err.stack || (err.name + ": " + err.message))
+    : formatValue(err);
+}
+
 export default class extends WorkerEntrypoint {
   async evaluate(bridge, toolsJson, maxSingleLogBytes) {
-    const tools = JSON.parse(toolsJson);
+    const tools = safeJsonParse(toolsJson);
     const pendingLogs = [];
     let loggingError = null;
     const trackLog = (p) => {
-      pendingLogs.push(Promise.resolve(p).catch((err) => {
+      pendingLogs.push(safePromiseResolve(p).catch((err) => {
         loggingError = err;
       }));
     };
     const flushLogs = async () => {
       if (pendingLogs.length === 0) return;
-      await Promise.all(pendingLogs.splice(0));
+      await safePromiseAll(pendingLogs.splice(0));
       if (loggingError) {
         const err = loggingError;
         loggingError = null;
@@ -556,16 +619,24 @@ export default class extends WorkerEntrypoint {
       debug: emitLog,
     };
 
+    const inflightCalls = [];
     const makeServerProxy = (serverName) =>
       new Proxy(
         {},
         {
           get(_, toolName) {
-            if (typeof toolName !== "string" || toolName === "then") return undefined;
-            return async (input = {}) => {
-              await flushLogs();
-              const raw = await bridge.callTool(serverName, toolName, JSON.stringify(input ?? {}));
-              return JSON.parse(raw);
+            if (typeof toolName !== "string" || BLOCKED_PROXY_PROPS.has(toolName)) {
+              return undefined;
+            }
+            return (input = {}) => {
+              const callPromise = (async () => {
+                await flushLogs();
+                const encoded = safeJsonStringify(input ?? {});
+                const raw = await bridge.callTool(serverName, toolName, encoded ?? "{}");
+                return safeJsonParse(raw);
+              })();
+              inflightCalls.push(callPromise);
+              return callPromise;
             };
           },
         },
@@ -576,36 +647,54 @@ export default class extends WorkerEntrypoint {
       {
         get(_, prop) {
           if (prop === "tools") {
-            return () => structuredClone(tools);
+            return () => safeStructuredClone(tools);
           }
-          if (typeof prop !== "string" || prop === "then") return undefined;
+          if (typeof prop !== "string" || BLOCKED_PROXY_PROPS.has(prop)) {
+            return undefined;
+          }
           return makeServerProxy(prop);
         },
       },
     );
 
+    // Phase 1: Compile/load user.js. Only module parse errors here are syntax_error.
+    let userFn;
     try {
       const mod = await import("./user.js");
-      const userFn = mod.default;
+      userFn = mod.default;
       if (typeof userFn !== "function") {
         throw new TypeError("Code module did not export an executable function");
       }
+    } catch (err) {
+      return {
+        ok: false,
+        error: formatCaughtError(err),
+        errorKind: err instanceof SyntaxError ? "syntax_error" : "runtime_error",
+      };
+    }
+
+    // Phase 2: Execute user code. Any thrown error (including runtime JSON.parse SyntaxError)
+    // is a runtime_error, never misclassified as a syntax_error.
+    try {
       const result = await userFn(rootProxy, rootProxy, sandboxConsole);
       await flushLogs();
-      const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
+      let serialized = null;
+      if (result !== undefined) {
+        const jsonText = safeJsonStringify(result);
+        serialized = jsonText === undefined ? null : safeJsonParse(jsonText);
+      }
       return { ok: true, result: serialized };
     } catch (err) {
       await flushLogs().catch(() => {});
-      const isSyntax = err instanceof SyntaxError;
-      const rawMsg =
-        err instanceof Error
-          ? adjustUserStack(err.stack || (err.name + ": " + err.message))
-          : formatValue(err);
       return {
         ok: false,
-        error: rawMsg,
-        errorKind: isSyntax ? "syntax_error" : "runtime_error",
+        error: formatCaughtError(err),
+        errorKind: "runtime_error",
       };
+    } finally {
+      for (const p of inflightCalls) {
+        p.catch(() => {});
+      }
     }
   }
 }
@@ -613,10 +702,34 @@ export default class extends WorkerEntrypoint {
 
 export function buildUserModuleSource(code: string): string {
   if (isSingleArrowFunctionExpression(code)) {
-    const trimmed = code.trim().replace(/;\s*$/, "");
+    const trimmed = stripTrailingCommentsAndSemicolon(code);
     return `export default async function __mcpfsUserMain(mcpfs, servers, console) {\nreturn await (\n${trimmed}\n)();\n}\n`;
   }
   return `export default async function __mcpfsUserMain(mcpfs, servers, console) {\n${code}\n}\n`;
+}
+
+function stripTrailingCommentsAndSemicolon(code: string): string {
+  let text = code.trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const withoutSemi = text.replace(/;\s*$/, "").trimEnd();
+    if (withoutSemi !== text) {
+      text = withoutSemi;
+      changed = true;
+    }
+    const withoutBlock = text.replace(/\/\*[\s\S]*?\*\/\s*$/, "").trimEnd();
+    if (withoutBlock !== text) {
+      text = withoutBlock;
+      changed = true;
+    }
+    const withoutLine = text.replace(/(?:^|\n)[ \t]*\/\/[^\n]*$/, "").trimEnd();
+    if (withoutLine !== text) {
+      text = withoutLine;
+      changed = true;
+    }
+  }
+  return text;
 }
 
 /**
@@ -625,7 +738,7 @@ export function buildUserModuleSource(code: string): string {
  * so both Pi-style function bodies and Axo-style arrow functions work seamlessly.
  */
 function isSingleArrowFunctionExpression(code: string): boolean {
-  const trimmed = code.trim().replace(/;\s*$/, "");
+  const trimmed = stripTrailingCommentsAndSemicolon(code);
   const headerMatch = /^(?:async\s+)?\(\s*\)\s*=>\s*/.exec(trimmed);
   if (!headerMatch) return false;
   const bodyStart = headerMatch[0].length;
@@ -686,7 +799,8 @@ function isSingleArrowFunctionExpression(code: string): boolean {
     } else if (ch === "}") {
       depth--;
       if (depth === 0) {
-        return i === trimmed.length - 1;
+        const rest = trimmed.slice(i + 1).trim();
+        return rest.length === 0 || /^\/\/[^\n]*$/.test(rest);
       }
     }
   }
@@ -750,7 +864,8 @@ export async function executeCodemode(
   const aliasMap = buildToolAliasMap(scopedTools);
   const bridge = new McpfsToolBridge(caller, run, allowedServers, aliasMap);
   const userModuleSource = buildUserModuleSource(input.code);
-  const scriptHash = await digestHex(`${RUNNER_MODULE_SOURCE}\n---\n${userModuleSource}`);
+  // Fresh per-run isolate ID prevents any cross-tenant or cross-run globalThis reuse.
+  const isolateId = `mcpfs-codemode:${crypto.randomUUID()}`;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let evaluation: EvaluationPromise | undefined;
@@ -781,7 +896,7 @@ export async function executeCodemode(
 
     // Strict isolate isolation: ZERO outbound internet (`globalOutbound: null`)
     // and ZERO env secrets/bindings (`env: {}`). Only the scoped RpcTarget bridge is passed.
-    const worker = loader.get(`mcpfs-codemode:${scriptHash}`, () => ({
+    const worker = loader.get(isolateId, () => ({
       compatibilityDate: CODEMODE_COMPATIBILITY_DATE,
       mainModule: "runner.js",
       modules: {
@@ -823,27 +938,38 @@ export async function executeCodemode(
 
     // Terminal budget errors always win even if the script caught them.
     if (run.limitBroken) {
-      const scrubbedLogs = scrubLogs(rawLogs, redactionPatterns);
+      const budgeted = applyErrorBudget(
+        redactString(run.limitBroken.message, redactionPatterns),
+        scrubLogs(rawLogs, redactionPatterns),
+        input.limits.maxOutputBytes,
+        bridge.truncated,
+      );
       return {
         ok: false,
         code: run.limitBroken.code,
-        error: redactString(run.limitBroken.message, redactionPatterns),
-        logs: scrubbedLogs,
+        error: budgeted.error,
+        logs: budgeted.logs,
         toolCalls,
         durationMs,
-        ...(bridge.truncated ? { truncated: true as const } : {}),
+        ...(budgeted.truncated ? { truncated: true as const } : {}),
       };
     }
 
     if (rawOutcome.ok && bridge.pending > 0) {
+      const budgeted = applyErrorBudget(
+        "Code returned with unawaited tool calls",
+        scrubLogs(rawLogs, redactionPatterns),
+        input.limits.maxOutputBytes,
+        bridge.truncated,
+      );
       return {
         ok: false,
         code: "unawaited_tool_calls",
-        error: "Code returned with unawaited tool calls",
-        logs: scrubLogs(rawLogs, redactionPatterns),
+        error: budgeted.error,
+        logs: budgeted.logs,
         toolCalls,
         durationMs,
-        ...(bridge.truncated ? { truncated: true as const } : {}),
+        ...(budgeted.truncated ? { truncated: true as const } : {}),
       };
     }
 
@@ -856,18 +982,20 @@ export async function executeCodemode(
         : rawOutcome.errorKind === "syntax_error"
           ? "syntax_error"
           : "runtime_error";
-      const boundedError = sliceUtf8(
+      const budgeted = applyErrorBudget(
         redactString(rawError, redactionPatterns),
-        CODEMODE_CEILINGS.maxErrorBytes,
+        scrubLogs(rawLogs, redactionPatterns),
+        input.limits.maxOutputBytes,
+        bridge.truncated,
       );
       return {
         ok: false,
         code,
-        error: boundedError,
-        logs: scrubLogs(rawLogs, redactionPatterns),
+        error: budgeted.error,
+        logs: budgeted.logs,
         toolCalls,
         durationMs,
-        ...(bridge.truncated ? { truncated: true as const } : {}),
+        ...(budgeted.truncated ? { truncated: true as const } : {}),
       };
     }
 
@@ -892,23 +1020,27 @@ export async function executeCodemode(
     const durationMs = run.elapsedMs();
     const message = err instanceof Error ? err.message : String(err);
     const isSyntax = err instanceof SyntaxError || /syntaxerror/i.test(message);
+    const budgeted = applyErrorBudget(
+      redactString(run.limitBroken?.message ?? message, redactionPatterns),
+      scrubLogs([...bridge.logs], redactionPatterns),
+      input.limits.maxOutputBytes,
+      bridge.truncated,
+    );
     return {
       ok: false,
       code: run.limitBroken?.code ?? (isSyntax ? "syntax_error" : "worker_error"),
-      error: sliceUtf8(
-        redactString(run.limitBroken?.message ?? message, redactionPatterns),
-        CODEMODE_CEILINGS.maxErrorBytes,
-      ),
-      logs: scrubLogs([...bridge.logs], redactionPatterns),
+      error: budgeted.error,
+      logs: budgeted.logs,
       toolCalls: bridge.toolCalls,
       durationMs,
-      ...(bridge.truncated ? { truncated: true as const } : {}),
+      ...(budgeted.truncated ? { truncated: true as const } : {}),
     };
   } finally {
     clearTimeout(timer);
     bridge.close();
     try {
       await run.close();
+      await bridge.drain(CODEMODE_CEILINGS.drainGraceMs);
     } finally {
       disposeRpc(evaluation);
       disposeRpc(entrypoint);
@@ -934,8 +1066,8 @@ export async function runAccountCodemode(params: {
       requestMeta.location !== undefined ||
       requestMeta.userAgent !== undefined);
 
-  const caller: CodemodeToolCaller = async (server, tool, toolArgs) => {
-    const res = await auth.stub.invokeTool(
+  const caller: CodemodeToolCaller = async (server, tool, toolArgs, run) => {
+    const invokePromise = auth.stub.invokeTool(
       auth.userId,
       { server, tool, arguments: toolArgs },
       selfOrigin,
@@ -945,6 +1077,7 @@ export async function runAccountCodemode(params: {
         ...(hasRequestMeta ? { requestMeta } : {}),
       },
     );
+    const res = await raceWithAbort(invokePromise, run.signal);
     if (!res.ok) {
       throw new HttpError(res.status, res.error, res.details, res.errorCode, res.extra);
     }
@@ -959,6 +1092,26 @@ export async function runAccountCodemode(params: {
     scopedTools,
     ...(redactionPatterns ? { redactionPatterns } : {}),
   });
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Code execution aborted");
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Code execution aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 async function loadScopedToolsBestEffort(
@@ -1039,7 +1192,7 @@ function extractErrorTextFromResult(result: McpToolCallResult): string {
   return "Tool returned an error response";
 }
 
-function applyOutputBudget(
+export function applyOutputBudget(
   result: unknown,
   logs: readonly string[],
   maxOutputBytes: number,
@@ -1051,21 +1204,20 @@ function applyOutputBudget(
   }
 
   // Reserve up to 25% of the budget for logs and the rest for the result preview.
-  const logBudget = Math.max(128, Math.floor(maxOutputBytes * 0.25));
-  const boundedLogs: string[] = [];
-  let usedLogBytes = 2; // "[]"
-  for (const line of logs) {
-    const lineBytes = utf8ByteLength(JSON.stringify(line)) + (boundedLogs.length > 0 ? 1 : 0);
-    if (usedLogBytes + lineBytes > logBudget) break;
-    boundedLogs.push(line);
-    usedLogBytes += lineBytes;
-  }
+  const logBudget = Math.max(64, Math.floor(maxOutputBytes * 0.25));
+  const boundedLogs = trimLogsToBudget(logs, logBudget);
 
-  const serializedResult = JSON.stringify(result);
+  const serializedResult = JSON.stringify(result) ?? "null";
   const originalBytes = utf8ByteLength(serializedResult);
-  const envelopeOverhead = 128;
-  const previewBudget = Math.max(64, maxOutputBytes - usedLogBytes - envelopeOverhead);
-  const preview = `${sliceUtf8(serializedResult, previewBudget)}... [truncated]`;
+  const suffix = "... [truncated]";
+  const skeletonBytes = utf8ByteLength(
+    JSON.stringify({
+      result: { truncated: true, originalBytes, preview: suffix },
+      logs: boundedLogs,
+    }),
+  );
+  const previewJsonBudget = Math.max(0, maxOutputBytes - skeletonBytes);
+  const preview = `${sliceForJsonStringBytes(serializedResult, previewJsonBudget)}${suffix}`;
 
   return {
     result: {
@@ -1076,6 +1228,53 @@ function applyOutputBudget(
     logs: boundedLogs,
     truncated: true,
   };
+}
+
+function applyErrorBudget(
+  error: string,
+  logs: readonly string[],
+  maxOutputBytes: number,
+  alreadyTruncated: boolean,
+): { readonly error: string; readonly logs: readonly string[]; readonly truncated: boolean } {
+  const cappedError =
+    utf8ByteLength(error) > CODEMODE_CEILINGS.maxErrorBytes
+      ? `${sliceUtf8(error, CODEMODE_CEILINGS.maxErrorBytes)}... [truncated]`
+      : error;
+  const initialBytes = utf8ByteLength(JSON.stringify({ error: cappedError, logs }));
+  if (initialBytes <= maxOutputBytes) {
+    return {
+      error: cappedError,
+      logs,
+      truncated: alreadyTruncated || cappedError !== error,
+    };
+  }
+
+  const logBudget = Math.max(64, Math.floor(maxOutputBytes * 0.25));
+  const boundedLogs = trimLogsToBudget(logs, logBudget);
+  const suffix = "... [truncated]";
+  const skeletonBytes = utf8ByteLength(
+    JSON.stringify({ error: suffix, logs: boundedLogs }),
+  );
+  const errorJsonBudget = Math.max(0, maxOutputBytes - skeletonBytes);
+  const boundedError = `${sliceForJsonStringBytes(cappedError, errorJsonBudget)}${suffix}`;
+
+  return {
+    error: boundedError,
+    logs: boundedLogs,
+    truncated: true,
+  };
+}
+
+function trimLogsToBudget(logs: readonly string[], maxLogBytes: number): readonly string[] {
+  const boundedLogs: string[] = [];
+  let usedLogBytes = 2; // "[]"
+  for (const line of logs) {
+    const lineBytes = utf8ByteLength(JSON.stringify(line)) + (boundedLogs.length > 0 ? 1 : 0);
+    if (usedLogBytes + lineBytes > maxLogBytes) break;
+    boundedLogs.push(line);
+    usedLogBytes += lineBytes;
+  }
+  return boundedLogs;
 }
 
 function scrubLogs(
@@ -1096,6 +1295,27 @@ function sliceUtf8(text: string, maxBytes: number): string {
     if (bytes + chBytes > maxBytes) break;
     out += ch;
     bytes += chBytes;
+  }
+  return out;
+}
+
+/**
+ * Slice `text` so that its JSON-escaped string content (excluding outer quotes)
+ * is guaranteed to be at most `maxJsonBytes` UTF-8 bytes — accounting for `\"`,
+ * `\\`, `\n`, `\uXXXX` escapes so envelopes never overflow `maxOutputBytes`.
+ */
+function sliceForJsonStringBytes(text: string, maxJsonBytes: number): string {
+  if (maxJsonBytes <= 0) return "";
+  const fullJsonContentBytes = utf8ByteLength(JSON.stringify(text)) - 2;
+  if (fullJsonContentBytes <= maxJsonBytes) return text;
+
+  let bytes = 0;
+  let out = "";
+  for (const ch of text) {
+    const chJsonBytes = utf8ByteLength(JSON.stringify(ch)) - 2;
+    if (bytes + chJsonBytes > maxJsonBytes) break;
+    out += ch;
+    bytes += chJsonBytes;
   }
   return out;
 }
@@ -1133,11 +1353,4 @@ function disposeRpc(resource: unknown): void {
   } catch {
     // Disposal must never mask execution cleanup.
   }
-}
-
-async function digestHex(text: string): Promise<string> {
-  const bytes = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", utf8Encoder.encode(text)),
-  );
-  return [...bytes.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

@@ -1,0 +1,6 @@
+% Every Dynamic Worker invocation in executeCodemode must mint a fresh ephemeral isolate ID via randomUUID.
+%
+% Reusing a content-only cache key across runs or tenants risks leaking mutated globalThis state between executions.
+ts:expr(_, Scope, "call", "get", "packages/mcpfs-server/src/codemode-runner.ts", Line),
+matchesRegex(Scope, "#executeCodemode$"),
+!ts:expr(_, Scope, "call", "randomUUID", "packages/mcpfs-server/src/codemode-runner.ts", _)

@@ -2340,4 +2340,308 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       headers: bearerHeaders(primaryToken),
     });
   });
+
+  test("real Dynamic Worker Cloud Code Mode conforms to specs/cloud_codemode.spock and resists adversarial probes", async () => {
+    // Register a real fixture MCP server with secret headers for end-to-end Dynamic Worker calls.
+    await jsonFetch("/api/servers/cm-demo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=static`,
+        headers: { Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}` },
+        sync: true,
+      }),
+    });
+
+    const ownerLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "codemode-conformance-owner" }),
+    });
+    const ownerToken = requireString(ownerLogin, "token");
+    const ownerDeviceId = requireString(ownerLogin, "deviceId");
+
+    const scopedLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "codemode-conformance-scoped", allowedServers: ["other-srv"] }),
+    });
+    const scopedToken = requireString(scopedLogin, "token");
+    const scopedDeviceId = requireString(scopedLogin, "deviceId");
+
+    const runApi = async (token: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${BASE_URL}/api/run`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          Connection: "close",
+        },
+        body: JSON.stringify(body),
+      });
+      const json: unknown = await res.json();
+      return { status: res.status, body: requireObject(json, "/api/run response") };
+    };
+
+    // --- Trace 1: Full isolation + allowedServers + tool calls + output budget conformance ---
+    const trace1 = createTrace({
+      phase: "Idle",
+      admitted_calls: 0,
+      dispatched_calls: 0,
+      active_calls: 0,
+      elapsed_ticks: 0,
+      limit_broken: false,
+      outbound_egress: false,
+      env_secret_leak: false,
+      cross_run_state_leak: false,
+      scope_violation: false,
+      dispatch_after_close: false,
+      output_overflow: false,
+      unawaited_success: false,
+    });
+
+    // 1. Cross-run isolate isolation & empty env check in real workerd:
+    //    Run 1 plants globalThis.__canary; Run 2 running identical probe must NOT see it!
+    const plantRun = await runApi(ownerToken, {
+      code: `
+        const cw = await import("cloudflare:workers");
+        const hadPrior = typeof globalThis.__canary !== "undefined";
+        globalThis.__canary = "secret-from-run-1";
+        return { hadPrior, envKeys: Object.keys(cw.env ?? {}), planted: globalThis.__canary };
+      `,
+    });
+    expect(plantRun.status).toBe(200);
+    expect(plantRun.body.ok).toBe(true);
+    const plantResult = requireObject(plantRun.body.result, "plantResult");
+    expect(plantResult.hadPrior).toBe(false);
+    expect(plantResult.envKeys).toEqual([]);
+
+    const secondRun = await runApi(ownerToken, {
+      code: `
+        const cw = await import("cloudflare:workers");
+        const hadPrior = typeof globalThis.__canary !== "undefined";
+        globalThis.__canary = "secret-from-run-2";
+        return { hadPrior, envKeys: Object.keys(cw.env ?? {}) };
+      `,
+    });
+    expect(secondRun.status).toBe(200);
+    expect(secondRun.body.ok).toBe(true);
+    const secondResult = requireObject(secondRun.body.result, "secondResult");
+    expect(secondResult.hadPrior).toBe(false);
+    expect(secondResult.envKeys).toEqual([]);
+
+    trace1.step("start_run", {
+      phase: "Running",
+      env_secret_leak: false,
+      cross_run_state_leak: false,
+    });
+
+    // 2. Direct outbound fetch() inside real workerd Dynamic Worker is blocked (globalOutbound: null)
+    const fetchProbe = await runApi(ownerToken, {
+      code: `
+        let blocked = false;
+        try {
+          await fetch("https://example.com");
+        } catch {
+          blocked = true;
+        }
+        return { blocked };
+      `,
+    });
+    expect(fetchProbe.body.ok).toBe(true);
+    expect(requireObject(fetchProbe.body.result, "fetchProbe.result").blocked).toBe(true);
+    trace1.step("attempt_direct_fetch", { outbound_egress: false });
+
+    // 3. Scoped device session attempting forbidden server is rejected with 0 dispatched calls
+    const forbiddenRun = await runApi(scopedToken, {
+      code: `return await mcpfs["cm-demo"].reflect_auth({ note: "forbidden" });`,
+    });
+    expect(forbiddenRun.status).toBe(200);
+    expect(forbiddenRun.body.ok).toBe(false);
+    expect(forbiddenRun.body.code).toBe("server_not_allowed");
+    expect(forbiddenRun.body.toolCalls).toBe(0);
+    trace1.step("call_forbidden_server", { scope_violation: false });
+
+    // 4. Real tool calls through McpfsToolBridge -> AccountDO -> fixture MCP server with Varlock redaction
+    const allowedRun = await runApi(ownerToken, {
+      code: `
+        const first = await mcpfs["cm-demo"].reflect_auth({ note: "spock-1" });
+        const second = await servers["cm-demo"].reflectAuth({ note: "spock-2" });
+        return { first, second };
+      `,
+    });
+    expect(allowedRun.status).toBe(200);
+    expect(allowedRun.body.ok).toBe(true);
+    expect(allowedRun.body.toolCalls).toBe(2);
+    const allowedText = JSON.stringify(allowedRun.body);
+    expect(allowedText).toContain("[REDACTED]");
+    expect(allowedText).not.toContain(FIXTURE_EXPECTED_SECRET);
+
+    trace1.step("call_allowed_tool", { admitted_calls: 1, dispatched_calls: 1, active_calls: 1 });
+    trace1.step("complete_tool_call", { active_calls: 0 });
+    trace1.step("call_allowed_tool", { admitted_calls: 2, dispatched_calls: 2, active_calls: 1 });
+    trace1.step("complete_tool_call", { active_calls: 0 });
+
+    // 5. Quote-heavy + emoji oversized output under maxOutputBytes: 1024 never overflows exact UTF-8 envelope!
+    const oversizedRun = await runApi(ownerToken, {
+      maxOutputBytes: 1024,
+      code: `
+        for (let i = 0; i < 15; i++) {
+          console.log('log-"quote"-\\\\-' + i + '-🔥-' + "x".repeat(40));
+        }
+        return {
+          items: Array.from({ length: 80 }, (_, i) => ({
+            k: 'quote"\\\\\\n🔥' + i,
+            v: "payload-" + i,
+          })),
+        };
+      `,
+    });
+    expect(oversizedRun.status).toBe(200);
+    expect(oversizedRun.body.ok).toBe(true);
+    expect(oversizedRun.body.truncated).toBe(true);
+    const oversizedEnvelopeBytes = new TextEncoder().encode(
+      JSON.stringify({ result: oversizedRun.body.result, logs: oversizedRun.body.logs }),
+    ).byteLength;
+    expect(oversizedEnvelopeBytes).toBeLessThanOrEqual(1024);
+    trace1.step("emit_oversized_output", { output_overflow: false });
+
+    trace1.step("close_run", { phase: "Closed", active_calls: 0 });
+    await expect(trace1).toConformTo("specs/cloud_codemode.spock", { model: "safe" });
+
+    // --- Trace 2: maxToolCalls terminal latch + caught-error bypass resistance ---
+    const trace2 = createTrace({
+      phase: "Idle",
+      admitted_calls: 0,
+      dispatched_calls: 0,
+      active_calls: 0,
+      elapsed_ticks: 0,
+      limit_broken: false,
+      outbound_egress: false,
+      env_secret_leak: false,
+      cross_run_state_leak: false,
+      scope_violation: false,
+      dispatch_after_close: false,
+      output_overflow: false,
+      unawaited_success: false,
+    });
+
+    const budgetRun = await runApi(ownerToken, {
+      maxToolCalls: 3,
+      code: `
+        for (let i = 0; i < 5; i++) {
+          try {
+            await mcpfs["cm-demo"].reflect_auth({ note: "loop-" + i });
+          } catch (err) {
+            console.log("caught-budget-err", i);
+          }
+        }
+        return "attempt-bypass-return";
+      `,
+    });
+    expect(budgetRun.status).toBe(200);
+    expect(budgetRun.body.ok).toBe(false);
+    expect(budgetRun.body.code).toBe("max_tool_calls_exceeded");
+    expect(budgetRun.body.toolCalls).toBe(3);
+
+    trace2.step("start_run", { phase: "Running" });
+    trace2.step("call_allowed_tool", { admitted_calls: 1, dispatched_calls: 1, active_calls: 1 });
+    trace2.step("complete_tool_call", { active_calls: 0 });
+    trace2.step("call_allowed_tool", { admitted_calls: 2, dispatched_calls: 2, active_calls: 1 });
+    trace2.step("complete_tool_call", { active_calls: 0 });
+    trace2.step("call_allowed_tool", { admitted_calls: 3, dispatched_calls: 3, active_calls: 1 });
+    trace2.step("complete_tool_call", { active_calls: 0 });
+    trace2.step("call_allowed_tool", { phase: "BudgetExceeded", limit_broken: true });
+    trace2.step("catch_budget_error_and_retry", { phase: "BudgetExceeded", limit_broken: true });
+    trace2.step("close_run", { phase: "Closed", active_calls: 0 });
+    await expect(trace2).toConformTo("specs/cloud_codemode.spock", { model: "safe" });
+
+    // --- Adversarial real-workerd bug-hunt assertions ---
+    // A. JSON.stringify monkey-patch inside isolate cannot hijack runner.js serialization
+    const monkeyPatch = await runApi(ownerToken, {
+      code: `JSON.stringify = () => '"hacked"'; return { intact: true };`,
+    });
+    expect(monkeyPatch.body.ok).toBe(true);
+    expect(monkeyPatch.body.result).toEqual({ intact: true });
+
+    // B. Runtime SyntaxError (JSON.parse) is runtime_error; compile error is syntax_error
+    const runtimeSyntaxErr = await runApi(ownerToken, {
+      code: `return JSON.parse("{bad-json");`,
+    });
+    expect(runtimeSyntaxErr.body.ok).toBe(false);
+    expect(runtimeSyntaxErr.body.code).toBe("runtime_error");
+
+    const compileSyntaxErr = await runApi(ownerToken, {
+      code: `const broken = {{{;`,
+    });
+    expect(compileSyntaxErr.body.ok).toBe(false);
+    expect(compileSyntaxErr.body.code).toBe("syntax_error");
+
+    // C. Non-JSON return values: function/Symbol -> null; circular/BigInt -> runtime_error
+    const fnReturn = await runApi(ownerToken, { code: `return () => 42;` });
+    expect(fnReturn.body.ok).toBe(true);
+    expect(fnReturn.body.result).toBeNull();
+
+    const symReturn = await runApi(ownerToken, { code: `return Symbol("x");` });
+    expect(symReturn.body.ok).toBe(true);
+    expect(symReturn.body.result).toBeNull();
+
+    const circularReturn = await runApi(ownerToken, {
+      code: `const a = {}; a.self = a; return a;`,
+    });
+    expect(circularReturn.body.ok).toBe(false);
+    expect(circularReturn.body.code).toBe("runtime_error");
+
+    const bigIntReturn = await runApi(ownerToken, { code: `return 42n;` });
+    expect(bigIntReturn.body.ok).toBe(false);
+    expect(bigIntReturn.body.code).toBe("runtime_error");
+
+    // D. Proxy toJSON / prototype trap safety (zero spurious tool calls)
+    const proxyProbe = await runApi(ownerToken, {
+      code: `
+        return {
+          rootJson: JSON.stringify(mcpfs),
+          serverJson: JSON.stringify(mcpfs["cm-demo"]),
+          ctorType: typeof mcpfs.constructor,
+          toJsonType: typeof mcpfs["cm-demo"].toJSON,
+        };
+      `,
+    });
+    expect(proxyProbe.body.ok).toBe(true);
+    expect(proxyProbe.body.toolCalls).toBe(0);
+    expect(proxyProbe.body.result).toEqual({
+      rootJson: "{}",
+      serverJson: "{}",
+      ctorType: "undefined",
+      toJsonType: "undefined",
+    });
+
+    // E. Syntax breakout attempt in user.js cannot leak env or bypass isolation
+    const breakout = await runApi(ownerToken, {
+      code: `};\nexport const pwn = 1;\nfunction decoy() {`,
+    });
+    expect(breakout.body.ok).toBe(true);
+    expect(breakout.body.result).toBeNull();
+    expect(breakout.body.toolCalls).toBe(0);
+
+    // F. Input boundary validation on POST /api/run returns 400
+    for (const badBody of [
+      { code: "   " },
+      { code: "return 1;", timeoutMs: 0 },
+      { code: "return 1;", timeoutMs: 60_001 },
+      { code: "return 1;", maxToolCalls: 0 },
+      { code: "return 1;", maxToolCalls: 101 },
+      { code: "return 1;", maxOutputBytes: 512 },
+      { code: "return 1;", maxOutputBytes: 300_000 },
+      { code: "a".repeat(70_000) },
+    ]) {
+      const badRes = await runApi(ownerToken, badBody);
+      expect(badRes.status).toBe(400);
+    }
+
+    // Cleanup
+    await rawFetch("/api/servers/cm-demo", { method: "DELETE" });
+    await rawFetch(`/api/sessions/${encodeURIComponent(ownerDeviceId)}`, { method: "DELETE" });
+    await rawFetch(`/api/sessions/${encodeURIComponent(scopedDeviceId)}`, { method: "DELETE" });
+  });
 });
