@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { resolveAccountProfileSharded } from "../account/identity/sharded-auth";
+import { resolveAccountProfileSharded } from "../account/identity/sharded-auth.js";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   appendClearWebSessionCookies,
@@ -8,14 +8,14 @@ import {
   extractSessionRequestMeta,
   parseAccountHintCookie,
   resolveAccountWebOrigin,
-} from "../account/web-auth";
-import { authenticateControlPlane } from "../auth";
-import { parseCodeRunInput, runAccountCodemode } from "../codemode-runner";
-import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth";
-import { findCuratedAppByUrl, serializeCatalogEntry } from "../account/catalog/apps-catalog";
-import { serializeConnectorTemplatesForClient } from "../connectors/registry";
-import { resolveAccountUrl } from "../email-auth";
-import { readCookieValue } from "../mcp-oauth";
+} from "../account/web-auth.js";
+import { authenticateControlPlane } from "../auth.js";
+import { parseCodeRunInput, runAccountCodemode } from "../codemode-runner.js";
+import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth.js";
+import { findCuratedAppByUrl, serializeCatalogEntry } from "../account/catalog/apps-catalog.js";
+import { serializeConnectorTemplatesForClient } from "../connectors/registry.js";
+import { resolveAccountUrl } from "../email-auth.js";
+import { readCookieValue } from "../mcp-oauth.js";
 import {
   HttpError,
   isRecord,
@@ -24,7 +24,7 @@ import {
   parseOAuthClientInput,
   parseRpcCallInput,
   parseServerUpsertInput,
-} from "../types";
+} from "../types.js";
 import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
@@ -40,7 +40,7 @@ import {
   resolveWebSessionForPage,
   unwrapDoResult,
   type McpfsAppEnv,
-} from "./context";
+} from "./context.js";
 
 export function createApiRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();

@@ -1,11 +1,33 @@
 {
-  "name": "@mcpfs/server",
+  "name": "@mcpfs/worker",
   "version": "0.6.0",
-  "private": true,
+  "description": "Self-hostable Cloudflare Worker runtime for mcpfs",
   "type": "module",
+  "license": "MIT",
+  "homepage": "https://mcpfs.xyz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/mcpfs.git",
+    "directory": "packages/mcpfs-server"
+  },
+  "bugs": "https://github.com/leostera/mcpfs/issues",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "scripts": {
     "dev": "cf dev",
     "build": "cf build",
+    "build:pkg": "tsc -b tsconfig.build.json",
     "types": "cf workers types",
     "deploy": "cf deploy",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.web.json",

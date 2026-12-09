@@ -6,7 +6,7 @@ import {
   type McpResourceTemplate,
   type McpTool,
   type McpToolCallResult,
-} from "./types";
+} from "./types.js";
 
 interface JsonRpcError {
   code: number;

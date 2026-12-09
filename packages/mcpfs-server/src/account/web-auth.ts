@@ -3,9 +3,9 @@ import {
   isPublicDomainHost,
   isReservedUsername,
   VALID_USERNAME_RE,
-} from "../email-auth";
-import { base64UrlDecode, base64UrlEncode } from "../secrets";
-import { HttpError, isRecord, type SessionRequestMeta } from "../types";
+} from "../email-auth.js";
+import { base64UrlDecode, base64UrlEncode } from "../secrets.js";
+import { HttpError, isRecord, type SessionRequestMeta } from "../types.js";
 
 export const SESSION_COOKIE_NAME = "mcpfs_session";
 export const ACCOUNT_HINT_COOKIE_NAME = "mcpfs_account";

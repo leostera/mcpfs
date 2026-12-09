@@ -12,17 +12,17 @@
 │ Developer Mac / Sandbox                                                 │
 │                                                                         │
 │   Local coding agent (codemode)                                         │
-│     import linear from "/Volumes/mcpfs/servers/linear/index.ts"         │
+│     import linear from "/Users/Shared/mcpfs/servers/linear/index.ts"         │
 │          │                                                              │
 │          ▼                                                              │
-│   /Volumes/mcpfs/client.ts   (zero tokens, zero secrets)                │
+│   /Users/Shared/mcpfs/client.ts   (zero tokens, zero secrets)                │
 │          │  HTTP over Unix socket (~/.config/mcpfs/mcpfsd.sock 0600)    │
 │          ▼                                                              │
-│   mcpfsd (Rust daemon + loopback NFSv3 server on /Volumes/mcpfs/)       │
+│   mcpfsd (Rust daemon + loopback NFSv3 server on /Users/Shared/mcpfs/)       │
 │     ├─ reads device token from macOS Keychain (dev.leostera.mcpfs)      │
-│     ├─ pulls u-<user>-servers  ──► /Volumes/mcpfs/servers/   (RO)       │
-│     ├─ syncs u-<user>-skills   ──► /Volumes/mcpfs/skills/    (RW)       │
-│     └─ syncs u-<user>-ws-<n>   ──► /Volumes/mcpfs/workspace/<n> (RW)    │
+│     ├─ pulls u-<user>-servers  ──► /Users/Shared/mcpfs/servers/   (RO)       │
+│     ├─ syncs u-<user>-skills   ──► /Users/Shared/mcpfs/skills/    (RW)       │
+│     └─ syncs u-<user>-ws-<n>   ──► /Users/Shared/mcpfs/workspace/<n> (RW)    │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ HTTPS  Authorization: Bearer mcpfs_dev_...
                                 │ (or OAuth 2.1 on POST /mcp for cloud agents)
@@ -106,7 +106,7 @@ Each user has an isolated `McpfsAccount` with SQLite storage managed in `package
    ```
    Only `SHA-256(token)` is stored in SQLite. The prefix enables O(1) Durable Object routing without a central lookup database while verification remains strictly unforgeable inside `Account`.
 4. The CLI stores the token in **macOS Keychain** (`dev.leostera.mcpfs`), installs the bundled agent skill (`mcpfs skill --install`), and starts `mcpfsd` (`mcpfs daemon start|stop|restart|status|logs`).
-5. `mcpfsd` calls `GET /api/bootstrap`, receives short-lived repo-scoped Artifacts Git tokens, and mounts `/Volumes/mcpfs/` over a local loopback NFSv3 server (`nfsserve`).
+5. `mcpfsd` calls `GET /api/bootstrap`, receives short-lived repo-scoped Artifacts Git tokens, and mounts `/Users/Shared/mcpfs/` over a local loopback NFSv3 server (`nfsserve`).
 
 ### 2. Remote MCP Servers & OAuth 2.0 / API-Key REST Connectors
 
@@ -129,7 +129,7 @@ When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`
 
 ### 4. Local Execution (`codemode`) & Writable Git Repos
 
-- **Local tool execution:** `/Volumes/mcpfs/servers/<server>/<tool>.ts` delegates to `/Volumes/mcpfs/client.ts` over `~/.config/mcpfs/mcpfsd.sock` (mode `0600`) or `MCPFS_URL` + `MCPFS_TOKEN` in sandboxes/CI. Socket RPC errors are redacted before returning.
+- **Local tool execution:** `/Users/Shared/mcpfs/servers/<server>/<tool>.ts` delegates to `/Users/Shared/mcpfs/client.ts` over `~/.config/mcpfs/mcpfsd.sock` (mode `0600`) or `MCPFS_URL` + `MCPFS_TOKEN` in sandboxes/CI. Socket RPC errors are redacted before returning.
 - **Writable `skills/` and `workspace/<name>/`:** Local edits run a staged-index + pre-commit secret scan in `mcpfsd` before committing/pushing; web edits from `/skills` and the `/w/:name` Monaco IDE run server-side secret scanning in `src/account/repo-files.ts` before writing commits to Cloudflare Artifacts.
 
 ## Formal Verification & Static Guardrails

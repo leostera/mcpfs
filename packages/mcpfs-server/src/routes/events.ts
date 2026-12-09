@@ -2,12 +2,12 @@ import { Hono } from "hono";
 import {
   buildInternalEventsRequest,
   parseEventTopicsParam,
-} from "../account/mcp/ws-events-hub";
-import { HttpError } from "../types";
+} from "../account/mcp/ws-events-hub.js";
+import { HttpError } from "../types.js";
 import {
   authenticateDeviceOrWebCookie,
   type McpfsAppEnv,
-} from "./context";
+} from "./context.js";
 
 export function createEventsRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();

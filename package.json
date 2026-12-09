@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "pnpm --dir packages/mcpfs-server dev",
     "build": "pnpm --dir packages/mcpfs-server build",
+    "build:packages": "pnpm --dir packages/mcpfs-server types && pnpm --dir packages/mcpfs-server exec tsc -b --force ../../tsconfig.build.json",
+    "publish:npm": "bun scripts/publish-npm.ts",
     "types": "pnpm --dir packages/mcpfs-server types",
     "deploy": "pnpm --dir packages/mcpfs-server deploy",
     "typecheck": "pnpm --dir packages/mcpfs-server typecheck",

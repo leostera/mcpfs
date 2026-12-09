@@ -1,4 +1,4 @@
-import { parseNormalizedEmail } from "../../email-auth";
+import { parseNormalizedEmail } from "../../email-auth.js";
 
 export interface AccountOwnerProfile {
   readonly username: string;

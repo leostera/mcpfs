@@ -4,7 +4,7 @@ import {
   parseProviderPairCompleteInput,
   parseProviderPairPollInput,
   parseProviderUpsertInput,
-} from "../types";
+} from "../types.js";
 import {
   assertUnscopedDeviceSession,
   authenticateDeviceOrWebCookie,
@@ -12,7 +12,7 @@ import {
   readJsonBody,
   unwrapDoResult,
   type McpfsAppEnv,
-} from "./context";
+} from "./context.js";
 
 export function createProvidersRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();

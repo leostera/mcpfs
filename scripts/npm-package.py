@@ -36,12 +36,12 @@ def from_archive(version: str, platform: str, dist: pathlib.Path) -> bytes:
         return member.read()
 
 
-def manifest(version: str, include_license: bool = False) -> dict:
+def manifest(version: str, package_name: str = "mcpfs-cli", include_license: bool = False) -> dict:
     files = ["bin", "lib", "binaries", "install.js", "README.md"]
     if include_license:
         files.append("LICENSE")
-    return {
-        "name": "mcpfs-cli",
+    doc = {
+        "name": package_name,
         "version": version,
         "description": "Mount your MCP servers, skills, and workspaces as local files",
         "license": "MIT",
@@ -56,12 +56,21 @@ def manifest(version: str, include_license: bool = False) -> dict:
         "cpu": ["arm64", "x64"],
         "files": files,
     }
+    if package_name.startswith("@"):
+        doc["publishConfig"] = {"access": "public"}
+    return doc
 
 
-def assemble(version: str, binaries: dict, out: pathlib.Path) -> pathlib.Path:
+def assemble(
+    version: str,
+    binaries: dict,
+    out: pathlib.Path,
+    package_name: str = "mcpfs-cli",
+) -> pathlib.Path:
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise SystemExit("expected a stable semantic version")
-    package = out / "mcpfs-cli"
+    dir_slug = package_name.lstrip("@").replace("/", "-")
+    package = out / dir_slug
     if package.exists():
         raise SystemExit(f"{package} already exists")
     shutil.copytree(SOURCE, package, ignore=shutil.ignore_patterns(".gitignore"))
@@ -75,7 +84,11 @@ def assemble(version: str, binaries: dict, out: pathlib.Path) -> pathlib.Path:
         path.write_bytes(data)
         path.chmod(0o755)
     (package / "package.json").write_text(
-        json.dumps(manifest(version, include_license=include_license), indent=2) + "\n"
+        json.dumps(
+            manifest(version, package_name=package_name, include_license=include_license),
+            indent=2,
+        )
+        + "\n"
     )
     return package
 
@@ -85,6 +98,7 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("version")
+    parser.add_argument("--name", default="mcpfs-cli", help="npm package name (default: mcpfs-cli)")
     parser.add_argument("--out", type=pathlib.Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--dist", type=pathlib.Path, help="release archives; all platforms required")
@@ -105,7 +119,7 @@ def main():
                     f"expected PLATFORM=PATH with PLATFORM one of {', '.join(PLATFORMS)}"
                 )
             binaries[platform] = pathlib.Path(path).read_bytes()
-    print(assemble(args.version, binaries, args.out))
+    print(assemble(args.version, binaries, args.out, package_name=args.name))
 
 
 if __name__ == "__main__":

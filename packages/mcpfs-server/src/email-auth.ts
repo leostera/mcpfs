@@ -1,4 +1,4 @@
-import { base64UrlDecode, base64UrlEncode, sha256Hex } from "./secrets";
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from "./secrets.js";
 import {
   AuthCodeSchema,
   AuthCompleteBodySchema,
@@ -6,7 +6,7 @@ import {
   HttpError,
   isRecord,
   parseOptionalAllowedServers,
-} from "./types";
+} from "./types.js";
 
 export const AUTH_CODE_TTL_SECONDS = 600;
 export const AUTH_CODE_TTL_MS = AUTH_CODE_TTL_SECONDS * 1000;

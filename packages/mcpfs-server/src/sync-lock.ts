@@ -1,4 +1,4 @@
-import { HttpError } from "./types";
+import { HttpError } from "./types.js";
 
 export const DEFAULT_SESSION_TTL_SECONDS = 30 * 86_400; // 30 days
 export const MAX_SESSION_TTL_SECONDS = 90 * 86_400; // 90 days

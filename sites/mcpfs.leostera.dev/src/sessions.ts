@@ -30,20 +30,20 @@ Code: 482-917
 Choose your username: leostera
 ✓ Claimed https://leostera.mcpfs.xyz
 ✓ Installed agent skill (mcpfs skill --install)
-✓ Mounted /Volumes/mcpfs — ready for your agents
+✓ Mounted /Users/Shared/mcpfs — ready for your agents
 ✓ Detected 3 remote MCP servers in Claude Code, Cursor & Pi
 ✓ Opened https://leostera.mcpfs.xyz/mcp_servers
 
 $ mcpfs migrate
-✓ Migrated linear (18 tools ready in /Volumes/mcpfs/servers/linear/)`,
+✓ Migrated linear (18 tools ready in /Users/Shared/mcpfs/servers/linear/)`,
   },
   {
     id: 'code',
     title: 'codemode',
     look: 'editor',
     name: 'Execute via codemode',
-    caption: 'local coding agents import typed modules from /Volumes/mcpfs/servers/ and filter results in code.',
-    text: `import linear from "/Volumes/mcpfs/servers/linear/index.ts";
+    caption: 'local coding agents import typed modules from /Users/Shared/mcpfs/servers/ and filter results in code.',
+    text: `import linear from "/Users/Shared/mcpfs/servers/linear/index.ts";
 
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
@@ -73,14 +73,14 @@ return { count: urgent.length };`,
     look: 'terminal',
     name: 'Share skills & workspaces',
     caption: 'save reusable scripts in skills/ and create isolated, Git-backed folders under workspace/.',
-    text: `$ cat > /Volumes/mcpfs/skills/triage-urgent/SKILL.md <<'EOF'
+    text: `$ cat > /Users/Shared/mcpfs/skills/triage-urgent/SKILL.md <<'EOF'
 # Triage Urgent Issues
-Use codemode to import /Volumes/mcpfs/servers/linear/index.ts and save digests.
+Use codemode to import /Users/Shared/mcpfs/servers/linear/index.ts and save digests.
 EOF
 ✓ Synced skills/triage-urgent/SKILL.md to all your machines
 
-$ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
-✓ Created isolated workspace /Volumes/mcpfs/workspace/eng-sprint-42`,
+$ mkdir /Users/Shared/mcpfs/workspace/eng-sprint-42
+✓ Created isolated workspace /Users/Shared/mcpfs/workspace/eng-sprint-42`,
   },
   {
     id: 'safety',
@@ -92,11 +92,11 @@ $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
   account  https://leostera.mcpfs.xyz
   web      https://leostera.mcpfs.xyz/mcp_servers
   mcp      https://leostera.mcpfs.xyz/mcp
-  volume   /Volumes/mcpfs (mounted)
+  volume   /Users/Shared/mcpfs (mounted)
   servers  linear (18 tools), gmail (5 tools)
   secrets  none on disk
 
-$ grep -rn "lin_api_" /Volumes/mcpfs/
+$ grep -rn "lin_api_" /Users/Shared/mcpfs/
   (0 matches)`,
   },
 ];

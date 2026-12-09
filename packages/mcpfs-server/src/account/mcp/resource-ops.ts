@@ -19,7 +19,7 @@ import {
   type RepoWritePrecondition,
   type SkillsListResult,
   type WorkspaceTreeResult,
-} from "../../types";
+} from "../../types.js";
 import {
   encodeFileUri,
   inferMimeType,
@@ -30,7 +30,7 @@ import {
   McpJsonRpcError,
   type McpResource,
   type McpResourcesAuthContext,
-} from "./resources";
+} from "./resources.js";
 
 const MAX_URI_LENGTH = 1024;
 const RFC3986_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;

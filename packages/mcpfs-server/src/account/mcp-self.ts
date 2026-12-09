@@ -2,13 +2,13 @@ import {
   parseCodeRunInput,
   runAccountCodemode,
   type CodemodeLoader,
-} from "../codemode-runner";
-import { McpRpcError } from "../mcp-client";
+} from "../codemode-runner.js";
+import { McpRpcError } from "../mcp-client.js";
 import {
   handleResourcesDelete,
   handleResourcesStat,
   handleResourcesWrite,
-} from "./mcp/resource-ops";
+} from "./mcp/resource-ops.js";
 import {
   handleResourcesDirectoryRead,
   handleResourcesList,
@@ -19,8 +19,8 @@ import {
   McpJsonRpcError,
   MCP_INTERNAL_ERROR_CODE,
   RESOURCE_OPS_EXTENSION_ID,
-} from "./mcp/resources";
-import { extractSessionRequestMeta } from "./web-auth";
+} from "./mcp/resources.js";
+import { extractSessionRequestMeta } from "./web-auth.js";
 import {
   HttpError,
   isRecord,
@@ -41,7 +41,7 @@ import {
   type ToolCatalogQuery,
   type ToolCatalogResult,
   type WorkspaceRepoInfo,
-} from "../types";
+} from "../types.js";
 
 export type McpDoResult<T> =
   | { readonly ok: true; readonly value: T }

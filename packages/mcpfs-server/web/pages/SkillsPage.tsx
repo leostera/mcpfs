@@ -541,7 +541,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
         <RepoFileEditor
           file={activeFile}
           loading={fileLoading}
-          syncHint="/Volumes/mcpfs/skills/"
+          syncHint="/Users/Shared/mcpfs/skills/"
           commits={data?.commits ?? []}
           saving={saving}
           deleting={deleting}

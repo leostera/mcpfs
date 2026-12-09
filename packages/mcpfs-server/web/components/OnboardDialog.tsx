@@ -18,7 +18,7 @@ interface OnboardDialogProps {
 export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps) {
   const cloudPrompt = `Connect to my mcpfs server at ${mcpUrl} and list my available tools.`;
   const localPrompt =
-    "Set up mcpfs on this machine: install it globally with npm install -g mcpfs-cli (or cargo install mcpfs), run mcpfs setup (which installs the skill and auto-detects existing MCP configs to migrate), or run mcpfs migrate to move remote MCP servers from Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, and OpenCode into mcpfs, then use /Volumes/mcpfs/servers via codemode.";
+    "Set up mcpfs on this machine following https://mcpfs.leostera.dev/setup.md: install it globally with npm install -g mcpfs-cli (or cargo install mcpfs), ask me for my email and desired username, tell me to click the sign-in link in my email (do not ask for a code), run `mcpfs setup --email <email> --username <username>`, and offer to run `mcpfs migrate`. Then use /Users/Shared/mcpfs/servers via codemode.";
 
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>

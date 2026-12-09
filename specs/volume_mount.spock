@@ -131,7 +131,7 @@ impl State {
         }
     }
 
-    // `mkdir /Volumes/mcpfs/workspace/<name>` begins lazy workspace provisioning.
+    // `mkdir /Users/Shared/mcpfs/workspace/<name>` begins lazy workspace provisioning.
     action ws_begin_provision(self) -> State {
         require self.ws_provision_count < 2;
         require if SINGLE_FLIGHT_PROVISION {

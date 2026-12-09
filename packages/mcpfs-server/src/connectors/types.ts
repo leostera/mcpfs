@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { HeaderNameSchema, HttpError, isRecord, parseValidName, type McpTool } from "../types";
+import { HeaderNameSchema, HttpError, isRecord, parseValidName, type McpTool } from "../types.js";
 
 z.config({ jitless: true });
 

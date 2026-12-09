@@ -4,7 +4,7 @@
 
 Use `mcpfs` to give your agents `mcpfs` tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.
 
-Mount 409+ verified remote MCP servers and OAuth 2.0 / API-key REST connectors as typed TypeScript files under `/Volumes/mcpfs/` for local coding agents — or plug one personal MCP URL (`https://<username>.mcpfs.xyz/mcp`) with **Cloud Code Mode (`run_code`)** into hosted and cloud agents.
+Mount 409+ verified remote MCP servers and OAuth 2.0 / API-key REST connectors as typed TypeScript files under `/Users/Shared/mcpfs/` for local coding agents — or plug one personal MCP URL (`https://<username>.mcpfs.xyz/mcp`) with **Cloud Code Mode (`run_code`)** into hosted and cloud agents.
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ mcpfs setup
 During setup:
 1. Enter your email and confirm via the 1-click link or 6-digit code.
 2. Claim your username (`https://<username>.mcpfs.xyz`) on first sign-in.
-3. `mcpfs` installs its bundled agent skill (`mcpfs skill --install`), mounts `/Volumes/mcpfs/`, **auto-detects existing `mcp.json` / MCP client configs** so you can pick which remote MCP servers to migrate and re-auth, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect any of **409+ live-verified remote MCP servers** or **OAuth 2.0 & API-key REST connectors** in one click.
+3. `mcpfs` installs its bundled agent skill (`mcpfs skill --install`), mounts `/Users/Shared/mcpfs/`, **auto-detects existing `mcp.json` / MCP client configs** so you can pick which remote MCP servers to migrate and re-auth, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect any of **409+ live-verified remote MCP servers** or **OAuth 2.0 & API-key REST connectors** in one click.
 
 ### Migrate existing MCP configs
 
@@ -41,10 +41,10 @@ You can also connect any MCP server directly from your terminal:
 mcpfs add linear https://mcp.linear.app/mcp
 ```
 
-Then any local coding agent executes typed modules from `/Volumes/mcpfs/servers/` via `codemode` — filtering and composing in code instead of flooding context with raw tool schemas or payloads:
+Then any local coding agent executes typed modules from `/Users/Shared/mcpfs/servers/` via `codemode` — filtering and composing in code instead of flooding context with raw tool schemas or payloads:
 
 ```ts
-import linear from "/Volumes/mcpfs/servers/linear/index.ts";
+import linear from "/Users/Shared/mcpfs/servers/linear/index.ts";
 
 const urgent = (await linear.listIssues({ team: "ENG" }))
   .filter((issue) => issue.priority <= 2);
@@ -88,10 +88,10 @@ return { count: urgent.length };
 - **`/activity` & `/activity/act_<base62>`** — searchable metadata-only call log (`device:…`, `server:…`, `tool:…`, `status:error`) with a compact per-call detail view.
 - **`/settings`** — manage account-level AI providers (**Settings → Providers**) and revoke other web sessions.
 
-## What lives in `/Volumes/mcpfs/`
+## What lives in `/Users/Shared/mcpfs/`
 
 ```text
-/Volumes/mcpfs/
+/Users/Shared/mcpfs/
 ├── servers/                 # read-only typed TypeScript modules for your connected MCP servers & REST connectors
 │   ├── linear/
 │   │   ├── index.ts
@@ -126,7 +126,7 @@ return { count: urgent.length };
 | Command | What it does |
 | --- | --- |
 | `npm install -g mcpfs-cli` / `cargo install mcpfs` | Install the `mcpfs` CLI globally so it stays on `$PATH` |
-| `mcpfs setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, auto-detect existing MCP configs to migrate, and open `/mcp_servers` |
+| `mcpfs setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Users/Shared/mcpfs/`, auto-detect existing MCP configs to migrate, and open `/mcp_servers` |
 | `mcpfs migrate` | Discover existing `mcp.json` / MCP client configs (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, OpenCode) and migrate selected remote MCP servers into `mcpfs` |
 | `mcpfs create-worker [dir]` | Scaffold a ready-to-deploy self-hosted deployment on your own domain |
 | `mcpfs add <name> <url>` | Connect an MCP server (OAuth auto-open/poll, `--header`, `op://`, `--cf-access`) |
@@ -136,7 +136,7 @@ return { count: urgent.length };
 | `mcpfs skill --install` | Print or install the bundled agent skill into local agent directories |
 | `mcpfs status` | Show account URL, mount health, synced servers, and active workspaces |
 | `mcpfs whoami` | Show the currently signed-in account |
-| `mcpfs workspace <ls\|create\|rm>` | List, create, or remove isolated workspaces under `/Volumes/mcpfs/workspace/` |
+| `mcpfs workspace <ls\|create\|rm>` | List, create, or remove isolated workspaces under `/Users/Shared/mcpfs/workspace/` |
 | `mcpfs daemon start\|stop\|restart\|status\|logs` | Start, unmount/stop, restart, inspect, or stream logs for the background mount service (shorthands: `mcpfs start\|stop\|restart`) |
 | `mcpfs logout` | Unmount and sign out this device (`--all` to sign out every device) |
 

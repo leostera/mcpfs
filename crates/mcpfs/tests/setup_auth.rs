@@ -718,7 +718,7 @@ async fn auth_contract_and_direct_api_routing() {
         user_id: Some("alice".into()),
         device_id: None,
         device_name: Some("macbook".into()),
-        mount_point: Some("/Volumes/mcpfs".into()),
+        mount_point: Some("/Users/Shared/mcpfs".into()),
     };
     let authed = ApiClient::from_config(&cfg, store).unwrap();
 
@@ -1030,9 +1030,9 @@ fn cli_skill_prints_and_installs_clean_agent_skill() {
     assert!(printed.status.success());
     let skill_md = String::from_utf8_lossy(&printed.stdout);
     assert!(skill_md.starts_with("---\nname: mcpfs\n"));
-    assert!(skill_md.contains("/Volumes/mcpfs/servers"));
-    assert!(skill_md.contains("/Volumes/mcpfs/skills/"));
-    assert!(skill_md.contains("/Volumes/mcpfs/workspace/"));
+    assert!(skill_md.contains("/Users/Shared/mcpfs/servers"));
+    assert!(skill_md.contains("/Users/Shared/mcpfs/skills/"));
+    assert!(skill_md.contains("/Users/Shared/mcpfs/workspace/"));
     assert!(skill_md.contains("codemode"));
     assert!(!skill_md.contains("node -e"));
     let lower = skill_md.to_ascii_lowercase();
@@ -1088,7 +1088,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         user_id: Some("alice".into()),
         device_id: Some("dev_alice".into()),
         device_name: Some("macbook".into()),
-        mount_point: Some("/Volumes/mcpfs".into()),
+        mount_point: Some("/Users/Shared/mcpfs".into()),
     };
     let cfg_dir = xdg.path().join("mcpfs");
     std::fs::create_dir_all(&cfg_dir).unwrap();
@@ -1360,7 +1360,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
                 pid: 1,
                 user_id: Some("alice".into()),
                 worker_url: "https://mcpfs.xyz".into(),
-                mount_point: "/Volumes/mcpfs".into(),
+                mount_point: "/Users/Shared/mcpfs".into(),
                 socket_path: String::new(),
                 servers_commit: String::new(),
                 skills_commit: String::new(),
@@ -1375,7 +1375,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         async fn ensure_workspace(&self, name: &str) -> anyhow::Result<mcpfs::socket::WorkspaceStatus> {
             Ok(mcpfs::socket::WorkspaceStatus {
                 name: name.to_string(),
-                dir: format!("/Volumes/mcpfs/workspace/{name}"),
+                dir: format!("/Users/Shared/mcpfs/workspace/{name}"),
                 commit: String::new(),
             })
         }
@@ -1441,7 +1441,7 @@ async fn cli_setup_reuses_valid_session_unless_reauth_and_daemon_lifecycle_subco
             user_id: Some("alice".into()),
             device_id: Some("dev_alice".into()),
             device_name: Some("test-mac".into()),
-            mount_point: Some("/Volumes/mcpfs".into()),
+            mount_point: Some("/Users/Shared/mcpfs".into()),
         })
         .unwrap(),
     )

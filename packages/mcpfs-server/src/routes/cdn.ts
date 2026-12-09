@@ -1,4 +1,4 @@
-import { isRecord } from "../types";
+import { isRecord } from "../types.js";
 
 export const CDN_HOSTNAME = "cdn.mcpfs.xyz";
 

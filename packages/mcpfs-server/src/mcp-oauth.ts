@@ -1,13 +1,13 @@
-import { timingSafeEqualHex } from "./email-auth";
-import type { FetchLike } from "./mcp-client";
+import { timingSafeEqualHex } from "./email-auth.js";
+import type { FetchLike } from "./mcp-client.js";
 import {
   base64UrlDecode,
   base64UrlEncode,
   sealOAuthState,
   sha256Hex,
   unsealOAuthState,
-} from "./secrets";
-import { HttpError, isRecord } from "./types";
+} from "./secrets.js";
+import { HttpError, isRecord } from "./types.js";
 
 export const OAUTH_FLOW_COOKIE_NAME = "mcpfs_oauth_flow";
 export const OAUTH_FLOW_TOKEN_PREFIX = "mcpfs_flow_";

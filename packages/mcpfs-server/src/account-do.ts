@@ -15,24 +15,24 @@ import {
   scheduleFollowupSyncOp,
   type MaintenanceAlarmChannel,
   type SyncServersPayload,
-} from "./account/alarms";
-import { createOAuthFetch, createUpstreamClient, discoverAllServers } from "./account/discover";
-import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/connector-rpc";
+} from "./account/alarms.js";
+import { createOAuthFetch, createUpstreamClient, discoverAllServers } from "./account/discover.js";
+import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/connector-rpc.js";
 import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
   buildConnectorOAuthStartUrl,
   exchangeConnectorOAuthCode,
   resolveEnvOAuthClient,
-} from "./connectors/oauth";
-import { buildValidatedConnectorConfig } from "./connectors/registry";
-import { findConnectorTemplate } from "./connectors/templates";
+} from "./connectors/oauth.js";
+import { buildValidatedConnectorConfig } from "./connectors/registry.js";
+import { findConnectorTemplate } from "./connectors/templates.js";
 import {
   parseConnectorConfigJson,
   parseServerKind,
   serializeConnectorConfig,
   type StoredConnectorConfig,
-} from "./connectors/types";
+} from "./connectors/types.js";
 import {
   armPendingOAuthPruneAlarm,
   backfillMissingToolCatalog,
@@ -46,8 +46,8 @@ import {
   resolveMasterKeyForEnv,
   stagePendingConnectorOAuthServer,
   stagePendingOAuthServer,
-} from "./account/oauth-flow";
-import { executeAccountAgentAction } from "./account/agents";
+} from "./account/oauth-flow.js";
+import { executeAccountAgentAction } from "./account/agents.js";
 import {
   acceptAccountEventWebSocket,
   closeExpiredDeviceSockets,
@@ -58,11 +58,11 @@ import {
   handleAccountEventWebSocketMessage,
   WS_PING_TEXT,
   WS_PONG_TEXT,
-} from "./account/mcp/ws-events-hub";
-import { ensureAccountOwnerSchema, executeAccountOwnershipAction, type AccountOwnershipAction, type AccountOwnershipActionResult } from "./account/identity/ownership";
-import { executeAccountProviderAction } from "./account/providers";
-import { enrichWorkspacesWithSummaries, executeAccountRepoFileAction } from "./account/repo-files";
-import { generateOAuthAuthCode, hashOAuthAuthCode, OAUTH_CODE_TTL_MS } from "./account/mcp-oauth-as";
+} from "./account/mcp/ws-events-hub.js";
+import { ensureAccountOwnerSchema, executeAccountOwnershipAction, type AccountOwnershipAction, type AccountOwnershipActionResult } from "./account/identity/ownership.js";
+import { executeAccountProviderAction } from "./account/providers.js";
+import { enrichWorkspacesWithSummaries, executeAccountRepoFileAction } from "./account/repo-files.js";
+import { generateOAuthAuthCode, hashOAuthAuthCode, OAUTH_CODE_TTL_MS } from "./account/mcp-oauth-as.js";
 import {
   allocateNextOAuthGeneration,
   backfillCallLogForExpiredSessions,
@@ -117,7 +117,7 @@ import {
   type AccountMetaRow,
   type ServerRow,
   type SessionLookupRow,
-} from "./account/store";
+} from "./account/store.js";
 import {
   captureDoResult,
   deleteWorkspaceRepo,
@@ -125,24 +125,24 @@ import {
   ensureWorkspaceRepo,
   runAuditedRpcCall,
   type DoResult,
-} from "./account/repos";
+} from "./account/repos.js";
 import {
   buildWebHandoffUrl,
   generateWebHandoffToken,
   WEB_HANDOFF_TTL_MS,
   WEB_SESSION_TTL_SECONDS,
-} from "./account/web-auth";
+} from "./account/web-auth.js";
 import {
   mintRepoToken,
   pushProjectionToArtifacts,
-} from "./artifacts-sync";
-import { timingSafeEqualHex } from "./email-auth";
+} from "./artifacts-sync.js";
+import { timingSafeEqualHex } from "./email-auth.js";
 import {
   McpAuthRequiredError,
   McpCloudflareAccessError,
   McpRpcError,
   McpTimeoutError,
-} from "./mcp-client";
+} from "./mcp-client.js";
 import {
   buildOAuthAuthorizationUrl,
   buildOAuthCallbackUrl,
@@ -159,8 +159,8 @@ import {
   type OAuthClient,
   type OAuthDiscovery,
   type OAuthGrant,
-} from "./mcp-oauth";
-import { formatToolSignature, projectCodeMode } from "./projection/projector";
+} from "./mcp-oauth.js";
+import { formatToolSignature, projectCodeMode } from "./projection/projector.js";
 import {
   assertNoSecretsInProjectedFiles,
   collectRedactionPatterns,
@@ -171,7 +171,7 @@ import {
   redactError,
   redactToolCallResult,
   sha256Hex,
-} from "./secrets";
+} from "./secrets.js";
 import {
   AsyncMutex,
   CALL_LOG_RETENTION_MS,
@@ -183,10 +183,11 @@ import {
   MAX_CONCURRENT_RPC_PER_DEVICE,
   OAUTH_REFRESH_LEAD_MS,
   validateSessionTtlSeconds,
-} from "./sync-lock";
+} from "./sync-lock.js";
 import {
   HttpError,
   parseValidName,
+  type McpfsDurableEnv,
   type AgentAction,
   type AgentActionResult,
   type AuditCallEntry,
@@ -217,7 +218,7 @@ import {
   type VerifiedDeviceSession,
   type WebHandoffResult,
   type WorkspaceRepoInfo,
-} from "./types";
+} from "./types.js";
 
 const MAX_CONFIG_CHASE_ITERATIONS = 5;
 const ARTIFACTS_TOKEN_TTL_SECONDS = 3600;
@@ -242,7 +243,7 @@ interface CountRow {
 }
 
 /** SQLite-backed per-user Durable Object (`Account.getByName(username)`). */
-export class Account extends DurableObject<Env> {
+export class Account extends DurableObject<McpfsDurableEnv> {
   private readonly runtime: {
     readonly locks: {
       readonly sync: AsyncMutex;
@@ -261,7 +262,7 @@ export class Account extends DurableObject<Env> {
     readonly refreshing: Map<string, Promise<OAuthGrant | null>>;
   };
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: McpfsDurableEnv) {
     super(ctx, env);
 
     const scheduler = new DurabilityScheduler({
@@ -836,7 +837,7 @@ export class Account extends DurableObject<Env> {
 
       // When adding a brand-new MCP server (or switching to a new URL) with sync enabled,
       // probe upstream BEFORE committing to the active servers table so an unauthorized
-      // OAuth server never pollutes GET /api/servers or /Volumes/mcpfs/servers/.
+      // OAuth server never pollutes GET /api/servers or /Users/Shared/mcpfs/servers/.
       if (requestedKind === "mcp" && input.sync && (existing === null || urlChanged)) {
         const probeConfig: UpstreamServerConfig =
           hasHeaders && effectiveHeaders

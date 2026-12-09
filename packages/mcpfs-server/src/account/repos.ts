@@ -1,12 +1,12 @@
-import { deleteArtifactsRepo, ensureRepoWithSeed, mintRepoToken } from "../artifacts-sync";
-import { projectCodeMode } from "../projection/projector";
-import { generateActivityId } from "../secrets";
+import { deleteArtifactsRepo, ensureRepoWithSeed, mintRepoToken } from "../artifacts-sync.js";
+import { projectCodeMode } from "../projection/projector.js";
+import { generateActivityId } from "../secrets.js";
 import {
   computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
   type AsyncMutex,
-} from "../sync-lock";
-import { McpCloudflareAccessError, McpRpcError, McpTimeoutError } from "../mcp-client";
+} from "../sync-lock.js";
+import { McpCloudflareAccessError, McpRpcError, McpTimeoutError } from "../mcp-client.js";
 import {
   HttpError,
   parseWorkspaceName,
@@ -14,7 +14,7 @@ import {
   type RpcCallInput,
   type SessionRequestMeta,
   type WorkspaceRepoInfo,
-} from "../types";
+} from "../types.js";
 import {
   queryEarliestCallLogAt,
   readAccountMetaRow,
@@ -24,7 +24,7 @@ import {
   type AccountMetaRow,
   type SqlExecLike,
   type WorkspaceRow,
-} from "./store";
+} from "./store.js";
 
 export type DoResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -297,7 +297,7 @@ export async function ensureAccountCoreRepos(
 
 export async function ensureWorkspaceRepo(params: {
   readonly sql: SqlStorage;
-  readonly artifacts: Env["ARTIFACTS"];
+  readonly artifacts: Artifacts;
   readonly userId: string;
   readonly rawName: string;
   readonly tokenTtlSeconds: number;
@@ -353,7 +353,7 @@ export async function ensureWorkspaceRepo(params: {
 
 export async function deleteWorkspaceRepo(params: {
   readonly sql: SqlStorage;
-  readonly artifacts: Env["ARTIFACTS"];
+  readonly artifacts: Artifacts;
   readonly rawName: string;
 }): Promise<{ readonly name: string }> {
   const name = parseWorkspaceName(params.rawName);

@@ -216,7 +216,7 @@ struct ProvisionState<V> {
     removing: HashSet<String>,
 }
 
-/// Single-flight coordinator for lazy `mkdir /Volumes/mcpfs/workspace/<name>`
+/// Single-flight coordinator for lazy `mkdir /Users/Shared/mcpfs/workspace/<name>`
 /// and mutually-exclusive `remove_workspace(<name>)`.
 #[derive(Debug)]
 pub struct WorkspaceProvisionCoordinator<V: Clone> {

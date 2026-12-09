@@ -1,34 +1,34 @@
-import { createUpstreamClient } from "./discover";
-import { extractAuthEnv, prepareOAuthForServerRow } from "./oauth-flow";
+import { createUpstreamClient } from "./discover.js";
+import { extractAuthEnv, prepareOAuthForServerRow } from "./oauth-flow.js";
 import {
   markServerNeedsSignInRow,
   readServerRow,
   type ServerRow,
-} from "./store";
-import { McpAuthRequiredError } from "../mcp-client";
-import { OAuthError, type OAuthGrant } from "../mcp-oauth";
+} from "./store.js";
+import { McpAuthRequiredError } from "../mcp-client.js";
+import { OAuthError, type OAuthGrant } from "../mcp-oauth.js";
 import {
   collectRedactionPatterns,
   redactError,
   redactToolCallResult,
-} from "../secrets";
+} from "../secrets.js";
 import {
   HttpError,
   type McpToolCallResult,
   type RpcCallInput,
   type ServerConnectionStatus,
   type UpstreamServerConfig,
-} from "../types";
-import { invokeConnectorTool } from "../connectors/registry";
+} from "../types.js";
+import { invokeConnectorTool } from "../connectors/registry.js";
 import {
   ConnectorUnauthorizedError,
   parseConnectorConfigJson,
   type StoredConnectorConfig,
-} from "../connectors/types";
+} from "../connectors/types.js";
 
 export interface ExecuteConnectorRpcParams {
   readonly storage: DurableObjectStorage;
-  readonly env: Env;
+  readonly env: unknown;
   readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
   readonly userId: string;
   readonly targetRow: ServerRow;
@@ -150,7 +150,7 @@ async function retryConnectorAfterUnauthorized(
 
 export async function handleUpstreamRpcAuthRequired(params: {
   readonly storage: DurableObjectStorage;
-  readonly env: Env;
+  readonly env: unknown;
   readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
   readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
   readonly userId: string;

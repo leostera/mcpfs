@@ -22,13 +22,13 @@ import {
   sealOAuthClient,
   unsealOAuthClient,
   type RegisteredOAuthClient,
-} from "../account/mcp-oauth-as";
-import { extractSessionRequestMeta } from "../account/web-auth";
-import { isLoopbackHost } from "../auth";
-import { extractTenantSubdomain } from "../email-auth";
-import { readCookieValue } from "../mcp-oauth";
-import { resolveMasterKeyMaterial } from "../secrets";
-import { HttpError } from "../types";
+} from "../account/mcp-oauth-as.js";
+import { extractSessionRequestMeta } from "../account/web-auth.js";
+import { isLoopbackHost } from "../auth.js";
+import { extractTenantSubdomain } from "../email-auth.js";
+import { readCookieValue } from "../mcp-oauth.js";
+import { resolveMasterKeyMaterial } from "../secrets.js";
+import { HttpError } from "../types.js";
 import {
   readAuthenticatedWebCookie,
   readJsonBody,
@@ -36,8 +36,8 @@ import {
   unwrapDoResult,
   type McpfsAppEnv,
   type WorkerRuntimeOptions,
-} from "./context";
-import { servePublicCachedResponse } from "./edge-cache";
+} from "./context.js";
+import { servePublicCachedResponse } from "./edge-cache.js";
 
 const WELL_KNOWN_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
 

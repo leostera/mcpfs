@@ -1,14 +1,14 @@
-import type { FetchLike } from "../mcp-client";
+import type { FetchLike } from "../mcp-client.js";
 import {
   OAUTH_FLOW_TTL_MS,
   OAuthError,
   OAuthGrantRefusedError,
   type OAuthClient,
   type OAuthGrant,
-} from "../mcp-oauth";
-import { isRecord } from "../types";
-import { validatePublicHttpsUrl } from "./http";
-import type { ConnectorOAuthTemplateConfig, StoredConnectorConfig } from "./types";
+} from "../mcp-oauth.js";
+import { isRecord } from "../types.js";
+import { validatePublicHttpsUrl } from "./http.js";
+import type { ConnectorOAuthTemplateConfig, StoredConnectorConfig } from "./types.js";
 
 export const CONNECTOR_OAUTH_COOKIE_NAME = "mcpfs_connector_oauth_flow";
 const OAUTH_TOKEN_TIMEOUT_MS = 15_000;

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub const KEYCHAIN_SERVICE: &str = "dev.leostera.mcpfs";
 pub const LAUNCH_AGENT_LABEL: &str = "dev.leostera.mcpfsd";
-pub const DEFAULT_DARWIN_MOUNTPOINT: &str = "/Volumes/mcpfs";
+pub const DEFAULT_DARWIN_MOUNTPOINT: &str = "/Users/Shared/mcpfs";
 pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.xyz";
 
 /// Non-secret CLI configuration stored at `~/.config/mcpfs/config.json` (mode 0600).
@@ -151,7 +151,7 @@ pub fn default_mount_point() -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
         Ok(PathBuf::from(DEFAULT_DARWIN_MOUNTPOINT))
     } else {
-        Ok(home_dir()?.join("mcpfs"))
+        Ok(home_dir()?.join(".mcpfs"))
     }
 }
 

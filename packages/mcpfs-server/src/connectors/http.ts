@@ -1,6 +1,6 @@
 import { z } from "zod";
-import type { FetchLike } from "../mcp-client";
-import { HttpError, isRecord } from "../types";
+import type { FetchLike } from "../mcp-client.js";
+import { HttpError, isRecord } from "../types.js";
 import {
   ConnectorError,
   ConnectorHostBlockedError,
@@ -14,7 +14,7 @@ import {
   type ConnectorRequestOptions,
   type ConnectorTool,
   type StoredConnectorConfig,
-} from "./types";
+} from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;

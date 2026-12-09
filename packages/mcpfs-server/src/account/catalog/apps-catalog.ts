@@ -12,7 +12,7 @@ import {
   type CatalogPageResponse,
   type CuratedAppEntry,
   type SerializedCatalogEntry,
-} from "./types";
+} from "./types.js";
 
 export {
   APP_CATEGORIES,

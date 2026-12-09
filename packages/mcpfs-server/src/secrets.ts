@@ -1,11 +1,11 @@
-import { McpRpcError } from "./mcp-client";
+import { McpRpcError } from "./mcp-client.js";
 import {
   HttpError,
   isRecord,
   type McpContentBlock,
   type McpToolCallResult,
   type ProjectedFile,
-} from "./types";
+} from "./types.js";
 
 export const DEVICE_TOKEN_PREFIX = "mcpfs_dev_";
 export const ACTIVITY_ID_PREFIX = "act_";

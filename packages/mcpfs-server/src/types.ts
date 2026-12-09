@@ -4,6 +4,26 @@ z.config({ jitless: true });
 
 export type ServerKind = "mcp" | "oauth_api" | "apikey_api";
 
+/**
+ * Bindings read inside Durable Object classes (`Account`, `Identity`).
+ * Separated from `McpfsEnv` so DO modules never form a cycle with `index.ts`.
+ */
+export interface McpfsDurableEnv {
+  readonly ARTIFACTS: Artifacts;
+  readonly ASSETS?: {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
+  readonly EMAIL?: SendEmail;
+  readonly CDN?: R2Bucket;
+  readonly LOADER?: WorkerLoader;
+  readonly MCPFS_MASTER_KEY?: string;
+  readonly MCPFS_EMAIL_FROM?: string;
+  readonly MCPFS_ADMIN_TOKEN?: string;
+  readonly MCPFS_ENABLE_FIXTURE?: string;
+  readonly CF_ACCESS_TEAM_DOMAIN?: string;
+  readonly CF_ACCESS_AUD?: string;
+}
+
 export interface ConnectorCustomToolInput {
   readonly name: string;
   readonly description: string;

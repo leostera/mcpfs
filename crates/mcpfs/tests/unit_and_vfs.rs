@@ -430,7 +430,7 @@ impl DaemonControl for MockControl {
             pid: 4242,
             user_id: Some("usr_test".into()),
             worker_url: "https://mcpfs.example.com".into(),
-            mount_point: "/Volumes/mcpfs".into(),
+            mount_point: "/Users/Shared/mcpfs".into(),
             socket_path: "/tmp/test.sock".into(),
             servers_commit: "111122223333".into(),
             skills_commit: "444455556666".into(),
@@ -448,7 +448,7 @@ impl DaemonControl for MockControl {
     async fn ensure_workspace(&self, name: &str) -> anyhow::Result<WorkspaceStatus> {
         Ok(WorkspaceStatus {
             name: name.to_string(),
-            dir: format!("/Volumes/mcpfs/workspace/{name}"),
+            dir: format!("/Users/Shared/mcpfs/workspace/{name}"),
             commit: String::new(),
         })
     }
@@ -490,7 +490,7 @@ async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
     // POST /workspaces/alpha
     let ws = client.ensure_workspace("alpha").await.unwrap();
     assert_eq!(ws.name, "alpha");
-    assert_eq!(ws.dir, "/Volumes/mcpfs/workspace/alpha");
+    assert_eq!(ws.dir, "/Users/Shared/mcpfs/workspace/alpha");
 
     // POST /rpc
     let rpc_resp = client
@@ -542,7 +542,7 @@ fn token_store_and_zero_plaintext_config() {
         user_id: Some("usr_1".into()),
         device_id: Some("dev_1".into()),
         device_name: Some("macbook".into()),
-        mount_point: Some("/Volumes/mcpfs".into()),
+        mount_point: Some("/Users/Shared/mcpfs".into()),
     };
     let json = serde_json::to_string(&cfg).unwrap();
     assert!(!json.contains("token"));
@@ -759,7 +759,7 @@ fn validate_name_and_daemon_pid_safety() {
     let rec = DaemonRecord {
         pid: 12345,
         port: 2049,
-        mount_point: "/Volumes/mcpfs".into(),
+        mount_point: "/Users/Shared/mcpfs".into(),
         socket_path: "/Users/leo/.config/mcpfs/mcpfsd.sock".into(),
         worker_url: "https://mcpfs.example.com".into(),
         user_id: None,
@@ -769,15 +769,15 @@ fn validate_name_and_daemon_pid_safety() {
     assert!(!matches_daemon_command("/Applications/Safari.app/Safari", &rec));
     assert!(!matches_daemon_command("/usr/local/bin/mcpfs daemon --mountpoint /tmp/other", &rec));
     assert!(!matches_daemon_command(
-        "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Volumes/mcpfs-2",
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Users/Shared/mcpfs-2",
         &rec
     ));
     assert!(matches_daemon_command(
-        "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Volumes/mcpfs",
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Users/Shared/mcpfs",
         &rec
     ));
     assert!(matches_daemon_command(
-        "/usr/local/bin/mcpfs daemon --foreground --mountpoint=/Volumes/mcpfs",
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint=/Users/Shared/mcpfs",
         &rec
     ));
 }
@@ -954,7 +954,7 @@ impl DaemonControl for FailingRefreshControl {
             pid: 99,
             user_id: Some("leo".into()),
             worker_url: "https://mcpfs.xyz".into(),
-            mount_point: "/Volumes/mcpfs".into(),
+            mount_point: "/Users/Shared/mcpfs".into(),
             socket_path: "/tmp/fail.sock".into(),
             servers_commit: "abc".into(),
             skills_commit: "def".into(),
@@ -973,7 +973,7 @@ impl DaemonControl for FailingRefreshControl {
     async fn ensure_workspace(&self, name: &str) -> anyhow::Result<WorkspaceStatus> {
         Ok(WorkspaceStatus {
             name: name.to_string(),
-            dir: format!("/Volumes/mcpfs/workspace/{name}"),
+            dir: format!("/Users/Shared/mcpfs/workspace/{name}"),
             commit: String::new(),
         })
     }

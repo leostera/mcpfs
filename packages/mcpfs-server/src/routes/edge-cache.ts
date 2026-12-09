@@ -1,4 +1,4 @@
-import { matchesIfNoneMatch, scheduleCacheWrite, type EdgeCache, type WaitUntilFn } from "./cdn";
+import { matchesIfNoneMatch, scheduleCacheWrite, type EdgeCache, type WaitUntilFn } from "./cdn.js";
 
 export interface PublicEdgeCacheOptions {
   readonly cache?: EdgeCache;

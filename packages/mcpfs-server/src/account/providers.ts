@@ -3,7 +3,7 @@ import {
   base64UrlEncode,
   decryptJsonEnvelope,
   encryptJsonEnvelope,
-} from "../secrets";
+} from "../secrets.js";
 import {
   HttpError,
   isRecord,
@@ -17,10 +17,10 @@ import {
   type ProviderAuthType,
   type ProviderUpsertInput,
   type PublicProviderInfo,
-} from "../types";
-import { constantTimeEqualStrings } from "./mcp-oauth-as";
-import { resolveMasterKeyForEnv } from "./oauth-flow";
-import type { SqlExecLike } from "./store";
+} from "../types.js";
+import { constantTimeEqualStrings } from "./mcp-oauth-as.js";
+import { resolveMasterKeyForEnv } from "./oauth-flow.js";
+import type { SqlExecLike } from "./store.js";
 
 export interface ProviderStorageLike {
   readonly sql: SqlExecLike;

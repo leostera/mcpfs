@@ -1,8 +1,8 @@
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
-import { mintRepoToken } from "../artifacts-sync";
-import { MemoryFS } from "../projection/memory-fs";
-import type { AsyncMutex } from "../sync-lock";
+import { mintRepoToken } from "../artifacts-sync.js";
+import { MemoryFS } from "../projection/memory-fs.js";
+import type { AsyncMutex } from "../sync-lock.js";
 import {
   HttpError,
   isRecord,
@@ -23,11 +23,11 @@ import {
   type WorkspaceLastCommit,
   type WorkspaceRepoInfo,
   type WorkspaceTreeResult,
-} from "../types";
-import { collectStoredAccountSecretPatterns } from "./oauth-flow";
-import { ensureAccountCoreRepos, type CoreReposStorageLike } from "./repos";
-import { ensureAccountMetaRow, type WorkspaceRow } from "./store";
-import { parseYamlFrontmatter } from "./mcp/yaml-frontmatter";
+} from "../types.js";
+import { collectStoredAccountSecretPatterns } from "./oauth-flow.js";
+import { ensureAccountCoreRepos, type CoreReposStorageLike } from "./repos.js";
+import { ensureAccountMetaRow, type WorkspaceRow } from "./store.js";
+import { parseYamlFrontmatter } from "./mcp/yaml-frontmatter.js";
 
 export { normalizeRepoRelativePath };
 

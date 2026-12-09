@@ -1,5 +1,5 @@
-import { isLoopbackHostname, base64UrlDecode } from "./secrets";
-import { HttpError, isRecord } from "./types";
+import { isLoopbackHostname, base64UrlDecode } from "./secrets.js";
+import { HttpError, isRecord } from "./types.js";
 
 export interface ControlPlaneAuthEnv {
   readonly CF_ACCESS_TEAM_DOMAIN?: string;

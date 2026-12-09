@@ -2,20 +2,20 @@ import {
   extractEmailFromClaimToken,
   parseNormalizedEmail,
   parseUsername,
-} from "../../email-auth";
-import { HttpError } from "../../types";
-import type { DoResult } from "../repos";
+} from "../../email-auth.js";
+import { HttpError } from "../../types.js";
+import type { DoResult } from "../repos.js";
 import type {
   ClaimUsernameResult,
   Identity,
   StartChallengeResult,
   VerifyChallengeResult,
-} from "./identity-do";
+} from "./identity-do.js";
 import type {
   AccountOwnerProfile,
   AccountOwnershipAction,
   AccountOwnershipActionResult,
-} from "./ownership";
+} from "./ownership.js";
 
 export type IdentityStub = Pick<
   Identity,

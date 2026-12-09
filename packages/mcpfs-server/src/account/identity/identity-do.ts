@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { DurabilityAlarms, DurabilityScheduler } from "durability";
-import type { DoResult } from "../repos";
+import type { DoResult } from "../repos.js";
 import {
   AUTH_CODE_TTL_MS,
   AUTH_CODE_TTL_SECONDS,
@@ -16,13 +16,13 @@ import {
   parseUsername,
   SEND_COOLDOWN_MS,
   timingSafeEqualHex,
-} from "../../email-auth";
+} from "../../email-auth.js";
 import {
   AsyncMutex,
   computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
-} from "../../sync-lock";
-import { HttpError } from "../../types";
+} from "../../sync-lock.js";
+import { HttpError, type McpfsDurableEnv } from "../../types.js";
 
 const ZERO_HASH_HEX = "0".repeat(64);
 
@@ -91,12 +91,12 @@ export type BeginUsernameClaimResult =
  * Shards email authentication, 6-digit OTP challenges, short-lived claim tokens,
  * and `email -> username` links by email with zero global singleton bottleneck.
  */
-export class Identity extends DurableObject<Env> {
+export class Identity extends DurableObject<McpfsDurableEnv> {
   private readonly scheduler: DurabilityScheduler;
   private readonly authLock = new AsyncMutex();
   private readonly alarms: InstanceType<typeof DurabilityAlarms<"pruneExpiredAuth">>;
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: McpfsDurableEnv) {
     super(ctx, env);
 
     this.scheduler = new DurabilityScheduler({

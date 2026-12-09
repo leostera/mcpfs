@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types";
+import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types.js";
 import {
   assertUnscopedDeviceSession,
   authenticateDeviceOrWebCookie,
@@ -7,7 +7,7 @@ import {
   readJsonBody,
   unwrapDoResult,
   type McpfsAppEnv,
-} from "./context";
+} from "./context.js";
 
 function requireQueryPath(url: URL): string {
   const path = url.searchParams.get("path");

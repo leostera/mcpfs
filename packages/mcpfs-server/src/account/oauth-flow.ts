@@ -1,16 +1,16 @@
-import type { ControlPlaneAuthEnv } from "../auth";
+import type { ControlPlaneAuthEnv } from "../auth.js";
 import {
   buildConnectorOAuthStartUrl,
   refreshConnectorOAuthToken,
   resolveEnvOAuthClient,
-} from "../connectors/oauth";
-import { findConnectorTemplate } from "../connectors/templates";
+} from "../connectors/oauth.js";
+import { findConnectorTemplate } from "../connectors/templates.js";
 import {
   parseConnectorConfigJson,
   parseServerKind,
   serializeConnectorConfig,
   type StoredConnectorConfig,
-} from "../connectors/types";
+} from "../connectors/types.js";
 import {
   buildOAuthCallbackUrl,
   buildOAuthStartUrl,
@@ -25,7 +25,7 @@ import {
   type OAuthClient,
   type OAuthDiscovery,
   type OAuthGrant,
-} from "../mcp-oauth";
+} from "../mcp-oauth.js";
 import {
   collectRedactionPatterns,
   decryptHeaders,
@@ -33,16 +33,16 @@ import {
   encryptJsonEnvelope,
   resolveMasterKeyMaterial,
   sha256Hex,
-} from "../secrets";
-import { computeEarliestPruneTarget, computeNextPruneAlarmTime } from "../sync-lock";
+} from "../secrets.js";
+import { computeEarliestPruneTarget, computeNextPruneAlarmTime } from "../sync-lock.js";
 import {
   HttpError,
   isRecord,
   type DiscoveredServer,
   type ServerConnectionStatus,
   type UpstreamServerConfig,
-} from "../types";
-import { createOAuthFetch, discoverAllServers } from "./discover";
+} from "../types.js";
+import { createOAuthFetch, discoverAllServers } from "./discover.js";
 import {
   decryptStoredOAuthGrant,
   insertPendingOAuthServerRow,
@@ -55,7 +55,7 @@ import {
   upsertServerToolCatalogAtomic,
   type ServerRow,
   type SqlExecLike,
-} from "./store";
+} from "./store.js";
 
 export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
 
@@ -295,7 +295,7 @@ export async function createOAuthFlowLinkRow(
 
 export async function stagePendingConnectorOAuthServer(params: {
   readonly storage: DurableObjectStorage;
-  readonly env: Env;
+  readonly env: unknown;
   readonly armPruneAlarm: (atMs: number) => Promise<unknown>;
   readonly userId: string;
   readonly serverName: string;
@@ -387,7 +387,7 @@ export async function stagePendingConnectorOAuthServer(params: {
 
 export async function stagePendingOAuthServer(params: {
   readonly storage: DurableObjectStorage;
-  readonly env: Env;
+  readonly env: unknown;
   readonly armPruneAlarm: (atMs: number) => Promise<unknown>;
   readonly userId: string;
   readonly serverName: string;
@@ -488,7 +488,7 @@ export async function stagePendingOAuthServer(params: {
 
 export async function prepareOAuthForServerRow(
   storage: DurableObjectStorage,
-  env: Env,
+  env: unknown,
   armPruneAlarm: (atMs: number) => Promise<unknown>,
   userId: string,
   serverName: string,
@@ -634,7 +634,7 @@ export async function prepareOAuthForServerRow(
 
 export async function decryptServerRowsWithOAuth(params: {
   readonly sql: SqlStorage;
-  readonly env: Env;
+  readonly env: unknown;
   readonly userId: string;
   readonly rows: readonly ServerRow[];
   readonly selfOrigin: string;
@@ -767,7 +767,7 @@ export async function executeSingleOAuthRefresh(params: {
 
 export async function backfillMissingToolCatalog(params: {
   readonly storage: DurableObjectStorage;
-  readonly env: Env;
+  readonly env: unknown;
   readonly userId: string;
   readonly rows: readonly ServerRow[];
   readonly selfOrigin: string;

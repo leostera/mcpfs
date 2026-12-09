@@ -13,7 +13,7 @@ export const QUICKSTART_COMMANDS = [
   'mcpfs migrate',
 ] as const;
 
-export const QUICKSTART_TS = `import linear from "/Volumes/mcpfs/servers/linear/index.ts";
+export const QUICKSTART_TS = `import linear from "/Users/Shared/mcpfs/servers/linear/index.ts";
 
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
@@ -118,9 +118,9 @@ export function landing(): string {
       </ui-segmented-control>
     </div>
     <div class="runtime-panel" data-runtime-panel="local">
-      <p>Install <code>mcpfs</code> globally (<code>npm install -g mcpfs-cli</code> or <code>cargo install mcpfs</code>) so it stays on your <code>$PATH</code>. Then run <code>mcpfs setup</code> to sign in by email, install the agent skill, mount <code>/Volumes/mcpfs/</code>, auto-detect existing <code>mcp.json</code> configs to migrate, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 409+ verified MCP servers or OAuth 2.0 &amp; API-key REST connectors:</p>
+      <p>Install <code>mcpfs</code> globally (<code>npm install -g mcpfs-cli</code> or <code>cargo install mcpfs</code>) so it stays on your <code>$PATH</code>. Then run <code>mcpfs setup</code> to sign in by email, install the agent skill, mount <code>/Users/Shared/mcpfs/</code>, auto-detect existing <code>mcp.json</code> configs to migrate, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 409+ verified MCP servers or OAuth 2.0 &amp; API-key REST connectors:</p>
       ${renderCopyBlock(renderQuickstartCommands(), QUICKSTART_COMMANDS.join('\n'), 'Copy setup commands')}
-      <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
+      <p>Then any coding agent executes typed modules straight from <code>/Users/Shared/mcpfs/servers/</code> via <code>codemode</code>:</p>
       ${renderCopyBlock(renderQuickstartTs(), QUICKSTART_TS, 'Copy TypeScript example')}
     </div>
     <div class="runtime-panel" data-runtime-panel="hosted" hidden>
@@ -143,7 +143,7 @@ export function landing(): string {
     </ui-tabs>
   </section>
   <section class="section" aria-labelledby="layout">
-    <h2 id="layout">What lives in /Volumes/mcpfs/</h2>
+    <h2 id="layout">What lives in /Users/Shared/mcpfs/</h2>
     <p>One mounted folder on macOS — plain <code>git clone</code> on Linux and CI — plus an embedded Monaco code editor at <code>/w/&lt;name&gt;</code> in the web app.</p>
 ${renderFileExplorer()}
 ${renderFolders()}
@@ -160,7 +160,7 @@ ${renderSafetyList()}
   </section>
   <section class="section" aria-labelledby="compare">
     <h2 id="compare">Local files, hosted MCP, one account</h2>
-    <p>Every connected MCP server and REST connector stays in sync across <code>/Volumes/mcpfs/</code> and <code>https://&lt;username&gt;.mcpfs.xyz/mcp</code>.</p>
+    <p>Every connected MCP server and REST connector stays in sync across <code>/Users/Shared/mcpfs/</code> and <code>https://&lt;username&gt;.mcpfs.xyz/mcp</code>.</p>
 ${comparisonTable()}
   </section>
 </main>

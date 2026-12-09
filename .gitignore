@@ -6,3 +6,5 @@ bin/
 target/
 __pycache__/
 .scout/
+dist/
+*.tsbuildinfo

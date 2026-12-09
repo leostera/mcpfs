@@ -1,13 +1,13 @@
 import type { Context } from "hono";
-import type { Account, DoResult } from "../account-do";
+import type { Account, DoResult } from "../account-do.js";
 import type {
   ClaimUsernameResult,
   StartChallengeResult,
   VerifyChallengeResult,
-} from "../account/identity/identity-do";
-import type { AccountOwnerProfile } from "../account/identity/ownership";
-import type { IdentityStub } from "../account/identity/sharded-auth";
-import type { RegisteredOAuthClient } from "../account/mcp-oauth-as";
+} from "../account/identity/identity-do.js";
+import type { AccountOwnerProfile } from "../account/identity/ownership.js";
+import type { IdentityStub } from "../account/identity/sharded-auth.js";
+import type { RegisteredOAuthClient } from "../account/mcp-oauth-as.js";
 import {
   applyThemeCookieToHtml,
   assertCookieCsrf,
@@ -15,23 +15,23 @@ import {
   sanitizeWebReturnTo,
   SESSION_COOKIE_NAME,
   THEME_COOKIE_NAME,
-} from "../account/web-auth";
+} from "../account/web-auth.js";
 import {
   authenticateControlPlane,
   extractBearerToken,
   type ControlPlaneAuthEnv,
-} from "../auth";
+} from "../auth.js";
 import {
   extractTenantSubdomain,
   isPublicDomainHost,
   type EmailSender,
-} from "../email-auth";
-import { McpRpcError } from "../mcp-client";
-import { readCookieValue } from "../mcp-oauth";
-import { isDeviceTokenFormat, parseDeviceToken } from "../secrets";
-import { HttpError, parseValidName } from "../types";
-import type { CdnBucket, EdgeCache, WaitUntilFn } from "./cdn";
-import type { CodemodeLoader } from "../codemode-runner";
+} from "../email-auth.js";
+import { McpRpcError } from "../mcp-client.js";
+import { readCookieValue } from "../mcp-oauth.js";
+import { isDeviceTokenFormat, parseDeviceToken } from "../secrets.js";
+import { HttpError, parseValidName } from "../types.js";
+import type { CdnBucket, EdgeCache, WaitUntilFn } from "./cdn.js";
+import type { CodemodeLoader } from "../codemode-runner.js";
 
 export const DEFAULT_APP_PATH = "/mcp_servers";
 

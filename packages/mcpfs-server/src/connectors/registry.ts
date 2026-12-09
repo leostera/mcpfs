@@ -1,14 +1,14 @@
-import type { FetchLike } from "../mcp-client";
-import { HttpError, type McpTool, type McpToolCallResult } from "../types";
+import type { FetchLike } from "../mcp-client.js";
+import { HttpError, type McpTool, type McpToolCallResult } from "../types.js";
 import {
   createConnectorApi,
   createCustomDeclarativeTool,
   createRequestTool,
   isPrivateOrMetadataHost,
   validatePublicHttpsUrl,
-} from "./http";
-import { resolveEnvOAuthClient } from "./oauth";
-import { CONNECTOR_TEMPLATES, findConnectorTemplate } from "./templates";
+} from "./http.js";
+import { resolveEnvOAuthClient } from "./oauth.js";
+import { CONNECTOR_TEMPLATES, findConnectorTemplate } from "./templates.js";
 import {
   ConnectorError,
   ConnectorHostBlockedError,
@@ -19,7 +19,7 @@ import {
   type ConnectorTool,
   type PublicConnectorTemplate,
   type StoredConnectorConfig,
-} from "./types";
+} from "./types.js";
 
 export function serializeConnectorTemplatesForClient(env?: unknown): PublicConnectorTemplate[] {
   return CONNECTOR_TEMPLATES.map((tpl) => {

@@ -4,15 +4,15 @@ import {
   buildMcpWwwAuthenticateHeader,
   renderMcpEndpointHtml,
   withMcpCors,
-} from "../account/mcp-oauth-as";
-import { handleSelfMcpRequest } from "../account/mcp-self";
-import { extractTenantSubdomain } from "../email-auth";
-import { HttpError } from "../types";
+} from "../account/mcp-oauth-as.js";
+import { handleSelfMcpRequest } from "../account/mcp-self.js";
+import { extractTenantSubdomain } from "../email-auth.js";
+import { HttpError } from "../types.js";
 import {
   authenticateDeviceToken,
   type McpfsAppEnv,
-} from "./context";
-import { servePublicCachedResponse } from "./edge-cache";
+} from "./context.js";
+import { servePublicCachedResponse } from "./edge-cache.js";
 
 const MCP_HTML_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
 const MCP_HTML_CSP =

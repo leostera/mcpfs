@@ -5,7 +5,7 @@ import {
   verifyChallengeSharded,
   type AccountOwnershipStub,
   type ShardedAuthDeps,
-} from "../account/identity/sharded-auth";
+} from "../account/identity/sharded-auth.js";
 import {
   appendClearWebSessionCookies,
   appendWebSessionCookies,
@@ -16,8 +16,8 @@ import {
   SESSION_COOKIE_NAME,
   THEME_COOKIE_NAME,
   WEB_SESSION_TTL_SECONDS,
-} from "../account/web-auth";
-import { isLoopbackHost } from "../auth";
+} from "../account/web-auth.js";
+import { isLoopbackHost } from "../auth.js";
 import {
   buildMagicLinkUrl,
   buildSignInEmail,
@@ -35,14 +35,14 @@ import {
   resolveAccountUrl,
   type AuthEmailMessage,
   type EmailSender,
-} from "../email-auth";
-import { findCuratedAppByUrl } from "../account/catalog/apps-catalog";
-import { findConnectorTemplate } from "../connectors/templates";
+} from "../email-auth.js";
+import { findCuratedAppByUrl } from "../account/catalog/apps-catalog.js";
+import { findConnectorTemplate } from "../connectors/templates.js";
 import {
   buildConnectorOAuthFlowCookie,
   clearConnectorOAuthFlowCookie,
   CONNECTOR_OAUTH_COOKIE_NAME,
-} from "../connectors/oauth";
+} from "../connectors/oauth.js";
 import {
   buildOAuthFlowCookie,
   clearOAuthFlowCookie,
@@ -53,9 +53,9 @@ import {
   unsealFlowState,
   verifyFlowCookieMatchesState,
   type OAuthResultServerLogo,
-} from "../mcp-oauth";
-import { isDeviceTokenFormat, resolveMasterKeyMaterial, sha256Hex } from "../secrets";
-import { HttpError } from "../types";
+} from "../mcp-oauth.js";
+import { isDeviceTokenFormat, resolveMasterKeyMaterial, sha256Hex } from "../secrets.js";
+import { HttpError } from "../types.js";
 import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
@@ -68,7 +68,7 @@ import {
   type AccountStubResolver,
   type McpfsAppEnv,
   type WorkerRuntimeOptions,
-} from "./context";
+} from "./context.js";
 
 async function deliverAuthEmail(
   message: AuthEmailMessage,

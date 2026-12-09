@@ -5,13 +5,13 @@ import {
   generateDeviceToken,
   redactString,
   sha256Hex,
-} from "../secrets";
+} from "../secrets.js";
 import {
   computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
   DEFAULT_SESSION_TTL_SECONDS,
   type AsyncMutex,
-} from "../sync-lock";
+} from "../sync-lock.js";
 import {
   HttpError,
   isRecord,
@@ -27,21 +27,21 @@ import {
   type AgentUpdateInput,
   type AgentUpdateResult,
   type PublicAgentInfo,
-} from "../types";
-import { collectStoredAccountSecretPatterns, resolveMasterKeyForEnv } from "./oauth-flow";
+} from "../types.js";
+import { collectStoredAccountSecretPatterns, resolveMasterKeyForEnv } from "./oauth-flow.js";
 import {
   providerCatalogLabel,
   readConnectedProviderIds,
   resolveDecryptedProviderCredential,
-} from "./providers";
+} from "./providers.js";
 import {
   backfillCallLogForDeviceId,
   ensureAccountMetaRow,
   normalizeAllowedServers,
   queryEarliestSessionExpiry,
   type SqlExecLike,
-} from "./store";
-import { resolveAccountWebOrigin } from "./web-auth";
+} from "./store.js";
+import { resolveAccountWebOrigin } from "./web-auth.js";
 
 export interface AgentStorageLike {
   readonly sql: SqlExecLike;
@@ -259,7 +259,7 @@ function buildEffectiveSystemPrompt(row: AgentRow): string {
     parts.push(`Attached mcpfs skills: ${skills.join(", ")}.`);
   }
   if (row.workspace) {
-    parts.push(`Attached mcpfs workspace: ${row.workspace} (/Volumes/mcpfs/workspaces/${row.workspace}).`);
+    parts.push(`Attached mcpfs workspace: ${row.workspace} (/Users/Shared/mcpfs/workspaces/${row.workspace}).`);
   }
   return parts.join("\n\n");
 }

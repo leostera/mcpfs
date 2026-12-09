@@ -1007,7 +1007,7 @@ impl WritableGitRepo {
 
 type NamedTokenRefresher = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String>> + Send + Sync>;
 
-/// Coordinates per-folder Artifacts repos mounted under `/Volumes/mcpfs/workspace/<name>/`.
+/// Coordinates per-folder Artifacts repos mounted under `/Users/Shared/mcpfs/workspace/<name>/`.
 pub struct WorkspaceRegistry {
     root_dir: PathBuf,
     debounce: Duration,

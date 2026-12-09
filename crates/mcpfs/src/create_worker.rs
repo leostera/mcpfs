@@ -13,6 +13,8 @@ pub const DEFAULT_WORKER_NAME: &str = "mcpfs";
 pub const WORKER_COMPATIBILITY_DATE: &str = "2026-12-08";
 pub const WORKER_PACKAGE_NAME: &str = "@mcpfs/worker";
 pub const CF_PACKAGE_VERSION: &str = "^1.0.0";
+pub const CF_VITE_PLUGIN_VERSION: &str = "^2.0.0";
+pub const VITE_PACKAGE_VERSION: &str = "^7.3.8";
 pub const TYPESCRIPT_PACKAGE_VERSION: &str = "^5.8.2";
 
 const WORKER_NAME_MAX_LEN: usize = 63;
@@ -300,6 +302,7 @@ pub fn render_package_json(spec: &CreateWorkerSpec) -> Result<String> {
         "type": "module",
         "scripts": {
             "dev": "cf dev",
+            "build": "cf build",
             "deploy": "cf deploy",
             "types": "cf workers types",
             "typecheck": "tsc --noEmit"
@@ -308,8 +311,10 @@ pub fn render_package_json(spec: &CreateWorkerSpec) -> Result<String> {
             WORKER_PACKAGE_NAME: worker_pkg_version
         },
         "devDependencies": {
+            "@cloudflare/vite-plugin": CF_VITE_PLUGIN_VERSION,
             "cf": CF_PACKAGE_VERSION,
-            "typescript": TYPESCRIPT_PACKAGE_VERSION
+            "typescript": TYPESCRIPT_PACKAGE_VERSION,
+            "vite": VITE_PACKAGE_VERSION
         }
     });
     let mut rendered = serde_json::to_string_pretty(&doc).context("serialize package.json")?;
@@ -555,6 +560,10 @@ pub fn render_scaffold_files(spec: &CreateWorkerSpec) -> Result<Vec<ScaffoldedFi
         ScaffoldedFile {
             relative_path: "cloudflare.config.ts",
             contents: render_cloudflare_config(spec)?,
+        },
+        ScaffoldedFile {
+            relative_path: "vite.config.ts",
+            contents: "import { cloudflare } from \"@cloudflare/vite-plugin\";\nimport { defineConfig } from \"vite\";\n\nexport default defineConfig({\n  plugins: [cloudflare()],\n});\n".to_string(),
         },
         ScaffoldedFile {
             relative_path: "src/index.ts",

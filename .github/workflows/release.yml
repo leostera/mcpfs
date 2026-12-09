@@ -110,12 +110,24 @@ jobs:
           npm --version
           node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" \
             || { echo "npm trusted publishing needs npm 11.5.1 or newer" >&2; exit 1; }
-          package=$(python3 scripts/npm-package.py "$version" --dist dist --out "$RUNNER_TEMP/npm")
-          # A rerun after a successful publish must not fail the release.
-          if npm view "mcpfs-cli@$version" version >/dev/null 2>&1; then
-            echo "mcpfs-cli@$version is already on npm"
+          for cli_pkg in mcpfs-cli @mcpfs/cli; do
+            package=$(python3 scripts/npm-package.py "$version" --name "$cli_pkg" --dist dist --out "$RUNNER_TEMP/npm")
+            # A rerun after a successful publish must not fail the release.
+            if npm view "$cli_pkg@$version" version >/dev/null 2>&1; then
+              echo "$cli_pkg@$version is already on npm"
+            else
+              npm publish --provenance --access public --loglevel=verbose "$package"
+            fi
+          done
+
+          if npm view "@mcpfs/worker@$version" version >/dev/null 2>&1; then
+            echo "@mcpfs/worker@$version is already on npm"
           else
-            npm publish --provenance --access public --loglevel=verbose "$package"
+            corepack enable
+            pnpm install --frozen-lockfile
+            pnpm --dir packages/mcpfs-server types
+            pnpm --dir packages/mcpfs-server exec tsc -b --force ../../tsconfig.build.json
+            npm publish --provenance --access public --loglevel=verbose packages/mcpfs-server
           fi
   crates:
     # Publish workspace crates to crates.io via OIDC trusted publishing

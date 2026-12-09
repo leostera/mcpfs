@@ -143,7 +143,7 @@ struct CreateWorkerCmdArgs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Sign in with your email and mount /Volumes/mcpfs
+    /// Sign in with your email and mount /Users/Shared/mcpfs
     Setup(SetupArgs),
     /// Scaffold a self-hosted mcpfs server
     #[command(
@@ -209,7 +209,7 @@ enum Commands {
         #[arg(long, alias = "mount")]
         mountpoint: Option<PathBuf>,
     },
-    /// Manage workspaces under /Volumes/mcpfs/workspace/
+    /// Manage workspaces under /Users/Shared/mcpfs/workspace/
     #[command(alias = "ws")]
     Workspace {
         #[command(subcommand)]
@@ -1701,7 +1701,7 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
             let res = client.list_workspaces().await?;
             if res.workspaces.is_empty() {
                 println!(
-                    "No workspaces yet. Create one with `mkdir /Volumes/mcpfs/workspace/<name>` or `mcpfs workspace create <name>`."
+                    "No workspaces yet. Create one with `mkdir /Users/Shared/mcpfs/workspace/<name>` or `mcpfs workspace create <name>`."
                 );
                 return Ok(());
             }
@@ -1710,7 +1710,7 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    default_mount_point().unwrap_or_else(|_| PathBuf::from("/Volumes/mcpfs"))
+                    default_mount_point().unwrap_or_else(|_| PathBuf::from("/Users/Shared/mcpfs"))
                 });
             for ws in &res.workspaces {
                 println!(

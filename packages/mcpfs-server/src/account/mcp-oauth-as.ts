@@ -1,8 +1,8 @@
 import {
   escapeHtml,
   parseNormalizedEmail,
-} from "../email-auth";
-import { base64UrlDecode, base64UrlEncode, sha256Hex } from "../secrets";
+} from "../email-auth.js";
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from "../secrets.js";
 import {
   HttpError,
   isRecord,
@@ -10,8 +10,8 @@ import {
   OAuthRegisterBodySchema,
   OAuthTokenBodySchema,
   type PublicServerInfo,
-} from "../types";
-import { sanitizeWebReturnTo } from "./web-auth";
+} from "../types.js";
+import { sanitizeWebReturnTo } from "./web-auth.js";
 
 export const OAUTH_CODE_TTL_MS = 5 * 60_000;
 export const OAUTH_CLIENT_TTL_MS = 90 * 24 * 60 * 60_000;

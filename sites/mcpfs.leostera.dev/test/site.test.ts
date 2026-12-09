@@ -76,7 +76,7 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
   }
   expect(page).not.toContain('/apps');
   expect(page).toContain('codemode');
-  expect(page).toContain('/Volumes/mcpfs/');
+  expect(page).toContain('/Users/Shared/mcpfs/');
   expect(page).toContain('git clone');
   expect(page).toContain(REPO_URL);
   expect(page).toContain(`https://www.npmjs.com/package/${NPM_PACKAGE}`);
@@ -101,7 +101,7 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
     expect(page).toContain(esc(cmd));
   }
   expect(page).toContain(
-    'import</span> linear <span class="kw">from</span> <span class="s">&quot;/Volumes/mcpfs/servers/linear/index.ts&quot;</span>',
+    'import</span> linear <span class="kw">from</span> <span class="s">&quot;/Users/Shared/mcpfs/servers/linear/index.ts&quot;</span>',
   );
 
   // Walkthrough tabs, Finder tree items & panels, folders, runtimes, safety, and comparison rows.
@@ -164,7 +164,7 @@ test('user-facing CLI walkthrough outputs show setup, codemode, Cloud Code Mode 
   expect(setupSession.text).toContain('https://leostera.mcpfs.xyz');
   expect(setupSession.text).toContain('mcpfs skill');
   expect(setupSession.text).toContain('https://leostera.mcpfs.xyz/mcp_servers');
-  expect(setupSession.text).toContain('/Volumes/mcpfs');
+  expect(setupSession.text).toContain('/Users/Shared/mcpfs');
   expect(setupSession.text).toContain('$ mcpfs migrate');
 
   const hostedSession = SESSIONS.find((s) => s.id === 'hosted');
@@ -216,13 +216,13 @@ test('llms.txt is a complete plain-text version of the v0.4.0 site with zero inf
   }
   expect(text).not.toContain('/apps');
   expect(text).toContain('codemode');
-  expect(text).toContain('## What lives in /Volumes/mcpfs/');
+  expect(text).toContain('## What lives in /Users/Shared/mcpfs/');
   expect(text).toContain('## Your tools on disk, your secrets in the cloud');
   expect(text).not.toContain('mcpfs refresh');
   expect(text).not.toContain('Schemas for agents, secrets for humans');
   expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
   expect(text).not.toMatch(INTERNAL_INFRA_JARGON);
-  expect(text).not.toContain('/Users/');
+  expect(text).not.toContain('/Users/leostera');
 });
 
 test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_code, and full CLI commands', async () => {
@@ -236,6 +236,9 @@ test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_
   expect(text).toContain('npm install -g mcpfs-cli');
   expect(text).toContain('cargo install mcpfs');
   expect(text).toContain('mcpfs setup');
+  expect(text).toContain('mcpfs setup --email <email> --username <username>');
+  expect(text).toContain('click the sign-in link in the email');
+  expect(text).toContain('desired username');
   expect(text).toContain('mcpfs migrate');
   for (const client of ['Claude Code', 'Claude Desktop', 'Cursor', 'Codex', 'VS Code', 'Windsurf', 'Pi', 'OpenCode']) {
     expect(text).toContain(client);
@@ -247,7 +250,7 @@ test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_
   expect(text).toContain('mcpfs add linear https://mcp.linear.app/mcp');
   expect(text).toContain('codemode');
   expect(text).toContain('run_code');
-  expect(text).toContain('import linear from "/Volumes/mcpfs/servers/linear/index.ts";');
+  expect(text).toContain('import linear from "/Users/Shared/mcpfs/servers/linear/index.ts";');
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   for (const cmd of [
     'mcpfs setup',
@@ -263,6 +266,7 @@ test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_
     'mcpfs workspace',
     'mcpfs daemon start|stop|restart|status|logs',
     'mcpfs logout',
+    'mcpfs uninstall',
   ]) {
     expect(text).toContain(cmd);
   }
@@ -272,7 +276,7 @@ test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_
   expect(text).not.toContain('mcpfs refresh');
   expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
   expect(text).not.toMatch(INTERNAL_INFRA_JARGON);
-  expect(text).not.toContain('/Users/');
+  expect(text).not.toContain('/Users/leostera');
 });
 
 test('static assets pass through and pages only allow GET and HEAD', async () => {
@@ -292,15 +296,15 @@ test('static assets pass through and pages only allow GET and HEAD', async () =>
 
 test('paint escapes HTML and highlights prompts, checkmarks, diffs, comments, TS keywords, and quoted strings', () => {
   expect(paint('$ mcpfs add <linear>')).toBe('<span class="p">$</span> mcpfs add &lt;linear&gt;');
-  expect(paint('✓ Mounted /Volumes/mcpfs')).toBe('<span class="add">✓</span> Mounted /Volumes/mcpfs');
+  expect(paint('✓ Mounted /Users/Shared/mcpfs')).toBe('<span class="add">✓</span> Mounted /Users/Shared/mcpfs');
   expect(paint('Email: leo@example.com')).toBe('<span class="d">Email:</span> leo@example.com');
   expect(paint('+  priority?: 1 | 2;')).toBe('<span class="add">+  priority?: 1 | 2;</span>');
   expect(paint('-  old?: boolean;')).toBe('<span class="del">-  old?: boolean;</span>');
   expect(paint('# comment <ok>')).toBe('<span class="c"># comment &lt;ok&gt;</span>');
   expect(paint('// ts comment <ok>')).toBe('<span class="c">// ts comment &lt;ok&gt;</span>');
   expect(paint('diff --git a/x b/x')).toBe('<span class="d">diff --git a/x b/x</span>');
-  expect(paint('import linear from "/Volumes/mcpfs/servers/linear/index.ts";')).toBe(
-    '<span class="kw">import</span> linear <span class="kw">from</span> <span class="s">&quot;/Volumes/mcpfs/servers/linear/index.ts&quot;</span>;',
+  expect(paint('import linear from "/Users/Shared/mcpfs/servers/linear/index.ts";')).toBe(
+    '<span class="kw">import</span> linear <span class="kw">from</span> <span class="s">&quot;/Users/Shared/mcpfs/servers/linear/index.ts&quot;</span>;',
   );
   expect(paint('const label = "from import";')).toBe(
     '<span class="kw">const</span> label = <span class="s">&quot;from import&quot;</span>;',
@@ -315,7 +319,7 @@ test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look 
   expect(explorer).toContain('<ui-tree-group>');
   expect(explorer).toContain('class="finder-sidebar"');
   expect(explorer).toContain('class="finder-pathbar"');
-  expect(explorer).toContain('/Volumes/mcpfs/servers/linear/listIssues.ts');
+  expect(explorer).toContain('/Users/Shared/mcpfs/servers/linear/listIssues.ts');
   expect(explorer).toContain('SKILL.md');
   expect(explorer).toContain('codemode');
   expect(explorer).toContain('digest.md');
@@ -345,7 +349,7 @@ test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look 
   const table = comparisonTable();
   expect(table).toContain('<span class="sr">supported</span>');
   expect(table).toContain('<span class="sr">not supported</span>');
-  expect(table).toContain('/Volumes/mcpfs/');
+  expect(table).toContain('/Users/Shared/mcpfs/');
   expect(table).toContain('/mcp URL');
   expect(table).not.toContain('<small>');
 });

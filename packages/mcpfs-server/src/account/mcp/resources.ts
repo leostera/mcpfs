@@ -16,7 +16,7 @@ import {
   type SkillsListResult,
   type WorkspaceRepoInfo,
   type WorkspaceTreeResult,
-} from "../../types";
+} from "../../types.js";
 
 export const MCP_RESOURCE_NOT_FOUND_CODE = -32002;
 export const MCP_PRECONDITION_FAILED_CODE = -32010;

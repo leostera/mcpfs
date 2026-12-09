@@ -5,7 +5,7 @@ import {
   type McpTool,
   type ProjectedFile,
   type SyncSummary,
-} from "../types";
+} from "../types.js";
 
 const encoder = new TextEncoder();
 

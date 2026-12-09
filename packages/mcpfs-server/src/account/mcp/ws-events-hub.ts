@@ -3,14 +3,14 @@ import {
   isRecord,
   type RepoFileAction,
   type RepoFileActionResult,
-} from "../../types";
+} from "../../types.js";
 import {
   ACCOUNT_EVENT_TOPICS,
   type AccountEvent,
   type AccountEventTopic,
   type ResourceChangedEvent,
   type WsServerMessage,
-} from "./ws-events-types";
+} from "./ws-events-types.js";
 
 export {
   ACCOUNT_EVENT_TOPICS,
@@ -27,7 +27,7 @@ export {
   type WsServerMessage,
   type WsServerPongMessage,
   type WsServerSubscribedMessage,
-} from "./ws-events-types";
+} from "./ws-events-types.js";
 
 const TOPIC_SET: ReadonlySet<string> = new Set<string>(ACCOUNT_EVENT_TOPICS);
 

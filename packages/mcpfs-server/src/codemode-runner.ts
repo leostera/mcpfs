@@ -1,6 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
-import { toCamelCaseIdentifier } from "./projection/projector";
-import { redactString, redactUnknown } from "./secrets";
+import { toCamelCaseIdentifier } from "./projection/projector.js";
+import { redactString, redactUnknown } from "./secrets.js";
 import {
   HttpError,
   isRecord,
@@ -11,7 +11,7 @@ import {
   type ToolCatalogQuery,
   type ToolCatalogResult,
   type ToolSearchHit,
-} from "./types";
+} from "./types.js";
 
 export const CODEMODE_DEFAULTS = {
   timeoutMs: 30_000,

@@ -9,8 +9,8 @@ import {
   CALL_LOG_RETENTION_MS,
   computeNextOAuthRefreshAlarmTime,
   computeNextPruneAlarmTime,
-} from "../sync-lock";
-import type { SyncRecord } from "../types";
+} from "../sync-lock.js";
+import type { SyncRecord } from "../types.js";
 import {
   backfillCallLogForExpiredSessions,
   pruneExpiredPendingOAuthRows,
@@ -21,7 +21,7 @@ import {
   readAccountMetaRow,
   readFailedMaintenanceAlarmNames,
   readSyncStateRow,
-} from "./store";
+} from "./store.js";
 
 export interface SyncServersPayload {
   userId: string;

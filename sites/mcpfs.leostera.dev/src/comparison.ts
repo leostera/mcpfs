@@ -46,7 +46,7 @@ export const TREE_FILES: readonly TreeFile[] = [
     id: 'linear-index',
     name: 'index.ts',
     folder: 'servers',
-    path: '/Volumes/mcpfs/servers/linear/index.ts',
+    path: '/Users/Shared/mcpfs/servers/linear/index.ts',
     kindLabel: 'TypeScript',
     mode: 'Read-only',
     content: `export { listIssues } from "./listIssues.ts";
@@ -61,7 +61,7 @@ export default { listIssues, createIssue };`,
     id: 'linear-list',
     name: 'listIssues.ts',
     folder: 'servers',
-    path: '/Volumes/mcpfs/servers/linear/listIssues.ts',
+    path: '/Users/Shared/mcpfs/servers/linear/listIssues.ts',
     kindLabel: 'TypeScript',
     mode: 'Read-only',
     content: `import { callTool } from "../../client.ts";
@@ -87,7 +87,7 @@ export async function listIssues(input: ListIssuesInput): Promise<Issue[]> {
     id: 'linear-create',
     name: 'createIssue.ts',
     folder: 'servers',
-    path: '/Volumes/mcpfs/servers/linear/createIssue.ts',
+    path: '/Users/Shared/mcpfs/servers/linear/createIssue.ts',
     kindLabel: 'TypeScript',
     mode: 'Read-only',
     content: `import { callTool } from "../../client.ts";
@@ -107,7 +107,7 @@ export async function createIssue(input: CreateIssueInput) {
     id: 'github-index',
     name: 'index.ts',
     folder: 'servers',
-    path: '/Volumes/mcpfs/servers/github/index.ts',
+    path: '/Users/Shared/mcpfs/servers/github/index.ts',
     kindLabel: 'TypeScript',
     mode: 'Read-only',
     content: `import { callTool } from "../../client.ts";
@@ -122,7 +122,7 @@ export default { listPullRequests };`,
     id: 'skill-md',
     name: 'SKILL.md',
     folder: 'skills',
-    path: '/Volumes/mcpfs/skills/triage-urgent/SKILL.md',
+    path: '/Users/Shared/mcpfs/skills/triage-urgent/SKILL.md',
     kindLabel: 'Markdown',
     mode: 'Read-write',
     content: `# Triage Urgent Issues
@@ -137,7 +137,7 @@ Use this skill whenever asked to review urgent engineering work.
     id: 'skill-run',
     name: 'run.ts',
     folder: 'skills',
-    path: '/Volumes/mcpfs/skills/triage-urgent/run.ts',
+    path: '/Users/Shared/mcpfs/skills/triage-urgent/run.ts',
     kindLabel: 'TypeScript',
     mode: 'Read-write',
     content: `import { writeFile } from "node:fs/promises";
@@ -147,14 +147,14 @@ const urgent = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
 
 const md = urgent.map((i) => \`- [\${i.identifier}] \${i.title}\`).join("\\n");
-await writeFile("/Volumes/mcpfs/workspace/eng-sprint-42/digest.md", md);
+await writeFile("/Users/Shared/mcpfs/workspace/eng-sprint-42/digest.md", md);
 return urgent.length;`,
   },
   {
     id: 'ws-digest',
     name: 'digest.md',
     folder: 'workspace',
-    path: '/Volumes/mcpfs/workspace/eng-sprint-42/digest.md',
+    path: '/Users/Shared/mcpfs/workspace/eng-sprint-42/digest.md',
     kindLabel: 'Markdown',
     mode: 'Read-write',
     content: `# ENG Sprint 42 — Urgent Issues
@@ -167,7 +167,7 @@ return urgent.length;`,
     id: 'ws-timeline',
     name: 'timeline.md',
     folder: 'workspace',
-    path: '/Volumes/mcpfs/workspace/incident-881/timeline.md',
+    path: '/Users/Shared/mcpfs/workspace/incident-881/timeline.md',
     kindLabel: 'Markdown',
     mode: 'Read-write',
     content: `# Incident 881 Timeline
@@ -268,7 +268,7 @@ export const RUNTIMES: readonly RuntimeSpec[] = [
   {
     title: 'Local coding agents',
     detail:
-      'Pi, Claude Code, Codex, and Cursor mount /Volumes/mcpfs/ and execute typed server modules via codemode — or git clone in Linux and CI.',
+      'Pi, Claude Code, Codex, and Cursor mount /Users/Shared/mcpfs/ and execute typed server modules via codemode — or git clone in Linux and CI.',
   },
   {
     title: 'Cloud Code Mode (/mcp)',
@@ -394,7 +394,7 @@ export function renderFileExplorer(): string {
           <button type="button" class="finder-jump" data-active="false" data-jump-file="ws-digest" data-jump-folder="workspace" data-jump-expand="workspace,workspace/eng-sprint-42"><span class="ico-folder" aria-hidden="true"></span><span>workspace</span></button>
         </aside>
         <div class="finder-list">
-          <ui-tree data-finder-tree aria-label="/Volumes/mcpfs/ files" default-expanded="${DEFAULT_EXPANDED}" default-value="${defaultId}" activation="automatic">
+          <ui-tree data-finder-tree aria-label="/Users/Shared/mcpfs/ files" default-expanded="${DEFAULT_EXPANDED}" default-value="${defaultId}" activation="automatic">
 ${renderTreeNodes(TREE_BRANCHES, '            ', 1, defaultId)}
           </ui-tree>
         </div>
@@ -464,7 +464,7 @@ export function comparisonTable(): string {
         <thead>
           <tr>
             <th scope="col">Capability</th>
-            <th scope="col" class="us">/Volumes/mcpfs/</th>
+            <th scope="col" class="us">/Users/Shared/mcpfs/</th>
             <th scope="col">/mcp URL</th>
             <th scope="col">Direct MCP</th>
           </tr>

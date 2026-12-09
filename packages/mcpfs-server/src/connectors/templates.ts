@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { isRecord } from "../types";
-import { defineConnectorTool, type ConnectorTemplate } from "./types";
+import { isRecord } from "../types.js";
+import { defineConnectorTool, type ConnectorTemplate } from "./types.js";
 
 function httpsUrl(host: string, path = ""): string {
   return `https://${host}${path}`;

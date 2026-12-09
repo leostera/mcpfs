@@ -1,6 +1,6 @@
 # mcpfs-cli
 
-Mount your MCP servers, skills, and workspaces at `/Volumes/mcpfs` as local files.
+Mount your MCP servers, skills, and workspaces at `/Users/Shared/mcpfs` as local files.
 
 ## Quick start
 
@@ -14,7 +14,7 @@ Or install globally:
 npm install -g mcpfs-cli
 mcpfs setup
 mcpfs add linear https://mcp.linear.app/mcp
-ls /Volumes/mcpfs
+ls /Users/Shared/mcpfs
 ```
 
 `mcpfs setup` signs in to `https://mcpfs.xyz` by default and displays your
@@ -23,12 +23,12 @@ account URL (`https://<username>.mcpfs.xyz`). Self-hosting? Pass
 
 ## Common commands
 
-- `mcpfs setup` — sign in with your email and mount `/Volumes/mcpfs`
+- `mcpfs setup` — sign in with your email and mount `/Users/Shared/mcpfs`
 - `mcpfs add <name> <url>` — connect an MCP server (use `--auth` for Bearer tokens)
 - `mcpfs ls` — list connected servers
 - `mcpfs rm <name>` — disconnect a server
 - `mcpfs status` — check mount and account status
-- `mcpfs stop` — unmount `/Volumes/mcpfs`
+- `mcpfs stop` — unmount `/Users/Shared/mcpfs`
 
 This package ships prebuilt native binaries for macOS (`arm64`, `x64`) and Linux
 (`arm64`, `x64`). Nothing is downloaded during install.

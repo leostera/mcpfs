@@ -4,7 +4,7 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 
 ## Prerequisites
 
-- **Node.js 22.6+** (native TypeScript execution is used by generated `/Volumes/mcpfs/` modules and smoke tests)
+- **Node.js 22.6+** (native TypeScript execution is used by generated `/Users/Shared/mcpfs/` modules and smoke tests)
 - **pnpm** (workspace package manager; `cf` CLI is installed as a project devDependency — use `pnpm exec cf`)
 - **Rust (stable)** with **`cargo gc`** (builds `mount/` → `bin/mcpfs`)
 - **git** with **`git twig`** for linked worktrees
@@ -82,7 +82,7 @@ pnpm --dir sites/mcpfs.leostera.dev test
 pnpm --dir sites/mcpfs.leostera.dev build
 ```
 
-> Note: `smoke:e2e` and `smoke:volume` spawn isolated `cf dev` instances on dedicated ports (`8791` / `8792`) and temporary mount directories so they do not disturb a running dev gateway on `8787` or `/Volumes/mcpfs`.
+> Note: `smoke:e2e` and `smoke:volume` spawn isolated `cf dev` instances on dedicated ports (`8791` / `8792`) and temporary mount directories so they do not disturb a running dev gateway on `8787` or `/Users/Shared/mcpfs`.
 
 ## Git & Worktree Workflow
 

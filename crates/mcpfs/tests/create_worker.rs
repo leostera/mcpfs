@@ -115,6 +115,7 @@ fn renders_valid_scaffold_with_domain_and_email() {
         vec![
             "package.json",
             "cloudflare.config.ts",
+            "vite.config.ts",
             "src/index.ts",
             "tsconfig.json",
             ".gitignore",
@@ -243,7 +244,7 @@ fn refuses_non_empty_dir_without_force_and_allows_empty_or_forced() {
     })
     .unwrap();
     let res = scaffold_worker_project(&spec).unwrap();
-    assert_eq!(res.files.len(), 6);
+    assert_eq!(res.files.len(), 7);
     assert!(empty_dir.join("package.json").is_file());
     assert!(empty_dir.join("src/index.ts").is_file());
 

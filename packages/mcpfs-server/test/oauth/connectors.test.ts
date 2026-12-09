@@ -724,7 +724,7 @@ describe("Connector routes, built-in templates, POST /mcp, and TypeScript projec
     expect(completeSpy).toHaveBeenCalledOnce();
   });
 
-  it("handles Slack HTTP 200 error payloads as ConnectorUnauthorizedError and projects connectors to /Volumes/mcpfs/servers/<alias>/", async () => {
+  it("handles Slack HTTP 200 error payloads as ConnectorUnauthorizedError and projects connectors to /Users/Shared/mcpfs/servers/<alias>/", async () => {
     const slackConfig = buildValidatedConnectorConfig({
       kind: "oauth_api",
       templateId: "slack",

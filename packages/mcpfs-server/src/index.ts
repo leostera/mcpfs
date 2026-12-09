@@ -1,44 +1,44 @@
 import { Hono } from "hono";
-import { Account } from "./account-do";
-import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth";
+import { Account } from "./account-do.js";
+import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth.js";
 import {
   McpfsToolBridge,
   executeCodemode,
   runAccountCodemode,
   type CodemodeLoader,
-} from "./codemode-runner";
-import { Identity } from "./account/identity/identity-do";
-import { identityKeyForEmail } from "./account/identity/sharded-auth";
+} from "./codemode-runner.js";
+import { Identity } from "./account/identity/identity-do.js";
+import { identityKeyForEmail } from "./account/identity/sharded-auth.js";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   parseAccountHintCookie,
   resolveAccountWebOrigin,
-} from "./account/web-auth";
+} from "./account/web-auth.js";
 import {
   extractTenantSubdomain,
   isPublicDomainHost,
   type AuthEmailMessage,
   type EmailSender,
-} from "./email-auth";
-import { FAVICON_SVG } from "./routes/favicon";
-import { handleFixtureMcp, handleFixtureOAuth } from "./account/mcp/fixture-mcp";
-import { McpRpcError } from "./mcp-client";
-import { readCookieValue } from "./mcp-oauth";
-import { createAgentsRoutes } from "./routes/agents";
-import { createCatalogRoutes } from "./routes/catalog";
+} from "./email-auth.js";
+import { FAVICON_SVG } from "./routes/favicon.js";
+import { handleFixtureMcp, handleFixtureOAuth } from "./account/mcp/fixture-mcp.js";
+import { McpRpcError } from "./mcp-client.js";
+import { readCookieValue } from "./mcp-oauth.js";
+import { createAgentsRoutes } from "./routes/agents.js";
+import { createCatalogRoutes } from "./routes/catalog.js";
 import {
   CDN_HOSTNAME,
   handleCdnRequest,
   resolveDefaultEdgeCache,
   type CdnBucket,
   type CdnObject,
-} from "./routes/cdn";
-import { servePublicCachedResponse } from "./routes/edge-cache";
-import { createApiRoutes } from "./routes/api";
-import { createAuthRoutes } from "./routes/auth";
-import { createEventsRoutes } from "./routes/events";
-import { createFilesRoutes } from "./routes/files";
-import { createProvidersRoutes } from "./routes/providers";
+} from "./routes/cdn.js";
+import { servePublicCachedResponse } from "./routes/edge-cache.js";
+import { createApiRoutes } from "./routes/api.js";
+import { createAuthRoutes } from "./routes/auth.js";
+import { createEventsRoutes } from "./routes/events.js";
+import { createFilesRoutes } from "./routes/files.js";
+import { createProvidersRoutes } from "./routes/providers.js";
 import {
   buildLoginRedirectUrl,
   DEFAULT_APP_PATH,
@@ -53,10 +53,22 @@ import {
   type IdentityStubResolver,
   type McpfsAppEnv,
   type WorkerRuntimeOptions,
-} from "./routes/context";
-import { createMcpRoutes } from "./routes/mcp";
-import { createOAuthRoutes } from "./routes/oauth";
-import { HttpError, isRecord } from "./types";
+} from "./routes/context.js";
+import { createMcpRoutes } from "./routes/mcp.js";
+import { createOAuthRoutes } from "./routes/oauth.js";
+import { HttpError, isRecord, type McpfsDurableEnv } from "./types.js";
+
+/**
+ * Runtime bindings expected by `@mcpfs/worker`.
+ *
+ * Self-hosted Cloudflare Workers satisfy this interface directly via
+ * `cloudflare.config.ts` bindings (`ARTIFACTS`, `ACCOUNTS`, `IDENTITIES`,
+ * and optional `ASSETS`, `EMAIL`, `CDN`, `LOADER`, and `MCPFS_*` vars).
+ */
+export interface McpfsEnv extends McpfsDurableEnv {
+  readonly ACCOUNTS: DurableObjectNamespace<Account>;
+  readonly IDENTITIES: DurableObjectNamespace<Identity>;
+}
 
 export { Account, Identity, McpfsToolBridge, executeCodemode, runAccountCodemode };
 export type {
@@ -68,6 +80,7 @@ export type {
   DirectoryStub,
   DirectoryStubResolver,
   IdentityStubResolver,
+  McpfsDurableEnv,
   WorkerRuntimeOptions,
 };
 
@@ -363,7 +376,7 @@ function buildHonoApp(
         llmsTxt: `${docsOrigin}/llms.txt`,
         setupGuide: `${docsOrigin}/setup.md`,
         getStarted: ["npx mcpfs-cli setup", `mcpfs add linear https://${EXAMPLE_MCP_DOMAIN}/mcp`],
-        usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
+        usage: 'import linear from "/Users/Shared/mcpfs/servers/linear"; await linear.listIssues();',
       },
       { headers: { Vary: "Accept" } },
     );
@@ -499,11 +512,11 @@ export interface CreateMcpfsWorkerOptions {
   readonly emailSender?: EmailSender;
 }
 
-export function createMcpfsWorker(
+export function createMcpfsWorker<TEnv extends McpfsEnv = McpfsEnv>(
   workerOptions?: CreateMcpfsWorkerOptions,
-): ExportedHandler<Env> {
+): ExportedHandler<TEnv> {
   return {
-    async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    async fetch(request: Request, env: TEnv, ctx: ExecutionContext): Promise<Response> {
       const assets = extractAssetsFetcher(env);
       const cdn = extractCdnBucket(env);
       const loader = extractWorkerLoader(env);
@@ -513,10 +526,10 @@ export function createMcpfsWorker(
       return handleWorkerRequest(
         request,
         extractAuthEnv(env),
-        (userId) => ctx.exports.Account.getByName(userId),
+        (userId) => env.ACCOUNTS.getByName(userId),
         {
           resolveIdentityStub: (email) =>
-            ctx.exports.Identity.getByName(identityKeyForEmail(email)),
+            env.IDENTITIES.getByName(identityKeyForEmail(email)),
           ...(masterKey ? { masterKey } : {}),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),
@@ -533,7 +546,7 @@ export function createMcpfsWorker(
 
 export default createMcpfsWorker();
 
-function extractMasterKey(env: Env): string | undefined {
+function extractMasterKey(env: McpfsEnv): string | undefined {
   const raw: unknown = env;
   if (!isRecord(raw)) return undefined;
   return typeof raw.MCPFS_MASTER_KEY === "string" && raw.MCPFS_MASTER_KEY.trim() !== ""
@@ -541,7 +554,7 @@ function extractMasterKey(env: Env): string | undefined {
     : undefined;
 }
 
-function extractAssetsFetcher(env: Env): AssetsFetcher | undefined {
+function extractAssetsFetcher(env: McpfsEnv): AssetsFetcher | undefined {
   const raw: unknown = env;
   if (!isRecord(raw)) return undefined;
   const candidate = raw.ASSETS;
@@ -559,7 +572,7 @@ function extractAssetsFetcher(env: Env): AssetsFetcher | undefined {
   return undefined;
 }
 
-function extractCdnBucket(env: Env): CdnBucket | undefined {
+function extractCdnBucket(env: McpfsEnv): CdnBucket | undefined {
   const raw: unknown = env;
   if (!isRecord(raw)) return undefined;
   const candidate = raw.CDN;
@@ -574,7 +587,7 @@ function extractCdnBucket(env: Env): CdnBucket | undefined {
   return undefined;
 }
 
-function extractWorkerLoader(env: Env): CodemodeLoader | undefined {
+function extractWorkerLoader(env: McpfsEnv): CodemodeLoader | undefined {
   const loaderBinding: WorkerLoader | undefined = env.LOADER;
   if (!loaderBinding || typeof loaderBinding.get !== "function") {
     return undefined;
@@ -584,7 +597,7 @@ function extractWorkerLoader(env: Env): CodemodeLoader | undefined {
   };
 }
 
-function extractEmailSender(env: Env): EmailSender | undefined {
+function extractEmailSender(env: McpfsEnv): EmailSender | undefined {
   const emailBinding: SendEmail | undefined = env.EMAIL;
   if (!emailBinding || typeof emailBinding.send !== "function") {
     return undefined;
@@ -594,7 +607,7 @@ function extractEmailSender(env: Env): EmailSender | undefined {
   };
 }
 
-function extractConnectorEnv(env: Env): Readonly<Record<string, string | undefined>> {
+function extractConnectorEnv(env: McpfsEnv): Readonly<Record<string, string | undefined>> {
   const raw: unknown = env;
   if (!isRecord(raw)) return {};
   const out: Record<string, string | undefined> = {};
@@ -606,7 +619,7 @@ function extractConnectorEnv(env: Env): Readonly<Record<string, string | undefin
   return out;
 }
 
-function extractAuthEnv(env: Env): ControlPlaneAuthEnv {
+function extractAuthEnv(env: McpfsEnv): ControlPlaneAuthEnv {
   const raw: unknown = env;
   if (!isRecord(raw)) return {};
   return {

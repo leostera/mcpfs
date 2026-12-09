@@ -3,7 +3,7 @@ import {
   parseAgentCreateInput,
   parseAgentRunInput,
   parseAgentUpdateInput,
-} from "../types";
+} from "../types.js";
 import {
   assertUnscopedDeviceSession,
   authenticateDeviceOrWebCookie,
@@ -11,7 +11,7 @@ import {
   readJsonBody,
   unwrapDoResult,
   type McpfsAppEnv,
-} from "./context";
+} from "./context.js";
 
 export function createAgentsRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();

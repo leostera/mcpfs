@@ -298,7 +298,7 @@ fn filename_to_str(name: &filename3) -> Result<&str, nfsstat3> {
     std::str::from_utf8(&name.0).map_err(|_| nfsstat3::NFS3ERR_INVAL)
 }
 
-/// Single unified NFSv3 filesystem mounted at `/Volumes/mcpfs`:
+/// Single unified NFSv3 filesystem mounted at `/Users/Shared/mcpfs`:
 /// - `client.ts`, `package.json`, `servers/...` (read-only from `u-*-servers`)
 /// - `skills/...` (read-write from `u-*-skills`, debounced secret-scanned commits)
 /// - `workspace/<name>/...` (read-write, lazily provisioned per subfolder)

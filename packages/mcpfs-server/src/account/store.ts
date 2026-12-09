@@ -1,16 +1,16 @@
 import {
   parseConnectorConfigJson,
   parseServerKind,
-} from "../connectors/types";
+} from "../connectors/types.js";
 import {
   parseDecryptedOAuthClient,
   parseDecryptedOAuthGrant,
   type OAuthClient,
   type OAuthGrant,
-} from "../mcp-oauth";
-import { computeUserSlug, decryptJsonEnvelope } from "../secrets";
-import { constantTimeEqualStrings } from "./mcp-oauth-as";
-import { WEB_SESSION_RENEW_THRESHOLD_MS, WEB_SESSION_TTL_SECONDS } from "./web-auth";
+} from "../mcp-oauth.js";
+import { computeUserSlug, decryptJsonEnvelope } from "../secrets.js";
+import { constantTimeEqualStrings } from "./mcp-oauth-as.js";
+import { WEB_SESSION_RENEW_THRESHOLD_MS, WEB_SESSION_TTL_SECONDS } from "./web-auth.js";
 import {
   HttpError,
   isRecord,
@@ -27,7 +27,7 @@ import {
   type SessionRequestMeta,
   type SyncRecord,
   type ToolSearchHit,
-} from "../types";
+} from "../types.js";
 
 export interface AccountMetaRow {
   [key: string]: SqlStorageValue;

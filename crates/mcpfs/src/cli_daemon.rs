@@ -346,11 +346,14 @@ pub(crate) fn uninstall_launch_agent() -> Result<bool> {
 
 pub(crate) fn ensure_mountpoint_dir(target: &Path) -> Result<()> {
     if fs::create_dir_all(target).is_ok() {
+        if target.starts_with("/Users/Shared") {
+            let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o700));
+        }
         return Ok(());
     }
     if !cfg!(target_os = "macos") {
         bail!(
-            "cannot create {} (use a user-writable directory or pass --mountpoint ~/mcpfs)",
+            "cannot create {} (use a user-writable directory or pass --mountpoint ~/.mcpfs)",
             target.display()
         );
     }

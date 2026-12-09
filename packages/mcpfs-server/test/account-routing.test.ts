@@ -448,7 +448,7 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
       llmsTxt: "https://mcpfs.leostera.dev/llms.txt",
       setupGuide: "https://mcpfs.leostera.dev/setup.md",
       getStarted: ["npx mcpfs-cli setup", "mcpfs add linear https://mcp.linear.app/mcp"],
-      usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
+      usage: 'import linear from "/Users/Shared/mcpfs/servers/linear"; await linear.listIssues();',
     };
 
     // Apex host: welcome payload without account

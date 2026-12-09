@@ -4,9 +4,9 @@ import {
   isAppCategoryId,
   queryCatalogPage,
   type AppCategoryId,
-} from "../account/catalog/apps-catalog";
-import { servePublicCachedResponse } from "./edge-cache";
-import type { McpfsAppEnv } from "./context";
+} from "../account/catalog/apps-catalog.js";
+import { servePublicCachedResponse } from "./edge-cache.js";
+import type { McpfsAppEnv } from "./context.js";
 
 const DEFAULT_LIMIT = 24;
 const MAX_LIMIT = 60;
