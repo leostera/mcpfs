@@ -3,8 +3,8 @@ import { bindings, defineConfig } from 'cf/config';
 import * as entrypoint from './src/worker.ts' with { type: 'cf-worker' };
 
 /**
- * The mcpfs website, served only on mcpfs.leostera.dev: the landing page, the agent onboarding
- * instructions at /llms.txt, and static assets (CSS, JS, install.sh, brand marks, fonts).
+ * The mcpfs website, served only on mcpfs.leostera.dev: the landing page, /llms.txt, agent setup
+ * instructions at /setup.md, and static assets (CSS, JS, install.sh, brand marks, fonts).
  */
 export default defineConfig(({ mode }) => {
   const local = mode === 'development';
@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       entrypoint,
       assets: {
         notFoundHandling: 'none',
-        runWorkerFirst: ['/', '/llms.txt'],
+        runWorkerFirst: ['/', '/llms.txt', '/setup.md'],
       },
       domains: local ? [] : ['mcpfs.leostera.dev'],
       workersDev: false,

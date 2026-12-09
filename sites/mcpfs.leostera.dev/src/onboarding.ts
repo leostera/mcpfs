@@ -1,6 +1,6 @@
 /**
- * /llms.txt: plain-text setup and usage guide for coding agents when someone pastes the
- * onboarding prompt from mcpfs.leostera.dev.
+ * /llms.txt (text version of mcpfs.leostera.dev with full product info) and /setup.md
+ * (step-by-step setup instructions read by coding agents via "Onboard your agent").
  */
 import siteConfig from './site.config.json' with { type: 'json' };
 
@@ -16,74 +16,132 @@ export const AUTHOR_URL = siteConfig.authorUrl;
 
 export const ORG_URL = siteConfig.orgUrl;
 
-export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up mcpfs.`;
+export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/setup.md to set up mcpfs.`;
 
-export const onboarding = `# mcpfs: self-hostable mcpfs for all your agents
+/** /llms.txt: complete plain-text version of the website for LLMs and crawlers. */
+export const llmsTxt = `# mcpfs
 
-mcpfs mounts your remote MCP servers as typed TypeScript modules under \`/Volumes/mcpfs/\` on
-macOS — or lets you \`git clone\` them in Linux, CI, and sandboxes.
+> cloudflare-native mcpfs for all your agents
 
-Instead of loading huge tool definitions and raw JSON payloads into every agent prompt, import
-typed modules from \`/Volumes/mcpfs/servers/\`, filter and compose in TypeScript, save reusable
-scripts in \`/Volumes/mcpfs/skills/\`, and create isolated Git-backed workspaces under
-\`/Volumes/mcpfs/workspace/<name>/\`.
+Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across
+machines, and all your secrets safe on the cloud.
+
+## Links
+
+- Setup guide for agents: ${ORIGIN}/setup.md
+- Install script: ${ORIGIN}/install.sh
+- GitHub: ${REPO_URL}
+- npm: ${NPM_URL}
 
 ## Quickstart
-
-Run setup once and connect your first MCP server:
 
 \`\`\`sh
 npx mcpfs-cli setup
 mcpfs add linear https://mcp.linear.app/mcp
 \`\`\`
 
-During \`setup\`:
-1. Enter your email address.
-2. Click the sign-in link in your email or paste the 6-digit code.
-3. On first sign-in, claim your username to get \`${ORIGIN}/u/<username>\`.
-4. \`/Volumes/mcpfs/\` mounts automatically and is ready for your agents.
+Then import typed TypeScript modules directly from \`/Volumes/mcpfs/servers/\`:
 
-Or install the standalone binary directly (macOS arm64/x64, Linux x64/arm64):
+\`\`\`ts
+import linear from "/Volumes/mcpfs/servers/linear";
+
+const open = (await linear.listIssues({ team: "ENG" }))
+  .filter((i) => i.priority <= 2);
+\`\`\`
+
+## What lives in /Volumes/mcpfs/
+
+One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandboxes:
+
+- \`/Volumes/mcpfs/servers/\` — read-only typed TypeScript modules generated from each connected MCP server. Every upstream tool update lands as a Git diff you can review or pin by SHA.
+- \`/Volumes/mcpfs/skills/\` — read-write folder where agents save reusable scripts and \`SKILL.md\` guides that sync across every machine and sandbox.
+- \`/Volumes/mcpfs/workspace/<name>/\` — every folder you \`mkdir\` becomes its own isolated Git repository with independent history, ready to clone or fork for parallel tasks.
+
+## Schemas for agents, secrets for humans
+
+- **Zero credentials on disk:** Upstream OAuth tokens and API keys never live in local config files, env vars, or Git.
+- **Scrubbed responses:** Accidental secrets are stripped from tool responses and errors before they ever reach an agent.
+- **Pre-commit leak checks:** Edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
+
+## Mount on macOS or clone anywhere
+
+Both \`/Volumes/mcpfs/\` (macOS) and \`git clone\` (Linux, CI, sandboxes) give agents:
+- Typed TypeScript imports for every connected MCP server
+- OAuth tokens and API keys kept off local machines
+- Upstream tool changes reviewable with \`git diff\`
+- Shared \`skills/\` synced across machines and sandboxes
+- Isolated Git repositories per \`workspace/\` folder
+- No per-agent MCP client config required
+`;
+
+/** /setup.md: step-by-step onboarding instructions for coding agents. */
+export const setupMd = `# Set up mcpfs
+
+Follow these steps with the user to install \`mcpfs\`, sign in, mount \`/Volumes/mcpfs/\`, and connect
+their first MCP server.
+
+## 1. Run setup
+
+Check whether \`mcpfs\` is already installed (\`mcpfs --help\`). If not, run setup via \`npx\`:
+
+\`\`\`sh
+npx mcpfs-cli setup
+\`\`\`
+
+Or install the standalone binary first (macOS arm64/x64, Linux x64/arm64):
 
 \`\`\`sh
 curl -fsSL ${ORIGIN}/install.sh | sh
 mcpfs setup
 \`\`\`
 
-Then write TypeScript directly against \`/Volumes/mcpfs/\`:
+Guide the user through the interactive prompts:
+1. Enter their email address.
+2. Click the sign-in link sent to their email, or paste the 6-digit code.
+3. On first sign-in, choose a username to claim \`${ORIGIN}/u/<username>\`.
+4. Confirm \`/Volumes/mcpfs/\` is mounted and ready (\`mcpfs status\`).
+
+## 2. Connect an MCP server
+
+Ask the user which MCP server they want to connect first, then add it:
+
+\`\`\`sh
+mcpfs add linear https://mcp.linear.app/mcp
+\`\`\`
+
+Adding a server compiles its tools into typed TypeScript modules under
+\`/Volumes/mcpfs/servers/<name>/\`.
+
+## 3. Use tools from TypeScript
+
+Import connected servers directly from \`/Volumes/mcpfs/servers/\`:
 
 \`\`\`ts
 import linear from "/Volumes/mcpfs/servers/linear";
+
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
 \`\`\`
 
-## Inside /Volumes/mcpfs/
+## 4. Save skills and create workspaces
 
-- \`/Volumes/mcpfs/servers/\` — read-only typed \`.ts\` modules generated from each connected MCP server. Every upstream tool update is a reviewable \`git diff\` and pinnable by commit SHA.
-- \`/Volumes/mcpfs/skills/\` — read-write folder where agents save reusable TypeScript scripts and \`SKILL.md\` guides that sync across all your machines and sandboxes.
-- \`/Volumes/mcpfs/workspace/<name>/\` — every folder you \`mkdir\` is its own isolated Git repository with independent history, ready to clone or fork for parallel tasks.
+- Save reusable workflows and \`SKILL.md\` guides in \`/Volumes/mcpfs/skills/<skill-name>/\` so they sync across every machine and sandbox.
+- Run \`mkdir /Volumes/mcpfs/workspace/<task>\` to create an isolated, Git-backed workspace per task.
 
-## Sandboxes & CI
+## Useful commands
 
-On Linux, CI runners, or ephemeral sandboxes without a macOS mount, \`git clone\` your \`servers\`,
-\`skills\`, or \`workspace/<name>\` repositories directly and run the same TypeScript modules.
-
-## CLI commands
-
-- \`npx mcpfs-cli setup\` — sign in by email (magic link or code), claim \`${ORIGIN}/u/<username>\`, and mount \`/Volumes/mcpfs/\`
-- \`mcpfs add <name> <mcp-url>\` — connect an MCP server and generate typed \`.ts\` modules under \`/Volumes/mcpfs/servers/<name>/\`
+- \`npx mcpfs-cli setup\` — sign in by email, claim \`${ORIGIN}/u/<username>\`, and mount \`/Volumes/mcpfs/\`
+- \`mcpfs add <name> <mcp-url>\` — connect an MCP server and generate \`/Volumes/mcpfs/servers/<name>/\`
 - \`mcpfs ls\` — list connected MCP servers and sync status
 - \`mcpfs sync\` — refresh upstream tool definitions and commit any TypeScript diffs
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
-- \`mcpfs status\` — show your account URL, mount status, connected servers, and workspaces
+- \`mcpfs status\` — show account URL, mount status, connected servers, and workspaces
 - \`mcpfs logout\` — sign out this device and remove local session credentials
 
-## Security: schemas for agents, secrets for humans
+## Sandboxes & CI
 
-- Upstream OAuth tokens and API keys never live on your laptop or in Git history.
-- Tool responses and errors are automatically scrubbed of accidental secret leaks before reaching an agent.
-- Edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
+On Linux, CI runners, or sandboxes without a macOS mount, \`git clone\` the \`servers\`, \`skills\`,
+or \`workspace/<name>\` repositories directly and import the same TypeScript modules.
 
 Source: ${REPO_URL}
 `;

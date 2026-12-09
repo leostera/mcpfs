@@ -26,29 +26,41 @@ for (const button of document.querySelectorAll('[data-copy]')) {
   });
 }
 
-// Walkthrough steps beside the terminal window. Arrow keys move between them.
-const tabs = [...document.querySelectorAll('.steps [role="tab"]')];
-function show(tab) {
-  for (const t of tabs) {
-    const on = t === tab;
-    t.setAttribute('aria-selected', String(on));
-    t.tabIndex = on ? 0 : -1;
-    const panelId = t.getAttribute('aria-controls');
-    if (panelId) {
-      const panel = document.getElementById(panelId);
-      if (panel) panel.hidden = !on;
+// Generic accessible vertical tablist helper (used by both the walkthrough and file explorer).
+function bindTablist(selector, onSelect) {
+  const tabs = [...document.querySelectorAll(selector)];
+  function show(tab) {
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      const panelId = t.getAttribute('aria-controls');
+      if (panelId) {
+        const panel = document.getElementById(panelId);
+        if (panel) panel.hidden = !on;
+      }
     }
+    if (onSelect) onSelect(tab);
+  }
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => show(tab));
+    tab.addEventListener('keydown', (e) => {
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const next = tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
+      if (!next) return;
+      show(next);
+      next.focus();
+    });
   }
 }
-for (const tab of tabs) {
-  tab.addEventListener('click', () => show(tab));
-  tab.addEventListener('keydown', (e) => {
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    const next = tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
-    if (!next) return;
-    show(next);
-    next.focus();
-  });
-}
+
+bindTablist('.steps [role="tab"]');
+
+const treePath = document.querySelector('[data-tree-path]');
+const treeMode = document.querySelector('[data-tree-mode]');
+bindTablist('.tree-sidebar [role="tab"]', (tab) => {
+  if (treePath && tab.dataset.filePath) treePath.textContent = tab.dataset.filePath;
+  if (treeMode && tab.dataset.fileMode) treeMode.textContent = tab.dataset.fileMode;
+});

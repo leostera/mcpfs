@@ -1,9 +1,9 @@
 /**
- * The mcpfs website at mcpfs.leostera.dev: the landing page, /llms.txt for agents, and static
- * assets (CSS, JS, install.sh, brand marks, fonts).
+ * The mcpfs website at mcpfs.leostera.dev: the landing page, /llms.txt (text version of the
+ * site), /setup.md (agent setup instructions), and static assets.
  */
 import { landing } from './landing.ts';
-import { onboarding } from './onboarding.ts';
+import { llmsTxt, setupMd } from './onboarding.ts';
 
 const HTML_HEADERS: Record<string, string> = {
   'content-type': 'text/html; charset=utf-8',
@@ -20,6 +20,12 @@ const TEXT_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
 };
 
+const MARKDOWN_HEADERS: Record<string, string> = {
+  'content-type': 'text/markdown; charset=utf-8',
+  'cache-control': 'public, max-age=300',
+  'x-content-type-options': 'nosniff',
+};
+
 interface PageSpec {
   readonly body: () => string;
   readonly headers: Record<string, string>;
@@ -27,7 +33,8 @@ interface PageSpec {
 
 const PAGES: Record<string, PageSpec> = {
   '/': { body: landing, headers: HTML_HEADERS },
-  '/llms.txt': { body: () => onboarding, headers: TEXT_HEADERS },
+  '/llms.txt': { body: () => llmsTxt, headers: TEXT_HEADERS },
+  '/setup.md': { body: () => setupMd, headers: MARKDOWN_HEADERS },
 };
 
 /** Route worker-rendered pages; returns null so static assets handle everything else. */

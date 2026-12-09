@@ -99,6 +99,28 @@ const TS_LINE_START = /^\s*(import|from|const|let|export|interface|return|await|
 const TS_TOKENS = /(&quot;[^&]*&quot;)|\b(import|from|const|let|export|interface|return|await|async)\b/g;
 const PROMPT_LABEL = /^(Email:|Code:|Choose your username:)(.*)$/;
 
+/** Highlight TypeScript and Markdown files in the code viewer without treating `- ` bullets as diffs. */
+export function paintCode(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      const escaped = esc(line);
+      if (line.startsWith('# ')) {
+        return `<span class="kw">${escaped}</span>`;
+      }
+      if (line.trimStart().startsWith('//')) {
+        return `<span class="c">${escaped}</span>`;
+      }
+      if (TS_LINE_START.test(line)) {
+        return escaped.replace(TS_TOKENS, (match, quoted?: string) =>
+          quoted ? `<span class="s">${quoted}</span>` : `<span class="kw">${match}</span>`,
+        );
+      }
+      return escaped.replace(/&quot;[^&]*&quot;/g, (quoted) => `<span class="s">${quoted}</span>`);
+    })
+    .join('\n');
+}
+
 /** Highlight terminal prompts, checkmarks, diffs, comments, TS lines, and quoted strings safely. */
 export function paint(text: string): string {
   return text
