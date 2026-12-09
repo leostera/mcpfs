@@ -286,9 +286,9 @@ export const RUNTIMES: readonly RuntimeSpec[] = [
       'Edit files in /w/<name> (Monaco editor, nested folder tree, multi-tab editing, ⌘P Quick Open, ⌘S secret-scanned save), filter /activity by device:, server:, tool:, or status:error, click any device on /devices to drill in, and inspect any call at /activity/act_….',
   },
   {
-    title: 'Install & self-host CLI',
+    title: 'Install, migrate & self-host CLI',
     detail:
-      'Install via npx mcpfs-cli setup or cargo install mcpfs. Manage your local mount with mcpfs daemon start|stop|restart|status|logs, install skills with mcpfs skill --install, or scaffold your own deployment with mcpfs create-worker.',
+      'Install globally via npm install -g mcpfs-cli or cargo install mcpfs so mcpfs stays on $PATH. Migrate existing MCP configs from Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, and OpenCode via mcpfs setup or mcpfs migrate, manage the mount with mcpfs daemon start|stop|restart|status|logs, install skills with mcpfs skill --install, or self-host with mcpfs create-worker.',
   },
 ];
 

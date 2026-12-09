@@ -5,11 +5,12 @@ import { paint, SESSIONS } from './sessions.ts';
 
 const AGENTS = ['pi', 'claude', 'codex', 'opencode'] as const;
 
-export const SETUP_COMMAND = `npx ${NPM_PACKAGE} setup`;
+export const SETUP_COMMAND = `npm install -g ${NPM_PACKAGE} && mcpfs setup`;
 
 export const QUICKSTART_COMMANDS = [
-  SETUP_COMMAND,
-  'mcpfs add linear https://mcp.linear.app/mcp',
+  `npm install -g ${NPM_PACKAGE}`,
+  'mcpfs setup',
+  'mcpfs migrate',
 ] as const;
 
 export const QUICKSTART_TS = `import linear from "/Volumes/mcpfs/servers/linear/index.ts";
@@ -117,7 +118,7 @@ export function landing(): string {
       </ui-segmented-control>
     </div>
     <div class="runtime-panel" data-runtime-panel="local">
-      <p>Sign in with your email, install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 409+ verified MCP servers or OAuth 2.0 &amp; API-key REST connectors — or run <code>mcpfs add</code> (also available via <code>cargo install mcpfs</code>):</p>
+      <p>Install <code>mcpfs</code> globally (<code>npm install -g mcpfs-cli</code> or <code>cargo install mcpfs</code>) so it stays on your <code>$PATH</code>. Then run <code>mcpfs setup</code> to sign in by email, install the agent skill, mount <code>/Volumes/mcpfs/</code>, auto-detect existing <code>mcp.json</code> configs to migrate, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 409+ verified MCP servers or OAuth 2.0 &amp; API-key REST connectors:</p>
       ${renderCopyBlock(renderQuickstartCommands(), QUICKSTART_COMMANDS.join('\n'), 'Copy setup commands')}
       <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
       ${renderCopyBlock(renderQuickstartTs(), QUICKSTART_TS, 'Copy TypeScript example')}

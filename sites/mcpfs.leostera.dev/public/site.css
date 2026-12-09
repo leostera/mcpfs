@@ -180,11 +180,12 @@ h1 {
   font-size: 14px;
   color: var(--ink-2);
 }
-.install-action { position: relative; display: inline-block; }
+.install-action { position: relative; display: inline-block; max-width: 100%; }
 .install-command {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  max-width: 100%;
   min-height: 28px;
   padding: 4px 10px;
   border: 1px solid var(--hair);
@@ -194,13 +195,14 @@ h1 {
   font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
   font-size: 13px;
   cursor: pointer;
+  overflow-x: auto;
   transition:
     border-color var(--duration-quick) var(--ease-smooth-out),
     transform var(--duration-quick) var(--ease-smooth-out);
 }
 .install-command:hover { border-color: var(--accent); }
 .install-command:active { transform: scale(var(--scale-small)); }
-.install-command code { font: inherit; }
+.install-command code { font: inherit; overflow-wrap: anywhere; text-align: left; }
 
 /* Copy icon <-> checkmark morph (transitions.dev icon swap). */
 .copy-icons {

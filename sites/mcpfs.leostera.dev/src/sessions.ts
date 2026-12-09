@@ -16,11 +16,12 @@ export interface Session {
 export const SESSIONS: readonly Session[] = [
   {
     id: 'setup',
-    title: 'npx mcpfs-cli setup',
+    title: 'mcpfs setup',
     look: 'terminal',
-    name: 'Sign in & open /mcp_servers',
-    caption: 'email sign-in installs the agent skill, mounts /Volumes/mcpfs/, and opens /mcp_servers to connect MCPs in 1 click.',
-    text: `$ npx mcpfs-cli setup
+    name: 'Install, sign in & migrate',
+    caption: 'install mcpfs globally, sign in by email, auto-detect existing MCP configs to migrate, and open /mcp_servers.',
+    text: `$ npm install -g mcpfs-cli
+$ mcpfs setup
 Email: leo@example.com
 ✓ Sent sign-in link and code to leo@example.com
   Click the link in your email, or paste the code below.
@@ -28,12 +29,13 @@ Code: 482-917
 ✓ Signed in as leo@example.com
 Choose your username: leostera
 ✓ Claimed https://leostera.mcpfs.xyz
-✓ Installed agent skill (mcpfs skill)
+✓ Installed agent skill (mcpfs skill --install)
 ✓ Mounted /Volumes/mcpfs — ready for your agents
+✓ Detected 3 remote MCP servers in Claude Code, Cursor & Pi
 ✓ Opened https://leostera.mcpfs.xyz/mcp_servers
 
-$ mcpfs add linear https://mcp.linear.app/mcp
-✓ Connected linear (18 tools ready in /Volumes/mcpfs/servers/linear/)`,
+$ mcpfs migrate
+✓ Migrated linear (18 tools ready in /Volumes/mcpfs/servers/linear/)`,
   },
   {
     id: 'code',

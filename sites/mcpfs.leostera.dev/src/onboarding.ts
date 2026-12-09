@@ -36,16 +36,21 @@ machines, and all your secrets safe on the cloud.
 
 ## Quickstart
 
+Install \`mcpfs\` globally so it stays on \`$PATH\`, then run setup:
+
 \`\`\`sh
-npx mcpfs-cli setup
+npm install -g mcpfs-cli && mcpfs setup
 # or: cargo install mcpfs && mcpfs setup
 \`\`\`
 
 Sign in with your email (1-click link or 6-digit code), auto-install the bundled agent skill
-(\`mcpfs skill --install\`), mount \`/Volumes/mcpfs/\`, and open \`https://<username>.mcpfs.xyz/mcp_servers\`
-to connect any of 409+ live-verified remote MCP servers (searchable by category, with multi-account
-connections) or OAuth 2.0 & API-key REST connectors (Gmail, Google Calendar, Drive, Spotify, Strava,
-GitHub REST, Discord, Slack, Hetzner, Wise, or any custom REST API) — or run \`mcpfs add <name> <url>\`.
+(\`mcpfs skill --install\`), mount \`/Volumes/mcpfs/\`, auto-detect existing \`mcp.json\` / MCP client
+configs (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, OpenCode) to pick which
+remote servers to re-auth and migrate (or run \`mcpfs migrate\` anytime), and open
+\`https://<username>.mcpfs.xyz/mcp_servers\` to connect any of 409+ live-verified remote MCP servers
+(searchable by category, with multi-account connections) or OAuth 2.0 & API-key REST connectors
+(Gmail, Google Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or any
+custom REST API) — or run \`mcpfs add <name> <url>\`.
 
 Execute typed modules from \`/Volumes/mcpfs/servers/\` using \`codemode\`:
 
@@ -95,8 +100,9 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 
 ## CLI commands
 
-- \`npx mcpfs-cli setup\` / \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/mcp_servers\`
-- \`cargo install mcpfs\` — install the native CLI directly from crates.io
+- \`npm install -g mcpfs-cli\` / \`cargo install mcpfs\` — install the \`mcpfs\` CLI globally on \`$PATH\`
+- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, auto-detect existing MCP configs to migrate, and open \`/mcp_servers\`
+- \`mcpfs migrate\` — discover existing \`mcp.json\` / MCP configs (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, OpenCode) and migrate selected remote MCP servers into \`mcpfs\`
 - \`mcpfs create-worker [dir]\` — scaffold a ready-to-deploy self-hosted deployment on your own domain
 - \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
@@ -116,15 +122,18 @@ export const setupMd = `# Set up mcpfs
 Follow these steps with the user to install \`mcpfs\`, sign in, mount \`/Volumes/mcpfs/\`, and connect
 their MCP servers and REST connectors.
 
-## 1. Install and run setup
+## 1. Install \`mcpfs\` globally and run setup
 
-Check whether \`mcpfs\` is already installed (\`mcpfs --help\`). If not, run setup via \`npx\`:
+Install \`mcpfs\` globally first so the \`mcpfs\` binary stays permanently on \`$PATH\` (avoid relying
+on ephemeral \`npx\`):
 
 \`\`\`sh
-npx mcpfs-cli setup
+npm install -g mcpfs-cli
+mcpfs setup
 \`\`\`
 
-Or install via crates.io or the standalone shell installer (macOS arm64/x64, Linux x64/arm64):
+Or install the native binary from crates.io or the standalone shell installer (macOS arm64/x64,
+Linux x64/arm64):
 
 \`\`\`sh
 cargo install mcpfs
@@ -141,10 +150,11 @@ Guide the user through the interactive flow:
 2. Click the 1-click sign-in link sent to their email, or paste the 6-digit code.
 3. On first sign-in, claim their username to get \`https://<username>.mcpfs.xyz\`.
 4. Setup automatically installs the bundled agent skill (\`mcpfs skill --install\`), mounts
-   \`/Volumes/mcpfs/\`, and opens \`https://<username>.mcpfs.xyz/mcp_servers\` where the user can
-   connect any of 409+ live-verified remote MCP servers or OAuth 2.0 & API-key REST connectors
-   (Gmail, Google Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or
-   custom REST APIs).
+   \`/Volumes/mcpfs/\`, auto-detects existing local MCP client configs so the user can pick which
+   remote MCP servers to migrate and re-auth, and opens
+   \`https://<username>.mcpfs.xyz/mcp_servers\` where the user can connect any of 409+ live-verified
+   remote MCP servers or OAuth 2.0 & API-key REST connectors (Gmail, Google Calendar, Drive,
+   Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom REST APIs).
 5. Point out the rest of the web dashboard:
    - \`/agents\` & \`/agents/new\` — 4-step cloud agent setup (connect Cloudflare, Claude, and OpenAI / Codex once in **Settings → Providers**)
    - \`/skills\` — shared \`SKILL.md\` guides and scripts
@@ -152,16 +162,28 @@ Guide the user through the interactive flow:
    - \`/devices\` & \`/activity\` (\`/activity/act_<base62>\`) — device management and searchable call logs (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`)
    - \`/settings\` — account-level AI providers and session revocation
 
-## 2. Connect an MCP server from the CLI (optional)
+## 2. Discover & migrate existing MCP configs
 
-You can also connect any MCP server directly from the terminal (OAuth opens in the browser and
-polls automatically; also supports \`--header\`, 1Password \`op://\`, and \`--cf-access\`):
+Check the user's machine for existing \`mcp.json\` and MCP client configs across **Claude Code,
+Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, and OpenCode**, and offer to migrate their
+remote MCP servers into \`mcpfs\`:
+
+\`\`\`sh
+mcpfs migrate
+\`\`\`
+
+- \`mcpfs setup\` auto-detects these configs during onboarding and lets the user select which remote
+  servers to migrate and re-authenticate cleanly in the cloud (so plaintext API keys and tokens can
+  be removed from local config files).
+- Run \`mcpfs migrate\` anytime later to scan for additional clients or newly added remote servers.
+- You can also connect any remote MCP server directly from the terminal (OAuth opens in the browser
+  and polls automatically; also supports \`--header\`, 1Password \`op://\`, and \`--cf-access\`):
 
 \`\`\`sh
 mcpfs add linear https://mcp.linear.app/mcp
 \`\`\`
 
-Adding a server or REST connector compiles its tools into typed TypeScript modules under
+Migrating or adding a server compiles its tools into typed TypeScript modules under
 \`/Volumes/mcpfs/servers/<name>/\`.
 
 ## 3. Execute tools via \`codemode\`
@@ -196,7 +218,9 @@ Agents, Grokbot, Claude Desktop/iOS, ChatGPT), configure one single personal MCP
 
 ## CLI commands
 
-- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/mcp_servers\`
+- \`npm install -g mcpfs-cli\` / \`cargo install mcpfs\` — install \`mcpfs\` globally on \`$PATH\`
+- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, auto-detect existing MCP configs to migrate, and open \`/mcp_servers\`
+- \`mcpfs migrate\` — discover existing \`mcp.json\` / MCP configs (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, OpenCode) and migrate selected remote MCP servers into \`mcpfs\`
 - \`mcpfs create-worker [dir]\` — scaffold a ready-to-deploy self-hosted deployment on your own domain
 - \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials

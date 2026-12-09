@@ -8,13 +8,14 @@ Mount 409+ verified remote MCP servers and OAuth 2.0 / API-key REST connectors a
 
 ## Quickstart
 
-Install and sign in with one command (via npm or crates.io):
+Install `mcpfs` globally so it stays on your `$PATH` (via npm or crates.io), then run `mcpfs setup`:
 
 ```bash
-npx mcpfs-cli setup
+npm install -g mcpfs-cli
+mcpfs setup
 ```
 
-Or install the native binary from crates.io:
+Or install the native binary directly from crates.io:
 
 ```bash
 cargo install mcpfs
@@ -24,7 +25,15 @@ mcpfs setup
 During setup:
 1. Enter your email and confirm via the 1-click link or 6-digit code.
 2. Claim your username (`https://<username>.mcpfs.xyz`) on first sign-in.
-3. `mcpfs` installs its bundled agent skill (`mcpfs skill --install`), mounts `/Volumes/mcpfs/`, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect any of **409+ live-verified remote MCP servers** or **OAuth 2.0 & API-key REST connectors** in one click.
+3. `mcpfs` installs its bundled agent skill (`mcpfs skill --install`), mounts `/Volumes/mcpfs/`, **auto-detects existing `mcp.json` / MCP client configs** so you can pick which remote MCP servers to migrate and re-auth, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect any of **409+ live-verified remote MCP servers** or **OAuth 2.0 & API-key REST connectors** in one click.
+
+### Migrate existing MCP configs
+
+Already using MCP servers in **Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, or OpenCode**? `mcpfs setup` auto-detects them during onboarding, or you can run `mcpfs migrate` anytime to discover existing configs, select which remote MCP servers to move into `mcpfs`, and re-authenticate them cleanly in the cloud:
+
+```bash
+mcpfs migrate
+```
 
 You can also connect any MCP server directly from your terminal:
 
@@ -115,8 +124,9 @@ return { count: urgent.length };
 
 | Command | What it does |
 | --- | --- |
-| `npx mcpfs-cli setup` / `mcpfs setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, and open `/mcp_servers` |
-| `cargo install mcpfs` | Install the native `mcpfs` CLI directly from crates.io |
+| `npm install -g mcpfs-cli` / `cargo install mcpfs` | Install the `mcpfs` CLI globally so it stays on `$PATH` |
+| `mcpfs setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, auto-detect existing MCP configs to migrate, and open `/mcp_servers` |
+| `mcpfs migrate` | Discover existing `mcp.json` / MCP client configs (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, OpenCode) and migrate selected remote MCP servers into `mcpfs` |
 | `mcpfs create-worker [dir]` | Scaffold a ready-to-deploy self-hosted deployment on your own domain |
 | `mcpfs add <name> <url>` | Connect an MCP server (OAuth auto-open/poll, `--header`, `op://`, `--cf-access`) |
 | `mcpfs rm <name>` | Disconnect an MCP server and delete its stored credentials |

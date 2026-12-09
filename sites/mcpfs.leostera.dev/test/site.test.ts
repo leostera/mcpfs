@@ -65,7 +65,9 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
     '/devices',
     '/activity',
     '/settings',
+    'npm install -g mcpfs-cli',
     'cargo install mcpfs',
+    'mcpfs migrate',
     'mcpfs daemon start|stop|restart|status|logs',
     'mcpfs skill --install',
     'mcpfs create-worker',
@@ -78,7 +80,7 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
   expect(page).toContain('git clone');
   expect(page).toContain(REPO_URL);
   expect(page).toContain(`https://www.npmjs.com/package/${NPM_PACKAGE}`);
-  expect(page).toContain(SETUP_COMMAND);
+  expect(page).toContain(esc(SETUP_COMMAND));
 
   // ui-sdk primitives: segmented control, vertical tabs with indicator, and expandable tree.
   expect(page).toContain('<ui-segmented-control');
@@ -91,8 +93,9 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
 
   // Quickstart + TypeScript codemode snippet.
   expect(QUICKSTART_COMMANDS).toEqual([
-    'npx mcpfs-cli setup',
-    'mcpfs add linear https://mcp.linear.app/mcp',
+    'npm install -g mcpfs-cli',
+    'mcpfs setup',
+    'mcpfs migrate',
   ]);
   for (const cmd of QUICKSTART_COMMANDS) {
     expect(page).toContain(esc(cmd));
@@ -153,7 +156,8 @@ test('user-facing CLI walkthrough outputs show setup, codemode, Cloud Code Mode 
   expect(setupSession).toBeDefined();
   if (!setupSession) return;
 
-  expect(setupSession.text).toContain('$ npx mcpfs-cli setup');
+  expect(setupSession.text).toContain('$ npm install -g mcpfs-cli');
+  expect(setupSession.text).toContain('$ mcpfs setup');
   expect(setupSession.text).toContain('Email:');
   expect(setupSession.text).toContain('Click the link in your email, or paste the code below.');
   expect(setupSession.text).toContain('Choose your username:');
@@ -161,7 +165,7 @@ test('user-facing CLI walkthrough outputs show setup, codemode, Cloud Code Mode 
   expect(setupSession.text).toContain('mcpfs skill');
   expect(setupSession.text).toContain('https://leostera.mcpfs.xyz/mcp_servers');
   expect(setupSession.text).toContain('/Volumes/mcpfs');
-  expect(setupSession.text).toContain('$ mcpfs add linear https://mcp.linear.app/mcp');
+  expect(setupSession.text).toContain('$ mcpfs migrate');
 
   const hostedSession = SESSIONS.find((s) => s.id === 'hosted');
   expect(hostedSession).toBeDefined();
@@ -202,7 +206,9 @@ test('llms.txt is a complete plain-text version of the v0.4.0 site with zero inf
     '/devices',
     '/activity/act_<base62>',
     '/settings',
+    'npm install -g mcpfs-cli',
     'cargo install mcpfs',
+    'mcpfs migrate',
     'mcpfs create-worker',
     'mcpfs daemon start|stop|restart|status|logs',
   ]) {
@@ -227,8 +233,13 @@ test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_
 
   const text = await response.text();
   expect(text).toContain('# Set up mcpfs');
-  expect(text).toContain('npx mcpfs-cli setup');
+  expect(text).toContain('npm install -g mcpfs-cli');
   expect(text).toContain('cargo install mcpfs');
+  expect(text).toContain('mcpfs setup');
+  expect(text).toContain('mcpfs migrate');
+  for (const client of ['Claude Code', 'Claude Desktop', 'Cursor', 'Codex', 'VS Code', 'Windsurf', 'Pi', 'OpenCode']) {
+    expect(text).toContain(client);
+  }
   expect(text).toContain('mcpfs skill --install');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp_servers');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp');
@@ -240,6 +251,7 @@ test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   for (const cmd of [
     'mcpfs setup',
+    'mcpfs migrate',
     'mcpfs create-worker',
     'mcpfs add',
     'mcpfs rm',
@@ -322,7 +334,7 @@ test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look 
   expect(runtimes).toContain('Cloud Code Mode (/mcp)');
   expect(runtimes).toContain('Cloud agents &amp; providers');
   expect(runtimes).toContain('Workspaces IDE &amp; Activity log');
-  expect(runtimes).toContain('Install &amp; self-host CLI');
+  expect(runtimes).toContain('Install, migrate &amp; self-host CLI');
 
   const safety = renderSafetyList();
   expect(safety).toContain('Encrypted in the cloud');

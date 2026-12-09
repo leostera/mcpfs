@@ -18,7 +18,7 @@ interface OnboardDialogProps {
 export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps) {
   const cloudPrompt = `Connect to my mcpfs server at ${mcpUrl} and list my available tools.`;
   const localPrompt =
-    "Set up mcpfs on this machine: run npx mcpfs-cli setup, install the agent skill with mcpfs skill --install, and use /Volumes/mcpfs/servers via codemode.";
+    "Set up mcpfs on this machine: install it globally with npm install -g mcpfs-cli (or cargo install mcpfs), run mcpfs setup (which installs the skill and auto-detects existing MCP configs to migrate), or run mcpfs migrate to move remote MCP servers from Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, and OpenCode into mcpfs, then use /Volumes/mcpfs/servers via codemode.";
 
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
