@@ -347,6 +347,33 @@ async function tryHandleServerRoutes(
     return Response.json(res);
   }
 
+  const toolsMatch = /^\/api\/servers\/([^/]+)\/tools$/.exec(url.pathname);
+  if (toolsMatch && request.method === "GET") {
+    const serverName = parseServerPathParam(toolsMatch[1]);
+    const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    if (auth.allowedServers !== undefined && !auth.allowedServers.includes(serverName)) {
+      throw new HttpError(403, `Device session is not allowed to view tools for server "${serverName}"`);
+    }
+    const catalog = unwrapDoResult(
+      await auth.stub.queryToolCatalog(
+        auth.userId,
+        { mode: "search", query: "", limit: 200 },
+        url.origin,
+        [serverName],
+      ),
+    );
+    const hits = "tools" in catalog ? catalog.tools : [];
+    const total = "totalMatches" in catalog ? catalog.totalMatches : hits.length;
+    return Response.json({
+      server: serverName,
+      total,
+      tools: hits.map((t) => ({
+        name: t.tool,
+        description: t.description,
+      })),
+    });
+  }
+
   const oauthClientMatch = /^\/api\/servers\/([^/]+)\/oauth-client$/.exec(url.pathname);
   if (oauthClientMatch && request.method === "POST") {
     const serverName = parseServerPathParam(oauthClientMatch[1]);
@@ -1197,6 +1224,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],
   [/^\/api\/servers\/[^/]+\/sign-in$/, ["POST"]],
   [/^\/api\/servers\/[^/]+$/, ["POST", "DELETE"]],

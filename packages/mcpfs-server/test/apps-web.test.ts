@@ -4,7 +4,12 @@ vi.mock("cloudflare:workers", () => ({
   DurableObject: class DurableObject {},
 }));
 
-import { CURATED_MCP_APPS } from "../src/account/apps-catalog";
+import {
+  CURATED_MCP_APPS,
+  findCuratedAppByUrl,
+  normalizeMcpUrl,
+  suggestNextConnectionAlias,
+} from "../src/account/apps-catalog";
 import {
   generateWebHandoffToken,
   parseWebHandoffToken,
@@ -357,9 +362,83 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(authedHtml).toContain('"authenticated":true');
     expect(authedHtml).toContain('"username":"alice"');
     expect(authedHtml).toContain("https://alice.mcpfs.xyz/mcp");
+    expect(authedHtml).toContain("apps-layout");
+    expect(authedHtml).toContain("apps-sidebar");
+    expect(authedHtml).toContain("apps-grid");
+    expect(authedHtml).toContain("Add another account / profile");
+    expect(authedHtml).toContain('"label":"Developer"');
+    expect(authedHtml).toContain('"label":"Productivity"');
+    expect(authedHtml).toContain('"label":"Design"');
+    expect(authedHtml).toContain('"label":"AI \\u0026 Data"');
     for (const app of CURATED_MCP_APPS) {
       expect(authedHtml).toContain(`"name":"${app.name}"`);
     }
+  });
+
+  it("normalizes upstream MCP URLs for multi-connection grouping, suggests aliases, and serves /api/servers/:name/tools", async () => {
+    expect(normalizeMcpUrl("https://MCP.CLOUDFLARE.COM:443/mcp/")).toBe("https://mcp.cloudflare.com/mcp");
+    expect(findCuratedAppByUrl("https://api.githubcopilot.com/mcp")?.id).toBe("github");
+    expect(findCuratedAppByUrl("https://api.githubcopilot.com/mcp/")?.id).toBe("github");
+    expect(findCuratedAppByUrl("https://custom.example.com/mcp")).toBeNull();
+
+    expect(suggestNextConnectionAlias("linear", [])).toBe("linear");
+    expect(suggestNextConnectionAlias("linear", ["linear"])).toBe("linear-work");
+    expect(suggestNextConnectionAlias("linear", ["linear", "linear-work"])).toBe("linear-2");
+    expect(suggestNextConnectionAlias("linear", ["linear", "linear-work", "linear-2"])).toBe("linear-3");
+
+    const webToken = generateDeviceToken("alice");
+    const scopedToken = generateDeviceToken("alice");
+    const stub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok) =>
+        tok === webToken
+          ? { deviceId: "web-1", deviceName: "Web browser", userId: "alice" }
+          : tok === scopedToken
+            ? { deviceId: "scoped-1", deviceName: "sandbox", userId: "alice", allowedServers: ["cf"] }
+            : null,
+      ),
+      queryToolCatalog: vi.fn(async (_userId, _query, _origin, scopedServers) => ({
+        ok: true as const,
+        value: {
+          totalMatches: 1,
+          tools: [
+            {
+              server: scopedServers?.[0] ?? "cf",
+              tool: "list_zones",
+              description: "List Cloudflare DNS zones",
+            },
+          ],
+        },
+      })),
+    });
+
+    const toolsRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/servers/cf-work/tools", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(toolsRes.status).toBe(200);
+    expect(await toolsRes.json()).toEqual({
+      server: "cf-work",
+      total: 1,
+      tools: [
+        {
+          name: "list_zones",
+          description: "List Cloudflare DNS zones",
+        },
+      ],
+    });
+
+    // Scoped device cannot inspect tools of disallowed server
+    const blockedRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/servers/cf-work/tools", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(blockedRes.status).toBe(403);
   });
 
   it("supports direct browser email sign-in via /api/auth/start (web: true) and /auth/click", async () => {
