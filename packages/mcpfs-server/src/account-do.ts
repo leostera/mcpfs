@@ -243,7 +243,6 @@ interface CountRow {
 
 /** SQLite-backed per-user Durable Object (`Account.getByName(username)`). */
 export class Account extends DurableObject<Env> {
-  private readonly alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>;
   private readonly runtime: {
     readonly locks: {
       readonly sync: AsyncMutex;
@@ -257,6 +256,7 @@ export class Account extends DurableObject<Env> {
         syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
       }>
     >;
+    readonly alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>;
     readonly rpcLimiter: DeviceConcurrencyLimiter;
     readonly refreshing: Map<string, Promise<OAuthGrant | null>>;
   };
@@ -285,20 +285,7 @@ export class Account extends DurableObject<Env> {
       },
     });
 
-    this.runtime = {
-      locks: {
-        sync: new AsyncMutex(),
-        repoInit: new AsyncMutex(),
-        session: new AsyncMutex(),
-        audit: new AsyncMutex(),
-      },
-      scheduler,
-      ops,
-      rpcLimiter: new DeviceConcurrencyLimiter(MAX_CONCURRENT_RPC_PER_DEVICE),
-      refreshing: new Map<string, Promise<OAuthGrant | null>>(),
-    };
-
-    this.alarms = new DurabilityAlarms({
+    const alarms = new DurabilityAlarms({
       scheduler,
       channel: "account-maintenance",
       retries: { maxAttempts: 50 },
@@ -314,13 +301,13 @@ export class Account extends DurableObject<Env> {
               .toArray();
             pruneExpiredSessionsAndPauseAgentsAtomic(this.ctx.storage, nowMs);
             closeExpiredDeviceSockets(this.ctx, expiredRows);
-            await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
+            await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "sessions");
           });
         },
         refreshOAuthGrants: async () => {
           const meta = readAccountMetaRow(this.ctx.storage.sql);
           if (!meta || !meta.self_origin) {
-            await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
+            await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
             return;
           }
           const selfOrigin = meta.self_origin;
@@ -340,21 +327,35 @@ export class Account extends DurableObject<Env> {
           await Promise.all(
             dueRows.map((row) => this.renewOAuthGrant(meta.user_id, row, selfOrigin, false)),
           );
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
         },
         pruneCallLog: async () => {
           this.ctx.storage.sql.exec(
             "DELETE FROM call_log WHERE at_ms <= ?",
             Date.now() - CALL_LOG_RETENTION_MS,
           );
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "audit");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "audit");
         },
         prunePendingOAuth: async () => {
           pruneExpiredPendingOAuthRows(this.ctx.storage.sql, Date.now());
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "pendingOAuth");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "pendingOAuth");
         },
       },
     });
+
+    this.runtime = {
+      locks: {
+        sync: new AsyncMutex(),
+        repoInit: new AsyncMutex(),
+        session: new AsyncMutex(),
+        audit: new AsyncMutex(),
+      },
+      scheduler,
+      ops,
+      alarms,
+      rpcLimiter: new DeviceConcurrencyLimiter(MAX_CONCURRENT_RPC_PER_DEVICE),
+      refreshing: new Map<string, Promise<OAuthGrant | null>>(),
+    };
 
     if (typeof this.ctx.setWebSocketAutoResponse === "function") {
       this.ctx.setWebSocketAutoResponse(
@@ -365,7 +366,7 @@ export class Account extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
       ensureAccountOwnerSchema(this.ctx.storage.sql);
-      await reconcileAccountDurability(this.ctx.storage, this.alarms, this.runtime.ops);
+      await reconcileAccountDurability(this.ctx.storage, this.runtime.alarms, this.runtime.ops);
     });
   }
 
@@ -396,7 +397,7 @@ export class Account extends DurableObject<Env> {
 
   override async alarm(info?: AlarmInvocationInfo): Promise<void> {
     await this.runtime.scheduler.alarm(info);
-    await healFailedMaintenanceAlarms(this.ctx.storage.sql, this.alarms);
+    await healFailedMaintenanceAlarms(this.ctx.storage.sql, this.runtime.alarms);
   }
 
   async login(
@@ -427,7 +428,7 @@ export class Account extends DurableObject<Env> {
         const targetExpiry = computeEarliestPruneTarget(prevEarliest, expiresAtMs);
         const alarmAt = computeNextPruneAlarmTime(targetExpiry, now);
         if (alarmAt !== null) {
-          await this.alarms.pruneExpiredSessions(alarmAt);
+          await this.runtime.alarms.pruneExpiredSessions(alarmAt);
         }
 
         insertDeviceSessionAtomic(this.ctx.storage, {
@@ -483,7 +484,7 @@ export class Account extends DurableObject<Env> {
       | { readonly accessToken: string; readonly expiresIn: number; readonly deviceId: string }
     >
   > {
-    const armPending = (atMs: number) => this.alarms.prunePendingOAuth(atMs);
+    const armPending = (atMs: number) => this.runtime.alarms.prunePendingOAuth(atMs);
     return captureDoResult(async () => {
       await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
       if (action.mode === "create") {
@@ -518,7 +519,7 @@ export class Account extends DurableObject<Env> {
         const prevEarliest = queryEarliestSessionExpiry(this.ctx.storage.sql);
         const alarmAt = computeNextPruneAlarmTime(computeEarliestPruneTarget(prevEarliest, newExpiresAtMs), now);
         if (alarmAt !== null) {
-          await this.alarms.pruneExpiredSessions(alarmAt);
+          await this.runtime.alarms.pruneExpiredSessions(alarmAt);
         }
         const exchanged = consumeAndExchangeOAuthCodeAtomic(this.ctx.storage, {
           codeHash: action.codeHash,
@@ -560,7 +561,7 @@ export class Account extends DurableObject<Env> {
         const tokenHash = await sha256Hex(handoffToken);
         await armPendingOAuthPruneAlarm(
           this.ctx.storage.sql,
-          (atMs) => this.alarms.prunePendingOAuth(atMs),
+          (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
           expiresAtMs,
           now,
         );
@@ -640,7 +641,7 @@ export class Account extends DurableObject<Env> {
     if (renewedExpiresAtMs !== null) {
       const nextEarliest = queryEarliestSessionExpiry(this.ctx.storage.sql);
       if (nextEarliest !== null) {
-        await this.alarms.pruneExpiredSessions(nextEarliest);
+        await this.runtime.alarms.pruneExpiredSessions(nextEarliest);
       }
     }
     const allowedServers = parseStoredAllowedServers(row.allowed_servers_json);
@@ -667,7 +668,7 @@ export class Account extends DurableObject<Env> {
         closeRevokedDeviceWebSockets(this.ctx, { kind: "device", deviceId });
         emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date().toISOString(), deviceId, effect: "revoked" });
         try {
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "sessions");
         } catch {
           // Previously armed earlier alarm still fires and self-cleans safely.
         }
@@ -689,9 +690,9 @@ export class Account extends DurableObject<Env> {
       }
       try {
         if (exceptDeviceId) {
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "sessions");
         } else {
-          await this.alarms.pruneExpiredSessions.cancel();
+          await this.runtime.alarms.pruneExpiredSessions.cancel();
         }
       } catch {
         // Previously armed alarm still fires and self-cleans safely.
@@ -816,7 +817,7 @@ export class Account extends DurableObject<Env> {
         return stagePendingConnectorOAuthServer({
           storage: this.ctx.storage,
           env: this.env,
-          armPruneAlarm: (atMs) => this.alarms.prunePendingOAuth(atMs),
+          armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
           userId,
           serverName: name,
           connectorConfig,
@@ -852,7 +853,7 @@ export class Account extends DurableObject<Env> {
             return stagePendingOAuthServer({
               storage: this.ctx.storage,
               env: this.env,
-              armPruneAlarm: (atMs) => this.alarms.prunePendingOAuth(atMs),
+              armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
               userId,
               serverName: name,
               url: effectiveUrl,
@@ -887,7 +888,7 @@ export class Account extends DurableObject<Env> {
       });
       if (urlChanged) {
         try {
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
         } catch {
           // Existing alarm will self-clean safely.
         }
@@ -909,7 +910,7 @@ export class Account extends DurableObject<Env> {
           const prep = await prepareOAuthForServerRow(
             this.ctx.storage,
             this.env,
-            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
             userId,
             name,
             selfOrigin,
@@ -944,7 +945,7 @@ export class Account extends DurableObject<Env> {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
       try {
-        await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
+        await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
       } catch {
         // Previously armed earlier alarm still fires and self-cleans safely.
       }
@@ -991,7 +992,7 @@ export class Account extends DurableObject<Env> {
         const prep = await prepareOAuthForServerRow(
           this.ctx.storage,
           this.env,
-          (atMs) => this.alarms.prunePendingOAuth(atMs),
+          (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
           userId,
           name,
           selfOrigin,
@@ -1022,7 +1023,7 @@ export class Account extends DurableObject<Env> {
       const codeVerifier = generatePkceVerifier();
       await armPendingOAuthPruneAlarm(
         this.ctx.storage.sql,
-        (atMs) => this.alarms.prunePendingOAuth(atMs),
+        (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
         expiresAtMs,
         now,
       );
@@ -1074,7 +1075,7 @@ export class Account extends DurableObject<Env> {
       return prepareOAuthForServerRow(
         this.ctx.storage,
         this.env,
-        (atMs) => this.alarms.prunePendingOAuth(atMs),
+        (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
         userId,
         name,
         selfOrigin,
@@ -1255,7 +1256,7 @@ export class Account extends DurableObject<Env> {
         if (flowId) {
           await recordTerminalPendingStatus(
             this.ctx.storage.sql,
-            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
             { flowId, status: "failed", error: errMsg, nowMs: now },
           );
         }
@@ -1329,7 +1330,7 @@ export class Account extends DurableObject<Env> {
         if (flowId) {
           await recordTerminalPendingStatus(
             this.ctx.storage.sql,
-            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
             { flowId, status: "failed", error: msg, nowMs: now },
           );
         }
@@ -1351,7 +1352,7 @@ export class Account extends DurableObject<Env> {
         const targetExpiry = computeEarliestPruneTarget(prevEarliest, grant.expiresAtMs);
         const alarmAt = computeNextOAuthRefreshAlarmTime(targetExpiry, now);
         if (alarmAt !== null) {
-          await this.alarms.refreshOAuthGrants(alarmAt);
+          await this.runtime.alarms.refreshOAuthGrants(alarmAt);
         }
       }
 
@@ -1433,7 +1434,7 @@ export class Account extends DurableObject<Env> {
       if (flowId) {
         await recordTerminalPendingStatus(
           this.ctx.storage.sql,
-          (atMs) => this.alarms.prunePendingOAuth(atMs),
+          (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
           {
             flowId,
             status: "ready",
@@ -1573,10 +1574,10 @@ export class Account extends DurableObject<Env> {
   }
 
   async agents(userId: string, action: AgentAction, selfOrigin: string): Promise<DoResult<AgentActionResult>> {
-    const reschedule = () => rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions").catch(ignoreError);
+    const reschedule = () => rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "sessions").catch(ignoreError);
     const res = await captureDoResult(() => executeAccountAgentAction({
       storage: this.ctx.storage, env: this.env, sessionLock: this.runtime.locks.session,
-      armPruneSessions: (atMs) => this.alarms.pruneExpiredSessions(atMs),
+      armPruneSessions: (atMs) => this.runtime.alarms.pruneExpiredSessions(atMs),
       rescheduleSessionsAlarm: reschedule, userId, action, selfOrigin,
     }));
     if (res.ok) {
@@ -1599,7 +1600,7 @@ export class Account extends DurableObject<Env> {
   ): Promise<DoResult<McpToolCallResult>> {
     const deviceId = caller?.deviceId ?? "unknown";
     const executeUpstream = () => this.executeUpstreamToolCall(userId, input, selfOrigin);
-    const armPruneCallLog = (atMs: number) => this.alarms.pruneCallLog(atMs);
+    const armPruneCallLog = (atMs: number) => this.runtime.alarms.pruneCallLog(atMs);
     const res = await captureDoResult(() =>
       this.runtime.rpcLimiter.run(deviceId, () =>
         runAuditedRpcCall({
@@ -1726,7 +1727,7 @@ export class Account extends DurableObject<Env> {
       const signInUrl = canBuildLink
         ? await createOAuthFlowLinkRow(
             this.ctx.storage.sql,
-            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
             userId,
             targetRow.name,
             selfOrigin,
@@ -1767,7 +1768,7 @@ export class Account extends DurableObject<Env> {
       return executeConnectorRpc({
         storage: this.ctx.storage,
         env: this.env,
-        armPrunePendingOAuth: (atMs) => this.alarms.prunePendingOAuth(atMs),
+        armPrunePendingOAuth: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
         userId,
         targetRow,
         targetServer,
@@ -1791,7 +1792,7 @@ export class Account extends DurableObject<Env> {
         return handleUpstreamRpcAuthRequired({
           storage: this.ctx.storage,
           env: this.env,
-          armPrunePendingOAuth: (atMs) => this.alarms.prunePendingOAuth(atMs),
+          armPrunePendingOAuth: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
           renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
           targetRow,
           input,
@@ -1847,7 +1848,7 @@ export class Account extends DurableObject<Env> {
         row.oauth_generation,
         "OAuth grant expired without refresh token",
       );
-      await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
+      await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
       return null;
     }
 
@@ -1858,7 +1859,7 @@ export class Account extends DurableObject<Env> {
 
     const attempt = executeSingleOAuthRefresh({
       sql: this.ctx.storage.sql,
-      rescheduleOAuthAlarm: () => rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth"),
+      rescheduleOAuthAlarm: () => rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth"),
       env: this.env,
       userId,
       serverName: row.name,

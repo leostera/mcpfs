@@ -20,10 +20,10 @@ import {
   resolveAccountUrl,
   timingSafeEqualHex,
   type AuthEmailMessage,
-} from "../src/email-auth";
-import { handleWorkerRequest, type AccountStub, type DirectoryStub } from "../src/index";
-import { generateDeviceToken } from "../src/secrets";
-import { HttpError, isRecord } from "../src/types";
+} from "../../src/email-auth";
+import { handleWorkerRequest, type AccountStub, type DirectoryStub } from "../../src/index";
+import { generateDeviceToken } from "../../src/secrets";
+import { HttpError, isRecord } from "../../src/types";
 
 function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
   const unimplemented = () => {

@@ -3,8 +3,8 @@ import {
   authenticateControlPlane,
   clearJwksCache,
   isFixtureEnabled,
-} from "../src/auth";
-import { HttpError, parseServerUpsertInput } from "../src/types";
+} from "../../src/auth";
+import { HttpError, parseServerUpsertInput } from "../../src/types";
 
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = "";
