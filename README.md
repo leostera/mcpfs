@@ -9,8 +9,7 @@ Instead of stuffing 50,000+ tokens of MCP tool definitions into every agent prom
 ## Quickstart
 
 ```bash
-npm i -g mcpfs-cli
-mcpfs login https://mcpfs.yourdomain.com
+npx mcpfs-cli setup
 mcpfs add linear https://mcp.linear.app/mcp
 ```
 
@@ -70,7 +69,7 @@ Inspired by [Varlock](https://github.com/dmno-dev/varlock), `mcpfs` separates to
 
 | Command | What it does |
 | --- | --- |
-| `mcpfs login <worker-url>` | Authenticate, store device token in Keychain, start `mcpfsd` on `/Volumes/mcpfs/` |
+| `npx mcpfs-cli setup` | Sign in by email (magic link or code), claim your username, and mount `/Volumes/mcpfs/` |
 | `mcpfs add <name> <mcp-url>` | Register an MCP server on Cloudflare and compile `/Volumes/mcpfs/servers/<name>/` |
 | `mcpfs ls` | List registered MCP servers and sync status |
 | `mcpfs sync` | Force re-discovery and re-compilation of `servers/` |

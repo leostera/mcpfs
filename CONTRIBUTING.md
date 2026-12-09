@@ -1,12 +1,12 @@
 # Contributing to mcpfs
 
-Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloudflare Worker backend (TypeScript), the native volume daemon & CLI (Go), formal models (Spock), and the public site.
+Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloudflare Worker backend (TypeScript), the native volume daemon & CLI (Rust + `tokio` + `nfsserve`), formal models (Spock), and the public site.
 
 ## Prerequisites
 
 - **Node.js 22.6+** (native TypeScript execution is used by generated `/Volumes/mcpfs/` modules and smoke tests)
 - **pnpm** (workspace package manager; `cf` CLI is installed as a project devDependency — use `pnpm exec cf`)
-- **Go 1.23+** (builds `mount/` → `bin/mcpfs`)
+- **Rust (stable)** with **`cargo gc`** (builds `mount/` → `bin/mcpfs`)
 - **git** with **`git twig`** for linked worktrees
 - **`spock`** (`~/.local/bin/spock`) — formal model checker for `specs/*.spock`
 - **`semguard`** (`~/.local/bin/semguard`) — static invariant checker (`semguard.toml`)
@@ -15,12 +15,12 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 
 ```text
 .
-├── cloudflare.config.ts         # Cloudflare cf CLI config (Worker + Artifacts + AccountDO)
-├── src/                         # Worker, AccountDO, projector, Artifacts sync, auth, secrets
-├── test/                        # Vitest unit & integration tests
-├── scripts/                     # End-to-end smokes (smoke-e2e.ts, smoke-volume.ts)
-├── mount/                       # Go daemon (mcpfsd), NFSv3 filesystem, CLI, Go tests
-├── packages/mcpfs-cli/          # npm package wrapper for mcpfs-cli
+├── cloudflare.config.ts         # Cloudflare cf CLI config (Worker + Artifacts + AccountDO + DirectoryDO)
+├── src/                         # Worker, AccountDO, DirectoryDO, projector, Artifacts sync, auth, secrets
+├── test/                        # Vitest unit, integration, and vitest-spock conformance tests
+├── scripts/                     # End-to-end smokes (smoke-e2e.ts, smoke-volume.ts) and npm packaging
+├── mount/                       # Rust daemon (mcpfsd), NFSv3 filesystem, CLI, DST, loom & spock_trace tests
+├── npm/mcpfs-cli/               # Fat npm package template (all platform binaries, self-optimizing launcher)
 ├── sites/mcpfs.leostera.dev/    # Documentation & landing site (Vite + cf CLI)
 ├── specs/                       # Spock formal specs
 └── semguard.toml                # SemGuard project invariant rules
@@ -33,10 +33,10 @@ pnpm install
 pnpm types
 ```
 
-Build the native `mcpfs` binary:
+Build the native `mcpfs` binary (always via `cargo gc`):
 
 ```bash
-cd mount && go build -o ../bin/mcpfs .
+cd mount && cargo gc build --release && cp target/release/mcpfs ../bin/mcpfs
 ```
 
 Run the local Cloudflare Worker + local Artifacts store:
@@ -56,16 +56,18 @@ pnpm --dir sites/mcpfs.leostera.dev dev
 Every change merged to `main` must pass all gates cleanly:
 
 ```bash
-# 1. TypeScript types & unit tests
+# 1. TypeScript types, unit tests & vitest-spock conformance
 pnpm types
 pnpm typecheck
 pnpm test
 
-# 2. Go daemon & CLI tests
-(cd mount && go test -race ./...)
+# 2. Rust daemon & CLI tests, DST, spock_trace conformance & loom concurrency model checking
+(cd mount && cargo gc test --workspace)
+(cd mount && RUSTFLAGS='--cfg loom' cargo gc test -p mcpfs-sync-core --lib)
+(cd mount && cargo gc clippy --workspace --all-targets)
 
 # 3. Formal specs & static invariants (must be 0 violations)
-~/.local/bin/spock specs/*.spock
+~/.local/bin/spock test specs
 ~/.local/bin/semguard check
 
 # 4. End-to-end live Worker + volume smoke tests
