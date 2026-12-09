@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{CliConfig, resolve_server_url, validate_name};
+use crate::config::{CliConfig, ResourceKind, validate_name};
 use crate::keychain::{TokenStore, token_account_for_config};
 
 #[derive(Debug, thiserror::Error)]
@@ -51,8 +52,8 @@ pub enum AuthCompleteResponse {
     #[serde(rename_all = "camelCase")]
     Authenticated {
         username: String,
+        #[serde(default)]
         account_url: String,
-        api_base: String,
         token: String,
         #[serde(default)]
         expires_at: String,
@@ -210,6 +211,46 @@ pub struct RpcRequest {
     pub arguments: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AuthCodeCompletion<'a> {
+    pub email: &'a str,
+    pub code: &'a str,
+    pub device_name: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UsernameClaimCompletion<'a> {
+    pub claim_token: &'a str,
+    pub username: &'a str,
+    pub device_name: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPolicy {
+    SyncNow,
+    SkipSync,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AddServerRequest<'a> {
+    pub name: &'a str,
+    pub server_url: &'a str,
+    pub headers: &'a BTreeMap<String, String>,
+    pub sync_policy: SyncPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Blocking,
+    Background,
+}
+
 /// Abstraction for lazy workspace provisioning (`POST /api/workspaces/:name`),
 /// enabling deterministic mocks in unit and simulation tests.
 #[async_trait]
@@ -221,16 +262,34 @@ pub trait WorkspaceProvisioner: Send + Sync {
 /// Abstraction for `/rpc` forwarding from the local Unix socket to `<worker>/api/rpc`.
 #[async_trait]
 pub trait RpcForwarder: Send + Sync {
-    async fn call_rpc(&self, req: &RpcRequest) -> Result<(u16, Vec<u8>)>;
+    async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse>;
+}
+
+struct HttpHeader<'a> {
+    name: &'a str,
+    value: String,
+}
+
+struct RawHttpResponse {
+    status: StatusCode,
+    body: Vec<u8>,
 }
 
 #[derive(Clone)]
 pub struct ApiClient {
     worker_url: String,
-    api_base: String,
     account: String,
     token_store: Option<Arc<dyn TokenStore>>,
     http: reqwest::Client,
+}
+
+impl fmt::Debug for ApiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiClient")
+            .field("worker_url", &self.worker_url)
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApiClient {
@@ -239,26 +298,13 @@ impl ApiClient {
         account: impl Into<String>,
         token_store: Option<Arc<dyn TokenStore>>,
     ) -> Result<Self> {
-        let origin = worker_url.into().trim_end_matches('/').to_string();
-        let api_base = format!("{origin}/api");
-        Self::with_api_base(origin, api_base, account, token_store)
-    }
-
-    pub fn with_api_base(
-        worker_url: impl Into<String>,
-        api_base: impl Into<String>,
-        account: impl Into<String>,
-        token_store: Option<Arc<dyn TokenStore>>,
-    ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
             .context("build reqwest client")?;
         let origin = worker_url.into().trim_end_matches('/').to_string();
-        let resolved_api_base = resolve_server_url(&origin, &api_base.into());
         Ok(Self {
             worker_url: origin,
-            api_base: resolved_api_base,
             account: account.into(),
             token_store,
             http,
@@ -266,9 +312,8 @@ impl ApiClient {
     }
 
     pub fn from_config(cfg: &CliConfig, token_store: Arc<dyn TokenStore>) -> Result<Self> {
-        Self::with_api_base(
+        Self::new(
             cfg.worker_url.clone(),
-            cfg.effective_api_base(),
             token_account_for_config(Some(cfg)),
             Some(token_store),
         )
@@ -276,10 +321,6 @@ impl ApiClient {
 
     pub fn worker_url(&self) -> &str {
         &self.worker_url
-    }
-
-    pub fn api_base(&self) -> &str {
-        &self.api_base
     }
 
     fn load_device_token(&self) -> Result<Option<String>> {
@@ -292,23 +333,24 @@ impl ApiClient {
         Ok(Some(tok))
     }
 
-    async fn send_raw_url(
+    async fn send_api_raw(
         &self,
         method: reqwest::Method,
-        url: &str,
+        rel_path: &str,
         body: Option<Value>,
-        extra_headers: &[(&str, String)],
+        extra_headers: &[HttpHeader<'_>],
         use_device_token: bool,
-    ) -> Result<(StatusCode, Vec<u8>)> {
-        let mut req = self.http.request(method.clone(), url);
+    ) -> Result<RawHttpResponse> {
+        let url = format!("{}/api{}", self.worker_url, rel_path);
+        let mut req = self.http.request(method.clone(), &url);
         if let Some(b) = body {
             req = req.json(&b);
         }
         if use_device_token && let Some(tok) = self.load_device_token()? {
             req = req.bearer_auth(tok);
         }
-        for (k, v) in extra_headers {
-            req = req.header(*k, v);
+        for h in extra_headers {
+            req = req.header(h.name, &h.value);
         }
         let resp = req
             .send()
@@ -316,39 +358,10 @@ impl ApiClient {
             .with_context(|| format!("{method} {url} failed"))?;
         let status = resp.status();
         let bytes = resp.bytes().await?.to_vec();
-        Ok((status, bytes))
-    }
-
-    async fn send_origin_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-        extra_headers: &[(&str, String)],
-        use_device_token: bool,
-    ) -> Result<T> {
-        let url = format!("{}{}", self.worker_url, path);
-        let (status, bytes) = self
-            .send_raw_url(method.clone(), &url, body, extra_headers, use_device_token)
-            .await?;
-        if !status.is_success() {
-            return Err(format_api_error(status, &bytes));
-        }
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid JSON response from {method} {path}"))
-    }
-
-    async fn send_api_raw(
-        &self,
-        method: reqwest::Method,
-        rel_path: &str,
-        body: Option<Value>,
-        extra_headers: &[(&str, String)],
-        use_device_token: bool,
-    ) -> Result<(StatusCode, Vec<u8>)> {
-        let url = format!("{}{}", self.api_base, rel_path);
-        self.send_raw_url(method, &url, body, extra_headers, use_device_token)
-            .await
+        Ok(RawHttpResponse {
+            status,
+            body: bytes,
+        })
     }
 
     async fn send_api_json<T: for<'de> Deserialize<'de>>(
@@ -356,17 +369,17 @@ impl ApiClient {
         method: reqwest::Method,
         rel_path: &str,
         body: Option<Value>,
-        extra_headers: &[(&str, String)],
+        extra_headers: &[HttpHeader<'_>],
         use_device_token: bool,
     ) -> Result<T> {
-        let (status, bytes) = self
+        let resp = self
             .send_api_raw(method.clone(), rel_path, body, extra_headers, use_device_token)
             .await?;
-        if !status.is_success() {
-            return Err(format_api_error(status, &bytes));
+        if !resp.status.is_success() {
+            return Err(format_api_error(resp.status, &resp.body));
         }
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid JSON response from {method} {rel_path}"))
+        serde_json::from_slice(&resp.body)
+            .with_context(|| format!("invalid JSON response from {method} /api{rel_path}"))
     }
 
     pub async fn auth_start(
@@ -382,9 +395,9 @@ impl ApiClient {
         if let Some(st) = state {
             payload["state"] = Value::String(st.to_string());
         }
-        self.send_origin_json(
+        self.send_api_json(
             reqwest::Method::POST,
-            "/api/auth/start",
+            "/auth/start",
             Some(payload),
             &[],
             false,
@@ -394,22 +407,20 @@ impl ApiClient {
 
     pub async fn auth_complete_code(
         &self,
-        email: &str,
-        code: &str,
-        device_name: Option<&str>,
+        req: AuthCodeCompletion<'_>,
     ) -> Result<AuthCompleteResponse> {
         let mut payload = serde_json::json!({
-            "email": email,
-            "code": code,
+            "email": req.email,
+            "code": req.code,
         });
-        if let Some(name) = device_name
+        if let Some(name) = req.device_name
             && !name.is_empty()
         {
             payload["deviceName"] = Value::String(name.to_string());
         }
-        self.send_origin_json(
+        self.send_api_json(
             reqwest::Method::POST,
-            "/api/auth/complete",
+            "/auth/complete",
             Some(payload),
             &[],
             false,
@@ -419,22 +430,20 @@ impl ApiClient {
 
     pub async fn auth_complete_username(
         &self,
-        claim_token: &str,
-        username: &str,
-        device_name: Option<&str>,
+        req: UsernameClaimCompletion<'_>,
     ) -> Result<AuthCompleteResponse> {
         let mut payload = serde_json::json!({
-            "claimToken": claim_token,
-            "username": username,
+            "claimToken": req.claim_token,
+            "username": req.username,
         });
-        if let Some(name) = device_name
+        if let Some(name) = req.device_name
             && !name.is_empty()
         {
             payload["deviceName"] = Value::String(name.to_string());
         }
-        self.send_origin_json(
+        self.send_api_json(
             reqwest::Method::POST,
-            "/api/auth/complete",
+            "/auth/complete",
             Some(payload),
             &[],
             false,
@@ -447,10 +456,16 @@ impl ApiClient {
         match auth {
             LoginAuth::Access => {
                 let jwt = fetch_cloudflared_access_token(&self.worker_url)?;
-                headers.push(("Cf-Access-Jwt-Assertion", jwt));
+                headers.push(HttpHeader {
+                    name: "Cf-Access-Jwt-Assertion",
+                    value: jwt,
+                });
             }
             LoginAuth::AdminToken(tok) if !tok.is_empty() => {
-                headers.push(("Authorization", format!("Bearer {tok}")));
+                headers.push(HttpHeader {
+                    name: "Authorization",
+                    value: format!("Bearer {tok}"),
+                });
             }
             LoginAuth::AdminToken(_) | LoginAuth::Local => {}
         }
@@ -459,7 +474,7 @@ impl ApiClient {
         } else {
             serde_json::json!({ "deviceName": device_name })
         };
-        self.send_origin_json(reqwest::Method::POST, "/api/login", Some(body), &headers, false)
+        self.send_api_json(reqwest::Method::POST, "/login", Some(body), &headers, false)
             .await
     }
 
@@ -478,35 +493,32 @@ impl ApiClient {
             .await
     }
 
-    pub async fn add_server(
-        &self,
-        name: &str,
-        server_url: &str,
-        headers: &BTreeMap<String, String>,
-        sync: bool,
-    ) -> Result<AddServerResponse> {
-        validate_name("server", name)?;
+    pub async fn add_server(&self, req: AddServerRequest<'_>) -> Result<AddServerResponse> {
+        validate_name(ResourceKind::Server, req.name)?;
         let mut payload = serde_json::json!({
-            "url": server_url,
-            "sync": sync,
+            "url": req.server_url,
+            "sync": req.sync_policy == SyncPolicy::SyncNow,
         });
-        if !headers.is_empty() {
-            payload["headers"] = serde_json::to_value(headers)?;
+        if !req.headers.is_empty() {
+            payload["headers"] = serde_json::to_value(req.headers)?;
         }
-        let path = format!("/servers/{}", urlencoding::encode(name));
+        let path = format!("/servers/{}", urlencoding::encode(req.name));
         self.send_api_json(reqwest::Method::POST, &path, Some(payload), &[], true)
             .await
     }
 
     pub async fn remove_server(&self, name: &str) -> Result<RemoveServerResponse> {
-        validate_name("server", name)?;
+        validate_name(ResourceKind::Server, name)?;
         let path = format!("/servers/{}", urlencoding::encode(name));
         self.send_api_json(reqwest::Method::DELETE, &path, None, &[], true)
             .await
     }
 
-    pub async fn sync(&self, async_mode: bool) -> Result<SyncRecord> {
-        let path = if async_mode { "/sync?async=1" } else { "/sync" };
+    pub async fn sync(&self, mode: SyncMode) -> Result<SyncRecord> {
+        let path = match mode {
+            SyncMode::Background => "/sync?async=1",
+            SyncMode::Blocking => "/sync",
+        };
         self.send_api_json(reqwest::Method::POST, path, None, &[], true)
             .await
     }
@@ -518,21 +530,21 @@ impl ApiClient {
 
     pub async fn revoke_session(&self, device_id: &str) -> Result<()> {
         let path = format!("/sessions/{}", urlencoding::encode(device_id));
-        let (status, bytes) = self
+        let resp = self
             .send_api_raw(reqwest::Method::DELETE, &path, None, &[], true)
             .await?;
-        if !status.is_success() {
-            return Err(format_api_error(status, &bytes));
+        if !resp.status.is_success() {
+            return Err(format_api_error(resp.status, &resp.body));
         }
         Ok(())
     }
 
     pub async fn revoke_all_sessions(&self) -> Result<()> {
-        let (status, bytes) = self
+        let resp = self
             .send_api_raw(reqwest::Method::DELETE, "/sessions", None, &[], true)
             .await?;
-        if !status.is_success() {
-            return Err(format_api_error(status, &bytes));
+        if !resp.status.is_success() {
+            return Err(format_api_error(resp.status, &resp.body));
         }
         Ok(())
     }
@@ -541,20 +553,20 @@ impl ApiClient {
 #[async_trait]
 impl WorkspaceProvisioner for ApiClient {
     async fn create_workspace(&self, name: &str) -> Result<WorkspaceBootstrap> {
-        validate_name("workspace", name)?;
+        validate_name(ResourceKind::Workspace, name)?;
         let path = format!("/workspaces/{}", urlencoding::encode(name));
         self.send_api_json(reqwest::Method::POST, &path, None, &[], true)
             .await
     }
 
     async fn delete_workspace(&self, name: &str) -> Result<()> {
-        validate_name("workspace", name)?;
+        validate_name(ResourceKind::Workspace, name)?;
         let path = format!("/workspaces/{}", urlencoding::encode(name));
-        let (status, bytes) = self
+        let resp = self
             .send_api_raw(reqwest::Method::DELETE, &path, None, &[], true)
             .await?;
-        if !status.is_success() {
-            return Err(format_api_error(status, &bytes));
+        if !resp.status.is_success() {
+            return Err(format_api_error(resp.status, &resp.body));
         }
         Ok(())
     }
@@ -562,12 +574,15 @@ impl WorkspaceProvisioner for ApiClient {
 
 #[async_trait]
 impl RpcForwarder for ApiClient {
-    async fn call_rpc(&self, req: &RpcRequest) -> Result<(u16, Vec<u8>)> {
+    async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let body = serde_json::to_value(req)?;
-        let (status, bytes) = self
+        let resp = self
             .send_api_raw(reqwest::Method::POST, "/rpc", Some(body), &[], true)
             .await?;
-        Ok((status.as_u16(), bytes))
+        Ok(RpcResponse {
+            status: resp.status.as_u16(),
+            body: resp.body,
+        })
     }
 }
 
@@ -600,7 +615,7 @@ pub fn fetch_cloudflared_access_token(app_url: &str) -> Result<String> {
     }
     let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if tok.is_empty() {
-        bail!("cloudflared returned empty Access token for {app_url}");
+        bail!("cloudflared returned an empty Access token");
     }
     Ok(tok)
 }
@@ -611,7 +626,7 @@ pub fn run_cloudflared_login(app_url: &str) -> Result<()> {
         .status()
         .context("failed to run `cloudflared access login`")?;
     if !status.success() {
-        bail!("cloudflared access login exited with {status}");
+        bail!("cloudflared access login failed with exit status {status}");
     }
     Ok(())
 }

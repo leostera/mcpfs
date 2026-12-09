@@ -12,9 +12,12 @@ use mcpfs::auth_flow::{
     CodeSource, LoopbackAuthListener, StdinLineReader, generate_state_nonce, normalize_pasted_code,
     wait_for_auth_code,
 };
-use mcpfs::client::{ApiClient, ApiHttpError, AuthCompleteResponse, RpcForwarder, RpcRequest};
-use mcpfs::config::{CliConfig, resolve_server_url};
-use mcpfs::keychain::{MemoryTokenStore, TokenStore};
+use mcpfs::client::{
+    ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse, RpcForwarder, RpcRequest,
+    UsernameClaimCompletion,
+};
+use mcpfs::config::{CliConfig, ServerOrigin, resolve_server_url};
+use mcpfs::keychain::{MemoryTokenStore, SecretToken, TokenStore};
 
 struct MockAuthServer {
     base_url: String,
@@ -156,7 +159,6 @@ async fn handle_mock_request(
                             "status": "authenticated",
                             "username": username,
                             "accountUrl": format!("{origin}/u/{username}"),
-                            "apiBase": format!("{origin}/u/{username}/api"),
                             "token": "mcpfs_dev_bmV3dXNlcg.secret123456",
                             "expiresAt": "2099-01-01T00:00:00Z",
                             "servers": []
@@ -176,7 +178,6 @@ async fn handle_mock_request(
                                 "status": "authenticated",
                                 "username": "alice",
                                 "accountUrl": format!("{origin}/u/alice"),
-                                "apiBase": format!("{origin}/u/alice/api"),
                                 "token": "mcpfs_dev_YWxpY2U.secret123456",
                                 "expiresAt": "2099-01-01T00:00:00Z",
                                 "servers": [
@@ -198,7 +199,7 @@ async fn handle_mock_request(
                 }
             }
         }
-        ("GET", "/u/alice/api/whoami") => {
+        ("GET", "/api/whoami") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
             } else {
@@ -213,7 +214,7 @@ async fn handle_mock_request(
                 )
             }
         }
-        ("GET", "/u/alice/api/servers") => {
+        ("GET", "/api/servers") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
             } else {
@@ -227,7 +228,7 @@ async fn handle_mock_request(
                 )
             }
         }
-        ("POST", "/u/alice/api/rpc") => {
+        ("POST", "/api/rpc") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
             } else {
@@ -263,12 +264,15 @@ fn state_nonce_and_code_normalization() {
     assert_eq!(normalize_pasted_code("   \n"), "");
 
     assert_eq!(
-        resolve_server_url("https://mcpfs.leostera.dev/", "/u/leo/api/"),
-        "https://mcpfs.leostera.dev/u/leo/api"
+        resolve_server_url(ServerOrigin("https://mcpfs.leostera.dev/"), "/u/leo/"),
+        "https://mcpfs.leostera.dev/u/leo"
     );
     assert_eq!(
-        resolve_server_url("https://mcpfs.leostera.dev", "https://custom.example/u/leo/api/"),
-        "https://custom.example/u/leo/api"
+        resolve_server_url(
+            ServerOrigin("https://mcpfs.leostera.dev"),
+            "https://custom.example/u/leo/"
+        ),
+        "https://custom.example/u/leo"
     );
 }
 
@@ -406,7 +410,7 @@ async fn stdin_paste_wins_race_and_subsequent_prompt_still_works_after_callback(
 }
 
 #[tokio::test]
-async fn auth_contract_and_tenant_scoped_api_routing() {
+async fn auth_contract_and_direct_api_routing() {
     let srv = start_mock_auth_server(MockUserMode::ExistingUser).await;
     let client = ApiClient::new(&srv.base_url, "", None).unwrap();
 
@@ -423,13 +427,16 @@ async fn auth_contract_and_tenant_scoped_api_routing() {
     assert_eq!(start.dev_code.as_deref(), Some("424242"));
 
     let complete = client
-        .auth_complete_code("alice@example.com", "424242", Some("macbook"))
+        .auth_complete_code(AuthCodeCompletion {
+            email: "alice@example.com",
+            code: "424242",
+            device_name: Some("macbook"),
+        })
         .await
         .unwrap();
     let AuthCompleteResponse::Authenticated {
         username,
         account_url,
-        api_base,
         token,
         servers,
         ..
@@ -439,17 +446,15 @@ async fn auth_contract_and_tenant_scoped_api_routing() {
     };
     assert_eq!(username, "alice");
     assert_eq!(account_url, format!("{}/u/alice", srv.base_url));
-    assert_eq!(api_base, format!("{}/u/alice/api", srv.base_url));
     assert_eq!(servers.len(), 2);
     assert_eq!(servers[0].name(), "linear");
     assert_eq!(servers[1].name(), "github");
 
-    // Save token in memory store and verify all subsequent API calls route to /u/alice/api/*
+    // Save token in memory store and verify all subsequent API calls route directly to /api/*
     let store = Arc::new(MemoryTokenStore::new());
-    store.save("alice", &token).unwrap();
+    store.save("alice", &SecretToken::new(token)).unwrap();
     let cfg = CliConfig {
         worker_url: srv.base_url.clone(),
-        api_base: Some(api_base),
         account_url: Some(account_url),
         user_id: Some("alice".into()),
         device_id: None,
@@ -457,7 +462,6 @@ async fn auth_contract_and_tenant_scoped_api_routing() {
         mount_point: Some("/Volumes/mcpfs".into()),
     };
     let authed = ApiClient::from_config(&cfg, store).unwrap();
-    assert_eq!(authed.api_base(), format!("{}/u/alice/api", srv.base_url));
 
     let who = authed.whoami().await.unwrap();
     assert_eq!(who.user_id, "alice");
@@ -465,7 +469,7 @@ async fn auth_contract_and_tenant_scoped_api_routing() {
     let list = authed.list_servers().await.unwrap();
     assert_eq!(list.servers.len(), 1);
 
-    let (rpc_status, rpc_bytes) = authed
+    let rpc_resp = authed
         .call_rpc(&RpcRequest {
             server: "linear".into(),
             tool: "list_issues".into(),
@@ -473,16 +477,17 @@ async fn auth_contract_and_tenant_scoped_api_routing() {
         })
         .await
         .unwrap();
-    assert_eq!(rpc_status, 200);
-    let rpc_json: Value = serde_json::from_slice(&rpc_bytes).unwrap();
+    assert_eq!(rpc_resp.status, 200);
+    let rpc_json: Value = serde_json::from_slice(&rpc_resp.body).unwrap();
     assert_eq!(rpc_json["tenant"], "alice");
 
     let paths = srv.seen_paths.lock().unwrap().clone();
     assert!(paths.contains(&"POST /api/auth/start".to_string()));
     assert!(paths.contains(&"POST /api/auth/complete".to_string()));
-    assert!(paths.contains(&"GET /u/alice/api/whoami".to_string()));
-    assert!(paths.contains(&"GET /u/alice/api/servers".to_string()));
-    assert!(paths.contains(&"POST /u/alice/api/rpc".to_string()));
+    assert!(paths.contains(&"GET /api/whoami".to_string()));
+    assert!(paths.contains(&"GET /api/servers".to_string()));
+    assert!(paths.contains(&"POST /api/rpc".to_string()));
+    assert!(paths.iter().all(|p| !p.contains("/u/")));
 }
 
 #[tokio::test]
@@ -491,7 +496,11 @@ async fn new_user_username_claim_handles_409_and_400_typed_errors() {
     let client = ApiClient::new(&srv.base_url, "", None).unwrap();
 
     let step_a = client
-        .auth_complete_code("newbie@example.com", "424242", Some("laptop"))
+        .auth_complete_code(AuthCodeCompletion {
+            email: "newbie@example.com",
+            code: "424242",
+            device_name: Some("laptop"),
+        })
         .await
         .unwrap();
     let AuthCompleteResponse::NeedsUsername {
@@ -505,7 +514,11 @@ async fn new_user_username_claim_handles_409_and_400_typed_errors() {
     assert_eq!(suggested_username, "newbie");
 
     let err_409 = client
-        .auth_complete_username(&claim_token, "taken", Some("laptop"))
+        .auth_complete_username(UsernameClaimCompletion {
+            claim_token: &claim_token,
+            username: "taken",
+            device_name: Some("laptop"),
+        })
         .await
         .unwrap_err();
     assert_eq!(
@@ -514,7 +527,11 @@ async fn new_user_username_claim_handles_409_and_400_typed_errors() {
     );
 
     let err_400 = client
-        .auth_complete_username(&claim_token, "bad!", Some("laptop"))
+        .auth_complete_username(UsernameClaimCompletion {
+            claim_token: &claim_token,
+            username: "bad!",
+            device_name: Some("laptop"),
+        })
         .await
         .unwrap_err();
     assert_eq!(
@@ -523,18 +540,20 @@ async fn new_user_username_claim_handles_409_and_400_typed_errors() {
     );
 
     let ok = client
-        .auth_complete_username(&claim_token, "leostera", Some("laptop"))
+        .auth_complete_username(UsernameClaimCompletion {
+            claim_token: &claim_token,
+            username: "leostera",
+            device_name: Some("laptop"),
+        })
         .await
         .unwrap();
     match ok {
         AuthCompleteResponse::Authenticated {
             username,
-            api_base,
             account_url,
             ..
         } => {
             assert_eq!(username, "leostera");
-            assert!(api_base.ends_with("/u/leostera/api"));
             assert!(account_url.ends_with("/u/leostera"));
         }
         _ => panic!("expected authenticated after valid username claim"),
@@ -608,16 +627,13 @@ async fn cli_setup_end_to_end_new_user_retries_409_and_has_clean_user_output() {
         );
     }
 
-    // Verify saved config.json stores tenant-scoped apiBase and accountUrl and zero token!
+    // Verify saved config.json stores display accountUrl and zero token/apiBase!
     let cfg_path = xdg.path().join("mcpfs").join("config.json");
     let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(!cfg_raw.contains("token"));
+    assert!(!cfg_raw.contains("apiBase"));
     let cfg: CliConfig = serde_json::from_str(&cfg_raw).unwrap();
     assert_eq!(cfg.user_id.as_deref(), Some("leostera"));
-    assert_eq!(
-        cfg.api_base.as_deref(),
-        Some(format!("{}/u/leostera/api", srv.base_url).as_str())
-    );
     assert_eq!(
         cfg.account_url.as_deref(),
         Some(format!("{}/u/leostera", srv.base_url).as_str())

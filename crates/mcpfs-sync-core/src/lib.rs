@@ -59,6 +59,25 @@ pub enum FlushCompletion {
     NeedsAnotherFlush,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushOutcome {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushStats {
+    pub dirty_gen: u64,
+    pub flushed_gen: u64,
+    pub flushing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceEntry<V> {
+    pub name: String,
+    pub value: V,
+}
+
 /// Serializes debounced flush execution while guaranteeing no concurrent write
 /// is ever dropped between `mark_dirty()` and `finish_flush()`.
 #[derive(Debug)]
@@ -115,11 +134,11 @@ impl DirtyFlushCoordinator {
         })
     }
 
-    pub fn finish_flush(&self, ticket: FlushTicket, succeeded: bool) -> FlushCompletion {
+    pub fn finish_flush(&self, ticket: FlushTicket, outcome: FlushOutcome) -> FlushCompletion {
         let mut st = self.state.lock().expect("dirty lock poisoned");
         debug_assert!(st.flushing, "finish_flush called without active flush");
         st.flushing = false;
-        if succeeded && ticket.target_gen > st.flushed_gen {
+        if outcome == FlushOutcome::Succeeded && ticket.target_gen > st.flushed_gen {
             st.flushed_gen = ticket.target_gen;
         }
         if st.dirty_gen > st.flushed_gen {
@@ -134,9 +153,13 @@ impl DirtyFlushCoordinator {
         st.closed = true;
     }
 
-    pub fn stats(&self) -> (u64, u64, bool) {
+    pub fn stats(&self) -> FlushStats {
         let st = self.state.lock().expect("dirty lock poisoned");
-        (st.dirty_gen, st.flushed_gen, st.flushing)
+        FlushStats {
+            dirty_gen: st.dirty_gen,
+            flushed_gen: st.flushed_gen,
+            flushing: st.flushing,
+        }
     }
 }
 
@@ -197,13 +220,16 @@ impl<V: Clone> WorkspaceProvisionCoordinator<V> {
         names
     }
 
-    pub fn values(&self) -> Vec<(String, V)> {
+    pub fn values(&self) -> Vec<WorkspaceEntry<V>> {
         self.state
             .lock()
             .expect("provision lock poisoned")
             .ready
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| WorkspaceEntry {
+                name: k.clone(),
+                value: v.clone(),
+            })
             .collect()
     }
 
@@ -320,7 +346,7 @@ mod loom_tests {
                     assert_eq!(a1.fetch_add(1, Ordering::SeqCst), 0, "overlapping flush!");
                     thread::yield_now();
                     a1.fetch_sub(1, Ordering::SeqCst);
-                    c_f1.finish_flush(ticket, true);
+                    c_f1.finish_flush(ticket, FlushOutcome::Succeeded);
                 }
             });
 
@@ -331,7 +357,7 @@ mod loom_tests {
                     assert_eq!(a2.fetch_add(1, Ordering::SeqCst), 0, "overlapping flush!");
                     thread::yield_now();
                     a2.fetch_sub(1, Ordering::SeqCst);
-                    c_f2.finish_flush(ticket, true);
+                    c_f2.finish_flush(ticket, FlushOutcome::Succeeded);
                 }
             });
 
@@ -345,12 +371,12 @@ mod loom_tests {
             writer.join().unwrap();
 
             while let Some(ticket) = coord.try_begin_flush() {
-                coord.finish_flush(ticket, true);
+                coord.finish_flush(ticket, FlushOutcome::Succeeded);
             }
-            let (dirty_gen, flushed_gen, flushing) = coord.stats();
-            assert_eq!(dirty_gen, 2);
-            assert_eq!(flushed_gen, 2);
-            assert!(!flushing);
+            let stats = coord.stats();
+            assert_eq!(stats.dirty_gen, 2);
+            assert_eq!(stats.flushed_gen, 2);
+            assert!(!stats.flushing);
         });
     }
 
@@ -366,8 +392,8 @@ mod loom_tests {
             let flusher = thread::spawn(move || {
                 if let Some(ticket) = c_flush.try_begin_flush() {
                     thread::yield_now();
-                    // Secret scan failed -> finish_flush(ticket, false) MUST leave dirty work pending.
-                    let completion = c_flush.finish_flush(ticket, false);
+                    // Secret scan failed -> finish_flush(ticket, Failed) MUST leave dirty work pending.
+                    let completion = c_flush.finish_flush(ticket, FlushOutcome::Failed);
                     assert_eq!(completion, FlushCompletion::NeedsAnotherFlush);
                 }
             });
@@ -379,10 +405,10 @@ mod loom_tests {
             writer.join().unwrap();
 
             assert!(coord.has_pending_work());
-            let (dirty_gen, flushed_gen, flushing) = coord.stats();
-            assert_eq!(dirty_gen, 2);
-            assert_eq!(flushed_gen, 0);
-            assert!(!flushing);
+            let stats = coord.stats();
+            assert_eq!(stats.dirty_gen, 2);
+            assert_eq!(stats.flushed_gen, 0);
+            assert!(!stats.flushing);
         });
     }
 
@@ -396,7 +422,7 @@ mod loom_tests {
             let closer = thread::spawn(move || {
                 c_close.close();
                 if let Some(ticket) = c_close.try_begin_flush_forced() {
-                    c_close.finish_flush(ticket, true);
+                    c_close.finish_flush(ticket, FlushOutcome::Succeeded);
                 }
             });
             let writer = thread::spawn(move || c_write.mark_dirty());
@@ -406,13 +432,13 @@ mod loom_tests {
 
             // Drain any flush that remained after close.
             while let Some(ticket) = coord.try_begin_flush() {
-                coord.finish_flush(ticket, true);
+                coord.finish_flush(ticket, FlushOutcome::Succeeded);
             }
-            let (dirty_gen, flushed_gen, flushing) = coord.stats();
+            let stats = coord.stats();
             let expected = u64::from(write_accepted);
-            assert_eq!(dirty_gen, expected);
-            assert_eq!(flushed_gen, expected);
-            assert!(!flushing);
+            assert_eq!(stats.dirty_gen, expected);
+            assert_eq!(stats.flushed_gen, expected);
+            assert!(!stats.flushing);
         });
     }
 

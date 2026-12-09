@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
-use crate::client::{RpcForwarder, RpcRequest};
-use crate::config::validate_name;
+use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
+use crate::config::{ResourceKind, validate_name};
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -46,7 +47,7 @@ pub struct WorkspaceStatus {
 }
 
 #[async_trait]
-pub trait ControlHandler: Send + Sync {
+pub trait DaemonControl: Send + Sync {
     async fn status(&self) -> DaemonStatus;
     async fn refresh(&self) -> Result<DaemonStatus>;
     async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus>;
@@ -57,11 +58,19 @@ pub struct ControlSocketServer {
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
+impl fmt::Debug for ControlSocketServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlSocketServer")
+            .field("socket_path", &self.socket_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ControlSocketServer {
     pub async fn start(
         socket_path: PathBuf,
         rpc: Arc<dyn RpcForwarder>,
-        control: Arc<dyn ControlHandler>,
+        control: Arc<dyn DaemonControl>,
     ) -> Result<Self> {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)
@@ -207,8 +216,8 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result
     Ok(out)
 }
 
-async fn write_http_response(stream: &mut UnixStream, status: u16, body: &[u8]) -> Result<()> {
-    let reason = match status {
+async fn write_http_response(stream: &mut UnixStream, resp: &RpcResponse) -> Result<()> {
+    let reason = match resp.status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -220,67 +229,107 @@ async fn write_http_response(stream: &mut UnixStream, status: u16, body: &[u8]) 
         _ => "Response",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.body.len()
     );
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    stream.write_all(&resp.body).await?;
     stream.flush().await?;
     Ok(())
 }
 
-fn json_error_body(msg: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default()
+fn json_error_response(status: u16, msg: &str) -> RpcResponse {
+    RpcResponse {
+        status,
+        body: serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default(),
+    }
+}
+
+async fn handle_workspace_post(raw_name: &str, control: &dyn DaemonControl) -> RpcResponse {
+    let Ok(decoded) = urlencoding::decode(raw_name) else {
+        return json_error_response(400, "invalid workspace name");
+    };
+    if decoded.contains('/') || validate_name(ResourceKind::Workspace, &decoded).is_err() {
+        return json_error_response(400, "invalid workspace name");
+    }
+    match control.ensure_workspace(&decoded).await {
+        Ok(ws) => RpcResponse {
+            status: 200,
+            body: serde_json::to_vec(&ws).unwrap_or_default(),
+        },
+        Err(e) => json_error_response(502, &e.to_string()),
+    }
+}
+
+async fn route_socket_request(
+    req: &ParsedHttpRequest,
+    rpc: &dyn RpcForwarder,
+    control: &dyn DaemonControl,
+) -> RpcResponse {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    if path == "/rpc" {
+        if method != "POST" {
+            return json_error_response(405, "method not allowed");
+        }
+        return match serde_json::from_slice::<RpcRequest>(&req.body) {
+            Ok(rpc_req) if !rpc_req.server.is_empty() && !rpc_req.tool.is_empty() => {
+                match rpc.call_rpc(&rpc_req).await {
+                    Ok(resp) => resp,
+                    Err(e) => json_error_response(502, &e.to_string()),
+                }
+            }
+            Ok(_) => json_error_response(400, "server and tool are required"),
+            Err(e) => json_error_response(400, &format!("invalid json: {e}")),
+        };
+    }
+
+    if path == "/status" {
+        if method != "GET" {
+            return json_error_response(405, "method not allowed");
+        }
+        let st = control.status().await;
+        return RpcResponse {
+            status: 200,
+            body: serde_json::to_vec(&st).unwrap_or_default(),
+        };
+    }
+
+    if path == "/refresh" {
+        if method != "POST" {
+            return json_error_response(405, "method not allowed");
+        }
+        return match control.refresh().await {
+            Ok(st) => RpcResponse {
+                status: 200,
+                body: serde_json::to_vec(&st).unwrap_or_default(),
+            },
+            Err(e) => json_error_response(502, &e.to_string()),
+        };
+    }
+
+    if let Some(raw_name) = path.strip_prefix("/workspaces/") {
+        if method != "POST" {
+            return json_error_response(405, "method not allowed");
+        }
+        return handle_workspace_post(raw_name, control).await;
+    }
+
+    json_error_response(404, "not found")
 }
 
 async fn handle_connection(
     mut stream: UnixStream,
     rpc: Arc<dyn RpcForwarder>,
-    control: Arc<dyn ControlHandler>,
+    control: Arc<dyn DaemonControl>,
 ) -> Result<()> {
     let Some(req) = read_http_request(&mut stream).await? else {
         return Ok(());
     };
-
-    let (status, body) = match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/rpc") => match serde_json::from_slice::<RpcRequest>(&req.body) {
-            Ok(rpc_req) if !rpc_req.server.is_empty() && !rpc_req.tool.is_empty() => {
-                match rpc.call_rpc(&rpc_req).await {
-                    Ok((st, raw)) => (st, raw),
-                    Err(e) => (502, json_error_body(&e.to_string())),
-                }
-            }
-            Ok(_) => (400, json_error_body("server and tool are required")),
-            Err(e) => (400, json_error_body(&format!("invalid json: {e}"))),
-        },
-        ("GET", "/status") => {
-            let st = control.status().await;
-            (200, serde_json::to_vec(&st).unwrap_or_default())
-        }
-        ("POST", "/refresh") => match control.refresh().await {
-            Ok(st) => (200, serde_json::to_vec(&st).unwrap_or_default()),
-            Err(e) => (502, json_error_body(&e.to_string())),
-        },
-        ("POST", path) if path.starts_with("/workspaces/") => {
-            let raw_name = path.trim_start_matches("/workspaces/");
-            match urlencoding::decode(raw_name) {
-                Ok(decoded) if !decoded.contains('/') && validate_name("workspace", &decoded).is_ok() => {
-                    match control.ensure_workspace(&decoded).await {
-                        Ok(ws) => (200, serde_json::to_vec(&ws).unwrap_or_default()),
-                        Err(e) => (502, json_error_body(&e.to_string())),
-                    }
-                }
-                _ => (400, json_error_body("invalid workspace name")),
-            }
-        }
-        (_, "/rpc" | "/status" | "/refresh") => (405, json_error_body("method not allowed")),
-        (_, path) if path.starts_with("/workspaces/") => {
-            (405, json_error_body("method not allowed"))
-        }
-        _ => (404, json_error_body("not found")),
-    };
-
-    write_http_response(&mut stream, status, &body).await
+    let resp = route_socket_request(&req, rpc.as_ref(), control.as_ref()).await;
+    write_http_response(&mut stream, &resp).await
 }
 
 /// Async HTTP/1.1 client over the local `mcpfsd` Unix domain socket.
@@ -294,7 +343,7 @@ impl SocketClient {
         Self { socket_path }
     }
 
-    async fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+    async fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<RpcResponse> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| format!("connect unix socket {}", self.socket_path.display()))?;
@@ -342,39 +391,51 @@ impl SocketClient {
             buf
         };
 
-        Ok((status, resp_body))
+        Ok(RpcResponse {
+            status,
+            body: resp_body,
+        })
     }
 
     pub async fn status(&self) -> Result<DaemonStatus> {
-        let (st, raw) = self.request("GET", "/status", None).await?;
-        if !(200..300).contains(&st) {
-            bail!("socket /status HTTP {st}: {}", String::from_utf8_lossy(&raw));
+        let resp = self.request("GET", "/status", None).await?;
+        if !(200..300).contains(&resp.status) {
+            bail!(
+                "socket /status HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
         }
-        Ok(serde_json::from_slice(&raw)?)
+        Ok(serde_json::from_slice(&resp.body)?)
     }
 
     pub async fn refresh(&self) -> Result<DaemonStatus> {
-        let (st, raw) = self.request("POST", "/refresh", None).await?;
-        if !(200..300).contains(&st) {
-            bail!("socket /refresh HTTP {st}: {}", String::from_utf8_lossy(&raw));
+        let resp = self.request("POST", "/refresh", None).await?;
+        if !(200..300).contains(&resp.status) {
+            bail!(
+                "socket /refresh HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
         }
-        Ok(serde_json::from_slice(&raw)?)
+        Ok(serde_json::from_slice(&resp.body)?)
     }
 
     pub async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus> {
-        validate_name("workspace", name)?;
+        validate_name(ResourceKind::Workspace, name)?;
         let path = format!("/workspaces/{}", urlencoding::encode(name));
-        let (st, raw) = self.request("POST", &path, None).await?;
-        if !(200..300).contains(&st) {
+        let resp = self.request("POST", &path, None).await?;
+        if !(200..300).contains(&resp.status) {
             bail!(
-                "socket /workspaces/{name} HTTP {st}: {}",
-                String::from_utf8_lossy(&raw)
+                "socket /workspaces/{name} HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
             );
         }
-        Ok(serde_json::from_slice(&raw)?)
+        Ok(serde_json::from_slice(&resp.body)?)
     }
 
-    pub async fn call_rpc(&self, req: &RpcRequest) -> Result<(u16, Vec<u8>)> {
+    pub async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let payload = serde_json::to_vec(req)?;
         self.request("POST", "/rpc", Some(&payload)).await
     }

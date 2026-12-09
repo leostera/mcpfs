@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::SeekFrom;
+use std::fmt;
+use std::io::{ErrorKind, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -7,12 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use nfsserve::fs_util::{metadata_to_fattr3, path_setattr};
-use nfsserve::nfs::*;
+use nfsserve::nfs::{
+    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_mode3, specdata3,
+};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::config::validate_name;
-use crate::gitrepo::{ReadOnlyGitRepo, TreeSnapshot, WorkspaceManager, WritableGitRepo};
+use crate::config::{ResourceKind, validate_name};
+use crate::gitrepo::{ReadOnlyGitRepo, TreeSnapshot, WorkspaceRegistry, WritableGitRepo};
 
 const ROOT_ID: fileid3 = 1;
 const SERVERS_ID: fileid3 = 2;
@@ -81,6 +84,12 @@ impl InodeTable {
             self.id_to_path.insert(id, new_p);
         }
     }
+}
+
+struct RenameTarget<'a> {
+    repo: Arc<WritableGitRepo>,
+    from_sub: &'a str,
+    to_sub: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +163,10 @@ fn safe_worktree_abs(repo: &WritableGitRepo, sub_rel: &str) -> Result<PathBuf, n
                 }
                 abs.push(seg);
             }
-            _ => return Err(nfsstat3::NFS3ERR_ACCES),
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => return Err(nfsstat3::NFS3ERR_ACCES),
         }
     }
     Ok(abs)
@@ -168,20 +180,30 @@ fn sys_time_to_nfs(t: SystemTime) -> nfstime3 {
     }
 }
 
-fn current_uid_gid() -> (u32, u32) {
+struct PosixOwner {
+    uid: u32,
+    gid: u32,
+}
+
+fn current_owner() -> PosixOwner {
     // SAFETY: getuid/getgid are always-safe POSIX syscalls with no pointer arguments.
-    unsafe { (libc::getuid(), libc::getgid()) }
+    unsafe {
+        PosixOwner {
+            uid: libc::getuid(),
+            gid: libc::getgid(),
+        }
+    }
 }
 
 fn dir_fattr(fid: fileid3, mode: u32, mtime: SystemTime) -> fattr3 {
-    let (uid, gid) = current_uid_gid();
+    let owner = current_owner();
     let ts = sys_time_to_nfs(mtime);
     fattr3 {
         ftype: ftype3::NF3DIR,
         mode,
         nlink: 2,
-        uid,
-        gid,
+        uid: owner.uid,
+        gid: owner.gid,
         size: 512,
         used: 512,
         rdev: specdata3::default(),
@@ -194,14 +216,14 @@ fn dir_fattr(fid: fileid3, mode: u32, mtime: SystemTime) -> fattr3 {
 }
 
 fn reg_fattr(fid: fileid3, size: u64, executable: bool, mtime: SystemTime) -> fattr3 {
-    let (uid, gid) = current_uid_gid();
+    let owner = current_owner();
     let ts = sys_time_to_nfs(mtime);
     fattr3 {
         ftype: ftype3::NF3REG,
         mode: if executable { 0o555 } else { 0o444 },
         nlink: 1,
-        uid,
-        gid,
+        uid: owner.uid,
+        gid: owner.gid,
         size,
         used: size,
         rdev: specdata3::default(),
@@ -214,16 +236,23 @@ fn reg_fattr(fid: fileid3, size: u64, executable: bool, mtime: SystemTime) -> fa
 }
 
 fn io_err_to_nfs(err: &std::io::Error) -> nfsstat3 {
-    use std::io::ErrorKind;
-    match err.kind() {
-        ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
-        ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
-        ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
-        ErrorKind::InvalidInput => nfsstat3::NFS3ERR_INVAL,
-        ErrorKind::DirectoryNotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
-        ErrorKind::NotADirectory => nfsstat3::NFS3ERR_NOTDIR,
-        ErrorKind::IsADirectory => nfsstat3::NFS3ERR_ISDIR,
-        _ => nfsstat3::NFS3ERR_IO,
+    let kind = err.kind();
+    if kind == ErrorKind::NotFound {
+        nfsstat3::NFS3ERR_NOENT
+    } else if kind == ErrorKind::PermissionDenied {
+        nfsstat3::NFS3ERR_ACCES
+    } else if kind == ErrorKind::AlreadyExists {
+        nfsstat3::NFS3ERR_EXIST
+    } else if kind == ErrorKind::InvalidInput {
+        nfsstat3::NFS3ERR_INVAL
+    } else if kind == ErrorKind::DirectoryNotEmpty {
+        nfsstat3::NFS3ERR_NOTEMPTY
+    } else if kind == ErrorKind::NotADirectory {
+        nfsstat3::NFS3ERR_NOTDIR
+    } else if kind == ErrorKind::IsADirectory {
+        nfsstat3::NFS3ERR_ISDIR
+    } else {
+        nfsstat3::NFS3ERR_IO
     }
 }
 
@@ -238,16 +267,26 @@ fn filename_to_str(name: &filename3) -> Result<&str, nfsstat3> {
 pub struct UnifiedVolumeFS {
     servers_repo: Arc<ReadOnlyGitRepo>,
     skills_repo: Arc<WritableGitRepo>,
-    workspaces: Arc<WorkspaceManager>,
+    workspaces: Arc<WorkspaceRegistry>,
     inodes: RwLock<InodeTable>,
     started_at: SystemTime,
+}
+
+impl fmt::Debug for UnifiedVolumeFS {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnifiedVolumeFS")
+            .field("servers_repo", &self.servers_repo)
+            .field("skills_repo", &self.skills_repo)
+            .field("workspaces", &self.workspaces)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnifiedVolumeFS {
     pub fn new(
         servers_repo: Arc<ReadOnlyGitRepo>,
         skills_repo: Arc<WritableGitRepo>,
-        workspaces: Arc<WorkspaceManager>,
+        workspaces: Arc<WorkspaceRegistry>,
     ) -> Self {
         Self {
             servers_repo,
@@ -273,15 +312,21 @@ impl UnifiedVolumeFS {
     fn resolve_writable_repo(&self, zone: &PathZone) -> Result<Arc<WritableGitRepo>, nfsstat3> {
         match zone {
             PathZone::Skills { .. } => Ok(self.skills_repo.clone()),
-            PathZone::Workspace { name, .. } => self
-                .workspaces
-                .get(name)
-                .ok_or(nfsstat3::NFS3ERR_NOENT),
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Workspace { name, .. } => {
+                self.workspaces.get(name).ok_or(nfsstat3::NFS3ERR_NOENT)
+            }
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
-    fn stat_read_only(&self, fid: fileid3, clean: &str, snap: &TreeSnapshot) -> Result<fattr3, nfsstat3> {
+    fn stat_read_only(
+        &self,
+        fid: fileid3,
+        clean: &str,
+        snap: &TreeSnapshot,
+    ) -> Result<fattr3, nfsstat3> {
         if clean == "servers" || snap.dirs.contains_key(clean) {
             return Ok(dir_fattr(fid, 0o555, snap.loaded_at));
         }
@@ -299,140 +344,211 @@ impl UnifiedVolumeFS {
                 let snap = self.servers_repo.snapshot();
                 self.stat_read_only(fid, clean, &snap)
             }
-            zone @ (PathZone::Skills { .. } | PathZone::Workspace { .. }) => {
-                let sub_rel = match &zone {
-                    PathZone::Skills { sub_rel } | PathZone::Workspace { sub_rel, .. } => sub_rel,
-                    _ => unreachable!(),
-                };
-                let repo = self.resolve_writable_repo(&zone)?;
-                let abs = safe_worktree_abs(&repo, sub_rel)?;
-                let meta = tokio::fs::symlink_metadata(&abs)
-                    .await
-                    .map_err(|e| io_err_to_nfs(&e))?;
-                Ok(metadata_to_fattr3(fid, &meta))
+            PathZone::Skills { sub_rel } => {
+                self.stat_writable(fid, &self.skills_repo, &sub_rel).await
+            }
+            PathZone::Workspace { name, sub_rel } => {
+                let repo = self.workspaces.get(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                self.stat_writable(fid, &repo, &sub_rel).await
             }
         }
     }
 
+    async fn stat_writable(
+        &self,
+        fid: fileid3,
+        repo: &WritableGitRepo,
+        sub_rel: &str,
+    ) -> Result<fattr3, nfsstat3> {
+        let abs = safe_worktree_abs(repo, sub_rel)?;
+        let meta = tokio::fs::symlink_metadata(&abs)
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?;
+        Ok(metadata_to_fattr3(fid, &meta))
+    }
+
     async fn list_dir_entries(&self, clean: &str) -> Result<Vec<DirEntry>, nfsstat3> {
         match route_path(clean) {
-            PathZone::Root => {
-                let snap = self.servers_repo.snapshot();
-                let mut by_name: BTreeMap<String, DirEntry> = BTreeMap::new();
-                if let Some(children) = snap.dirs.get("") {
-                    for name in children {
-                        if name == "skills" || name == "workspace" {
-                            continue;
-                        }
-                        let fid = self.id_for_path(name);
-                        if let Ok(attr) = self.stat_read_only(fid, name, &snap) {
-                            by_name.insert(
-                                name.clone(),
-                                DirEntry {
-                                    fileid: fid,
-                                    name: name.as_bytes().into(),
-                                    attr,
-                                },
-                            );
-                        }
-                    }
-                }
-                by_name.entry("servers".to_string()).or_insert_with(|| DirEntry {
-                    fileid: SERVERS_ID,
-                    name: b"servers"[..].into(),
-                    attr: dir_fattr(SERVERS_ID, 0o555, snap.loaded_at),
-                });
-                by_name.insert(
-                    "skills".to_string(),
-                    DirEntry {
-                        fileid: SKILLS_ID,
-                        name: b"skills"[..].into(),
-                        attr: dir_fattr(SKILLS_ID, 0o755, self.started_at),
-                    },
-                );
-                by_name.insert(
-                    "workspace".to_string(),
-                    DirEntry {
-                        fileid: WORKSPACE_ID,
-                        name: b"workspace"[..].into(),
-                        attr: dir_fattr(WORKSPACE_ID, 0o755, self.started_at),
-                    },
-                );
-                Ok(by_name.into_values().collect())
-            }
-            PathZone::WorkspaceRoot => {
-                let mut entries = Vec::new();
-                for name in self.workspaces.names() {
-                    let child_path = format!("workspace/{name}");
-                    let fid = self.id_for_path(&child_path);
-                    let mtime = self
-                        .workspaces
-                        .get(&name)
-                        .and_then(|r| std::fs::metadata(r.dir()).ok())
-                        .and_then(|m| m.modified().ok())
-                        .unwrap_or(self.started_at);
-                    entries.push(DirEntry {
-                        fileid: fid,
-                        name: name.as_bytes().into(),
-                        attr: dir_fattr(fid, 0o755, mtime),
-                    });
-                }
-                Ok(entries)
-            }
-            PathZone::ReadOnly => {
-                let snap = self.servers_repo.snapshot();
-                let Some(children) = snap.dirs.get(clean) else {
-                    if clean == "servers" {
-                        return Ok(Vec::new());
-                    }
-                    return Err(nfsstat3::NFS3ERR_NOENT);
-                };
-                let mut entries = Vec::with_capacity(children.len());
-                for name in children {
-                    let child_path = format!("{clean}/{name}");
-                    let fid = self.id_for_path(&child_path);
-                    if let Ok(attr) = self.stat_read_only(fid, &child_path, &snap) {
-                        entries.push(DirEntry {
-                            fileid: fid,
-                            name: name.as_bytes().into(),
-                            attr,
-                        });
-                    }
-                }
-                Ok(entries)
-            }
-            zone @ (PathZone::Skills { .. } | PathZone::Workspace { .. }) => {
-                let sub_rel = match &zone {
-                    PathZone::Skills { sub_rel } | PathZone::Workspace { sub_rel, .. } => sub_rel,
-                    _ => unreachable!(),
-                };
-                let repo = self.resolve_writable_repo(&zone)?;
-                let abs = safe_worktree_abs(&repo, sub_rel)?;
-                let mut rd = tokio::fs::read_dir(&abs)
+            PathZone::Root => Ok(self.list_root_entries()),
+            PathZone::WorkspaceRoot => Ok(self.list_workspace_root_entries()),
+            PathZone::ReadOnly => self.list_read_only_entries(clean),
+            PathZone::Skills { sub_rel } => {
+                self.list_writable_entries(clean, &self.skills_repo, &sub_rel)
                     .await
-                    .map_err(|e| io_err_to_nfs(&e))?;
-                let mut by_name: BTreeMap<String, DirEntry> = BTreeMap::new();
-                while let Some(entry) = rd.next_entry().await.map_err(|e| io_err_to_nfs(&e))? {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if sub_rel.is_empty() && name == ".git" {
-                        continue;
-                    }
-                    let Ok(meta) = entry.metadata().await else {
-                        continue;
-                    };
-                    let child_path = format!("{clean}/{name}");
-                    let fid = self.id_for_path(&child_path);
+            }
+            PathZone::Workspace { name, sub_rel } => {
+                let repo = self.workspaces.get(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                self.list_writable_entries(clean, &repo, &sub_rel).await
+            }
+        }
+    }
+
+    fn list_root_entries(&self) -> Vec<DirEntry> {
+        let snap = self.servers_repo.snapshot();
+        let mut by_name: BTreeMap<String, DirEntry> = BTreeMap::new();
+        if let Some(children) = snap.dirs.get("") {
+            for name in children {
+                if name == "skills" || name == "workspace" {
+                    continue;
+                }
+                let fid = self.id_for_path(name);
+                if let Ok(attr) = self.stat_read_only(fid, name, &snap) {
                     by_name.insert(
                         name.clone(),
                         DirEntry {
                             fileid: fid,
                             name: name.as_bytes().into(),
-                            attr: metadata_to_fattr3(fid, &meta),
+                            attr,
                         },
                     );
                 }
-                Ok(by_name.into_values().collect())
             }
+        }
+        by_name
+            .entry("servers".to_string())
+            .or_insert_with(|| DirEntry {
+                fileid: SERVERS_ID,
+                name: b"servers"[..].into(),
+                attr: dir_fattr(SERVERS_ID, 0o555, snap.loaded_at),
+            });
+        by_name.insert(
+            "skills".to_string(),
+            DirEntry {
+                fileid: SKILLS_ID,
+                name: b"skills"[..].into(),
+                attr: dir_fattr(SKILLS_ID, 0o755, self.started_at),
+            },
+        );
+        by_name.insert(
+            "workspace".to_string(),
+            DirEntry {
+                fileid: WORKSPACE_ID,
+                name: b"workspace"[..].into(),
+                attr: dir_fattr(WORKSPACE_ID, 0o755, self.started_at),
+            },
+        );
+        by_name.into_values().collect()
+    }
+
+    fn list_workspace_root_entries(&self) -> Vec<DirEntry> {
+        let mut entries = Vec::new();
+        for name in self.workspaces.names() {
+            let child_path = format!("workspace/{name}");
+            let fid = self.id_for_path(&child_path);
+            let mtime = self
+                .workspaces
+                .get(&name)
+                .and_then(|r| std::fs::metadata(r.dir()).ok())
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(self.started_at);
+            entries.push(DirEntry {
+                fileid: fid,
+                name: name.as_bytes().into(),
+                attr: dir_fattr(fid, 0o755, mtime),
+            });
+        }
+        entries
+    }
+
+    fn list_read_only_entries(&self, clean: &str) -> Result<Vec<DirEntry>, nfsstat3> {
+        let snap = self.servers_repo.snapshot();
+        let Some(children) = snap.dirs.get(clean) else {
+            if clean == "servers" {
+                return Ok(Vec::new());
+            }
+            return Err(nfsstat3::NFS3ERR_NOENT);
+        };
+        let mut entries = Vec::with_capacity(children.len());
+        for name in children {
+            let child_path = format!("{clean}/{name}");
+            let fid = self.id_for_path(&child_path);
+            if let Ok(attr) = self.stat_read_only(fid, &child_path, &snap) {
+                entries.push(DirEntry {
+                    fileid: fid,
+                    name: name.as_bytes().into(),
+                    attr,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn list_writable_entries(
+        &self,
+        clean: &str,
+        repo: &WritableGitRepo,
+        sub_rel: &str,
+    ) -> Result<Vec<DirEntry>, nfsstat3> {
+        let abs = safe_worktree_abs(repo, sub_rel)?;
+        let mut rd = tokio::fs::read_dir(&abs)
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?;
+        let mut by_name: BTreeMap<String, DirEntry> = BTreeMap::new();
+        while let Some(entry) = rd.next_entry().await.map_err(|e| io_err_to_nfs(&e))? {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if sub_rel.is_empty() && name == ".git" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            let child_path = format!("{clean}/{name}");
+            let fid = self.id_for_path(&child_path);
+            by_name.insert(
+                name.clone(),
+                DirEntry {
+                    fileid: fid,
+                    name: name.as_bytes().into(),
+                    attr: metadata_to_fattr3(fid, &meta),
+                },
+            );
+        }
+        Ok(by_name.into_values().collect())
+    }
+
+    fn resolve_rename_target<'a>(
+        &self,
+        from_zone: &'a PathZone,
+        to_zone: &'a PathZone,
+    ) -> Result<RenameTarget<'a>, nfsstat3> {
+        match from_zone {
+            PathZone::Skills { sub_rel: from_sub } if !from_sub.is_empty() => {
+                if let PathZone::Skills { sub_rel: to_sub } = to_zone
+                    && !to_sub.is_empty()
+                {
+                    return Ok(RenameTarget {
+                        repo: self.skills_repo.clone(),
+                        from_sub: from_sub.as_str(),
+                        to_sub: to_sub.as_str(),
+                    });
+                }
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
+            PathZone::Workspace {
+                name: from_ws,
+                sub_rel: from_sub,
+            } if !from_sub.is_empty() => {
+                if let PathZone::Workspace {
+                    name: to_ws,
+                    sub_rel: to_sub,
+                } = to_zone
+                    && from_ws == to_ws
+                    && !to_sub.is_empty()
+                {
+                    let repo = self.workspaces.get(from_ws).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                    return Ok(RenameTarget {
+                        repo,
+                        from_sub: from_sub.as_str(),
+                        to_sub: to_sub.as_str(),
+                    });
+                }
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
+            PathZone::Skills { .. }
+            | PathZone::Workspace { .. }
+            | PathZone::Root
+            | PathZone::ReadOnly
+            | PathZone::WorkspaceRoot => Err(nfsstat3::NFS3ERR_ROFS),
         }
     }
 }
@@ -486,7 +602,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 repo.mark_dirty();
                 self.stat_path(id, &clean).await
             }
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
@@ -544,7 +662,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 let eof = offset + (read_so_far as u64) >= total_len;
                 Ok((buf, eof))
             }
-            _ => Err(nfsstat3::NFS3ERR_ISDIR),
+            PathZone::Root | PathZone::WorkspaceRoot => Err(nfsstat3::NFS3ERR_ISDIR),
         }
     }
 
@@ -574,7 +692,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 repo.mark_dirty();
                 self.stat_path(id, &clean).await
             }
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
@@ -609,14 +729,19 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
                 if let set_mode3::mode(m) = attr.mode {
-                    let _ = std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(m & 0o777));
+                    let _ = std::fs::set_permissions(
+                        &abs,
+                        std::fs::Permissions::from_mode(m & 0o777),
+                    );
                 }
                 repo.mark_dirty();
                 let fid = self.id_for_path(&child_path);
                 let fattr = self.stat_path(fid, &child_path).await?;
                 Ok((fid, fattr))
             }
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
@@ -646,7 +771,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 repo.mark_dirty();
                 Ok(self.id_for_path(&child_path))
             }
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
@@ -678,7 +805,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 name: ws_name,
                 sub_rel,
             } => {
-                if validate_name("workspace", ws_name).is_err() {
+                if validate_name(ResourceKind::Workspace, ws_name).is_err() {
                     return Err(nfsstat3::NFS3ERR_ACCES);
                 }
                 let repo = self
@@ -700,7 +827,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 let attr = self.stat_path(fid, &child_path).await?;
                 Ok((fid, attr))
             }
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
@@ -737,7 +866,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 repo.mark_dirty();
                 Ok(())
             }
-            _ => Err(nfsstat3::NFS3ERR_ROFS),
+            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
+                Err(nfsstat3::NFS3ERR_ROFS)
+            }
         }
     }
 
@@ -756,30 +887,10 @@ impl NFSFileSystem for UnifiedVolumeFS {
         let from_zone = route_path(&from_path);
         let to_zone = route_path(&to_path);
 
-        let (repo, from_sub, to_sub) = match (&from_zone, &to_zone) {
-            (PathZone::Skills { sub_rel: f }, PathZone::Skills { sub_rel: t })
-                if !f.is_empty() && !t.is_empty() =>
-            {
-                (self.skills_repo.clone(), f.as_str(), t.as_str())
-            }
-            (
-                PathZone::Workspace {
-                    name: fn1,
-                    sub_rel: f,
-                },
-                PathZone::Workspace {
-                    name: fn2,
-                    sub_rel: t,
-                },
-            ) if fn1 == fn2 && !f.is_empty() && !t.is_empty() => {
-                let repo = self.workspaces.get(fn1).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-                (repo, f.as_str(), t.as_str())
-            }
-            _ => return Err(nfsstat3::NFS3ERR_ROFS),
-        };
+        let target = self.resolve_rename_target(&from_zone, &to_zone)?;
 
-        let from_abs = safe_worktree_abs(&repo, from_sub)?;
-        let to_abs = safe_worktree_abs(&repo, to_sub)?;
+        let from_abs = safe_worktree_abs(&target.repo, target.from_sub)?;
+        let to_abs = safe_worktree_abs(&target.repo, target.to_sub)?;
         tokio::fs::rename(&from_abs, &to_abs)
             .await
             .map_err(|e| io_err_to_nfs(&e))?;
@@ -787,7 +898,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
             .write()
             .expect("inode lock")
             .rename_prefix(&from_path, &to_path);
-        repo.mark_dirty();
+        target.repo.mark_dirty();
         Ok(())
     }
 

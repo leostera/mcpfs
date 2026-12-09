@@ -19,10 +19,11 @@ use crate::config::{
 };
 use crate::fs::UnifiedVolumeFS;
 use crate::gitrepo::{
-    DEFAULT_WRITE_DEBOUNCE, ReadOnlyGitRepo, WorkspaceManager, WritableGitRepo,
+    DEFAULT_WRITE_DEBOUNCE, ReadOnlyGitRepo, ReadOnlyRepoSpec, WorkspaceRegistry, WritableGitRepo,
+    WritableRepoSpec,
 };
 use crate::keychain::{default_token_store, token_account_for_config};
-use crate::socket::{ControlHandler, ControlSocketServer, DaemonStatus, WorkspaceStatus};
+use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
 
 const PROACTIVE_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const REACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
@@ -30,7 +31,6 @@ const REACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
     pub worker_url: Option<String>,
-    pub api_base: Option<String>,
     pub user_id: Option<String>,
     pub mount_point: PathBuf,
     pub socket_path: Option<PathBuf>,
@@ -42,16 +42,22 @@ pub struct DaemonOptions {
     pub log_path: Option<PathBuf>,
 }
 
+struct ResolvedDaemonPaths {
+    abs_mount: PathBuf,
+    socket_path: PathBuf,
+    cache_dir: PathBuf,
+    worktrees_dir: PathBuf,
+}
+
 struct DaemonInner {
     opts: DaemonOptions,
     abs_mount: PathBuf,
     socket_path: PathBuf,
     worker_url: String,
-    api_base: String,
     api_client: Arc<ApiClient>,
     servers_repo: Arc<ReadOnlyGitRepo>,
     skills_repo: Arc<WritableGitRepo>,
-    workspaces: Arc<WorkspaceManager>,
+    workspaces: Arc<WorkspaceRegistry>,
     started_at: String,
     state: StdMutex<RefreshState>,
 }
@@ -182,7 +188,6 @@ impl DaemonInner {
             mount_point: self.abs_mount.to_string_lossy().to_string(),
             socket_path: self.socket_path.to_string_lossy().to_string(),
             worker_url: self.worker_url.clone(),
-            api_base: Some(self.api_base.clone()),
             user_id: if user_id.is_empty() {
                 None
             } else {
@@ -223,7 +228,7 @@ impl DaemonInner {
 }
 
 #[async_trait]
-impl ControlHandler for DaemonInner {
+impl DaemonControl for DaemonInner {
     async fn status(&self) -> DaemonStatus {
         self.status_snapshot().await
     }
@@ -247,7 +252,7 @@ impl ControlHandler for DaemonInner {
     }
 }
 
-pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
+fn resolve_daemon_paths(opts: &DaemonOptions) -> Result<ResolvedDaemonPaths> {
     let abs_mount = if opts.mount_point.is_absolute() {
         opts.mount_point.clone()
     } else {
@@ -265,86 +270,75 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         Some(p) => p.clone(),
         None => worktrees_root_dir()?,
     };
-    if opts.debounce.is_zero() {
-        opts.debounce = DEFAULT_WRITE_DEBOUNCE;
-    }
+    Ok(ResolvedDaemonPaths {
+        abs_mount,
+        socket_path,
+        cache_dir,
+        worktrees_dir,
+    })
+}
 
+async fn bootstrap_daemon_inner(
+    opts: &DaemonOptions,
+    paths: &ResolvedDaemonPaths,
+) -> Result<Arc<DaemonInner>> {
     let loaded_cfg = load_config().ok();
     let worker_url = opts
         .worker_url
         .clone()
         .or_else(|| loaded_cfg.as_ref().map(|c| c.worker_url.clone()))
         .ok_or_else(|| anyhow::anyhow!("not signed in — run `mcpfs setup` first"))?;
-    let resolved_api_base = opts.api_base.clone().or_else(|| {
-        let cfg = loaded_cfg.as_ref()?;
-        let same_origin = opts
-            .worker_url
-            .as_deref()
-            .map(|u| u.trim_end_matches('/') == cfg.worker_url.trim_end_matches('/'))
-            .unwrap_or(true);
-        if same_origin {
-            Some(cfg.effective_api_base())
-        } else {
-            None
-        }
-    });
     let account = opts
         .user_id
         .clone()
         .unwrap_or_else(|| token_account_for_config(loaded_cfg.as_ref()));
 
     let token_store = default_token_store();
-    let api_client = Arc::new(match resolved_api_base {
-        Some(base) => ApiClient::with_api_base(worker_url.clone(), base, account, Some(token_store))?,
-        None => ApiClient::new(worker_url.clone(), account, Some(token_store))?,
-    });
-    let api_base = api_client.api_base().to_string();
+    let api_client = Arc::new(ApiClient::new(worker_url.clone(), account, Some(token_store))?);
     let boot = api_client
         .bootstrap()
         .await
         .with_context(|| format!("could not connect to {worker_url}"))?;
 
     let servers_repo = Arc::new(
-        ReadOnlyGitRepo::open(
-            boot.servers_repo.remote.clone(),
-            &boot.servers_repo.token,
-            "main",
-            cache_dir,
-        )
+        ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+            remote: boot.servers_repo.remote.clone(),
+            token: boot.servers_repo.token.clone(),
+            branch: "main".to_string(),
+            cache_dir: paths.cache_dir.clone(),
+        })
         .await
         .context("initialize servers repo")?,
     );
 
-    let skills_dir = worktrees_dir.join("skills");
-    let skills_repo = WritableGitRepo::open(
-        "skills",
-        boot.skills_repo.remote.clone(),
-        &boot.skills_repo.token,
-        "main",
-        skills_dir,
-        opts.debounce,
-    )
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".to_string(),
+        remote: boot.skills_repo.remote.clone(),
+        token: boot.skills_repo.token.clone(),
+        branch: "main".to_string(),
+        dir: paths.worktrees_dir.join("skills"),
+        debounce: opts.debounce,
+    })
     .await
     .context("initialize skills repo")?;
 
-    let ws_mgr = Arc::new(WorkspaceManager::new(
-        worktrees_dir.join("workspaces"),
+    let workspaces = Arc::new(WorkspaceRegistry::new(
+        paths.worktrees_dir.join("workspaces"),
         opts.debounce,
         Some(api_client.clone()),
     ));
-    ws_mgr.sync_from_bootstrap(&boot.workspaces).await?;
+    workspaces.sync_from_bootstrap(&boot.workspaces).await?;
 
     let now_rfc3339 = chrono::Utc::now().to_rfc3339();
     let daemon = Arc::new(DaemonInner {
         opts: opts.clone(),
-        abs_mount: abs_mount.clone(),
-        socket_path: socket_path.clone(),
+        abs_mount: paths.abs_mount.clone(),
+        socket_path: paths.socket_path.clone(),
         worker_url,
-        api_base,
-        api_client: api_client.clone(),
-        servers_repo: servers_repo.clone(),
-        skills_repo: skills_repo.clone(),
-        workspaces: ws_mgr.clone(),
+        api_client,
+        servers_repo,
+        skills_repo,
+        workspaces,
         started_at: now_rfc3339.clone(),
         state: StdMutex::new(RefreshState {
             user_id: boot.user_id.clone(),
@@ -354,8 +348,21 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         }),
     });
     daemon.wire_token_refreshers();
+    Ok(daemon)
+}
 
-    let vfs = UnifiedVolumeFS::new(servers_repo.clone(), skills_repo.clone(), ws_mgr.clone());
+pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
+    if opts.debounce.is_zero() {
+        opts.debounce = DEFAULT_WRITE_DEBOUNCE;
+    }
+    let paths = resolve_daemon_paths(&opts)?;
+    let daemon = bootstrap_daemon_inner(&opts, &paths).await?;
+
+    let vfs = UnifiedVolumeFS::new(
+        daemon.servers_repo.clone(),
+        daemon.skills_repo.clone(),
+        daemon.workspaces.clone(),
+    );
     let nfs_listener = NFSTcpListener::bind("127.0.0.1:0", vfs)
         .await
         .context("bind local mount listener")?;
@@ -363,21 +370,21 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
 
     let nfs_task = tokio::spawn(async move { nfs_listener.handle_forever().await });
 
-    if let Err(err) = mount_loopback_nfs(port, &abs_mount) {
+    if let Err(err) = mount_loopback_nfs(port, &paths.abs_mount) {
         nfs_task.abort();
         return Err(err);
     }
 
     let mut sock_server = match ControlSocketServer::start(
-        socket_path.clone(),
-        api_client.clone() as Arc<dyn RpcForwarder>,
-        daemon.clone() as Arc<dyn ControlHandler>,
+        paths.socket_path.clone(),
+        daemon.api_client.clone() as Arc<dyn RpcForwarder>,
+        daemon.clone() as Arc<dyn DaemonControl>,
     )
     .await
     {
         Ok(s) => s,
         Err(err) => {
-            unmount_volume(&abs_mount);
+            unmount_volume(&paths.abs_mount);
             nfs_task.abort();
             return Err(err);
         }
@@ -386,19 +393,20 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     daemon.announce_ready(port);
 
     let stop_refresh = Arc::new(Notify::new());
-    let refresh_handle = spawn_refresh_loop(daemon.clone(), opts.refresh_interval, stop_refresh.clone());
+    let refresh_handle =
+        spawn_refresh_loop(daemon.clone(), opts.refresh_interval, stop_refresh.clone());
 
-    wait_for_shutdown(&abs_mount, nfs_task).await;
+    wait_for_shutdown(&paths.abs_mount, nfs_task).await;
 
     stop_refresh.notify_waiters();
     refresh_handle.abort();
 
-    if let Err(e) = skills_repo.close().await {
+    if let Err(e) = daemon.skills_repo.close().await {
         tracing::warn!("flush skills on shutdown failed: {e}");
     }
-    ws_mgr.close_all().await;
+    daemon.workspaces.close_all().await;
     sock_server.close();
-    unmount_volume(&abs_mount);
+    unmount_volume(&paths.abs_mount);
     remove_daemon_record();
     Ok(())
 }

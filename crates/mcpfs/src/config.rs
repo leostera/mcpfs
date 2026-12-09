@@ -20,8 +20,6 @@ pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.leostera.dev";
 pub struct CliConfig {
     pub worker_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -33,27 +31,16 @@ pub struct CliConfig {
     pub mount_point: Option<String>,
 }
 
-impl CliConfig {
-    /// Returns the base URL for authenticated API requests, preferring the
-    /// tenant-scoped `api_base` (e.g. `https://mcpfs.leostera.dev/u/<user>/api`)
-    /// and falling back to `<worker_url>/api` for legacy/self-hosted configs.
-    pub fn effective_api_base(&self) -> String {
-        if let Some(base) = self.api_base.as_deref()
-            && !base.trim().is_empty()
-        {
-            return resolve_server_url(&self.worker_url, base);
-        }
-        format!("{}/api", self.worker_url.trim_end_matches('/'))
-    }
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerOrigin<'a>(pub &'a str);
 
 /// Resolves an absolute or root-relative URL returned by the server against its origin.
-pub fn resolve_server_url(origin: &str, raw: &str) -> String {
+pub fn resolve_server_url(origin: ServerOrigin<'_>, raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_string();
     }
-    let origin = origin.trim_end_matches('/');
+    let origin = origin.0.trim_end_matches('/');
     if trimmed.starts_with('/') {
         format!("{origin}{trimmed}")
     } else if trimmed.is_empty() {
@@ -73,11 +60,24 @@ pub struct DaemonRecord {
     pub socket_path: String,
     pub worker_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     pub started_at: String,
     pub log_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceKind {
+    Server,
+    Workspace,
+}
+
+impl ResourceKind {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Workspace => "workspace",
+        }
+    }
 }
 
 fn valid_name_re() -> &'static Regex {
@@ -85,10 +85,11 @@ fn valid_name_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$").expect("valid name regex"))
 }
 
-pub fn validate_name(kind: &str, name: &str) -> Result<()> {
+pub fn validate_name(kind: ResourceKind, name: &str) -> Result<()> {
     if !valid_name_re().is_match(name) {
+        let label = kind.as_label();
         bail!(
-            "invalid {kind} name {name:?}: must start with a letter or digit and use only [A-Za-z0-9._-] (max 63 chars)"
+            "invalid {label} name {name:?}: must start with a letter or digit and use only [A-Za-z0-9._-] (max 63 chars)"
         );
     }
     Ok(())
@@ -176,9 +177,6 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub fn save_config(mut cfg: CliConfig) -> Result<()> {
     cfg.worker_url = cfg.worker_url.trim_end_matches('/').to_string();
-    if let Some(base) = cfg.api_base.as_mut() {
-        *base = base.trim_end_matches('/').to_string();
-    }
     if let Some(url) = cfg.account_url.as_mut() {
         *url = url.trim_end_matches('/').to_string();
     }
@@ -199,9 +197,6 @@ pub fn load_config() -> Result<CliConfig> {
     let mut cfg: CliConfig =
         serde_json::from_slice(&data).with_context(|| format!("corrupt config {}", path.display()))?;
     cfg.worker_url = cfg.worker_url.trim_end_matches('/').to_string();
-    if let Some(base) = cfg.api_base.as_mut() {
-        *base = base.trim_end_matches('/').to_string();
-    }
     if let Some(url) = cfg.account_url.as_mut() {
         *url = url.trim_end_matches('/').to_string();
     }
@@ -256,7 +251,7 @@ pub fn is_daemon_alive(rec: &DaemonRecord) -> bool {
         .output()
     {
         Ok(o) if o.status.success() => o.stdout,
-        _ => return false,
+        Ok(_) | Err(_) => return false,
     };
     let cmdline = String::from_utf8_lossy(&out);
     matches_daemon_command(cmdline.trim(), rec)

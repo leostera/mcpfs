@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use thiserror::Error;
@@ -13,11 +14,31 @@ pub enum TokenStoreError {
     Backend(String),
 }
 
+/// Opaque credential value that redacts itself in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretToken(String);
+
+impl SecretToken {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretToken(<redacted>)")
+    }
+}
+
 /// Secure persistence interface for the `mcpfs` device token.
 /// On macOS, `KeychainTokenStore` stores tokens in the native Keychain (zero plaintext on disk).
 /// In tests and headless Linux environments, `MemoryTokenStore` + `EnvFallbackTokenStore` apply.
 pub trait TokenStore: Send + Sync {
-    fn save(&self, account: &str, token: &str) -> Result<(), TokenStoreError>;
+    fn save(&self, account: &str, token: &SecretToken) -> Result<(), TokenStoreError>;
     fn load(&self, account: &str) -> Result<String, TokenStoreError>;
     fn delete(&self, account: &str) -> Result<(), TokenStoreError>;
 }
@@ -35,12 +56,12 @@ impl MemoryTokenStore {
 }
 
 impl TokenStore for MemoryTokenStore {
-    fn save(&self, account: &str, token: &str) -> Result<(), TokenStoreError> {
+    fn save(&self, account: &str, token: &SecretToken) -> Result<(), TokenStoreError> {
         let mut map = self
             .tokens
             .write()
             .map_err(|_| TokenStoreError::Backend("lock poisoned".into()))?;
-        map.insert(account.to_string(), token.trim().to_string());
+        map.insert(account.to_string(), token.as_str().trim().to_string());
         Ok(())
     }
 
@@ -51,7 +72,7 @@ impl TokenStore for MemoryTokenStore {
             .map_err(|_| TokenStoreError::Backend("lock poisoned".into()))?;
         match map.get(account) {
             Some(tok) if !tok.is_empty() => Ok(tok.clone()),
-            _ => Err(TokenStoreError::NotFound),
+            Some(_) | None => Err(TokenStoreError::NotFound),
         }
     }
 
@@ -88,8 +109,8 @@ impl KeychainTokenStore {
 
 #[cfg(target_os = "macos")]
 impl TokenStore for KeychainTokenStore {
-    fn save(&self, account: &str, token: &str) -> Result<(), TokenStoreError> {
-        let trimmed = token.trim();
+    fn save(&self, account: &str, token: &SecretToken) -> Result<(), TokenStoreError> {
+        let trimmed = token.as_str().trim();
         if account.is_empty() || trimmed.is_empty() {
             return Err(TokenStoreError::Backend(
                 "keychain account and token must be non-empty".into(),
@@ -143,6 +164,14 @@ pub struct EnvFallbackTokenStore {
     backing: Arc<dyn TokenStore>,
 }
 
+impl fmt::Debug for EnvFallbackTokenStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvFallbackTokenStore")
+            .field("env_var", &self.env_var)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EnvFallbackTokenStore {
     pub fn new(backing: Arc<dyn TokenStore>) -> Self {
         Self {
@@ -160,7 +189,7 @@ impl EnvFallbackTokenStore {
 }
 
 impl TokenStore for EnvFallbackTokenStore {
-    fn save(&self, account: &str, token: &str) -> Result<(), TokenStoreError> {
+    fn save(&self, account: &str, token: &SecretToken) -> Result<(), TokenStoreError> {
         self.backing.save(account, token)
     }
 

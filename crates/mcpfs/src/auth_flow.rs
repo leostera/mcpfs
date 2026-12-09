@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, Read};
 use std::time::Duration;
 
@@ -95,6 +95,14 @@ pub struct LoopbackAuthListener {
     listener: TcpListener,
     callback_url: String,
     expected_state: String,
+}
+
+impl fmt::Debug for LoopbackAuthListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopbackAuthListener")
+            .field("callback_url", &self.callback_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LoopbackAuthListener {
@@ -241,6 +249,14 @@ async fn write_http_html(
 pub struct StdinLineReader {
     rx: mpsc::UnboundedReceiver<io::Result<Option<String>>>,
     eof: bool,
+}
+
+impl fmt::Debug for StdinLineReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdinLineReader")
+            .field("eof", &self.eof)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StdinLineReader {

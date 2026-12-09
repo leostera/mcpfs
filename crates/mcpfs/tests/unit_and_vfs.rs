@@ -12,16 +12,19 @@ use nfsserve::nfs::{fattr3, ftype3, nfsstat3, sattr3, set_atime, set_gid3, set_m
 use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
 use tempfile::TempDir;
 
-use mcpfs::client::{RpcForwarder, RpcRequest, WorkspaceBootstrap, WorkspaceProvisioner};
-use mcpfs::config::{CliConfig, DaemonRecord, matches_daemon_command, validate_name};
+use mcpfs::client::{RpcForwarder, RpcRequest, RpcResponse, WorkspaceBootstrap, WorkspaceProvisioner};
+use mcpfs::config::{CliConfig, DaemonRecord, ResourceKind, matches_daemon_command, validate_name};
 use mcpfs::fs::UnifiedVolumeFS;
 use mcpfs::gitrepo::{
-    GitFileEntry, ReadOnlyGitRepo, TreeSnapshot, WorkspaceManager, WritableGitRepo,
+    GitFileEntry, ReadOnlyGitRepo, ReadOnlyRepoSpec, TreeSnapshot, WorkspaceRegistry,
+    WritableGitRepo, WritableRepoSpec,
 };
-use mcpfs::keychain::{EnvFallbackTokenStore, MemoryTokenStore, TokenStore, TokenStoreError};
+use mcpfs::keychain::{
+    EnvFallbackTokenStore, MemoryTokenStore, SecretToken, TokenStore, TokenStoreError,
+};
 use mcpfs::secretscan::{scan_content, scan_worktree};
-use mcpfs::secrets_input::collect_server_headers;
-use mcpfs::socket::{ControlHandler, ControlSocketServer, DaemonStatus, SocketClient, WorkspaceStatus};
+use mcpfs::secrets_input::{HeaderCollectionOptions, collect_server_headers};
+use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, SocketClient, WorkspaceStatus};
 
 fn run_git_sync(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -145,14 +148,14 @@ async fn unified_vfs_ro_servers_rw_skills_and_lazy_workspace() {
         blobs,
     ));
 
-    let skills_repo = WritableGitRepo::open(
-        "skills",
-        skills_bare.to_string_lossy().to_string(),
-        "",
-        "main",
-        tmp.path().join("wt/skills"),
-        Duration::from_millis(50),
-    )
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_millis(50),
+    })
     .await
     .unwrap();
 
@@ -161,7 +164,7 @@ async fn unified_vfs_ro_servers_rw_skills_and_lazy_workspace() {
         calls: AtomicUsize::new(0),
         created_names: Mutex::new(Vec::new()),
     });
-    let ws_mgr = Arc::new(WorkspaceManager::new(
+    let ws_mgr = Arc::new(WorkspaceRegistry::new(
         tmp.path().join("wt/workspaces"),
         Duration::from_millis(50),
         Some(provisioner.clone()),
@@ -298,14 +301,14 @@ async fn secret_scanner_blocks_leaked_commits_and_recovers_after_cleanup() {
     let bare = tmp.path().join("skills.git");
     init_bare_repo(&bare);
 
-    let repo = WritableGitRepo::open(
-        "skills",
-        bare.to_string_lossy().to_string(),
-        "",
-        "main",
-        tmp.path().join("wt"),
-        Duration::from_secs(60),
-    )
+    let repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt"),
+        debounce: Duration::from_secs(60),
+    })
     .await
     .unwrap();
 
@@ -388,14 +391,17 @@ struct MockRpc;
 
 #[async_trait]
 impl RpcForwarder for MockRpc {
-    async fn call_rpc(&self, req: &RpcRequest) -> anyhow::Result<(u16, Vec<u8>)> {
+    async fn call_rpc(&self, req: &RpcRequest) -> anyhow::Result<RpcResponse> {
         let resp = serde_json::json!({
             "ok": true,
             "server": req.server,
             "tool": req.tool,
             "arguments": req.arguments,
         });
-        Ok((200, serde_json::to_vec(&resp)?))
+        Ok(RpcResponse {
+            status: 200,
+            body: serde_json::to_vec(&resp)?,
+        })
     }
 }
 
@@ -404,7 +410,7 @@ struct MockControl {
 }
 
 #[async_trait]
-impl ControlHandler for MockControl {
+impl DaemonControl for MockControl {
     async fn status(&self) -> DaemonStatus {
         DaemonStatus {
             ok: true,
@@ -474,7 +480,7 @@ async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
     assert_eq!(ws.dir, "/Volumes/mcpfs/workspace/alpha");
 
     // POST /rpc
-    let (code, body) = client
+    let rpc_resp = client
         .call_rpc(&RpcRequest {
             server: "demo".into(),
             tool: "add".into(),
@@ -482,14 +488,14 @@ async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
         })
         .await
         .unwrap();
-    assert_eq!(code, 200);
-    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rpc_resp.status, 200);
+    let parsed: serde_json::Value = serde_json::from_slice(&rpc_resp.body).unwrap();
     assert_eq!(parsed["server"], "demo");
     assert_eq!(parsed["tool"], "add");
     assert_eq!(parsed["arguments"]["a"], 19);
 
     // Invalid RPC missing tool returns 400
-    let (bad_code, _) = client
+    let bad_resp = client
         .call_rpc(&RpcRequest {
             server: "demo".into(),
             tool: String::new(),
@@ -497,7 +503,7 @@ async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
         })
         .await
         .unwrap();
-    assert_eq!(bad_code, 400);
+    assert_eq!(bad_resp.status, 400);
 
     srv.close();
     assert!(!sock_path.exists());
@@ -509,15 +515,16 @@ fn token_store_and_zero_plaintext_config() {
     let store = EnvFallbackTokenStore::with_env_var("MCPFS_TEST_NONEXISTENT_TOKEN_VAR", mem.clone());
 
     assert!(matches!(store.load("usr_1"), Err(TokenStoreError::NotFound)));
-    store.save("usr_1", "mcpfs_dev_abc.secret123").unwrap();
+    store
+        .save("usr_1", &SecretToken::new("mcpfs_dev_abc.secret123"))
+        .unwrap();
     assert_eq!(store.load("usr_1").unwrap(), "mcpfs_dev_abc.secret123");
     store.delete("usr_1").unwrap();
     assert!(matches!(store.load("usr_1"), Err(TokenStoreError::NotFound)));
 
-    // CliConfig JSON never holds a token field
+    // CliConfig JSON never holds a token or apiBase field
     let cfg = CliConfig {
         worker_url: "https://mcpfs.example.com".into(),
-        api_base: Some("https://mcpfs.example.com/u/usr_1/api".into()),
         account_url: Some("https://mcpfs.example.com/u/usr_1".into()),
         user_id: Some("usr_1".into()),
         device_id: Some("dev_1".into()),
@@ -526,7 +533,7 @@ fn token_store_and_zero_plaintext_config() {
     };
     let json = serde_json::to_string(&cfg).unwrap();
     assert!(!json.contains("token"));
-    assert_eq!(cfg.effective_api_base(), "https://mcpfs.example.com/u/usr_1/api");
+    assert!(!json.contains("apiBase"));
 }
 
 #[test]
@@ -539,8 +546,10 @@ fn secrets_input_supports_stdin_hidden_prompt_and_op_refs() {
 
     let headers = collect_server_headers(
         &flags,
-        true,
-        false,
+        HeaderCollectionOptions {
+            read_stdin: true,
+            prompt_bearer_auth: false,
+        },
         stdin_data,
         |prompt| {
             assert!(prompt.contains("X-Prompted"));
@@ -583,9 +592,14 @@ async fn read_only_git_repo_evicts_stale_blobs_on_fetch() {
     run_git_sync(&work, &["commit", "-m", "v1"]);
     run_git_sync(&work, &["push", "origin", "main"]);
 
-    let repo = ReadOnlyGitRepo::open(bare.to_string_lossy().to_string(), "", "main", cache)
-        .await
-        .unwrap();
+    let repo = ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+        remote: bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        cache_dir: cache,
+    })
+    .await
+    .unwrap();
     let oid1 = repo.snapshot().files["client.ts"].oid.clone();
     assert_eq!(repo.read_blob(&oid1).await.unwrap(), b"v1\n");
     assert_eq!(repo.blob_cache_len(), 1);
@@ -605,10 +619,10 @@ async fn read_only_git_repo_evicts_stale_blobs_on_fetch() {
 #[test]
 fn validate_name_and_daemon_pid_safety() {
     for bad in ["", ".", "..", "../etc/passwd", "a/b", "-lead", ".DS_Store"] {
-        assert!(validate_name("workspace", bad).is_err(), "{bad:?} should fail");
+        assert!(validate_name(ResourceKind::Workspace, bad).is_err(), "{bad:?} should fail");
     }
     for good in ["demo", "team-a", "prod_1.0"] {
-        assert!(validate_name("workspace", good).is_ok(), "{good:?} should pass");
+        assert!(validate_name(ResourceKind::Workspace, good).is_ok(), "{good:?} should pass");
     }
 
     let rec = DaemonRecord {
@@ -617,7 +631,6 @@ fn validate_name_and_daemon_pid_safety() {
         mount_point: "/Volumes/mcpfs".into(),
         socket_path: "/Users/leo/.config/mcpfs/mcpfsd.sock".into(),
         worker_url: "https://mcpfs.example.com".into(),
-        api_base: None,
         user_id: None,
         started_at: String::new(),
         log_path: String::new(),

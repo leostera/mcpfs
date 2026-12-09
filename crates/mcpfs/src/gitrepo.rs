@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime};
@@ -10,10 +11,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use url::Url;
 
 use crate::client::{WorkspaceBootstrap, WorkspaceProvisioner};
-use crate::config::validate_name;
+use crate::config::{ResourceKind, validate_name};
 use crate::secretscan::{SecretFinding, format_findings, scan_worktree};
 use crate::sync_core::{
-    DirtyFlushCoordinator, FlushCompletion, ProvisionDecision, SnapshotSlot,
+    DirtyFlushCoordinator, FlushCompletion, FlushOutcome, ProvisionDecision, SnapshotSlot,
     WorkspaceProvisionCoordinator,
 };
 
@@ -61,6 +62,66 @@ impl TreeSnapshot {
     }
 }
 
+#[derive(Clone)]
+pub struct ReadOnlyRepoSpec {
+    pub remote: String,
+    pub token: String,
+    pub branch: String,
+    pub cache_dir: PathBuf,
+}
+
+impl fmt::Debug for ReadOnlyRepoSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOnlyRepoSpec")
+            .field("remote", &self.remote)
+            .field("branch", &self.branch)
+            .field("cache_dir", &self.cache_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct WritableRepoSpec {
+    pub label: String,
+    pub remote: String,
+    pub token: String,
+    pub branch: String,
+    pub dir: PathBuf,
+    pub debounce: Duration,
+}
+
+impl fmt::Debug for WritableRepoSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritableRepoSpec")
+            .field("label", &self.label)
+            .field("remote", &self.remote)
+            .field("branch", &self.branch)
+            .field("dir", &self.dir)
+            .field("debounce", &self.debounce)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RemoteAuth<'a> {
+    pub raw_url: &'a str,
+    pub token: &'a str,
+}
+
+impl fmt::Debug for RemoteAuth<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteAuth")
+            .field("raw_url", &self.raw_url)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TreeListing<'a> {
+    pub head: &'a str,
+    pub output: &'a str,
+}
+
 /// Manages a bare blobless (`--filter=blob:none`) clone of `u-<userSlug>-servers`.
 /// Snapshots are swapped atomically via `SnapshotSlot<TreeSnapshot>` so concurrent
 /// NFS readers never observe partial state.
@@ -75,23 +136,34 @@ pub struct ReadOnlyGitRepo {
     blob_cache: StdRwLock<HashMap<String, Vec<u8>>>,
 }
 
+impl fmt::Debug for ReadOnlyGitRepo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOnlyGitRepo")
+            .field("cache_dir", &self.cache_dir)
+            .field("raw_remote", &self.raw_remote)
+            .field("branch", &self.branch)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ReadOnlyGitRepo {
-    pub async fn open(
-        remote: impl Into<String>,
-        token: &str,
-        branch: &str,
-        cache_dir: PathBuf,
-    ) -> Result<Self> {
-        let branch = if branch.is_empty() { "main" } else { branch }.to_string();
-        let raw_remote = remote.into();
-        let auth_remote = inject_basic_auth(&raw_remote, token)?;
-        if let Some(parent) = cache_dir.parent() {
+    pub async fn open(spec: ReadOnlyRepoSpec) -> Result<Self> {
+        let branch = if spec.branch.is_empty() {
+            "main".to_string()
+        } else {
+            spec.branch
+        };
+        let auth_remote = inject_basic_auth(RemoteAuth {
+            raw_url: &spec.remote,
+            token: &spec.token,
+        })?;
+        if let Some(parent) = spec.cache_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
         let repo = Self {
-            cache_dir,
-            raw_remote,
+            cache_dir: spec.cache_dir,
+            raw_remote: spec.remote,
             branch,
             git_lock: AsyncMutex::new(()),
             auth_remote: StdRwLock::new(auth_remote),
@@ -123,7 +195,10 @@ impl ReadOnlyGitRepo {
     }
 
     pub async fn update_token(&self, token: &str) -> Result<()> {
-        let next_remote = inject_basic_auth(&self.raw_remote, token)?;
+        let next_remote = inject_basic_auth(RemoteAuth {
+            raw_url: &self.raw_remote,
+            token,
+        })?;
         let _guard = self.git_lock.lock().await;
         *self.auth_remote.write().expect("remote lock") = next_remote.clone();
         if self.cache_dir.join("HEAD").exists() {
@@ -189,28 +264,34 @@ impl ReadOnlyGitRepo {
         };
 
         if let Err(err) = fetch_res {
-            if is_git_auth_error(&err) {
-                let refresher = self.on_auth_error.read().expect("refresher lock").clone();
-                if let Some(refresher) = refresher {
-                    let new_tok = refresher().await?;
-                    if !new_tok.is_empty() {
-                        self.update_token(&new_tok).await?;
-                        let _guard = self.git_lock.lock().await;
-                        if let Err(retry_err) = self.fetch_locked().await
-                            && !is_unborn_branch_error(&retry_err)
-                        {
-                            return Err(retry_err);
-                        }
-                    }
-                } else {
-                    return Err(err);
-                }
-            } else if !is_unborn_branch_error(&err) {
-                return Err(err);
-            }
+            self.handle_fetch_error(err).await?;
         }
 
         self.reload_snapshot().await
+    }
+
+    async fn handle_fetch_error(&self, err: anyhow::Error) -> Result<()> {
+        if is_unborn_branch_error(&err) {
+            return Ok(());
+        }
+        if !is_git_auth_error(&err) {
+            return Err(err);
+        }
+        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
+            return Err(err);
+        };
+        let new_tok = refresher().await?;
+        if new_tok.is_empty() {
+            return Ok(());
+        }
+        self.update_token(&new_tok).await?;
+        let _guard = self.git_lock.lock().await;
+        if let Err(retry_err) = self.fetch_locked().await
+            && !is_unborn_branch_error(&retry_err)
+        {
+            return Err(retry_err);
+        }
+        Ok(())
     }
 
     async fn fetch_locked(&self) -> Result<()> {
@@ -235,7 +316,10 @@ impl ReadOnlyGitRepo {
         }
 
         let tree_out = self.git_output(&["ls-tree", "-r", "-l", &head]).await?;
-        let snap = build_tree_snapshot(&head, &String::from_utf8_lossy(&tree_out));
+        let snap = build_tree_snapshot(TreeListing {
+            head: &head,
+            output: &String::from_utf8_lossy(&tree_out),
+        });
         let active_oids: BTreeSet<String> = snap.files.values().map(|e| e.oid.clone()).collect();
 
         self.snapshot.swap(snap);
@@ -291,31 +375,41 @@ pub struct WritableGitRepo {
     last_findings: StdMutex<Vec<SecretFinding>>,
 }
 
+impl fmt::Debug for WritableGitRepo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritableGitRepo")
+            .field("label", &self.label)
+            .field("dir", &self.dir)
+            .field("raw_remote", &self.raw_remote)
+            .field("branch", &self.branch)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WritableGitRepo {
-    pub async fn open(
-        label: impl Into<String>,
-        remote: impl Into<String>,
-        token: &str,
-        branch: &str,
-        dir: PathBuf,
-        debounce: Duration,
-    ) -> Result<Arc<Self>> {
-        let branch = if branch.is_empty() { "main" } else { branch }.to_string();
-        let debounce = if debounce.is_zero() {
+    pub async fn open(spec: WritableRepoSpec) -> Result<Arc<Self>> {
+        let branch = if spec.branch.is_empty() {
+            "main".to_string()
+        } else {
+            spec.branch
+        };
+        let debounce = if spec.debounce.is_zero() {
             DEFAULT_WRITE_DEBOUNCE
         } else {
-            debounce
+            spec.debounce
         };
-        let raw_remote = remote.into();
-        let auth_remote = inject_basic_auth(&raw_remote, token)?;
-        tokio::fs::create_dir_all(&dir)
+        let auth_remote = inject_basic_auth(RemoteAuth {
+            raw_url: &spec.remote,
+            token: &spec.token,
+        })?;
+        tokio::fs::create_dir_all(&spec.dir)
             .await
-            .with_context(|| format!("create worktree dir {}", dir.display()))?;
+            .with_context(|| format!("create worktree dir {}", spec.dir.display()))?;
 
         let repo = Arc::new(Self {
-            label: label.into(),
-            dir,
-            raw_remote,
+            label: spec.label,
+            dir: spec.dir,
+            raw_remote: spec.remote,
             branch,
             debounce,
             auth_remote: StdRwLock::new(auth_remote),
@@ -353,7 +447,10 @@ impl WritableGitRepo {
     }
 
     pub async fn update_token(&self, token: &str) -> Result<()> {
-        let next_remote = inject_basic_auth(&self.raw_remote, token)?;
+        let next_remote = inject_basic_auth(RemoteAuth {
+            raw_url: &self.raw_remote,
+            token,
+        })?;
         let _guard = self.git_lock.lock().await;
         *self.auth_remote.write().expect("remote lock") = next_remote.clone();
         if self.dir.join(".git").exists() && !next_remote.is_empty() {
@@ -442,7 +539,12 @@ impl WritableGitRepo {
             return Ok(());
         };
         let res = self.execute_flush().await;
-        let completion = self.coordinator.finish_flush(ticket, res.is_ok());
+        let outcome = if res.is_ok() {
+            FlushOutcome::Succeeded
+        } else {
+            FlushOutcome::Failed
+        };
+        let completion = self.coordinator.finish_flush(ticket, outcome);
         if res.is_ok() && completion == FlushCompletion::NeedsAnotherFlush {
             self.notify.notify_one();
         }
@@ -465,7 +567,12 @@ impl WritableGitRepo {
                 Some(t) => {
                     forced_once = true;
                     let res = self.execute_flush().await;
-                    let completion = self.coordinator.finish_flush(t, res.is_ok());
+                    let outcome = if res.is_ok() {
+                        FlushOutcome::Succeeded
+                    } else {
+                        FlushOutcome::Failed
+                    };
+                    let completion = self.coordinator.finish_flush(t, outcome);
                     res?;
                     if completion == FlushCompletion::UpToDate {
                         return Ok(());
@@ -507,8 +614,14 @@ impl WritableGitRepo {
         }
         self.last_findings.lock().expect("findings lock").clear();
 
+        if !self.stage_and_commit_locked().await? {
+            return Ok(());
+        }
+        self.push_committed_locked().await
+    }
+
+    async fn stage_and_commit_locked(&self) -> Result<bool> {
         run_git(Some(&self.dir), &["add", "-A"]).await?;
-        // Check if anything is actually staged.
         let staged_clean = Command::new("git")
             .arg("-C")
             .arg(&self.dir)
@@ -518,7 +631,7 @@ impl WritableGitRepo {
             .map(|s| s.success())
             .unwrap_or(false);
         if staged_clean {
-            return Ok(());
+            return Ok(false);
         }
 
         let msg = format!(
@@ -540,56 +653,68 @@ impl WritableGitRepo {
         )
         .await?;
         self.refresh_head_locked().await;
+        Ok(true)
+    }
 
+    async fn push_committed_locked(&self) -> Result<()> {
         let auth_remote = self.auth_remote.read().expect("remote lock").clone();
         if auth_remote.is_empty() {
             return Ok(());
         }
-
         let push_ref = format!("HEAD:{}", self.branch);
-        if let Err(push_err) = run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await
-        {
-            if is_git_auth_error(&push_err) {
-                let refresher = self.on_auth_error.read().expect("refresher lock").clone();
-                if let Some(refresher) = refresher {
-                    let new_tok = refresher().await?;
-                    if !new_tok.is_empty() {
-                        let next_remote = inject_basic_auth(&self.raw_remote, &new_tok)?;
-                        *self.auth_remote.write().expect("remote lock") = next_remote.clone();
-                        let _ = run_git(
-                            Some(&self.dir),
-                            &["remote", "set-url", "origin", &next_remote],
-                        )
-                        .await;
-                        run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await?;
-                        return Ok(());
-                    }
-                }
-                return Err(push_err);
-            }
-            if is_non_fast_forward_error(&push_err) {
-                run_git(
-                    Some(&self.dir),
-                    &[
-                        "-c",
-                        "user.name=mcpfs",
-                        "-c",
-                        "user.email=mcpfs@local",
-                        "pull",
-                        "--rebase",
-                        "--autostash",
-                        "origin",
-                        &self.branch,
-                    ],
-                )
-                .await?;
-                self.refresh_head_locked().await;
-                run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await?;
-                return Ok(());
-            }
+        let Err(push_err) = run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await
+        else {
+            return Ok(());
+        };
+        if is_git_auth_error(&push_err) {
+            return self.retry_push_with_fresh_token(&push_ref, push_err).await;
+        }
+        if is_non_fast_forward_error(&push_err) {
+            run_git(
+                Some(&self.dir),
+                &[
+                    "-c",
+                    "user.name=mcpfs",
+                    "-c",
+                    "user.email=mcpfs@local",
+                    "pull",
+                    "--rebase",
+                    "--autostash",
+                    "origin",
+                    &self.branch,
+                ],
+            )
+            .await?;
+            self.refresh_head_locked().await;
+            run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await?;
+            return Ok(());
+        }
+        Err(push_err)
+    }
+
+    async fn retry_push_with_fresh_token(
+        &self,
+        push_ref: &str,
+        push_err: anyhow::Error,
+    ) -> Result<()> {
+        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
+            return Err(push_err);
+        };
+        let new_tok = refresher().await?;
+        if new_tok.is_empty() {
             return Err(push_err);
         }
-
+        let next_remote = inject_basic_auth(RemoteAuth {
+            raw_url: &self.raw_remote,
+            token: &new_tok,
+        })?;
+        *self.auth_remote.write().expect("remote lock") = next_remote.clone();
+        let _ = run_git(
+            Some(&self.dir),
+            &["remote", "set-url", "origin", &next_remote],
+        )
+        .await;
+        run_git(Some(&self.dir), &["push", "-u", "origin", push_ref]).await?;
         Ok(())
     }
 
@@ -607,30 +732,10 @@ impl WritableGitRepo {
             return Ok(());
         }
 
-        if let Err(err) = run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
-            if is_unborn_branch_error(&err) {
-                return Ok(());
-            }
-            if is_git_auth_error(&err) {
-                let refresher = self.on_auth_error.read().expect("refresher lock").clone();
-                if let Some(refresher) = refresher {
-                    let new_tok = refresher().await?;
-                    if !new_tok.is_empty() {
-                        let next_remote = inject_basic_auth(&self.raw_remote, &new_tok)?;
-                        *self.auth_remote.write().expect("remote lock") = next_remote.clone();
-                        let _ = run_git(
-                            Some(&self.dir),
-                            &["remote", "set-url", "origin", &next_remote],
-                        )
-                        .await;
-                        run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await?;
-                    }
-                } else {
-                    return Err(err);
-                }
-            } else {
-                return Err(err);
-            }
+        if let Err(err) = run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await
+            && !self.handle_pull_fetch_error(err).await?
+        {
+            return Ok(());
         }
 
         if run_git(Some(&self.dir), &["merge", "--ff-only", "FETCH_HEAD"])
@@ -647,6 +752,34 @@ impl WritableGitRepo {
         Ok(())
     }
 
+    async fn handle_pull_fetch_error(&self, err: anyhow::Error) -> Result<bool> {
+        if is_unborn_branch_error(&err) {
+            return Ok(false);
+        }
+        if !is_git_auth_error(&err) {
+            return Err(err);
+        }
+        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
+            return Err(err);
+        };
+        let new_tok = refresher().await?;
+        if new_tok.is_empty() {
+            return Ok(true);
+        }
+        let next_remote = inject_basic_auth(RemoteAuth {
+            raw_url: &self.raw_remote,
+            token: &new_tok,
+        })?;
+        *self.auth_remote.write().expect("remote lock") = next_remote.clone();
+        let _ = run_git(
+            Some(&self.dir),
+            &["remote", "set-url", "origin", &next_remote],
+        )
+        .await;
+        run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await?;
+        Ok(true)
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.coordinator.close();
         self.flush_now().await
@@ -655,8 +788,8 @@ impl WritableGitRepo {
 
 type NamedTokenRefresher = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String>> + Send + Sync>;
 
-/// Manages per-folder Artifacts repos mounted under `/Volumes/mcpfs/workspace/<name>/`.
-pub struct WorkspaceManager {
+/// Coordinates per-folder Artifacts repos mounted under `/Volumes/mcpfs/workspace/<name>/`.
+pub struct WorkspaceRegistry {
     root_dir: PathBuf,
     debounce: Duration,
     provisioner: Option<Arc<dyn WorkspaceProvisioner>>,
@@ -665,7 +798,17 @@ pub struct WorkspaceManager {
     token_refresher: StdRwLock<Option<NamedTokenRefresher>>,
 }
 
-impl WorkspaceManager {
+impl fmt::Debug for WorkspaceRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceRegistry")
+            .field("root_dir", &self.root_dir)
+            .field("debounce", &self.debounce)
+            .field("workspaces", &self.coordinator.names())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkspaceRegistry {
     pub fn new(
         root_dir: PathBuf,
         debounce: Duration,
@@ -688,15 +831,18 @@ impl WorkspaceManager {
 
     pub fn set_token_refresher(&self, refresher: NamedTokenRefresher) {
         *self.token_refresher.write().expect("ws refresher lock") = Some(refresher.clone());
-        for (name, repo) in self.coordinator.values() {
+        for entry in self.coordinator.values() {
             let r = refresher.clone();
-            repo.set_token_refresher(Arc::new(move || r(name.clone())));
+            let ws_name = entry.name;
+            entry
+                .value
+                .set_token_refresher(Arc::new(move || r(ws_name.clone())));
         }
     }
 
     pub async fn sync_from_bootstrap(&self, items: &[WorkspaceBootstrap]) -> Result<()> {
         for ws in items {
-            if validate_name("workspace", &ws.name).is_err() {
+            if validate_name(ResourceKind::Workspace, &ws.name).is_err() {
                 continue;
             }
             if let Some(existing) = self.coordinator.get(&ws.name) {
@@ -716,14 +862,14 @@ impl WorkspaceManager {
 
     async fn mount_workspace_repo(&self, ws: &WorkspaceBootstrap) -> Result<Arc<WritableGitRepo>> {
         let dir = self.root_dir.join(&ws.name);
-        let repo = WritableGitRepo::open(
-            format!("workspace/{}", ws.name),
-            ws.remote.clone(),
-            &ws.token,
-            "main",
+        let repo = WritableGitRepo::open(WritableRepoSpec {
+            label: format!("workspace/{}", ws.name),
+            remote: ws.remote.clone(),
+            token: ws.token.clone(),
+            branch: "main".to_string(),
             dir,
-            self.debounce,
-        )
+            debounce: self.debounce,
+        })
         .await?;
 
         if let Some(refresher) = self.token_refresher.read().expect("ws refresher").clone() {
@@ -749,7 +895,7 @@ impl WorkspaceManager {
     /// Idempotently provisions `workspace/<name>/` via `POST /api/workspaces/:name`
     /// with single-flight coalescing across concurrent `mkdir` calls.
     pub async fn ensure_workspace(&self, name: &str) -> Result<Arc<WritableGitRepo>> {
-        validate_name("workspace", name)?;
+        validate_name(ResourceKind::Workspace, name)?;
 
         loop {
             match self.coordinator.begin_ensure(name) {
@@ -807,14 +953,14 @@ impl WorkspaceManager {
             }
         };
         let dir = self.root_dir.join(&ws.name);
-        let repo = WritableGitRepo::open(
-            format!("workspace/{}", ws.name),
-            ws.remote.clone(),
-            &ws.token,
-            "main",
+        let repo = WritableGitRepo::open(WritableRepoSpec {
+            label: format!("workspace/{}", ws.name),
+            remote: ws.remote.clone(),
+            token: ws.token.clone(),
+            branch: "main".to_string(),
             dir,
-            self.debounce,
-        )
+            debounce: self.debounce,
+        })
         .await?;
         if let Some(refresher) = self.token_refresher.read().expect("ws refresher").clone() {
             let ws_name = ws.name.clone();
@@ -824,7 +970,7 @@ impl WorkspaceManager {
     }
 
     pub async fn remove_workspace(&self, name: &str) -> Result<()> {
-        validate_name("workspace", name)?;
+        validate_name(ResourceKind::Workspace, name)?;
         if let Some(repo) = self.coordinator.remove(name) {
             let _ = repo.close().await;
             if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
@@ -838,40 +984,41 @@ impl WorkspaceManager {
     }
 
     pub async fn pull_all(&self) {
-        for (name, repo) in self.coordinator.values() {
-            if let Err(e) = repo.pull_if_clean().await {
-                tracing::warn!("pull workspace/{name} failed: {e}");
+        for entry in self.coordinator.values() {
+            if let Err(e) = entry.value.pull_if_clean().await {
+                tracing::warn!("pull workspace/{} failed: {e}", entry.name);
             }
         }
     }
 
     pub async fn flush_all(&self) {
-        for (name, repo) in self.coordinator.values() {
-            if let Err(e) = repo.flush_now().await {
-                tracing::warn!("flush workspace/{name} failed: {e}");
+        for entry in self.coordinator.values() {
+            if let Err(e) = entry.value.flush_now().await {
+                tracing::warn!("flush workspace/{} failed: {e}", entry.name);
             }
         }
     }
 
     pub async fn close_all(&self) {
-        for (name, repo) in self.coordinator.values() {
-            if let Err(e) = repo.close().await {
-                tracing::warn!("close workspace/{name} failed: {e}");
+        for entry in self.coordinator.values() {
+            if let Err(e) = entry.value.close().await {
+                tracing::warn!("close workspace/{} failed: {e}", entry.name);
             }
         }
     }
 }
 
-pub fn inject_basic_auth(raw_url: &str, token: &str) -> Result<String> {
-    if raw_url.is_empty() || token.is_empty() {
-        return Ok(raw_url.to_string());
+pub fn inject_basic_auth(auth: RemoteAuth<'_>) -> Result<String> {
+    if auth.raw_url.is_empty() || auth.token.is_empty() {
+        return Ok(auth.raw_url.to_string());
     }
-    let secret = token.split("?expires=").next().unwrap_or(token);
-    let mut u = Url::parse(raw_url).with_context(|| format!("invalid remote url {raw_url:?}"))?;
+    let secret = auth.token.split("?expires=").next().unwrap_or(auth.token);
+    let mut u =
+        Url::parse(auth.raw_url).with_context(|| format!("invalid remote url {:?}", auth.raw_url))?;
     u.set_username("x")
-        .map_err(|()| anyhow::anyhow!("cannot set basic auth username on {raw_url:?}"))?;
+        .map_err(|()| anyhow::anyhow!("cannot set basic auth username on {:?}", auth.raw_url))?;
     u.set_password(Some(secret))
-        .map_err(|()| anyhow::anyhow!("cannot set basic auth password on {raw_url:?}"))?;
+        .map_err(|()| anyhow::anyhow!("cannot set basic auth password on {:?}", auth.raw_url))?;
     Ok(u.to_string())
 }
 
@@ -913,12 +1060,12 @@ pub fn is_non_fast_forward_error(err: &anyhow::Error) -> bool {
     msg.contains("non-fast-forward") || msg.contains("fetch first") || msg.contains("rejected")
 }
 
-pub fn build_tree_snapshot(head: &str, tree_out: &str) -> TreeSnapshot {
+pub fn build_tree_snapshot(listing: TreeListing<'_>) -> TreeSnapshot {
     let mut files = HashMap::new();
     let mut dir_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     dir_sets.insert(String::new(), BTreeSet::new());
 
-    for line in tree_out.lines() {
+    for line in listing.output.lines() {
         if let Some(entry) = parse_tree_line(line) {
             register_ancestors(&mut dir_sets, &entry.path);
             files.insert(entry.path.clone(), entry);
@@ -931,7 +1078,7 @@ pub fn build_tree_snapshot(head: &str, tree_out: &str) -> TreeSnapshot {
         .collect();
 
     TreeSnapshot {
-        head: head.to_string(),
+        head: listing.head.to_string(),
         loaded_at: SystemTime::now(),
         files,
         dirs,

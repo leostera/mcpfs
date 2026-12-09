@@ -19,7 +19,9 @@ use tempfile::TempDir;
 
 use mcpfs::client::{WorkspaceBootstrap, WorkspaceProvisioner};
 use mcpfs::fs::UnifiedVolumeFS;
-use mcpfs::gitrepo::{ReadOnlyGitRepo, WorkspaceManager, WritableGitRepo};
+use mcpfs::gitrepo::{
+    ReadOnlyGitRepo, ReadOnlyRepoSpec, WorkspaceRegistry, WritableGitRepo, WritableRepoSpec,
+};
 
 const SPEC_PATH: &str = "../../specs/volume_mount.spock";
 
@@ -136,23 +138,23 @@ async fn runtime_trace_unified_daemon_conforms_to_volume_mount_spec() {
     init_bare_repo(&skills_bare);
 
     let servers_repo = Arc::new(
-        ReadOnlyGitRepo::open(
-            servers_bare.to_string_lossy().to_string(),
-            "",
-            "main",
-            tmp.path().join("cache/servers.git"),
-        )
+        ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+            remote: servers_bare.to_string_lossy().to_string(),
+            token: String::new(),
+            branch: "main".into(),
+            cache_dir: tmp.path().join("cache/servers.git"),
+        })
         .await
         .unwrap(),
     );
-    let skills_repo = WritableGitRepo::open(
-        "skills",
-        skills_bare.to_string_lossy().to_string(),
-        "",
-        "main",
-        tmp.path().join("wt/skills"),
-        Duration::from_secs(60),
-    )
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(60),
+    })
     .await
     .unwrap();
 
@@ -176,7 +178,7 @@ async fn runtime_trace_unified_daemon_conforms_to_volume_mount_spec() {
         provision_count: AtomicUsize::new(0),
         trace: trace.clone(),
     });
-    let ws_mgr = Arc::new(WorkspaceManager::new(
+    let ws_mgr = Arc::new(WorkspaceRegistry::new(
         tmp.path().join("wt/workspaces"),
         Duration::from_secs(60),
         Some(provisioner.clone()),

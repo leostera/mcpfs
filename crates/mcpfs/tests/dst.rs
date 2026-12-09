@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 use mcpfs::client::{WorkspaceBootstrap, WorkspaceProvisioner};
 use mcpfs::fs::UnifiedVolumeFS;
-use mcpfs::gitrepo::{ReadOnlyGitRepo, TreeSnapshot, WorkspaceManager, WritableGitRepo};
+use mcpfs::gitrepo::{ReadOnlyGitRepo, TreeSnapshot, WorkspaceRegistry, WritableGitRepo, WritableRepoSpec};
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -99,14 +99,14 @@ async fn dst_debounced_writes_coalesce_and_persist_final_state() {
     init_bare_repo(&skills_bare);
 
     let debounce = Duration::from_secs(2);
-    let skills_repo = WritableGitRepo::open(
-        "skills",
-        skills_bare.to_string_lossy().to_string(),
-        "",
-        "main",
-        tmp.path().join("wt/skills"),
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
         debounce,
-    )
+    })
     .await
     .unwrap();
 
@@ -114,7 +114,7 @@ async fn dst_debounced_writes_coalesce_and_persist_final_state() {
         TreeSnapshot::empty(),
         Default::default(),
     ));
-    let ws_mgr = Arc::new(WorkspaceManager::new(
+    let ws_mgr = Arc::new(WorkspaceRegistry::new(
         tmp.path().join("wt/ws"),
         debounce,
         None,
@@ -186,17 +186,17 @@ async fn dst_concurrent_workspace_mkdir_storm_provisions_once_per_name() {
         TreeSnapshot::empty(),
         Default::default(),
     ));
-    let skills_repo = WritableGitRepo::open(
-        "skills",
-        skills_bare.to_string_lossy().to_string(),
-        "",
-        "main",
-        tmp.path().join("wt/skills"),
-        Duration::from_secs(1),
-    )
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(1),
+    })
     .await
     .unwrap();
-    let ws_mgr = Arc::new(WorkspaceManager::new(
+    let ws_mgr = Arc::new(WorkspaceRegistry::new(
         tmp.path().join("wt/ws"),
         Duration::from_secs(1),
         Some(provisioner.clone()),
@@ -265,21 +265,21 @@ async fn dst_secret_leak_blocks_auto_commit_until_remediated() {
     init_bare_repo(&skills_bare);
 
     let debounce = Duration::from_secs(1);
-    let skills_repo = WritableGitRepo::open(
-        "skills",
-        skills_bare.to_string_lossy().to_string(),
-        "",
-        "main",
-        tmp.path().join("wt/skills"),
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
         debounce,
-    )
+    })
     .await
     .unwrap();
     let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
         TreeSnapshot::empty(),
         Default::default(),
     ));
-    let ws_mgr = Arc::new(WorkspaceManager::new(
+    let ws_mgr = Arc::new(WorkspaceRegistry::new(
         tmp.path().join("wt/ws"),
         debounce,
         None,
