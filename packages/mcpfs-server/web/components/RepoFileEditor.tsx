@@ -253,13 +253,6 @@ export function RepoFileEditor({
 
   return (
     <div className="repo-pane">
-      <div className="repo-sync-banner">
-        <span className="repo-sync-dot" aria-hidden="true" />
-        <span>
-          Commits push directly to Artifacts — <code>{syncHint}</code> syncs to connected Macs.
-        </span>
-      </div>
-
       {error ? (
         <div
           className={

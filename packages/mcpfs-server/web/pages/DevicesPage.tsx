@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   BotIcon,
   GlobeIcon,
   LaptopIcon,
@@ -19,6 +20,7 @@ import {
 interface DevicesPageProps {
   readonly onSignedOut: () => void;
   readonly onNotify: (msg: string) => void;
+  readonly onNavigate: (to: string) => void;
 }
 
 function removeSessionById(
@@ -35,7 +37,7 @@ function kindMeta(kind: SessionKind): { label: string; icon: typeof LaptopIcon }
   return { label: "CLI", icon: LaptopIcon };
 }
 
-export function DevicesPage({ onSignedOut, onNotify }: DevicesPageProps) {
+export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPageProps) {
   const [sessions, setSessions] = useState<readonly SessionInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -133,7 +135,20 @@ export function DevicesPage({ onSignedOut, onNotify }: DevicesPageProps) {
                     <span className="device-icon" aria-hidden="true">
                       <Icon size={15} />
                     </span>
-                    <span className="device-name">{session.deviceName}</span>
+                    <a
+                      href={`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`}
+                      className="device-name"
+                      style={{ textDecoration: "none", color: "inherit" }}
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                          return;
+                        }
+                        e.preventDefault();
+                        onNavigate(`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`);
+                      }}
+                    >
+                      {session.deviceName}
+                    </a>
                     <span className={`kind-badge kind-${session.kind}`}>{meta.label}</span>
                     {session.isCurrent ? (
                       <span className="status-pill status-ok">This session</span>
@@ -164,7 +179,21 @@ export function DevicesPage({ onSignedOut, onNotify }: DevicesPageProps) {
                   ) : null}
                 </div>
 
-                <div className="device-actions">
+                <div className="device-actions" style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <a
+                    href={`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`}
+                    className="btn btn-sm"
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                        return;
+                      }
+                      e.preventDefault();
+                      onNavigate(`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`);
+                    }}
+                  >
+                    <ActivityIcon size={13} aria-hidden="true" />
+                    <span>Activity</span>
+                  </a>
                   <button
                     type="button"
                     className={isConfirming ? "btn-danger-sm" : "btn-ghost-danger-sm"}

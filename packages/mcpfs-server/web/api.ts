@@ -258,12 +258,30 @@ export async function apiRequest<T>(
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(path, {
+  const init: RequestInit = {
     method,
     credentials: "same-origin",
+    cache: "no-store",
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
+  };
+  const canRetryTransientSocket = method === "GET" || path === "/api/auth/start";
+  let res: Response;
+  try {
+    res = await fetch(path, init);
+  } catch (err) {
+    if (canRetryTransientSocket && err instanceof TypeError) {
+      try {
+        res = await fetch(path, init);
+      } catch {
+        throw new Error("Connection interrupted — please check your network and try again.");
+      }
+    } else if (err instanceof TypeError) {
+      throw new Error("Connection interrupted — please check your network and try again.");
+    } else {
+      throw err;
+    }
+  }
 
   const parsed: T = await res.json().catch(() => null);
 

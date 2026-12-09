@@ -533,38 +533,39 @@ export function buildSignInEmail(params: {
   readonly expiresMinutes?: number;
 }): AuthEmailMessage {
   const expiresMinutes = params.expiresMinutes ?? Math.floor(AUTH_CODE_TTL_SECONDS / 60);
-  const subject = `Your mcpfs sign-in code: ${params.code}`;
+  const subject = `${params.code} is your mcpfs verification code`;
 
   const textLines = [
-    "Hi,",
-    "",
-    `Your mcpfs sign-in code is: ${params.code}`,
+    `Your mcpfs verification code is: ${params.code}`,
     "",
   ];
   if (params.magicLink) {
     textLines.push("Or sign in with one click:", params.magicLink, "");
   }
   textLines.push(
-    `This code expires in ${expiresMinutes} minutes and can only be used once.`,
+    `This one-time verification code expires in ${expiresMinutes} minutes.`,
     "If you didn't request this sign-in, you can safely ignore this email.",
   );
 
   const safeCode = escapeHtml(params.code);
   const magicButtonHtml = params.magicLink
-    ? `<p style="margin:24px 0;">
+    ? `<p style="margin:20px 0 0;">
         <a href="${escapeHtml(params.magicLink)}" style="display:inline-block;padding:12px 20px;background:#111827;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:15px;">Sign in to mcpfs</a>
-      </p>
-      <p style="margin:0 0 20px;color:#4b5563;font-size:13px;">Or enter this code manually in your terminal:</p>`
-    : `<p style="margin:0 0 16px;color:#4b5563;font-size:14px;">Enter this code in your terminal to finish signing in:</p>`;
+      </p>`
+    : "";
 
   const html = `<!doctype html>
 <html lang="en">
   <body style="margin:0;padding:32px 16px;background:#f9fafb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
+    <span style="display:none;max-height:0;overflow:hidden;opacity:0;">Your mcpfs verification code is ${safeCode}.</span>
     <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:12px;padding:32px;">
       <h1 style="margin:0 0 12px;font-size:20px;font-weight:600;">Sign in to mcpfs</h1>
+      <p style="margin:0 0 14px;color:#4b5563;font-size:14px;">Your verification code is:</p>
+      <p style="margin:0 0 8px;">
+        <code style="display:inline-block;padding:14px 22px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:700;letter-spacing:6px;color:#111827;user-select:all;-webkit-user-select:all;">${safeCode}</code>
+      </p>
       ${magicButtonHtml}
-      <div style="display:inline-block;padding:14px 22px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:700;letter-spacing:6px;color:#111827;">${safeCode}</div>
-      <p style="margin:24px 0 0;color:#6b7280;font-size:13px;line-height:1.5;">This code expires in ${expiresMinutes} minutes and can only be used once. If you did not request this email, you can safely ignore it.</p>
+      <p style="margin:24px 0 0;color:#6b7280;font-size:13px;line-height:1.5;">This one-time verification code expires in ${expiresMinutes} minutes. If you did not request this email, you can safely ignore it.</p>
     </div>
   </body>
 </html>`;

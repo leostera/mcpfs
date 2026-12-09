@@ -422,7 +422,9 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
           <div>
             <h1 className="repo-rail-title">Skills</h1>
             <p className="repo-rail-sub">
-              {data ? `${data.skills.length} skills · ${data.files.length} files` : "Loading…"}
+              {data
+                ? `${data.skills.length} ${data.skills.length === 1 ? "skill" : "skills"} · ${data.files.length} ${data.files.length === 1 ? "file" : "files"}`
+                : "Loading…"}
             </p>
           </div>
           <div className="repo-rail-actions">

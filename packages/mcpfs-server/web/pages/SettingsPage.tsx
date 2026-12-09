@@ -227,7 +227,7 @@ export function SettingsPage({
             <div className="settings-row-info">
               <span className="settings-label">Sync all MCP tools</span>
               <span className="settings-desc">
-                Re-discovers upstream schemas and pushes fresh TypeScript modules to Artifacts.
+                Refreshes connected MCP tools and updates your mounted folders.
               </span>
             </div>
             <button

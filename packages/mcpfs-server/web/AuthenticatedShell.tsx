@@ -142,9 +142,16 @@ export function AuthenticatedShell({
               onNotify={showToast}
             />
           ) : pathname === "/devices" ? (
-            <DevicesPage onSignedOut={() => onSignedOut()} onNotify={showToast} />
+            <DevicesPage
+              onSignedOut={() => onSignedOut()}
+              onNotify={showToast}
+              onNavigate={(to) => onNavigate(to)}
+            />
           ) : pathname === "/activity" ? (
-            <ActivityPage />
+            <ActivityPage
+              search={search}
+              onNavigate={(to, opts) => onNavigate(to, opts)}
+            />
           ) : pathname === "/settings" ? (
             <SettingsPage
               me={me}

@@ -1,12 +1,82 @@
-import { RefreshCwIcon } from "lucide-react";
+import { RefreshCwIcon, SearchIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiRequest, formatRelativeTime, type AuditEntry, type AuditResponse } from "../api";
 
-export function ActivityPage() {
+interface ActivityPageProps {
+  readonly search: string;
+  readonly onNavigate: (to: string, options?: { replace?: boolean }) => void;
+}
+
+function readInitialQuery(search: string): string {
+  const params = new URLSearchParams(search);
+  const direct = params.get("q") ?? params.get("search");
+  if (direct && direct.trim()) return direct.trim();
+  const device = params.get("device")?.trim();
+  if (device) return `device:${device}`;
+  const server = params.get("server")?.trim();
+  if (server) return `server:${server}`;
+  return "";
+}
+
+function matchesActivityQuery(entry: AuditEntry, rawQuery: string): boolean {
+  const tokens = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  for (const token of tokens) {
+    if (token.startsWith("device:")) {
+      const val = token.slice("device:".length);
+      if (val && !entry.deviceId.toLowerCase().includes(val)) return false;
+      continue;
+    }
+    if (token.startsWith("server:")) {
+      const val = token.slice("server:".length);
+      if (val && !entry.server.toLowerCase().includes(val)) return false;
+      continue;
+    }
+    if (token.startsWith("tool:")) {
+      const val = token.slice("tool:".length);
+      if (val && !entry.tool.toLowerCase().includes(val)) return false;
+      continue;
+    }
+    if (token.startsWith("status:")) {
+      const val = token.slice("status:".length);
+      if (val === "error" || val === "failed") {
+        if (!entry.isError) return false;
+      } else if (val === "ok" || val === "success") {
+        if (entry.isError) return false;
+      }
+      continue;
+    }
+    const haystack = `${entry.server} ${entry.tool} ${entry.deviceId}`.toLowerCase();
+    if (!haystack.includes(token)) return false;
+  }
+  return true;
+}
+
+export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
   const [calls, setCalls] = useState<readonly AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [serverFilter, setServerFilter] = useState<string>("all");
+  const [query, setQuery] = useState<string>(() => readInitialQuery(search));
+
+  useEffect(() => {
+    setQuery(readInitialQuery(search));
+  }, [search]);
+
+  const updateQuery = useCallback(
+    (next: string) => {
+      setQuery(next);
+      const trimmed = next.trim();
+      onNavigate(trimmed ? `/activity?q=${encodeURIComponent(trimmed)}` : "/activity", {
+        replace: true,
+      });
+    },
+    [onNavigate],
+  );
 
   const loadAudit = useCallback(async () => {
     setLoading(true);
@@ -32,8 +102,12 @@ export function ActivityPage() {
   }, [calls]);
 
   const visible = useMemo(
-    () => (serverFilter === "all" ? calls : calls.filter((c) => c.server === serverFilter)),
-    [calls, serverFilter],
+    () =>
+      calls.filter(
+        (c) =>
+          (serverFilter === "all" || c.server === serverFilter) && matchesActivityQuery(c, query),
+      ),
+    [calls, serverFilter, query],
   );
 
   return (
@@ -73,6 +147,29 @@ export function ActivityPage() {
         </div>
       </div>
 
+      <div className="search-wrap" style={{ marginBottom: "14px", maxWidth: "460px" }}>
+        <SearchIcon size={14} className="search-icon" aria-hidden="true" />
+        <input
+          type="search"
+          className="search-input"
+          placeholder="Filter by device:…, server:…, tool:…, or status:error"
+          aria-label="Filter activity"
+          value={query}
+          onChange={(e) => updateQuery(e.target.value)}
+        />
+        {query ? (
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Clear activity filter"
+            style={{ position: "absolute", right: "4px", top: "50%", transform: "translateY(-50%)" }}
+            onClick={() => updateQuery("")}
+          >
+            <XIcon size={12} aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+
       {error ? (
         <div className="alert-banner alert-error" role="alert">
           {error}
@@ -87,10 +184,15 @@ export function ActivityPage() {
         </div>
       ) : visible.length === 0 ? (
         <div className="empty-state">
-          <h2 className="empty-title">No tool calls recorded yet</h2>
+          <h2 className="empty-title">
+            {query || serverFilter !== "all"
+              ? "No matching tool calls"
+              : "No tool calls recorded yet"}
+          </h2>
           <p className="muted-sm">
-            When an agent calls a connected MCP server, its server, tool, duration, and status will
-            show here.
+            {query || serverFilter !== "all"
+              ? "Try clearing your filter or selecting a different device."
+              : "When an agent calls a connected MCP server, its server, tool, duration, and status will show here."}
           </p>
         </div>
       ) : (
@@ -106,9 +208,14 @@ export function ActivityPage() {
                 <span className="audit-server mono">{entry.server}</span>
               </div>
               <div className="audit-meta">
-                <span className="mono audit-device" title={entry.deviceId}>
+                <button
+                  type="button"
+                  className="btn btn-sm mono audit-device"
+                  title={`Filter by device ${entry.deviceId}`}
+                  onClick={() => updateQuery(`device:${entry.deviceId}`)}
+                >
                   {entry.deviceId.slice(0, 12)}
-                </span>
+                </button>
                 <span className="audit-duration">{entry.durationMs}ms</span>
                 <span className="audit-time" title={entry.at}>
                   {formatRelativeTime(entry.at)}
