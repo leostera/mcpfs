@@ -1,3 +1,6 @@
+packages:
+  - 'packages/mcpfs-server'
+  - 'sites/*'
 minimumReleaseAgeExclude:
   - '@cloudflare/workerd-darwin-64@1.20261207.1'
   - '@cloudflare/workerd-darwin-arm64@1.20261207.1'

@@ -371,7 +371,19 @@ async function main() {
     } else {
       devServer = spawn(
         "pnpm",
-        ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
+        [
+          "--dir",
+          "packages/mcpfs-server",
+          "exec",
+          "cf",
+          "dev",
+          "--",
+          "--port",
+          String(PORT),
+          "--host",
+          "127.0.0.1",
+          "--strictPort",
+        ],
         {
           stdio: ["ignore", "pipe", "pipe"],
           env: {

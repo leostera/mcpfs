@@ -15,13 +15,15 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 
 ```text
 .
-├── cloudflare.config.ts         # Cloudflare cf CLI config (Worker + Artifacts + AccountDO + DirectoryDO)
-├── src/                         # Worker, AccountDO, DirectoryDO, projector, Artifacts sync, auth, secrets
-├── test/                        # Vitest unit, integration, and vitest-spock conformance tests
-├── scripts/                     # End-to-end smokes (smoke-e2e.ts, smoke-volume.ts) and npm packaging
-├── mount/                       # Rust daemon (mcpfsd), NFSv3 filesystem, CLI, DST, loom & spock_trace tests
-├── npm/mcpfs-cli/               # Fat npm package template (all platform binaries, self-optimizing launcher)
+├── Cargo.toml                   # Rust workspace root
+├── crates/
+│   ├── mcpfs/                   # Rust daemon (mcpfsd), NFSv3 filesystem, CLI, DST & spock_trace tests
+│   └── mcpfs-sync-core/         # Loom-verifiable concurrency primitives
+├── packages/
+│   ├── mcpfs-server/            # Cloudflare Worker, AccountDO, DirectoryDO, projector, tests & cf config
+│   └── mcpfs-cli/               # Fat npm package template (all platform binaries, self-optimizing launcher)
 ├── sites/mcpfs.leostera.dev/    # Documentation & landing site (Vite + cf CLI)
+├── scripts/                     # End-to-end smokes (smoke-e2e.ts, smoke-volume.ts) and npm packaging
 ├── specs/                       # Spock formal specs
 └── semguard.toml                # SemGuard project invariant rules
 ```
@@ -36,7 +38,7 @@ pnpm types
 Build the native `mcpfs` binary (always via `cargo gc`):
 
 ```bash
-cd mount && cargo gc build --release && cp target/release/mcpfs ../bin/mcpfs
+cargo gc build --release -p mcpfs && mkdir -p bin && cp target/release/mcpfs bin/mcpfs
 ```
 
 Run the local Cloudflare Worker + local Artifacts store:
@@ -62,9 +64,9 @@ pnpm typecheck
 pnpm test
 
 # 2. Rust daemon & CLI tests, DST, spock_trace conformance & loom concurrency model checking
-(cd mount && cargo gc test --workspace)
-(cd mount && RUSTFLAGS='--cfg loom' cargo gc test -p mcpfs-sync-core --lib)
-(cd mount && cargo gc clippy --workspace --all-targets)
+cargo gc test --workspace
+RUSTFLAGS='--cfg loom' cargo gc test -p mcpfs-sync-core --lib
+cargo gc clippy --workspace --all-targets
 
 # 3. Formal specs & static invariants (must be 0 violations)
 ~/.local/bin/spock test specs

@@ -1,29 +1,16 @@
 {
-  "name": "mcpfs-artifacts",
-  "version": "0.1.0",
+  "name": "mcpfs-workspace",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cf dev",
-    "build": "cf build",
-    "types": "cf workers types",
-    "deploy": "cf deploy",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "dev": "pnpm --dir packages/mcpfs-server dev",
+    "build": "pnpm --dir packages/mcpfs-server build",
+    "types": "pnpm --dir packages/mcpfs-server types",
+    "deploy": "pnpm --dir packages/mcpfs-server deploy",
+    "typecheck": "pnpm --dir packages/mcpfs-server typecheck",
+    "test": "pnpm --dir packages/mcpfs-server test",
     "smoke:e2e": "node scripts/smoke-e2e.ts",
     "smoke:volume": "node scripts/smoke-volume.ts"
-  },
-  "dependencies": {
-    "durability": "^5.6.1",
-    "isomorphic-git": "^1.30.1"
-  },
-  "devDependencies": {
-    "@cloudflare/vite-plugin": "^2.0.0",
-    "@types/node": "^26.6.11",
-    "cf": "^1.0.0",
-    "typescript": "^5.8.2",
-    "vite": "^7.3.8",
-    "vitest": "^4.1.12",
-    "vitest-spock": "^0.13.0"
   }
 }

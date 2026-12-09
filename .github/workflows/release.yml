@@ -34,15 +34,15 @@ jobs:
       - shell: bash
         run: |
           python3 scripts/check-release-version.py "${GITHUB_REF_NAME#v}"
-          cargo test --manifest-path mount/Cargo.toml --workspace --locked
-          cargo build --manifest-path mount/Cargo.toml --release --locked -p mcpfs --target ${{ matrix.target }}
+          cargo test --workspace --locked
+          cargo build --release --locked -p mcpfs --target ${{ matrix.target }}
       - name: Require a static Linux release binary
         if: runner.os == 'Linux'
-        run: file mount/target/${{ matrix.target }}/release/mcpfs | tee /dev/stderr | grep -q 'static'
+        run: file target/${{ matrix.target }}/release/mcpfs | tee /dev/stderr | grep -q 'static'
       - name: Package Unix binary
         run: |
           mkdir -p package dist
-          cp mount/target/${{ matrix.target }}/release/mcpfs README.md package/
+          cp target/${{ matrix.target }}/release/mcpfs README.md package/
           if [ -f LICENSE ]; then cp LICENSE package/; fi
           tar -czf dist/mcpfs-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz -C package .
       - uses: actions/upload-artifact@v7

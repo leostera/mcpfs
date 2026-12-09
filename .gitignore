@@ -1,4 +1,7 @@
 node_modules/
 .cloudflare/
+.wrangler/
 .tmp/
 bin/
+target/
+__pycache__/

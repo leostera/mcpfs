@@ -2,4 +2,4 @@
 %
 % isomorphic-git statusMatrix misses POSIX mode-only (0644 <-> 0755) transitions;
 % use hasStagedTreeDiff (git.walk comparing both oid and mode) instead.
-ts:expr(_, _, member, "statusMatrix", "src/artifacts-sync.ts", Line)
+ts:expr(_, _, member, "statusMatrix", "packages/mcpfs-server/src/artifacts-sync.ts", Line)

@@ -594,7 +594,9 @@ fn ensure_mountpoint_dir(target: &Path) -> Result<()> {
             target.display()
         );
     }
+    // SAFETY: getuid/getgid are always-safe POSIX syscalls with no pointer arguments.
     let uid = unsafe { libc::getuid() }.to_string();
+    // SAFETY: getgid is an always-safe POSIX syscall with no pointer arguments.
     let gid = unsafe { libc::getgid() }.to_string();
     println!(
         "Creating {} (requires administrator privileges once)...",
@@ -919,6 +921,7 @@ fn cmd_stop() -> Result<()> {
 
 fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> {
     if is_daemon_alive(rec) {
+        // SAFETY: rec.pid was just verified by is_daemon_alive to be our mcpfs daemon process.
         unsafe {
             libc::kill(rec.pid as libc::pid_t, libc::SIGTERM);
         }
@@ -927,6 +930,7 @@ fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> {
             std::thread::sleep(Duration::from_millis(50));
         }
         if is_daemon_alive(rec) {
+            // SAFETY: rec.pid is still verified as our mcpfs daemon process after SIGTERM grace period.
             unsafe {
                 libc::kill(rec.pid as libc::pid_t, libc::SIGKILL);
             }
@@ -1084,12 +1088,13 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
 
     // Create a pipe so the child can signal READY synchronously without blind sleeps.
     let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid 2-element i32 array passed to POSIX pipe(2).
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         bail!("failed to create ready pipe");
     }
     let read_fd = fds[0];
     let write_fd = fds[1];
-    // Mark read end CLOEXEC so child doesn't inherit it; clear CLOEXEC on write end.
+    // SAFETY: read_fd and write_fd were just returned by a successful pipe(2) call.
     unsafe {
         libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(write_fd, libc::F_SETFD, 0);
@@ -1106,6 +1111,7 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
 
+    // SAFETY: setsid(2) is async-signal-safe and detaches the child daemon from the controlling TTY.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -1114,11 +1120,12 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
     }
 
     let mut child = cmd.spawn().context("start background mount service")?;
-    // Close write end in parent so EOF triggers immediately if child exits early.
+    // SAFETY: write_fd is owned by the parent and no longer needed after spawn.
     unsafe {
         libc::close(write_fd);
     }
 
+    // SAFETY: read_fd is a valid, exclusively owned pipe file descriptor transferred into File.
     let reader_file = unsafe { fs::File::from_raw_fd(read_fd) };
     let _ = reader_file.as_raw_fd();
     let mut reader = BufReader::new(reader_file);

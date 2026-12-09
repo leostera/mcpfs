@@ -2,7 +2,7 @@
 %
 % Device tokens must live exclusively in TokenStore (macOS Keychain or MCPFS_TOKEN).
 rust:file(File),
-File = "mount/src/config.rs",
+File = "crates/mcpfs/src/config.rs",
 rust:node(Id, _, Line, _, _),
 rust:text(Id, Name),
 matchesRegex(Name, "(save_.*token|token_file|tokens\\.json|device_token)")

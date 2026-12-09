@@ -10,7 +10,7 @@ const spockBin = process.env.SPOCK_BIN ?? (existsSync(localSpock) ? localSpock :
 export default defineConfig({
   plugins: [
     spock({
-      rootDir: resolve(import.meta.dirname),
+      rootDir: resolve(import.meta.dirname, "../.."),
       ...(spockBin ? { spockBin } : {}),
     }),
   ],

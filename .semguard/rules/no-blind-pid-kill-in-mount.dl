@@ -2,7 +2,7 @@
 %
 % Use is_daemon_alive(rec) so recycled PIDs never receive SIGTERM/SIGKILL/SIGHUP.
 rust:file(File),
-matchesRegex(File, "^mount/src/"),
+matchesRegex(File, "^crates/mcpfs/src/"),
 rust:node(Id, _, Line, _, _),
 rust:text(Id, Name),
 matchesRegex(Name, "^(is_process_alive|isProcessAlive)$")

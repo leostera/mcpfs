@@ -2,7 +2,7 @@
 //! Drives the real Rust `mcpfsd` storage, secret scanner, workspace manager, and
 //! `UnifiedVolumeFS` NFSv3 implementation against real bare Git repos, records
 //! every state transition into a `spock_trace::Trace`, and checks it step-for-step
-//! against `../specs/volume_mount.spock`.
+//! against `../../specs/volume_mount.spock`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,7 +21,7 @@ use mcpfs::client::{WorkspaceBootstrap, WorkspaceProvisioner};
 use mcpfs::fs::UnifiedVolumeFS;
 use mcpfs::gitrepo::{ReadOnlyGitRepo, WorkspaceManager, WritableGitRepo};
 
-const SPEC_PATH: &str = "../specs/volume_mount.spock";
+const SPEC_PATH: &str = "../../specs/volume_mount.spock";
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")

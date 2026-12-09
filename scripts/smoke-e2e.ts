@@ -47,7 +47,19 @@ async function startDevServer(
 ): Promise<{ stop: () => Promise<void>; getLogs: () => string }> {
   const child = spawn(
     "pnpm",
-    ["exec", "cf", "dev", "--", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"],
+    [
+      "--dir",
+      "packages/mcpfs-server",
+      "exec",
+      "cf",
+      "dev",
+      "--",
+      "--port",
+      String(PORT),
+      "--host",
+      "127.0.0.1",
+      "--strictPort",
+    ],
     {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, CI: "1", NO_COLOR: "1", MCPFS_PERSIST_TO: persistDir },

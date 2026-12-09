@@ -2,5 +2,5 @@
 %
 % Identity must come from cryptographically verified Cf-Access-Jwt-Assertion JWT claims.
 ts:expr(_, _, string, Value, File, Line),
-matchesRegex(File, "^src/"),
+matchesRegex(File, "^packages/mcpfs-server/src/"),
 matchesRegex(Value, "^[Cc][Ff]-[Aa]ccess-[Aa]uthenticated-[Uu]ser-[Ee]mail$")

@@ -14,7 +14,7 @@ import tarfile
 from release_targets import NPM_PLATFORMS as PLATFORMS
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCE = ROOT / "npm" / "mcpfs-cli"
+SOURCE = ROOT / "packages" / "mcpfs-cli"
 
 
 def executable(_platform: str) -> str:

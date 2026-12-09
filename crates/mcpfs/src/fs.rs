@@ -169,6 +169,7 @@ fn sys_time_to_nfs(t: SystemTime) -> nfstime3 {
 }
 
 fn current_uid_gid() -> (u32, u32) {
+    // SAFETY: getuid/getgid are always-safe POSIX syscalls with no pointer arguments.
     unsafe { (libc::getuid(), libc::getgid()) }
 }
 

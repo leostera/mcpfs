@@ -105,14 +105,16 @@
 
 | Path | Role |
 | --- | --- |
-| `cloudflare.config.ts` | Cloudflare `cf` CLI Worker, Artifacts, and `AccountDO` SQLite configuration |
-| `src/index.ts` | Worker router, device-token O(1) routing, and HTTP API |
-| `src/account-do.ts` | Per-user `durability` Durable Object (creds, sessions, sync, RPC) |
-| `src/secrets.ts` | AES-GCM envelope encryption + Varlock-style runtime secret redaction |
-| `src/projector.ts` | JSON Schema → Anthropic code-mode TypeScript generator |
-| `src/artifacts-sync.ts` | `isomorphic-git` diffing & pushing into Cloudflare Artifacts |
-| `src/auth.ts` | Cloudflare Access JWKS verification & fail-closed control-plane auth |
-| `mount/` | `mcpfsd` daemon, loopback NFSv3 server, Keychain store, secret scanner, and `mcpfs` CLI |
-| `packages/mcpfs-cli/` | `mcpfs-cli` npm package wrapper |
+| `packages/mcpfs-server/cloudflare.config.ts` | Cloudflare `cf` CLI Worker, Artifacts, Email, `AccountDO` & `DirectoryDO` config |
+| `packages/mcpfs-server/src/index.ts` | Worker router, device-token O(1) routing, `/u/:username/api/*` & email auth API |
+| `packages/mcpfs-server/src/account-do.ts` | Per-user `durability` Durable Object (creds, sessions, sync, RPC) |
+| `packages/mcpfs-server/src/directory-do.ts` | Global `durability` Durable Object (email ↔ username registry & login challenges) |
+| `packages/mcpfs-server/src/secrets.ts` | AES-GCM envelope encryption + Varlock-style runtime secret redaction |
+| `packages/mcpfs-server/src/projector.ts` | JSON Schema → Anthropic code-mode TypeScript generator |
+| `packages/mcpfs-server/src/artifacts-sync.ts` | `isomorphic-git` diffing & pushing into Cloudflare Artifacts |
+| `packages/mcpfs-server/src/auth.ts` | Cloudflare Access JWKS verification & fail-closed control-plane auth |
+| `crates/mcpfs/` | Rust `mcpfsd` daemon, loopback NFSv3 server, Keychain store, secret scanner, and `mcpfs` CLI |
+| `crates/mcpfs-sync-core/` | Loom-verifiable concurrent state primitives |
+| `packages/mcpfs-cli/` | Fat `mcpfs-cli` npm package template |
 | `sites/mcpfs.leostera.dev/` | Public site, `/llms.txt`, and `install.sh` |
 | `specs/` | Spock formal models |

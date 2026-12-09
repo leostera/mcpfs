@@ -246,6 +246,7 @@ pub fn is_daemon_alive(rec: &DaemonRecord) -> bool {
     if rec.pid == 0 {
         return false;
     }
+    // SAFETY: signal 0 performs only a kernel existence/permission check without delivering a signal.
     let alive = unsafe { libc::kill(rec.pid as libc::pid_t, 0) == 0 };
     if !alive {
         return false;

@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/mcpfs",
+  "crates/mcpfs-sync-core",
+]
