@@ -479,6 +479,43 @@ export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessio
   });
 }
 
+export function insertDeviceSessionAtomic(
+  storage: DurableObjectStorage,
+  row: {
+    readonly deviceId: string;
+    readonly deviceName: string;
+    readonly kind: SessionKind;
+    readonly tokenHash: string;
+    readonly createdAt: string;
+    readonly expiresAtMs: number;
+    readonly allowedServersJson: string | null;
+  },
+): void {
+  storage.transactionSync(() => {
+    if (row.kind !== "web") {
+      // Enforce at most one active grant per device name per account so
+      // re-running setup on the same machine replaces and revokes its
+      // previous grant atomically without touching browser sessions.
+      storage.sql.exec(
+        `DELETE FROM device_sessions
+         WHERE kind != 'web' AND LOWER(TRIM(device_name)) = LOWER(TRIM(?))`,
+        row.deviceName,
+      );
+    }
+    storage.sql.exec(
+      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      row.deviceId,
+      row.deviceName,
+      row.kind,
+      row.tokenHash,
+      row.createdAt,
+      row.expiresAtMs,
+      row.allowedServersJson,
+    );
+  });
+}
+
 export function insertWebHandoffRow(
   sql: SqlStorage,
   tokenHash: string,

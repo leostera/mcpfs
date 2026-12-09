@@ -28,6 +28,7 @@ import {
   decryptStoredOAuthGrant,
   deleteServerRowAtomic,
   ensureAccountSchema,
+  insertDeviceSessionAtomic,
   insertWebHandoffRow,
   markServerNeedsSignInRow,
   normalizeAllowedServers,
@@ -345,17 +346,15 @@ export class AccountDO extends DurableObject<Env> {
           await this.alarms.pruneExpiredSessions(alarmAt);
         }
 
-        this.ctx.storage.sql.exec(
-          `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        insertDeviceSessionAtomic(this.ctx.storage, {
           deviceId,
           deviceName,
           kind,
           tokenHash,
-          new Date(now).toISOString(),
+          createdAt: new Date(now).toISOString(),
           expiresAtMs,
-          normalizedAllowed !== undefined ? JSON.stringify(normalizedAllowed) : null,
-        );
+          allowedServersJson: normalizedAllowed !== undefined ? JSON.stringify(normalizedAllowed) : null,
+        });
 
         return {
           userId,

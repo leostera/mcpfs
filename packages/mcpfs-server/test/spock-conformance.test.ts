@@ -1246,4 +1246,85 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       headers: bearerHeaders(cliToken),
     });
   });
+
+  test("deduplicates non-web device sessions per deviceName atomically while preserving other devices and web sessions", async () => {
+    // 1. Sign in macbook-pro, mac-studio, and a web browser session
+    const firstMbp = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "macbook-pro" }),
+    });
+    const firstMbpToken = requireString(firstMbp, "token");
+    const firstMbpId = requireString(firstMbp, "deviceId");
+
+    const studio = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "mac-studio" }),
+    });
+    const studioToken = requireString(studio, "token");
+    const studioId = requireString(studio, "deviceId");
+
+    const handoffRes = await jsonFetch("/api/auth/web-handoff", {
+      method: "POST",
+      headers: bearerHeaders(studioToken),
+    });
+    const redeemRes = await fetch(requireString(handoffRes, "webLoginUrl"), { redirect: "manual" });
+    expect(redeemRes.status).toBe(302);
+    const webCookie = (redeemRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    // 2. Sign in again on the same machine (case + whitespace variation)
+    const secondMbp = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "  MacBook-Pro  " }),
+    });
+    const secondMbpToken = requireString(secondMbp, "token");
+    const secondMbpId = requireString(secondMbp, "deviceId");
+    expect(secondMbpId).not.toBe(firstMbpId);
+
+    // 3. First macbook-pro token is immediately revoked (401); second is valid (200)
+    const revokedWhoami = await rawFetch("/api/whoami", {
+      headers: bearerHeaders(firstMbpToken),
+    });
+    expect(revokedWhoami.status).toBe(401);
+
+    const activeWhoami = await jsonFetch("/api/whoami", {
+      headers: bearerHeaders(secondMbpToken),
+    });
+    expect(activeWhoami.deviceId).toBe(secondMbpId);
+
+    // 4. Other device (mac-studio) and web browser session remain valid
+    const studioWhoami = await jsonFetch("/api/whoami", {
+      headers: bearerHeaders(studioToken),
+    });
+    expect(studioWhoami.deviceId).toBe(studioId);
+
+    // 5. listSessions returns exactly 1 macbook-pro entry, plus mac-studio and the web session
+    const sessionsRes = await jsonFetch("/api/sessions", {
+      headers: { Cookie: webCookie },
+    });
+    const sessions = Array.isArray(sessionsRes.sessions) ? sessionsRes.sessions : [];
+    const mbpEntries = sessions.filter(
+      (s) => isRecord(s) && typeof s.deviceName === "string" && s.deviceName.trim().toLowerCase() === "macbook-pro",
+    );
+    expect(mbpEntries).toHaveLength(1);
+    expect(isRecord(mbpEntries[0]) ? mbpEntries[0].deviceId : null).toBe(secondMbpId);
+    expect(sessions.some((s) => isRecord(s) && s.deviceId === studioId && s.kind === "device")).toBe(true);
+    expect(sessions.some((s) => isRecord(s) && s.kind === "web")).toBe(true);
+
+    // Cleanup
+    await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: webCookie, "X-Requested-With": "mcpfs-web" },
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(secondMbpId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(studioToken),
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(studioId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(studioToken),
+    });
+  });
 });
