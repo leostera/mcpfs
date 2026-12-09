@@ -16,7 +16,9 @@ interface OnboardDialogProps {
 }
 
 export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps) {
-  const cliCommand = "npx mcpfs-cli setup";
+  const cloudPrompt = `Connect to my mcpfs server at ${mcpUrl} and list my available tools.`;
+  const localPrompt =
+    "Set up mcpfs on this machine: run npx mcpfs-cli setup, install the agent skill with mcpfs skill --install, and use /Volumes/mcpfs/servers via codemode.";
 
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
@@ -25,7 +27,9 @@ export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps
         <div className="dialog-header">
           <div>
             <DialogTitle className="dialog-title">Onboard your agent</DialogTitle>
-            <DialogDescription className="sr-only">Connect via remote MCP or local CLI</DialogDescription>
+            <DialogDescription className="sr-only">
+              Copy a prompt for your cloud or local agent
+            </DialogDescription>
           </div>
           <DialogClose className="icon-btn" aria-label="Close">
             <XIcon size={16} aria-hidden="true" />
@@ -34,25 +38,39 @@ export function OnboardDialog({ open, onOpenChange, mcpUrl }: OnboardDialogProps
 
         <div className="onboard-sections">
           <div className="onboard-block">
-            <div className="onboard-block-head">
-              <GlobeIcon size={15} aria-hidden="true" />
-              <span className="onboard-block-title">Remote MCP</span>
+            <div className="onboard-block-top">
+              <div className="onboard-block-meta">
+                <div className="onboard-block-head">
+                  <GlobeIcon size={15} aria-hidden="true" />
+                  <span className="onboard-block-title">Cloud agent</span>
+                </div>
+                <span className="onboard-block-sub">ChatGPT, Claude, Managed Agents</span>
+              </div>
+              <CopyButton
+                value={cloudPrompt}
+                label="Copy prompt"
+                ariaLabel="Copy cloud agent prompt"
+              />
             </div>
-            <div className="code-copy-row">
-              <code className="mono code-copy-value">{mcpUrl}</code>
-              <CopyButton value={mcpUrl} ariaLabel="Copy remote MCP URL" />
-            </div>
+            <pre className="onboard-prompt-box mono">{cloudPrompt}</pre>
           </div>
 
           <div className="onboard-block">
-            <div className="onboard-block-head">
-              <TerminalIcon size={15} aria-hidden="true" />
-              <span className="onboard-block-title">Local CLI</span>
+            <div className="onboard-block-top">
+              <div className="onboard-block-meta">
+                <div className="onboard-block-head">
+                  <TerminalIcon size={15} aria-hidden="true" />
+                  <span className="onboard-block-title">Local agent</span>
+                </div>
+                <span className="onboard-block-sub">Pi, Claude Code, Codex, Cursor</span>
+              </div>
+              <CopyButton
+                value={localPrompt}
+                label="Copy prompt"
+                ariaLabel="Copy local agent prompt"
+              />
             </div>
-            <div className="code-copy-row">
-              <code className="mono code-copy-value">{cliCommand}</code>
-              <CopyButton value={cliCommand} ariaLabel="Copy local CLI setup command" />
-            </div>
+            <pre className="onboard-prompt-box mono">{localPrompt}</pre>
           </div>
         </div>
       </DialogContent>
