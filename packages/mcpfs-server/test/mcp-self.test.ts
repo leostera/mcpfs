@@ -155,16 +155,16 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
       .map((t) => (isRecord(t) && typeof t.name === "string" ? t.name : ""))
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     expect(names).toEqual([
-      "add_server",
+      "add_mcp_server",
       "audit_log",
       "call_tool",
       "create_workspace",
       "describe_tool",
-      "list_servers",
+      "list_mcp_servers",
       "list_workspaces",
-      "remove_server",
+      "remove_mcp_server",
       "search_tools",
-      "sync_servers",
+      "sync_mcp_servers",
     ]);
 
     // list_workspaces must NOT leak short-lived Git write tokens into LLM context
@@ -214,11 +214,11 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
     });
     const resolve = () => stub;
 
-    // list_servers only exposes linear
+    // list_mcp_servers only exposes linear
     const lsRes = await handleWorkerRequest(
       mcpReq(
         "https://mcpfs.xyz/mcp",
-        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_servers", arguments: {} } },
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_mcp_servers", arguments: {} } },
         scopedToken,
       ),
       {},
@@ -230,9 +230,9 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
 
     // Admin mutations fail with isError: true & 403
     for (const [tool, args] of [
-      ["add_server", { name: "evil", url: "https://evil.example/mcp" }],
-      ["remove_server", { name: "linear" }],
-      ["sync_servers", {}],
+      ["add_mcp_server", { name: "evil", url: "https://evil.example/mcp" }],
+      ["remove_mcp_server", { name: "linear" }],
+      ["sync_mcp_servers", {}],
       ["audit_log", { server: "stripe" }],
     ] as const) {
       const res = await handleWorkerRequest(

@@ -1028,13 +1028,13 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     const listResult = requireObject(listed.result, "listed.result");
     expect(Array.isArray(listResult.tools) && listResult.tools.length).toBe(10);
 
-    // 3. add_server via POST /mcp: OAuth server returns pending_auth + signInUrl without polluting list_servers
+    // 3. add_mcp_server via POST /mcp: OAuth server returns pending_auth + signInUrl without polluting list_mcp_servers
     const addOAuth = await callMcp(ownerToken, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
       params: {
-        name: "add_server",
+        name: "add_mcp_server",
         arguments: { name: "oauth-via-mcp", url: `${BASE_URL}/_fixture/mcp?auth=oauth` },
       },
     });
@@ -1129,12 +1129,12 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(auditText).not.toContain("mcp-self-secret-arg");
     expect(auditText).not.toContain(FIXTURE_EXPECTED_SECRET);
 
-    // 9. remove_server via POST /mcp removes server and clears its tool_catalog
+    // 9. remove_mcp_server via POST /mcp removes server and clears its tool_catalog
     const removed = await callMcp(ownerToken, {
       jsonrpc: "2.0",
       id: 10,
       method: "tools/call",
-      params: { name: "remove_server", arguments: { name: "auth-demo" } },
+      params: { name: "remove_mcp_server", arguments: { name: "auth-demo" } },
     });
     expect(requireObject(removed.result, "removed.result").isError).not.toBe(true);
 

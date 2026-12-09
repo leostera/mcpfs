@@ -84,19 +84,19 @@ interface McpSelfToolDefinition {
 
 const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
   {
-    name: "list_servers",
+    name: "list_mcp_servers",
     description:
       "List connected upstream MCP servers for this account and their statuses (ready, needs_sign_in, needs_client, error).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
-    name: "add_server",
+    name: "add_mcp_server",
     description:
       "Register an upstream MCP server by name and URL. Returns signInUrl + flowId when OAuth sign-in is required, or syncs immediately.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Short server identifier (e.g. linear, github, cf)." },
+        name: { type: "string", description: "Short MCP server identifier (e.g. linear, github, cf)." },
         url: { type: "string", description: "HTTPS URL of the upstream MCP Streamable HTTP endpoint." },
       },
       required: ["name", "url"],
@@ -104,7 +104,7 @@ const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
     },
   },
   {
-    name: "remove_server",
+    name: "remove_mcp_server",
     description: "Remove a connected MCP server and delete its encrypted credentials.",
     inputSchema: {
       type: "object",
@@ -116,7 +116,7 @@ const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
     },
   },
   {
-    name: "sync_servers",
+    name: "sync_mcp_servers",
     description: "Re-discover tools across all ready MCP servers and recompile servers/ in Artifacts.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
@@ -334,7 +334,7 @@ async function dispatchManagementOrSearchTool(
   auth: McpSelfAuthContext,
 ): Promise<unknown> {
   switch (toolName) {
-    case "list_servers": {
+    case "list_mcp_servers": {
       const res = await auth.stub.listServers();
       if (auth.allowedServers !== undefined) {
         const allowed = new Set(auth.allowedServers);
@@ -345,18 +345,18 @@ async function dispatchManagementOrSearchTool(
       }
       return res;
     }
-    case "add_server": {
+    case "add_mcp_server": {
       assertUnscopedForSelfTool(auth);
       const name = parseValidName(requireStringArg(args, "name"), "server name");
       const input = parseServerUpsertInput(name, { url: args.url, sync: true });
       return unwrapResult(await auth.stub.upsertServer(auth.userId, input, url.origin));
     }
-    case "remove_server": {
+    case "remove_mcp_server": {
       assertUnscopedForSelfTool(auth);
       const name = parseValidName(requireStringArg(args, "name"), "server name");
       return unwrapResult(await auth.stub.deleteServer(auth.userId, name, url.origin));
     }
-    case "sync_servers": {
+    case "sync_mcp_servers": {
       assertUnscopedForSelfTool(auth);
       return unwrapResult(await auth.stub.syncNow(auth.userId, url.origin));
     }
