@@ -109,3 +109,8 @@ git twig remove ../feat-my-change
 - **Explicit invariants:** Encode critical invariants in types, Spock specs (`specs/`), and SemGuard rules (`semguard.toml`).
 - **Zero secrets in Git or disk plaintext:** Upstream MCP credentials stay AES-GCM encrypted inside `AccountDO`; local device tokens live in macOS Keychain; never commit tokens or test credentials.
 - **Durable Objects use `durability`:** All scheduled work, retries, and alarms in `AccountDO` go through `DurabilityScheduler`, `Durability`, and `DurabilityAlarms`.
+
+## Versioning & Releases
+
+- **Release cadence:** All workspace packages (`Cargo.toml`, `package.json`, `mcpfs-server`, `mcpfs-cli`, self-MCP `serverInfo`) advance in lockstep on a **`MAJOR.MINOR.0`** cadence (`0.4.0`, `0.5.0`, …), enforced by SemGuard rules in `.semguard/rules/`.
+- **Zero-secret OIDC releases:** Tagging `v<MAJOR>.<MINOR>.0` runs GitHub Actions with OIDC trusted publishing to publish binaries to **GitHub Releases**, `mcpfs-cli` to **npm**, and `mcpfs` to **crates.io** without long-lived registry tokens.

@@ -76,13 +76,13 @@ export function landing(): string {
 <meta name="theme-color" content="#111413" media="(prefers-color-scheme: dark)">
 <meta property="csp-nonce">
 <meta name="description" content="Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
-<meta property="og:title" content="mcpfs: cloudflare-native mcpfs for all your agents">
+<meta property="og:title" content="mcpfs: self-hostable mcpfs for all your agents">
 <meta property="og:description" content="Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
 <meta property="og:url" content="${ORIGIN}">
 <link rel="icon" type="image/svg+xml" href="/mcpfs.svg">
 <link rel="stylesheet" href="/site.css">
 <script type="module" src="/site.js"></script>
-<title>mcpfs: cloudflare-native mcpfs for all your agents</title>
+<title>mcpfs: self-hostable mcpfs for all your agents</title>
 </head>
 <body>
 <a class="github-link" href="${REPO_URL}" aria-label="mcpfs on GitHub" title="mcpfs on GitHub"><img src="/github.svg" width="24" height="24" alt=""></a>
@@ -90,7 +90,7 @@ export function landing(): string {
 <header class="hero">
   <img class="mark" src="/mcpfs.svg" width="84" height="84" alt="">
   <h1 id="title">mcpfs</h1>
-  <p class="tagline">cloudflare-native mcpfs for all your agents</p>
+  <p class="tagline">self-hostable mcpfs for all your agents</p>
   <p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>
   <div class="onboard-action">
     <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Setup prompt copied">
@@ -117,20 +117,20 @@ export function landing(): string {
       </ui-segmented-control>
     </div>
     <div class="runtime-panel" data-runtime-panel="local">
-      <p>Sign in with your email, auto-install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect servers in one click — or run <code>mcpfs add</code>:</p>
+      <p>Sign in with your email, install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 409+ verified MCP servers or OAuth 2.0 &amp; API-key REST connectors — or run <code>mcpfs add</code> (also available via <code>cargo install mcpfs</code>):</p>
       ${renderCopyBlock(renderQuickstartCommands(), QUICKSTART_COMMANDS.join('\n'), 'Copy setup commands')}
       <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
       ${renderCopyBlock(renderQuickstartTs(), QUICKSTART_TS, 'Copy TypeScript example')}
     </div>
     <div class="runtime-panel" data-runtime-panel="hosted" hidden>
-      <p>For hosted or mobile agents without a local filesystem (Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT), plug in one personal MCP URL:</p>
+      <p>For hosted or mobile agents without a local filesystem (Cloudflare Managed Agents, Claude Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT), plug in one personal MCP URL (with OAuth 2.1):</p>
       ${renderCopyBlock(paint(HOSTED_MCP_CONFIG), HOSTED_MCP_CONFIG, 'Copy hosted MCP config')}
-      <p>Exposes <code>search_tools</code>, <code>describe_tool</code>, <code>call_tool</code>, <code>list_mcp_servers</code>, <code>add_mcp_server</code>, <code>remove_mcp_server</code>, <code>sync_mcp_servers</code>, <code>list_workspaces</code>, <code>create_workspace</code>, and <code>audit_log</code>.</p>
+      <p>Exposes <code>search_tools</code>, <code>describe_tool</code>, <code>call_tool</code>, and <strong>Cloud Code Mode</strong> (<code>run_code</code> — running multi-tool JS scripts via <code>mcpfs.&lt;server&gt;.&lt;tool&gt;(args)</code> in an isolated zero-egress sandbox), plus server management, workspaces, and <code>audit_log</code>.</p>
     </div>
   </section>
   <section class="section shots" aria-labelledby="walkthrough">
     <h2 id="walkthrough">How it works</h2>
-    <p>Connect an MCP server once, use it from local agents as TypeScript files or from hosted agents over one personal MCP URL.</p>
+    <p>Connect an MCP server or REST API once, run it locally as TypeScript files via <code>codemode</code> or remotely via Cloud Code Mode (<code>run_code</code>) over one personal MCP URL.</p>
     <ui-tabs class="turn" data-walkthrough-tabs default-value="setup" orientation="vertical">
       <ui-tabs-list class="steps" aria-label="Walkthrough steps">
         <ui-tabs-indicator></ui-tabs-indicator>
@@ -143,23 +143,23 @@ export function landing(): string {
   </section>
   <section class="section" aria-labelledby="layout">
     <h2 id="layout">What lives in /Volumes/mcpfs/</h2>
-    <p>One mounted folder on macOS — or plain <code>git clone</code> on Linux, CI, and sandboxes.</p>
+    <p>One mounted folder on macOS — plain <code>git clone</code> on Linux and CI — plus an embedded Monaco code editor at <code>/w/&lt;name&gt;</code> in the web app.</p>
 ${renderFileExplorer()}
 ${renderFolders()}
   </section>
   <section class="section" aria-labelledby="runtimes">
     <h2 id="runtimes">Works with every agent runtime</h2>
-    <p>Use mounted TypeScript files locally and one personal MCP URL everywhere else.</p>
+    <p>409+ verified MCP servers, OAuth 2.0 &amp; API-key REST connectors, Cloud Code Mode, cloud agents, and an embedded workspace IDE.</p>
 ${renderRuntimes()}
   </section>
   <section class="section" aria-labelledby="safety">
     <h2 id="safety">Your tools on disk, your secrets in the cloud</h2>
-    <p>Your agents get full TypeScript autocomplete and Git history without ever handling a credential.</p>
+    <p>Your agents get full TypeScript autocomplete, isolated code sandboxes, and Git history without ever handling a credential.</p>
 ${renderSafetyList()}
   </section>
   <section class="section" aria-labelledby="compare">
     <h2 id="compare">Local files, hosted MCP, one account</h2>
-    <p>Every connected app stays in sync across <code>/Volumes/mcpfs/</code> and <code>https://&lt;username&gt;.mcpfs.xyz/mcp</code>.</p>
+    <p>Every connected MCP server and REST connector stays in sync across <code>/Volumes/mcpfs/</code> and <code>https://&lt;username&gt;.mcpfs.xyz/mcp</code>.</p>
 ${comparisonTable()}
   </section>
 </main>

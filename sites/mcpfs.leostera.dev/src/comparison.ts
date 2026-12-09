@@ -255,59 +255,69 @@ export const FOLDERS: readonly FolderSpec[] = [
   {
     path: 'workspace/<name>/',
     summary:
-      'Every folder you mkdir becomes its own isolated Git repository with independent history, ready to clone or fork for parallel tasks.',
+      'Every folder you mkdir becomes its own isolated Git repository — browse them in the /workspaces table and edit them directly in the full-bleed Monaco IDE at /w/<name> (⌘P Quick Open, ⌘S secret-scanned save, Markdown preview, and commit history).',
   },
 ];
 
 export const RUNTIMES: readonly RuntimeSpec[] = [
+  {
+    title: '409+ MCP servers & REST connectors',
+    detail:
+      'Search 409+ live-verified remote MCP servers by category with multi-account support on /mcp_servers, or connect OAuth 2.0 & API-key REST APIs (Gmail, Google Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom APIs) as typed MCP tools with strict host allowlisting.',
+  },
   {
     title: 'Local coding agents',
     detail:
       'Pi, Claude Code, Codex, and Cursor mount /Volumes/mcpfs/ and execute typed server modules via codemode — or git clone in Linux and CI.',
   },
   {
-    title: 'Hosted & cloud agents',
+    title: 'Cloud Code Mode (/mcp)',
     detail:
-      'Launch scoped sessions for Cloudflare and Claude Managed Agents on /agents, or connect Grokbot, Claude Desktop/iOS, and ChatGPT to https://<username>.mcpfs.xyz/mcp.',
+      'Connect https://<username>.mcpfs.xyz/mcp (OAuth 2.1) for search_tools, describe_tool, call_tool, and run_code — running multi-tool JS scripts (mcpfs.<server>.<tool>(args)) in an isolated zero-egress cloud sandbox with full act_… audit logging.',
   },
   {
-    title: 'Web dashboard',
+    title: 'Cloud agents & providers',
     detail:
-      'Manage everything on https://<username>.mcpfs.xyz — connect servers on /mcp_servers, configure /agents, browse /skills and /workspaces, audit /activity, and control /devices and /settings.',
+      'Connect Cloudflare, Claude, and OpenAI / Codex once in Settings → Providers (encrypted in your account vault), then launch scoped cloud agents via the 4-step /agents/new wizard.',
   },
   {
-    title: 'Self-hostable CLI',
+    title: 'Workspaces IDE & Activity log',
     detail:
-      'Run mcpfs create-worker to scaffold your own deployment on your domain, and manage your local mount with mcpfs start, mcpfs stop, and mcpfs restart.',
+      'Edit files in /w/<name> (Monaco editor, nested folder tree, multi-tab editing, ⌘P Quick Open, ⌘S secret-scanned save), filter /activity by device:, server:, tool:, or status:error, click any device on /devices to drill in, and inspect any call at /activity/act_….',
+  },
+  {
+    title: 'Install & self-host CLI',
+    detail:
+      'Install via npx mcpfs-cli setup or cargo install mcpfs. Manage your local mount with mcpfs daemon start|stop|restart|status|logs, install skills with mcpfs skill --install, or scaffold your own deployment with mcpfs create-worker.',
   },
 ];
 
 export const SAFETY_ITEMS: readonly SafetyItem[] = [
   {
     title: 'Encrypted in the cloud',
-    detail: 'Upstream OAuth tokens and API keys stay encrypted in the cloud — never in local config files, env vars, or Git.',
+    detail: 'Upstream OAuth tokens, REST connector credentials, and AI provider keys stay encrypted in the cloud with auto-refresh — never in local config files, env vars, or Git.',
   },
   {
-    title: 'Runtime response redaction',
-    detail: 'Accidental secrets are scrubbed from tool responses and errors before they ever reach an agent.',
+    title: 'Zero-egress sandboxes & host allowlists',
+    detail: 'Cloud Code Mode (run_code) executes with zero outbound network access, and REST connectors enforce strict host allowlists and runtime secret redaction on every response.',
   },
   {
-    title: 'Keychain & pre-commit scans',
-    detail: 'Your local device token lives in macOS Keychain, and edits in skills/ and workspace/ are scanned for leaked keys before syncing.',
+    title: 'Keychain & secret-scanned saves',
+    detail: 'Your local device token lives in macOS Keychain, and edits in skills/, workspace/, and the /w/<name> IDE are scanned for leaked keys before saving or syncing.',
   },
   {
-    title: '1-click revocation & activity log',
-    detail: 'Inspect metadata-only tool activity on /activity and revoke devices or other browser sessions immediately on /devices and /settings.',
+    title: 'Searchable /activity & 1-click revocation',
+    detail: 'Filter metadata-only act_… call logs by device, server, tool, agent, or status on /activity, drill in from /devices, and revoke devices or sessions immediately on /devices and /settings.',
   },
 ];
 
 export const CAPABILITIES: readonly CapabilityRow[] = [
-  { capability: 'Execute MCP tools as typed TypeScript via codemode', mounted: 'yes', hosted: 'no', direct: 'no' },
-  { capability: 'One single MCP URL for hosted & mobile agents', mounted: 'yes', hosted: 'yes', direct: 'no' },
-  { capability: 'Keep OAuth tokens & API keys encrypted in the cloud', mounted: 'yes', hosted: 'yes', direct: 'no' },
-  { capability: 'Review upstream tool changes as git diff', mounted: 'yes', hosted: 'yes', direct: 'no' },
-  { capability: 'Share skills/ and isolated workspace/ repos everywhere', mounted: 'yes', hosted: 'yes', direct: 'no' },
-  { capability: '1-click device revocation & metadata activity log', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Execute MCP & REST tools as typed TypeScript via codemode', mounted: 'yes', hosted: 'no', direct: 'no' },
+  { capability: 'Run multi-tool JS in an isolated cloud sandbox (run_code)', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: '409+ verified MCPs + OAuth 2.0 & API-key REST connectors', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Keep OAuth, connector & provider keys encrypted in the cloud', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Share skills/, isolated workspace/ repos & /w/<name> IDE', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Searchable act_… /activity log & 1-click device revocation', mounted: 'yes', hosted: 'yes', direct: 'no' },
 ];
 
 const CHEVRON_ICON =

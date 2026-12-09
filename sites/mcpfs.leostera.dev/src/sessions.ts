@@ -50,19 +50,20 @@ return open.map((i) => i.identifier);`,
   },
   {
     id: 'hosted',
-    title: 'leostera.mcpfs.xyz/mcp',
+    title: 'leostera.mcpfs.xyz/mcp (run_code)',
     look: 'editor',
-    name: 'One URL for hosted agents',
-    caption: 'filesystem-less agents connect one personal /mcp URL with tool search, execution, and server management.',
-    text: `{
-  "url": "https://leostera.mcpfs.xyz/mcp",
-  "tools": [
-    "search_tools", "describe_tool", "call_tool",
-    "list_mcp_servers", "add_mcp_server",
-    "remove_mcp_server", "sync_mcp_servers",
-    "list_workspaces", "create_workspace", "audit_log"
-  ]
-}`,
+    name: 'Cloud Code Mode for remote agents',
+    caption: 'hosted agents call run_code on /mcp to compose mcpfs.<server>.<tool>(args) in a zero-egress cloud sandbox.',
+    text: `// POST https://leostera.mcpfs.xyz/mcp -> tools/call "run_code"
+const issues = await mcpfs.linear.listIssues({ team: "ENG" });
+const urgent = issues.filter((i) => i.priority <= 2);
+
+await mcpfs.gmail.sendMessage({
+  to: "eng@example.com",
+  subject: \`\${urgent.length} urgent issues\`,
+  body: urgent.map((i) => \`- \${i.identifier}: \${i.title}\`).join("\\n"),
+});
+return { count: urgent.length };`,
   },
   {
     id: 'folders',
@@ -84,13 +85,13 @@ $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
     title: 'mcpfs status',
     look: 'terminal',
     name: 'Zero secrets on disk',
-    caption: 'inspect connected servers, review /activity, or revoke any device in 1 click on /devices.',
+    caption: 'filter /activity by device:, server:, tool:, or status:error, and revoke devices on /devices.',
     text: `$ mcpfs status
   account  https://leostera.mcpfs.xyz
   web      https://leostera.mcpfs.xyz/mcp_servers
   mcp      https://leostera.mcpfs.xyz/mcp
   volume   /Volumes/mcpfs (mounted)
-  servers  linear (18 tools)
+  servers  linear (18 tools), gmail (5 tools)
   secrets  none on disk
 
 $ grep -rn "lin_api_" /Volumes/mcpfs/

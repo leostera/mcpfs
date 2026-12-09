@@ -21,7 +21,7 @@ import { handle } from '../src/worker.ts';
 
 const FORBIDDEN_V1_TERMS = /\b(bundles?|packs?)\b/i;
 const INTERNAL_INFRA_JARGON =
-  /\b(AccountDO|Durable Object|AES-GCM|Unix socket|mcpfsd|Artifacts|Varlock|macFUSE|NFSv3|JSON Schema|repo\.fork)\b/i;
+  /\b(AccountDO|Durable Object|AES-GCM|Unix socket|mcpfsd|Artifacts|Varlock|macFUSE|NFSv3|JSON Schema|repo\.fork|Dynamic Worker|SQLite|Hono|Zod)\b/i;
 
 function mustRespond(request: Request): Response {
   const response = handle(request);
@@ -29,7 +29,7 @@ function mustRespond(request: Request): Response {
   return response;
 }
 
-test('the landing page uses ui-sdk primitives, transitions tokens, /mcp_servers, /mcp, codemode, and zero internal jargon', async () => {
+test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primitives, and zero internal jargon', async () => {
   expect(ORIGIN).toBe('https://mcpfs.leostera.dev');
 
   const response = mustRespond(new Request(`${ORIGIN}/`));
@@ -41,7 +41,7 @@ test('the landing page uses ui-sdk primitives, transitions tokens, /mcp_servers,
   const page = await response.text();
   expect(page).toContain('<meta property="csp-nonce">');
   expect(page).toContain('<h1 id="title">mcpfs</h1>');
-  expect(page).toContain('<p class="tagline">cloudflare-native mcpfs for all your agents</p>');
+  expect(page).toContain('<p class="tagline">self-hostable mcpfs for all your agents</p>');
   expect(page).toContain(
     '<p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>',
   );
@@ -51,13 +51,27 @@ test('the landing page uses ui-sdk primitives, transitions tokens, /mcp_servers,
   expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.leostera.dev/setup.md to set up mcpfs.');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp_servers');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp');
-  for (const route of ['/agents', '/skills', '/workspaces', '/devices', '/activity', '/settings']) {
-    expect(page).toContain(route);
+  for (const token of [
+    '409+',
+    'OAuth 2.0',
+    'REST connectors',
+    'Cloud Code Mode',
+    'run_code',
+    'Monaco',
+    '/w/&lt;name&gt;',
+    '/agents/new',
+    'Settings → Providers',
+    '/workspaces',
+    '/devices',
+    '/activity',
+    '/settings',
+    'cargo install mcpfs',
+    'mcpfs daemon start|stop|restart|status|logs',
+    'mcpfs skill --install',
+    'mcpfs create-worker',
+  ]) {
+    expect(page).toContain(token);
   }
-  expect(page).toContain('mcpfs create-worker');
-  expect(page).toContain('mcpfs start');
-  expect(page).toContain('mcpfs stop');
-  expect(page).toContain('mcpfs restart');
   expect(page).not.toContain('/apps');
   expect(page).toContain('codemode');
   expect(page).toContain('/Volumes/mcpfs/');
@@ -134,7 +148,7 @@ test('site.css declares @layer ui-sdk, transitions-polish motion tokens, prefers
   expect(css).toContain('@media (pointer: coarse)');
 });
 
-test('user-facing CLI walkthrough outputs show setup -> skill -> /mcp_servers -> /mcp with zero infra jargon', () => {
+test('user-facing CLI walkthrough outputs show setup, codemode, Cloud Code Mode run_code, and zero infra jargon', () => {
   const setupSession = SESSIONS.find((s) => s.id === 'setup');
   expect(setupSession).toBeDefined();
   if (!setupSession) return;
@@ -152,20 +166,9 @@ test('user-facing CLI walkthrough outputs show setup -> skill -> /mcp_servers ->
   const hostedSession = SESSIONS.find((s) => s.id === 'hosted');
   expect(hostedSession).toBeDefined();
   if (!hostedSession) return;
-  for (const tool of [
-    'search_tools',
-    'describe_tool',
-    'call_tool',
-    'list_mcp_servers',
-    'add_mcp_server',
-    'remove_mcp_server',
-    'sync_mcp_servers',
-    'list_workspaces',
-    'create_workspace',
-    'audit_log',
-  ]) {
-    expect(hostedSession.text).toContain(tool);
-  }
+  expect(hostedSession.text).toContain('run_code');
+  expect(hostedSession.text).toContain('mcpfs.linear.listIssues');
+  expect(hostedSession.text).toContain('mcpfs.gmail.sendMessage');
 
   for (const session of SESSIONS) {
     expect(session.text).not.toMatch(INTERNAL_INFRA_JARGON);
@@ -173,26 +176,40 @@ test('user-facing CLI walkthrough outputs show setup -> skill -> /mcp_servers ->
   }
 });
 
-test('llms.txt is a complete plain-text version of the site covering /mcp_servers, /mcp, codemode, and updated CLI', async () => {
+test('llms.txt is a complete plain-text version of the v0.4.0 site with zero infra jargon', async () => {
   const response = mustRespond(new Request(`${ORIGIN}/llms.txt`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/plain');
   expect(response.headers.get('x-content-type-options')).toBe('nosniff');
 
   const text = await response.text();
-  expect(text).toContain('> cloudflare-native mcpfs for all your agents');
+  expect(text).toContain('> self-hostable mcpfs for all your agents');
   expect(text).toContain('https://mcpfs.leostera.dev/setup.md');
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp_servers');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp');
-  for (const route of ['/agents', '/skills', '/workspaces', '/devices', '/activity', '/settings']) {
-    expect(text).toContain(route);
+  for (const token of [
+    '409+',
+    'REST connectors',
+    'run_code',
+    '/agents',
+    '/agents/new',
+    'Settings → Providers',
+    '/skills',
+    '/workspaces',
+    '/w/<name>',
+    'Monaco',
+    '/devices',
+    '/activity/act_<base62>',
+    '/settings',
+    'cargo install mcpfs',
+    'mcpfs create-worker',
+    'mcpfs daemon start|stop|restart|status|logs',
+  ]) {
+    expect(text).toContain(token);
   }
-  expect(text).toContain('mcpfs create-worker');
-  expect(text).toContain('mcpfs start | stop | restart');
   expect(text).not.toContain('/apps');
   expect(text).toContain('codemode');
-  expect(text).toContain('## Works with every agent runtime');
   expect(text).toContain('## What lives in /Volumes/mcpfs/');
   expect(text).toContain('## Your tools on disk, your secrets in the cloud');
   expect(text).not.toContain('mcpfs refresh');
@@ -202,7 +219,7 @@ test('llms.txt is a complete plain-text version of the site covering /mcp_server
   expect(text).not.toContain('/Users/');
 });
 
-test('setup.md provides step-by-step agent onboarding using codemode, /mcp_servers, /mcp, and updated CLI commands', async () => {
+test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_code, and full CLI commands', async () => {
   const response = mustRespond(new Request(`${ORIGIN}/setup.md`));
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/markdown');
@@ -211,12 +228,14 @@ test('setup.md provides step-by-step agent onboarding using codemode, /mcp_serve
   const text = await response.text();
   expect(text).toContain('# Set up mcpfs');
   expect(text).toContain('npx mcpfs-cli setup');
-  expect(text).toContain('mcpfs skill');
+  expect(text).toContain('cargo install mcpfs');
+  expect(text).toContain('mcpfs skill --install');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp_servers');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp');
   expect(text).not.toContain('/apps');
   expect(text).toContain('mcpfs add linear https://mcp.linear.app/mcp');
   expect(text).toContain('codemode');
+  expect(text).toContain('run_code');
   expect(text).toContain('import linear from "/Volumes/mcpfs/servers/linear/index.ts";');
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   for (const cmd of [
@@ -226,16 +245,16 @@ test('setup.md provides step-by-step agent onboarding using codemode, /mcp_serve
     'mcpfs rm',
     'mcpfs ls',
     'mcpfs sync',
-    'mcpfs skill',
+    'mcpfs skill --install',
     'mcpfs status',
     'mcpfs whoami',
     'mcpfs workspace',
-    'mcpfs start | stop | restart',
+    'mcpfs daemon start|stop|restart|status|logs',
     'mcpfs logout',
   ]) {
     expect(text).toContain(cmd);
   }
-  for (const route of ['/agents', '/skills', '/workspaces', '/devices', '/activity', '/settings']) {
+  for (const route of ['/agents', '/agents/new', '/skills', '/workspaces', '/w/<name>', '/devices', '/activity', '/settings']) {
     expect(text).toContain(route);
   }
   expect(text).not.toContain('mcpfs refresh');
@@ -298,16 +317,18 @@ test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look 
   expect(folders).toContain('workspace/&lt;name&gt;/');
 
   const runtimes = renderRuntimes();
+  expect(runtimes).toContain('409+ MCP servers &amp; REST connectors');
   expect(runtimes).toContain('Local coding agents');
-  expect(runtimes).toContain('Hosted &amp; cloud agents');
-  expect(runtimes).toContain('Web dashboard');
-  expect(runtimes).toContain('Self-hostable CLI');
+  expect(runtimes).toContain('Cloud Code Mode (/mcp)');
+  expect(runtimes).toContain('Cloud agents &amp; providers');
+  expect(runtimes).toContain('Workspaces IDE &amp; Activity log');
+  expect(runtimes).toContain('Install &amp; self-host CLI');
 
   const safety = renderSafetyList();
   expect(safety).toContain('Encrypted in the cloud');
-  expect(safety).toContain('Runtime response redaction');
-  expect(safety).toContain('Keychain &amp; pre-commit scans');
-  expect(safety).toContain('1-click revocation &amp; activity log');
+  expect(safety).toContain('Zero-egress sandboxes &amp; host allowlists');
+  expect(safety).toContain('Keychain &amp; secret-scanned saves');
+  expect(safety).toContain('Searchable /activity &amp; 1-click revocation');
 
   const table = comparisonTable();
   expect(table).toContain('<span class="sr">supported</span>');
