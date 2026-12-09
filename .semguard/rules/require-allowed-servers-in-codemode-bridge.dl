@@ -1,0 +1,5 @@
+% The Dynamic Worker RPC bridge callTool method must enforce allowedServers scoping before dispatching.
+%
+% Dynamic code executed under a scoped agent or OAuth session must never invoke servers outside allowedServers.
+ts:expr(_, Scope, "call", "caller", "packages/mcpfs-server/src/codemode-runner.ts", Line),
+!ts:expr(_, Scope, "call", "assertServerAllowedForCodemode", "packages/mcpfs-server/src/codemode-runner.ts", _)

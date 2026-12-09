@@ -1,6 +1,6 @@
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
-import { MemoryFS } from "./memory-fs";
+import { MemoryFS } from "./projection/memory-fs";
 import { isRecord, type ProjectedFile } from "./types";
 
 export interface PushProjectionResult {

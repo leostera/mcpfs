@@ -5,6 +5,7 @@ import {
   resolveAccountWebOrigin,
 } from "../account/web-auth";
 import { authenticateControlPlane } from "../auth";
+import { parseCodeRunInput, runAccountCodemode } from "../codemode-runner";
 import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth";
 import { findCuratedAppByUrl, serializeCatalogEntry } from "../account/catalog/apps-catalog";
 import { serializeConnectorTemplatesForClient } from "../connectors/registry";
@@ -202,6 +203,27 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       }),
     );
     return Response.json(result);
+  });
+
+  app.post("/api/run", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const runtimeOptions = c.get("runtimeOptions");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const input = parseCodeRunInput(await readJsonBody(c.req.raw));
+    const requestMeta = extractSessionRequestMeta(c.req.raw);
+    const outcome = await runAccountCodemode({
+      loader: runtimeOptions?.loader,
+      auth,
+      input,
+      selfOrigin: url.origin,
+      requestMeta,
+    });
+    const status = !outcome.ok && outcome.code === "loader_unavailable" ? 503 : 200;
+    return Response.json(outcome, {
+      status,
+      headers: { "Cache-Control": "no-store" },
+    });
   });
 
   app.get("/api/connectors/templates", async (c) => {

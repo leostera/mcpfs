@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
   DurableObject: class DurableObject {},
+  RpcTarget: class RpcTarget {},
 }));
 
 import { executeConnectorRpc } from "../../src/account/connector-rpc";
@@ -57,7 +58,7 @@ import {
   generatePkceVerifier,
   sealFlowState,
 } from "../../src/mcp-oauth";
-import { projectCodeMode } from "../../src/projector";
+import { projectCodeMode } from "../../src/projection/projector";
 import {
   assertNoSecretsInProjectedFiles,
   collectRedactionPatterns,

@@ -66,5 +66,7 @@ deny = [
   "require-redaction-on-agent-run",
   "no-console-log-in-server-or-web",
   "require-redaction-on-socket-errors-in-mount",
+  "require-global-outbound-null-in-codemode",
+  "require-allowed-servers-in-codemode-bridge",
 ]
 off = []

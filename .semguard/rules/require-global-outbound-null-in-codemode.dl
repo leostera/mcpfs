@@ -1,0 +1,13 @@
+% Every Dynamic Worker configuration in src/ must enforce globalOutbound: null.
+%
+% Dynamic Workers execute untrusted agent JavaScript and must have zero direct internet access.
+ts:expr(Obj, _, "object", _, File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/"),
+ts:property(Obj, "mainModule", _),
+!ts:property(Obj, "globalOutbound", _);
+ts:expr(Obj, _, "object", _, File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/"),
+ts:property(Obj, "mainModule", _),
+ts:property(Obj, "globalOutbound", Val),
+ts:expr(Val, _, _, Text, File, _),
+Text != "null"

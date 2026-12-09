@@ -155,7 +155,7 @@ import {
   type OAuthDiscovery,
   type OAuthGrant,
 } from "./mcp-oauth";
-import { formatToolSignature, projectCodeMode } from "./projector";
+import { formatToolSignature, projectCodeMode } from "./projection/projector";
 import {
   assertNoSecretsInProjectedFiles,
   collectRedactionPatterns,

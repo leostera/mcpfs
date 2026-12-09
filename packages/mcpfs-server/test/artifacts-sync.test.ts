@@ -1,7 +1,7 @@
 import git from "isomorphic-git";
 import { describe, expect, it } from "vitest";
 import { hasStagedTreeDiff } from "../src/artifacts-sync";
-import { MemoryFS } from "../src/memory-fs";
+import { MemoryFS } from "../src/projection/memory-fs";
 
 describe("MemoryFS & artifacts-sync git tree diffing", () => {
   it("detects mode-only transitions (0644 <-> 0755) when file bytes are unchanged", async () => {

@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { projectCodeMode, schemaToTsType, toCamelCaseIdentifier } from "../src/projector";
+import { projectCodeMode, schemaToTsType, toCamelCaseIdentifier } from "../src/projection/projector";
 import { isRecord, type DiscoveredServer } from "../src/types";
 
 const decoder = new TextDecoder();

@@ -18,6 +18,7 @@ async function handleMcpEndpoint(
   request: Request,
   url: URL,
   resolveAccountStub: McpfsAppEnv["Variables"]["resolveAccountStub"],
+  runtimeOptions: McpfsAppEnv["Variables"]["runtimeOptions"],
 ): Promise<Response> {
   if (request.method === "GET") {
     const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
@@ -45,7 +46,7 @@ async function handleMcpEndpoint(
         },
       );
     }
-    return withMcpCors(await handleSelfMcpRequest(request, url, auth));
+    return withMcpCors(await handleSelfMcpRequest(request, url, auth, runtimeOptions?.loader));
   } catch (err) {
     if (err instanceof HttpError && err.status === 401) {
       return Response.json(
@@ -74,7 +75,12 @@ export function createMcpRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
 
   app.on(["GET", "POST", "DELETE"], "/mcp", (c) =>
-    handleMcpEndpoint(c.req.raw, c.get("reqUrl"), c.get("resolveAccountStub")),
+    handleMcpEndpoint(
+      c.req.raw,
+      c.get("reqUrl"),
+      c.get("resolveAccountStub"),
+      c.get("runtimeOptions"),
+    ),
   );
 
   return app;

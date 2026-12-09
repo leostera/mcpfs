@@ -1042,7 +1042,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
 
     const listed = await callMcp(ownerToken, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const listResult = requireObject(listed.result, "listed.result");
-    expect(Array.isArray(listResult.tools) && listResult.tools.length).toBe(10);
+    expect(Array.isArray(listResult.tools) && listResult.tools.length).toBe(11);
 
     // 3. add_mcp_server via POST /mcp: OAuth server returns pending_auth + signInUrl without polluting list_mcp_servers
     const addOAuth = await callMcp(ownerToken, {
@@ -1104,6 +1104,60 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(invokedText).toContain("[REDACTED]");
     expect(invokedText).not.toContain(FIXTURE_EXPECTED_SECRET);
 
+    // 6b. run_code executes inside real workerd Dynamic Worker (env.LOADER) with
+    //     globalOutbound: null, RpcTarget bridge, console.log capture, and Varlock redaction!
+    const codeRun = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 61,
+      method: "tools/call",
+      params: {
+        name: "run_code",
+        arguments: {
+          code: `
+            console.log("starting dynamic worker run");
+            const first = await mcpfs["auth-demo"].reflect_auth({ note: "dw-call-1" });
+            const second = await servers["auth-demo"].reflectAuth({ note: "dw-call-2" });
+            let fetchBlocked = false;
+            try {
+              await fetch("https://example.com");
+            } catch {
+              fetchBlocked = true;
+            }
+            return { first, second, fetchBlocked };
+          `,
+        },
+      },
+    });
+    const codeRunStruct = requireObject(
+      requireObject(codeRun.result, "codeRun.result").structuredContent,
+      "codeRun.structuredContent",
+    );
+    expect(codeRunStruct.ok).toBe(true);
+    expect(codeRunStruct.toolCalls).toBe(2);
+    expect(codeRunStruct.logs).toEqual(["starting dynamic worker run"]);
+    const codeRunText = JSON.stringify(codeRunStruct);
+    expect(codeRunText).toContain("[REDACTED]");
+    expect(codeRunText).not.toContain(FIXTURE_EXPECTED_SECRET);
+    expect(isRecord(codeRunStruct.result) && codeRunStruct.result.fetchBlocked).toBe(true);
+
+    // 6c. POST /api/run executes the same Dynamic Worker runtime over REST with Bearer token
+    const apiRunRes = await fetch(`${BASE_URL}/api/run`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+        Connection: "close",
+      },
+      body: JSON.stringify({
+        code: `console.log("via-api-run"); return { answer: 6 * 7 };`,
+      }),
+    });
+    expect(apiRunRes.status).toBe(200);
+    const apiRunJson: unknown = await apiRunRes.json();
+    expect(isRecord(apiRunJson) && apiRunJson.ok).toBe(true);
+    expect(isRecord(apiRunJson) && apiRunJson.result).toEqual({ answer: 42 });
+    expect(isRecord(apiRunJson) && apiRunJson.logs).toEqual(["via-api-run"]);
+
     // 7. Scoped device token (allowedServers: ["other-only"]) CANNOT see or call auth-demo via POST /mcp
     const scopedLogin = await jsonFetch("/api/login", {
       method: "POST",
@@ -1132,6 +1186,23 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       params: { name: "call_tool", arguments: { server: "auth-demo", tool: "reflect_auth", arguments: {} } },
     });
     expect(requireObject(scopedCall.result, "scopedCall.result").isError).toBe(true);
+
+    const scopedRunCode = await callMcp(scopedToken, {
+      jsonrpc: "2.0",
+      id: 81,
+      method: "tools/call",
+      params: {
+        name: "run_code",
+        arguments: { code: `return await mcpfs["auth-demo"].reflect_auth({});` },
+      },
+    });
+    const scopedRunStruct = requireObject(
+      requireObject(scopedRunCode.result, "scopedRunCode.result").structuredContent,
+      "scopedRunCode.structuredContent",
+    );
+    expect(scopedRunStruct.ok).toBe(false);
+    expect(scopedRunStruct.code).toBe("server_not_allowed");
+    expect(scopedRunStruct.toolCalls).toBe(0);
 
     // 8. audit_log returns metadata-only calls (zero argument/secret payloads)
     const audited = await callMcp(ownerToken, {

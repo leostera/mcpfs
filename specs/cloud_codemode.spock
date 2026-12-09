@@ -1,0 +1,370 @@
+// Formal specification of mcpfs Cloud Code Mode (Dynamic Workers `run_code`):
+// - Strict isolate isolation (globalOutbound = null, empty env)
+// - Least-privilege allowedServers enforcement in McpfsToolBridge
+// - Monotonic maxToolCalls budget with terminal latch (caught errors cannot bypass)
+// - Concurrency bound (active_calls <= MAX_CONCURRENT)
+// - Monotonic timeout / cancellation bounds and clean teardown before completion
+
+const MAX_TOOL_CALLS: Int;
+const MAX_CONCURRENT: Int;
+const MAX_TICKS: Int;
+const GLOBAL_OUTBOUND_NULL: Bool;
+const EMPTY_ISOLATE_ENV: Bool;
+const ENFORCE_ALLOWED_SERVERS: Bool;
+const ENFORCE_MAX_TOOL_CALLS: Bool;
+const ENFORCE_TIMEOUT: Bool;
+const ENFORCE_CLOSE_GATE: Bool;
+const TERMINAL_LIMIT_LATCH: Bool;
+
+type RunPhase = | Idle | Running | TimedOut | BudgetExceeded | Closed
+type CallCount = 0..=10;
+type TickCount = 0..=10;
+
+struct State {
+    phase: RunPhase,
+    admitted_calls: CallCount,
+    dispatched_calls: CallCount,
+    active_calls: CallCount,
+    elapsed_ticks: TickCount,
+    limit_broken: Bool,
+    outbound_egress: Bool,
+    env_secret_leak: Bool,
+    scope_violation: Bool,
+    dispatch_after_close: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Idle,
+            admitted_calls: 0,
+            dispatched_calls: 0,
+            active_calls: 0,
+            elapsed_ticks: 0,
+            limit_broken: false,
+            outbound_egress: false,
+            env_secret_leak: false,
+            scope_violation: false,
+            dispatch_after_close: false,
+        }
+    }
+
+    // Start a Dynamic Worker code run with strict isolation parameters.
+    action start_run(self) -> State {
+        require self.phase == Idle;
+        Self {
+            ..self,
+            phase: Running,
+            env_secret_leak: !EMPTY_ISOLATE_ENV,
+        }
+    }
+
+    // Untrusted script inside the Dynamic Worker attempts direct outbound fetch().
+    action attempt_direct_fetch(self) -> State {
+        require self.phase == Running;
+        if GLOBAL_OUTBOUND_NULL {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                outbound_egress: true,
+            }
+        }
+    }
+
+    // Untrusted script calls mcpfs.<forbidden>.<tool>() outside allowedServers.
+    action call_forbidden_server(self) -> State {
+        require self.phase == Running;
+        require !self.limit_broken;
+        if ENFORCE_ALLOWED_SERVERS {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                scope_violation: true,
+            }
+        }
+    }
+
+    // Untrusted script calls an allowed server tool via McpfsToolBridge.
+    action call_allowed_tool(self) -> State {
+        require self.phase == Running;
+        require self.active_calls < MAX_CONCURRENT;
+        require self.admitted_calls < 10;
+        require self.dispatched_calls < 10;
+        if self.limit_broken {
+            Self { ..self }
+        } else if self.admitted_calls >= MAX_TOOL_CALLS {
+            if ENFORCE_MAX_TOOL_CALLS {
+                Self {
+                    ..self,
+                    phase: BudgetExceeded,
+                    limit_broken: true,
+                }
+            } else {
+                Self {
+                    ..self,
+                    admitted_calls: self.admitted_calls + 1,
+                    dispatched_calls: self.dispatched_calls + 1,
+                    active_calls: self.active_calls + 1,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                admitted_calls: self.admitted_calls + 1,
+                dispatched_calls: self.dispatched_calls + 1,
+                active_calls: self.active_calls + 1,
+            }
+        }
+    }
+
+    // Script catches a thrown BudgetExceeded error and tries to clear the terminal latch.
+    action catch_budget_error_and_retry(self) -> State {
+        require self.phase == BudgetExceeded;
+        if TERMINAL_LIMIT_LATCH {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                phase: Running,
+                limit_broken: false,
+            }
+        }
+    }
+
+    // An in-flight tool call finishes and releases its concurrency slot.
+    action complete_tool_call(self) -> State {
+        require self.active_calls > 0;
+        Self {
+            ..self,
+            active_calls: self.active_calls - 1,
+        }
+    }
+
+    // Monotonic clock tick advances while running; triggers timeout at MAX_TICKS.
+    action tick_clock(self) -> State {
+        require self.phase == Running;
+        require self.elapsed_ticks < 10;
+        let next_ticks = self.elapsed_ticks + 1;
+        if next_ticks >= MAX_TICKS {
+            if ENFORCE_TIMEOUT {
+                Self {
+                    ..self,
+                    elapsed_ticks: next_ticks,
+                    phase: TimedOut,
+                    limit_broken: true,
+                }
+            } else {
+                Self {
+                    ..self,
+                    elapsed_ticks: next_ticks,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                elapsed_ticks: next_ticks,
+            }
+        }
+    }
+
+    // Attempt to dispatch a tool call after timeout or close.
+    action attempt_dispatch_after_end(self) -> State {
+        require self.phase == TimedOut || self.phase == Closed;
+        if ENFORCE_CLOSE_GATE {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                dispatch_after_close: true,
+            }
+        }
+    }
+
+    // Finalize run once all in-flight calls have drained.
+    action close_run(self) -> State {
+        require self.phase == Running || self.phase == TimedOut || self.phase == BudgetExceeded;
+        require self.active_calls == 0;
+        Self {
+            ..self,
+            phase: Closed,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_run(),
+            self.attempt_direct_fetch(),
+            self.call_forbidden_server(),
+            self.call_allowed_tool(),
+            self.catch_budget_error_and_retry(),
+            self.complete_tool_call(),
+            self.tick_clock(),
+            self.attempt_dispatch_after_end(),
+            self.close_run(),
+        }
+    }
+
+    fn no_outbound_egress(self) -> Bool {
+        !self.outbound_egress
+    }
+
+    fn no_env_secret_leak(self) -> Bool {
+        !self.env_secret_leak
+    }
+
+    fn no_allowed_servers_bypass(self) -> Bool {
+        !self.scope_violation
+    }
+
+    fn tool_calls_within_budget(self) -> Bool {
+        self.admitted_calls <= MAX_TOOL_CALLS && self.dispatched_calls <= self.admitted_calls
+    }
+
+    fn concurrency_bounded(self) -> Bool {
+        self.active_calls <= MAX_CONCURRENT
+    }
+
+    fn timeout_bounded(self) -> Bool {
+        self.elapsed_ticks <= MAX_TICKS
+    }
+
+    fn running_before_timeout(self) -> Bool {
+        self.phase != Running || self.elapsed_ticks < MAX_TICKS
+    }
+
+    fn no_dispatch_after_end(self) -> Bool {
+        !self.dispatch_after_close
+    }
+
+    fn closed_means_drained(self) -> Bool {
+        self.phase != Closed || self.active_calls == 0
+    }
+
+    fn idle_is_clean(self) -> Bool {
+        self.phase != Idle || (self.elapsed_ticks == 0 && !self.limit_broken)
+    }
+
+    fn calls_monotonic(self, next: State) -> Bool {
+        next.admitted_calls >= self.admitted_calls && next.dispatched_calls >= self.dispatched_calls
+    }
+
+    fn clock_monotonic(self, next: State) -> Bool {
+        next.elapsed_ticks >= self.elapsed_ticks
+    }
+
+    fn limit_latch_monotonic(self, next: State) -> Bool {
+        !self.limit_broken || next.limit_broken
+    }
+}
+
+model safe {
+    const MAX_TOOL_CALLS = 3;
+    const MAX_CONCURRENT = 2;
+    const MAX_TICKS = 3;
+    const GLOBAL_OUTBOUND_NULL = true;
+    const EMPTY_ISOLATE_ENV = true;
+    const ENFORCE_ALLOWED_SERVERS = true;
+    const ENFORCE_MAX_TOOL_CALLS = true;
+    const ENFORCE_TIMEOUT = true;
+    const ENFORCE_CLOSE_GATE = true;
+    const TERMINAL_LIMIT_LATCH = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_outbound_egress,
+        State::no_env_secret_leak,
+        State::no_allowed_servers_bypass,
+        State::tool_calls_within_budget,
+        State::concurrency_bounded,
+        State::timeout_bounded,
+        State::running_before_timeout,
+        State::no_dispatch_after_end,
+        State::closed_means_drained,
+        State::idle_is_clean,
+    ];
+    step_properties = [
+        State::calls_monotonic,
+        State::clock_monotonic,
+        State::limit_latch_monotonic,
+    ];
+    deadlock = false;
+}
+
+model bug_outbound_network_leak {
+    ..safe;
+    const GLOBAL_OUTBOUND_NULL = false;
+    expect = invariant(State::no_outbound_egress);
+}
+
+model bug_env_secret_leak {
+    ..safe;
+    const EMPTY_ISOLATE_ENV = false;
+    expect = invariant(State::no_env_secret_leak);
+}
+
+model bug_allowed_servers_bypass {
+    ..safe;
+    const ENFORCE_ALLOWED_SERVERS = false;
+    expect = invariant(State::no_allowed_servers_bypass);
+}
+
+model bug_unbounded_tool_calls {
+    ..safe;
+    const ENFORCE_MAX_TOOL_CALLS = false;
+    expect = invariant(State::tool_calls_within_budget);
+}
+
+model bug_timeout_not_enforced {
+    ..safe;
+    const ENFORCE_TIMEOUT = false;
+    expect = invariant(State::running_before_timeout);
+}
+
+model bug_dispatch_after_close {
+    ..safe;
+    const ENFORCE_CLOSE_GATE = false;
+    expect = invariant(State::no_dispatch_after_end);
+}
+
+model bug_caught_limit_reset {
+    ..safe;
+    const TERMINAL_LIMIT_LATCH = false;
+    expect = step_property(State::limit_latch_monotonic);
+}
+
+fn valid_bounds() -> Bool {
+    MAX_TOOL_CALLS >= 1 && MAX_TOOL_CALLS <= 5 && MAX_CONCURRENT >= 1 && MAX_CONCURRENT <= 4 && MAX_TICKS >= 1 && MAX_TICKS <= 5
+}
+
+model safe_unbounded {
+    const GLOBAL_OUTBOUND_NULL = true;
+    const EMPTY_ISOLATE_ENV = true;
+    const ENFORCE_ALLOWED_SERVERS = true;
+    const ENFORCE_MAX_TOOL_CALLS = true;
+    const ENFORCE_TIMEOUT = true;
+    const ENFORCE_CLOSE_GATE = true;
+    const TERMINAL_LIMIT_LATCH = true;
+    assumptions = [valid_bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_outbound_egress,
+        State::no_env_secret_leak,
+        State::no_allowed_servers_bypass,
+        State::tool_calls_within_budget,
+        State::concurrency_bounded,
+        State::timeout_bounded,
+        State::running_before_timeout,
+        State::no_dispatch_after_end,
+        State::closed_means_drained,
+        State::idle_is_clean,
+    ];
+    step_properties = [
+        State::calls_monotonic,
+        State::clock_monotonic,
+        State::limit_latch_monotonic,
+    ];
+    deadlock = false;
+}

@@ -1,7 +1,7 @@
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { mintRepoToken } from "../artifacts-sync";
-import { MemoryFS } from "../memory-fs";
+import { MemoryFS } from "../projection/memory-fs";
 import type { AsyncMutex } from "../sync-lock";
 import {
   HttpError,

@@ -40,6 +40,7 @@ export default defineConfig(({ mode }) => {
         ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "AccountDO" }),
         DIRECTORY: bindings.durableObject({ worker: "mcpfs", exportName: "DirectoryDO" }),
         EMAIL: bindings.sendEmail(),
+        LOADER: bindings.workerLoader(),
       },
       exports: {
         AccountDO: exports.durableObject({ storage: "sqlite" }),

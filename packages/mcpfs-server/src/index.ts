@@ -1,6 +1,12 @@
 import { Hono } from "hono";
 import { AccountDO } from "./account-do";
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth";
+import {
+  McpfsToolBridge,
+  executeCodemode,
+  runAccountCodemode,
+  type CodemodeLoader,
+} from "./codemode-runner";
 import { DirectoryDO } from "./account/directory-do";
 import { extractTenantSubdomain, type AuthEmailMessage, type EmailSender } from "./email-auth";
 import { FAVICON_SVG } from "./routes/favicon";
@@ -37,12 +43,13 @@ import { createMcpRoutes } from "./routes/mcp";
 import { createOAuthRoutes } from "./routes/oauth";
 import { HttpError, isRecord } from "./types";
 
-export { AccountDO, DirectoryDO };
+export { AccountDO, DirectoryDO, McpfsToolBridge, executeCodemode, runAccountCodemode };
 export type {
   AccountStub,
   AccountStubResolver,
   AssetsFetcher,
   AuthenticatedContext,
+  CodemodeLoader,
   DirectoryStub,
   DirectoryStubResolver,
   WorkerRuntimeOptions,
@@ -101,6 +108,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/bootstrap": ["GET"],
   "/api/audit": ["GET"],
   "/api/rpc": ["POST"],
+  "/api/run": ["POST"],
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],
   "/api/agents": ["GET", "POST"],
@@ -403,6 +411,7 @@ export function createMcpfsWorker(
     async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
       const assets = extractAssetsFetcher(env);
       const cdn = extractCdnBucket(env);
+      const loader = extractWorkerLoader(env);
       const cache = resolveDefaultEdgeCache();
       return handleWorkerRequest(
         request,
@@ -416,6 +425,7 @@ export function createMcpfsWorker(
           ...(cache ? { cache } : {}),
           ...(assets ? { assets } : {}),
           ...(cdn ? { cdn } : {}),
+          ...(loader ? { loader } : {}),
         },
       );
     },
@@ -455,6 +465,16 @@ function extractCdnBucket(env: Env): CdnBucket | undefined {
     };
   }
   return undefined;
+}
+
+function extractWorkerLoader(env: Env): CodemodeLoader | undefined {
+  const loaderBinding: WorkerLoader | undefined = env.LOADER;
+  if (!loaderBinding || typeof loaderBinding.get !== "function") {
+    return undefined;
+  }
+  return {
+    get: (name, getCode) => loaderBinding.get(name, getCode),
+  };
 }
 
 function extractEmailSender(env: Env): EmailSender | undefined {

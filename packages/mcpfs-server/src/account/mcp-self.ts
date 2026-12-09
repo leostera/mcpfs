@@ -1,3 +1,8 @@
+import {
+  parseCodeRunInput,
+  runAccountCodemode,
+  type CodemodeLoader,
+} from "../codemode-runner";
 import { McpRpcError } from "../mcp-client";
 import { extractSessionRequestMeta } from "./web-auth";
 import {
@@ -185,7 +190,7 @@ const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
   {
     name: "call_tool",
     description:
-      "Execute a tool on any connected MCP server through AccountDO (enforces device allowlist, Varlock secret redaction, 30s timeout, concurrency cap, and audit log).",
+      "Execute a single tool on a connected MCP server through AccountDO (enforces device allowlist, Varlock secret redaction, 30s timeout, concurrency cap, and audit log). For multi-step workflows, loops, or combining servers, prefer run_code.",
     inputSchema: {
       type: "object",
       properties: {
@@ -194,6 +199,37 @@ const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
         arguments: { type: "object", description: "JSON object of arguments for the tool." },
       },
       required: ["server", "tool"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_code",
+    description:
+      "PREFERRED for multi-tool workflows, loops, filtering, pagination, and combining multiple MCP servers in one turn. Recommended workflow: search_tools -> describe_tool -> run_code. Runs a JavaScript async function body inside a network-isolated Cloudflare Dynamic Worker (globalOutbound: null, zero internet/env access) with `mcpfs.<server>.<tool>(args)` and `servers.<server>.<tool>(args)` proxies, `mcpfs.tools()`, and `console.log(...)` capture. Top-level `await` and `return` work directly, e.g. `const me = await mcpfs.cf.whoami({}); return me;`. Every call routes through AccountDO with device `allowedServers` scoping, secret redaction, audit logging, and hard budgets (timeoutMs default 30000 / max 60000, maxToolCalls default 32 / max 100, maxOutputBytes 256 KB).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: {
+          type: "string",
+          minLength: 1,
+          maxLength: 65536,
+          description:
+            "Raw JavaScript async function body (no code fences). Top-level `await` and `return` work. Call tools via `await mcpfs.<server>.<tool>(args)` or `await servers.<server>.<tool>(args)`.",
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: 1,
+          maximum: 60000,
+          description: "Optional execution timeout in milliseconds (default 30000, max 60000).",
+        },
+        maxToolCalls: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Optional max tool calls allowed in this run (default 32, max 100).",
+        },
+      },
+      required: ["code"],
       additionalProperties: false,
     },
   },
@@ -209,6 +245,7 @@ export async function handleSelfMcpRequest(
   request: Request,
   url: URL,
   auth: McpSelfAuthContext,
+  loader?: CodemodeLoader,
 ): Promise<Response> {
   const parsed = await parseJsonRpcRequest(request);
   if (!parsed.ok) {
@@ -232,7 +269,7 @@ export async function handleSelfMcpRequest(
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: "mcpfs", version: "0.4.0" },
       instructions:
-        "Use search_tools to find tools across connected MCP servers, describe_tool to inspect a tool's schema, and call_tool to execute it.",
+        "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls).",
     });
   }
 
@@ -259,6 +296,7 @@ export async function handleSelfMcpRequest(
       url,
       auth,
       extractSessionRequestMeta(request),
+      loader,
     );
     return jsonRpcResult(id, result);
   }
@@ -304,10 +342,22 @@ async function executeSelfTool(
   url: URL,
   auth: McpSelfAuthContext,
   requestMeta?: SessionRequestMeta,
+  loader?: CodemodeLoader,
 ): Promise<McpToolCallResult> {
   try {
     if (toolName === "call_tool") {
       return await runProxyCallTool(args, url, auth, requestMeta);
+    }
+    if (toolName === "run_code") {
+      const input = parseCodeRunInput(args);
+      const outcome = await runAccountCodemode({
+        loader,
+        auth,
+        input,
+        selfOrigin: url.origin,
+        requestMeta,
+      });
+      return toJsonToolResult(outcome, !outcome.ok);
     }
     const payload = await dispatchManagementOrSearchTool(toolName, args, url, auth);
     return toJsonToolResult(payload, false);

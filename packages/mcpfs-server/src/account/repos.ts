@@ -1,5 +1,5 @@
 import { ensureRepoWithSeed } from "../artifacts-sync";
-import { projectCodeMode } from "../projector";
+import { projectCodeMode } from "../projection/projector";
 import { generateActivityId } from "../secrets";
 import {
   computeEarliestPruneTarget,
