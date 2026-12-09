@@ -30,6 +30,38 @@ export interface McpHttpClientOptions {
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const MAX_PAGINATION_DEPTH = 50;
 const MAX_SAME_ORIGIN_REDIRECTS = 5;
+const CLOUDFLARE_ACCESS_HOST_SUFFIX = ".cloudflareaccess.com";
+const CLOUDFLARE_ACCESS_LOGIN_PREFIX = "/cdn-cgi/access/login";
+const CLOUDFLARE_ACCESS_PATH_MARKER = "/cdn-cgi/access/";
+
+/**
+ * Detect whether a redirect Location header points to a Cloudflare Access login gate
+ * (e.g. https://<team>.cloudflareaccess.com/cdn-cgi/access/login/... or custom-domain /cdn-cgi/access/login).
+ */
+export function isCloudflareAccessRedirectUrl(location: string | null, currentUrl: string): boolean {
+  if (!location || location.trim().length === 0) return false;
+  let target: URL;
+  try {
+    target = new URL(location, currentUrl);
+  } catch {
+    return false;
+  }
+  const host = target.hostname.toLowerCase();
+  const path = target.pathname.toLowerCase();
+  return (
+    host === "cloudflareaccess.com" ||
+    host.endsWith(CLOUDFLARE_ACCESS_HOST_SUFFIX) ||
+    path.startsWith(CLOUDFLARE_ACCESS_LOGIN_PREFIX)
+  );
+}
+
+/**
+ * Detect whether an upstream 401/403 response body is a Cloudflare Access gate page.
+ */
+export function isCloudflareAccessBody(body: string): boolean {
+  const lower = body.toLowerCase();
+  return lower.includes("cloudflare access") || lower.includes(CLOUDFLARE_ACCESS_PATH_MARKER);
+}
 
 /**
  * Validate an upstream redirect target against the server's allowed origin.
@@ -223,21 +255,37 @@ export class McpHttpClient {
     }
 
     if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("Location");
       await response.body?.cancel().catch(() => {});
+      if (isCloudflareAccessRedirectUrl(location, currentUrl)) {
+        throw new McpCloudflareAccessError(this.url, 401);
+      }
       if (redirects >= MAX_SAME_ORIGIN_REDIRECTS) {
         throw new McpRpcError(-32000, "Upstream MCP server exceeded maximum redirects");
       }
-      const nextUrl = resolveSameOriginRedirect(
-        currentUrl,
-        response.headers.get("Location"),
-        this.allowedOrigin,
-      );
+      const nextUrl = resolveSameOriginRedirect(currentUrl, location, this.allowedOrigin);
       return this.fetchSameOriginStep(nextUrl, body, deadlineMs, redirects + 1);
     }
 
     if (response.status === 401) {
-      await response.body?.cancel().catch(() => {});
-      throw new McpAuthRequiredError(response.headers.get("WWW-Authenticate"));
+      const wwwAuthenticate = response.headers.get("WWW-Authenticate");
+      if (isHtmlResponse(response)) {
+        const htmlBody = await response.text().catch(() => "");
+        if (isCloudflareAccessBody(htmlBody)) {
+          throw new McpCloudflareAccessError(this.url, 401);
+        }
+      } else {
+        await response.body?.cancel().catch(() => {});
+      }
+      throw new McpAuthRequiredError(wwwAuthenticate);
+    }
+
+    if (response.status === 403 && isHtmlResponse(response)) {
+      const htmlBody = await response.text().catch(() => "");
+      if (isCloudflareAccessBody(htmlBody)) {
+        throw new McpCloudflareAccessError(this.url, 403);
+      }
+      throw new McpRpcError(-32000, "Upstream MCP server returned HTTP 403 Forbidden");
     }
 
     return response;
@@ -261,6 +309,9 @@ export class McpHttpClient {
 
     if (!response.ok) {
       const body = await response.text().catch(() => "");
+      if (response.status === 403 && isCloudflareAccessBody(body)) {
+        throw new McpCloudflareAccessError(this.url, 403);
+      }
       throw new McpRpcError(
         -32000,
         `MCP HTTP ${response.status} on ${method}: ${body.slice(0, 300)}`,
@@ -301,6 +352,18 @@ export class McpAuthRequiredError extends Error {
   }
 }
 
+export class McpCloudflareAccessError extends Error {
+  public readonly errorCode = "cloudflare_access_required" as const;
+
+  constructor(
+    public readonly url: string,
+    public readonly status: 401 | 403 = 401,
+  ) {
+    super("This MCP server is protected by Cloudflare Access");
+    this.name = "McpCloudflareAccessError";
+  }
+}
+
 export class McpTimeoutError extends Error {
   public readonly status = 504;
 
@@ -319,6 +382,11 @@ export class McpRpcError extends Error {
     super(message);
     this.name = "McpRpcError";
   }
+}
+
+function isHtmlResponse(response: Response): boolean {
+  const ct = (response.headers.get("content-type") ?? "").toLowerCase();
+  return ct.includes("text/html") || ct.includes("application/xhtml+xml");
 }
 
 function isTimeoutError(err: unknown): boolean {

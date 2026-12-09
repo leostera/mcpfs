@@ -72,7 +72,12 @@ import {
   pushProjectionToArtifacts,
 } from "./artifacts-sync";
 import { timingSafeEqualHex } from "./email-auth";
-import { McpAuthRequiredError, McpRpcError, McpTimeoutError } from "./mcp-client";
+import {
+  McpAuthRequiredError,
+  McpCloudflareAccessError,
+  McpRpcError,
+  McpTimeoutError,
+} from "./mcp-client";
 import {
   buildOAuthAuthorizationUrl,
   buildOAuthCallbackUrl,
@@ -504,6 +509,9 @@ export class AccountDO extends DurableObject<Env> {
         try {
           await discoverAllServers([probeConfig], selfOrigin, extractAuthEnv(this.env));
         } catch (err) {
+          if (err instanceof McpCloudflareAccessError) {
+            throw err;
+          }
           if (err instanceof McpAuthRequiredError) {
             return stagePendingOAuthServer({
               storage: this.ctx.storage,
@@ -1359,6 +1367,9 @@ export class AccountDO extends DurableObject<Env> {
       const rawResult = await client.callTool(input.tool, input.arguments);
       return redactToolCallResult(rawResult, redactionPatterns);
     } catch (err) {
+      if (err instanceof McpCloudflareAccessError) {
+        throw err;
+      }
       if (err instanceof McpAuthRequiredError) {
         return this.handleRpcAuthRequired(userId, targetRow, input, selfOrigin, err, redactionPatterns);
       }
@@ -1595,7 +1606,7 @@ export class AccountDO extends DurableObject<Env> {
         extractAuthEnv(this.env),
       );
     } catch (err) {
-      if (err instanceof McpAuthRequiredError) {
+      if (err instanceof McpAuthRequiredError || err instanceof McpCloudflareAccessError) {
         throw err;
       }
       throw redactError(err, redactionPatterns);
@@ -1894,6 +1905,15 @@ async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult<T>> {
         ...(err.details !== undefined ? { details: err.details } : {}),
         ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
         ...(err.extra !== undefined ? { extra: err.extra } : {}),
+      };
+    }
+    if (err instanceof McpCloudflareAccessError) {
+      return {
+        ok: false,
+        status: err.status,
+        error: err.message,
+        errorCode: err.errorCode,
+        extra: { url: err.url },
       };
     }
     if (err instanceof McpTimeoutError) {

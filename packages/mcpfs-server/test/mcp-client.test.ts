@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  isCloudflareAccessBody,
+  isCloudflareAccessRedirectUrl,
   McpAuthRequiredError,
+  McpCloudflareAccessError,
   McpHttpClient,
   McpRpcError,
   McpTimeoutError,
@@ -196,5 +199,81 @@ describe("McpHttpClient", () => {
     };
     const client2 = new McpHttpClient("https://mcp.example/mcp", {}, timeoutFetch, { timeoutMs: 250 });
     await expect(client2.listTools()).rejects.toThrow(McpTimeoutError);
+  });
+
+  it("detects Cloudflare Access 302 login redirects and 401/403 HTML gate pages without dumping raw HTML", async () => {
+    const serverUrl = "https://internal.example.com/mcp";
+
+    // Pure URL + body detection helpers
+    expect(
+      isCloudflareAccessRedirectUrl(
+        "https://acme.cloudflareaccess.com/cdn-cgi/access/login/internal.example.com?kid=abc",
+        serverUrl,
+      ),
+    ).toBe(true);
+    expect(isCloudflareAccessRedirectUrl("/cdn-cgi/access/login/internal.example.com", serverUrl)).toBe(true);
+    expect(isCloudflareAccessRedirectUrl("https://evil.example/login", serverUrl)).toBe(false);
+    expect(isCloudflareAccessBody("<html><title>Sign in · Cloudflare Access</title></html>")).toBe(true);
+    expect(isCloudflareAccessBody('<a href="/cdn-cgi/access/logout">Sign out</a>')).toBe(true);
+    expect(isCloudflareAccessBody('{"error":"not access"}')).toBe(false);
+
+    // 1. 302 redirect to *.cloudflareaccess.com/cdn-cgi/access/login/...
+    const accessRedirectFetch: FetchLike = async () =>
+      new Response("<html><body>Redirecting to Access...</body></html>", {
+        status: 302,
+        headers: {
+          Location: "https://acme.cloudflareaccess.com/cdn-cgi/access/login/internal.example.com?kid=123",
+          "Content-Type": "text/html",
+        },
+      });
+    const redirectClient = new McpHttpClient(serverUrl, {}, accessRedirectFetch);
+    let redirectErr: unknown;
+    try {
+      await redirectClient.listTools();
+    } catch (err) {
+      redirectErr = err;
+    }
+    expect(redirectErr).toBeInstanceOf(McpCloudflareAccessError);
+    if (redirectErr instanceof McpCloudflareAccessError) {
+      expect(redirectErr.status).toBe(401);
+      expect(redirectErr.errorCode).toBe("cloudflare_access_required");
+      expect(redirectErr.url).toBe(serverUrl);
+      expect(redirectErr.message).toBe("This MCP server is protected by Cloudflare Access");
+      expect(redirectErr.message).not.toContain("<html");
+    }
+
+    // 2. 403 HTML Access error page containing "Cloudflare Access" / "/cdn-cgi/access/"
+    const access403Fetch: FetchLike = async () =>
+      new Response(
+        '<!DOCTYPE html><html><head><title>Access Denied - Cloudflare Access</title></head><body><p>Forbidden via /cdn-cgi/access/unauthorized</p></body></html>',
+        {
+          status: 403,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        },
+      );
+    const forbiddenClient = new McpHttpClient(serverUrl, {}, access403Fetch);
+    let forbiddenErr: unknown;
+    try {
+      await forbiddenClient.listTools();
+    } catch (err) {
+      forbiddenErr = err;
+    }
+    expect(forbiddenErr).toBeInstanceOf(McpCloudflareAccessError);
+    if (forbiddenErr instanceof McpCloudflareAccessError) {
+      expect(forbiddenErr.status).toBe(403);
+      expect(forbiddenErr.errorCode).toBe("cloudflare_access_required");
+      expect(forbiddenErr.url).toBe(serverUrl);
+      expect(forbiddenErr.message).toBe("This MCP server is protected by Cloudflare Access");
+      expect(forbiddenErr.message).not.toContain("<html");
+    }
+
+    // 3. 401 HTML Access gate page (must produce McpCloudflareAccessError, not raw HTML or OAuth)
+    const access401Fetch: FetchLike = async () =>
+      new Response("<html><body>Please log in with Cloudflare Access</body></html>", {
+        status: 401,
+        headers: { "Content-Type": "text/html" },
+      });
+    const unauthClient = new McpHttpClient(serverUrl, {}, access401Fetch);
+    await expect(unauthClient.listTools()).rejects.toBeInstanceOf(McpCloudflareAccessError);
   });
 });

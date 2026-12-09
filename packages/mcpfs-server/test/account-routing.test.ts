@@ -562,5 +562,40 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       resolveStatus,
     );
     expect(crossSubStatus.status).toBe(403);
+
+    // Structured Cloudflare Access error response from AccountDO surfaces cleanly as JSON
+    const accessStub = makeStub({
+      verifyDeviceToken: vi.fn(async () => ({
+        deviceId: "dev-1",
+        deviceName: "laptop",
+        userId: "alice",
+      })),
+      upsertServer: vi.fn(async () => ({
+        ok: false as const,
+        status: 401,
+        error: "This MCP server is protected by Cloudflare Access",
+        errorCode: "cloudflare_access_required",
+        extra: { url: "https://internal.example.com/mcp" },
+      })),
+    });
+    const { resolve: resolveAccess } = makeResolver(new Map([["alice", accessStub]]));
+    const accessRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/servers/internal", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${aliceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ url: "https://internal.example.com/mcp" }),
+      }),
+      {},
+      resolveAccess,
+    );
+    expect(accessRes.status).toBe(401);
+    expect(await accessRes.json()).toEqual({
+      error: "This MCP server is protected by Cloudflare Access",
+      code: "cloudflare_access_required",
+      url: "https://internal.example.com/mcp",
+    });
   });
 });
