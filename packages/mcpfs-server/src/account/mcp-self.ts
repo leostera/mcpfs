@@ -237,7 +237,7 @@ const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
   {
     name: "call_tool",
     description:
-      "Execute a single tool on a connected MCP server through AccountDO (enforces device allowlist, Varlock secret redaction, 30s timeout, concurrency cap, and audit log). For multi-step workflows, loops, or combining servers, prefer run_code.",
+      "Execute a single tool on a connected MCP server through McpfsAccount (enforces device allowlist, Varlock secret redaction, 30s timeout, concurrency cap, and audit log). For multi-step workflows, loops, or combining servers, prefer run_code.",
     inputSchema: {
       type: "object",
       properties: {
@@ -252,7 +252,7 @@ const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
   {
     name: "run_code",
     description:
-      "PREFERRED for multi-tool workflows, loops, filtering, pagination, and combining multiple MCP servers in one turn. Recommended workflow: search_tools -> describe_tool -> run_code. Runs a JavaScript async function body inside a network-isolated Cloudflare Dynamic Worker (globalOutbound: null, zero internet/env access) with `mcpfs.<server>.<tool>(args)` and `servers.<server>.<tool>(args)` proxies, `mcpfs.tools()`, and `console.log(...)` capture. Top-level `await` and `return` work directly, e.g. `const me = await mcpfs.cf.whoami({}); return me;`. Every call routes through AccountDO with device `allowedServers` scoping, secret redaction, audit logging, and hard budgets (timeoutMs default 30000 / max 60000, maxToolCalls default 32 / max 100, maxOutputBytes 256 KB).",
+      "PREFERRED for multi-tool workflows, loops, filtering, pagination, and combining multiple MCP servers in one turn. Recommended workflow: search_tools -> describe_tool -> run_code. Runs a JavaScript async function body inside a network-isolated Cloudflare Dynamic Worker (globalOutbound: null, zero internet/env access) with `mcpfs.<server>.<tool>(args)` and `servers.<server>.<tool>(args)` proxies, `mcpfs.tools()`, and `console.log(...)` capture. Top-level `await` and `return` work directly, e.g. `const me = await mcpfs.cf.whoami({}); return me;`. Every call routes through McpfsAccount with device `allowedServers` scoping, secret redaction, audit logging, and hard budgets (timeoutMs default 30000 / max 60000, maxToolCalls default 32 / max 100, maxOutputBytes 256 KB).",
     inputSchema: {
       type: "object",
       properties: {

@@ -40,7 +40,7 @@ export interface ExecuteConnectorRpcParams {
 }
 
 /**
- * Execute a REST API connector tool call through AccountDO:
+ * Execute a REST API connector tool call through McpfsAccount:
  * - Always applies Varlock redaction (`redactToolCallResult` / `redactError`)
  * - For `oauth_api` connectors on 401, verifies monotonic `oauth_generation`,
  *   refreshes the grant AT MOST ONCE, and retries once; otherwise downgrades

@@ -1,4 +1,4 @@
-% Audit call_log inserts in AccountDO must remain strictly metadata-only.
+% Audit call_log inserts in McpfsAccount must remain strictly metadata-only.
 %
 % Never persist RPC arguments, tool results, or headers into call_log.
 ts:expr(_, _, _, Sql, "packages/mcpfs-server/src/account-do.ts", Line),

@@ -1,4 +1,4 @@
-% Every server upsert in AccountDO must encrypt headers via encryptHeaders.
+% Every server upsert in McpfsAccount must encrypt headers via encryptHeaders.
 %
 % Upstream MCP credentials must always be AES-256-GCM envelope encrypted at rest.
 ts:expr(_, Scope, _, ExprText, "packages/mcpfs-server/src/account-do.ts", Line),

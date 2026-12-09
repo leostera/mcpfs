@@ -250,7 +250,7 @@ interface CountRow {
  *   at rest; all RPC results and errors pass through Varlock redaction.
  * - Per-device server allowlists and concurrent RPC caps protect upstream calls.
  */
-export class AccountDO extends DurableObject<Env> {
+export class McpfsAccount extends DurableObject<Env> {
   private readonly scheduler: DurabilityScheduler;
   private readonly locks = {
     sync: new AsyncMutex(),

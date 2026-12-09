@@ -384,15 +384,15 @@ export default defineConfig(({{ mode }}) => {{
       env: {{
         ASSETS: bindings.assets(),
         ARTIFACTS: bindings.artifacts({{ namespace: {name_lit}, dev: {{ remote: false }} }}),
-        ACCOUNTS: bindings.durableObject({{ worker: {name_lit}, exportName: "AccountDO" }}),
-        DIRECTORY: bindings.durableObject({{ worker: {name_lit}, exportName: "DirectoryDO" }}),
+        ACCOUNTS: bindings.durableObject({{ worker: {name_lit}, exportName: "McpfsAccount" }}),
+        DIRECTORY: bindings.durableObject({{ worker: {name_lit}, exportName: "McpfsDirectory" }}),
         EMAIL: bindings.sendEmail(),
         MCPFS_MASTER_KEY: bindings.secret(),
         {email_line}
       }},
       exports: {{
-        AccountDO: exports.durableObject({{ storage: "sqlite" }}),
-        DirectoryDO: exports.durableObject({{ storage: "sqlite" }}),
+        McpfsAccount: exports.durableObject({{ storage: "sqlite" }}),
+        McpfsDirectory: exports.durableObject({{ storage: "sqlite" }}),
       }},
     }},
   }};
@@ -425,15 +425,15 @@ export default defineConfig(() => ({{
     env: {{
       ASSETS: bindings.assets(),
       ARTIFACTS: bindings.artifacts({{ namespace: {name_lit}, dev: {{ remote: false }} }}),
-      ACCOUNTS: bindings.durableObject({{ worker: {name_lit}, exportName: "AccountDO" }}),
-      DIRECTORY: bindings.durableObject({{ worker: {name_lit}, exportName: "DirectoryDO" }}),
+      ACCOUNTS: bindings.durableObject({{ worker: {name_lit}, exportName: "McpfsAccount" }}),
+      DIRECTORY: bindings.durableObject({{ worker: {name_lit}, exportName: "McpfsDirectory" }}),
       EMAIL: bindings.sendEmail(),
       MCPFS_MASTER_KEY: bindings.secret(),
       {email_line}
     }},
     exports: {{
-      AccountDO: exports.durableObject({{ storage: "sqlite" }}),
-      DirectoryDO: exports.durableObject({{ storage: "sqlite" }}),
+      McpfsAccount: exports.durableObject({{ storage: "sqlite" }}),
+      McpfsDirectory: exports.durableObject({{ storage: "sqlite" }}),
     }},
   }},
 }}));
@@ -442,9 +442,9 @@ export default defineConfig(() => ({{
 }
 
 pub fn render_index_ts() -> String {
-    r#"import { AccountDO, DirectoryDO, createMcpfsWorker } from "@mcpfs/worker";
+    r#"import { McpfsAccount, McpfsDirectory, createMcpfsWorker } from "@mcpfs/worker";
 
-export { AccountDO, DirectoryDO };
+export { McpfsAccount, McpfsDirectory };
 
 export default createMcpfsWorker();
 "#

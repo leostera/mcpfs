@@ -1,4 +1,4 @@
-// Formal specification of AccountDO device session lifecycle:
+// Formal specification of McpfsAccount device session lifecycle:
 // - POST /api/login mints hashed device tokens into SQLite device_sessions.
 // - DELETE /api/sessions/:deviceId and DELETE /api/sessions immediately revoke
 //   sessions and update the single named DurabilityAlarms slot (pruneExpiredSessions).

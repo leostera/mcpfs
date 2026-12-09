@@ -1,4 +1,4 @@
-% OAuth token refresh writebacks in AccountDO must guard against stale generations.
+% OAuth token refresh writebacks in McpfsAccount must guard against stale generations.
 %
 % Every UPDATE servers inside executeSingleOAuthRefresh must include oauth_generation = ?.
 ts:expr(_, Scope, _, Sql, "packages/mcpfs-server/src/account-do.ts", Line),

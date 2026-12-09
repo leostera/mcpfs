@@ -3,7 +3,7 @@
 `mcpfs` (`0.4.0`) splits MCP integration into two planes on Cloudflare:
 
 1. **The Git Plane (Cloudflare Artifacts):** Compiled, versioned TypeScript bindings (`servers/`), reusable agent scripts (`skills/`), and per-task workspaces (`workspace/<name>/`). Zero secrets ever enter Git.
-2. **The Control & Execution Plane (Cloudflare Worker + `AccountDO` / `DirectoryDO` Durable Objects + Dynamic Workers + R2 CDN):** Serves the Hono + Zod v4 API and React SPA (Vite + Workers Static Assets), holds AES-GCM encrypted credentials for MCP servers, REST connectors, and AI providers, executes Cloud Code Mode (`run_code`) inside zero-egress Dynamic Workers, and logs metadata-only `act_<base62>` activity records.
+2. **The Control & Execution Plane (Cloudflare Worker + `McpfsAccount` / `McpfsDirectory` Durable Objects + Dynamic Workers + R2 CDN):** Serves the Hono + Zod v4 API and React SPA (Vite + Workers Static Assets), holds AES-GCM encrypted credentials for MCP servers, REST connectors, and AI providers, executes Cloud Code Mode (`run_code`) inside zero-egress Dynamic Workers, and logs metadata-only `act_<base62>` activity records.
 
 ## High-Level Topology
 
@@ -36,14 +36,14 @@
 │   │    /settings, /auth/login                                           │
 │   ├─ R2 Logo CDN (binding: CDN -> bucket "mcpfs-cdn" + Cache API)       │
 │   │    409+ verified MCP server & REST connector SVG/PNG icons          │
-│   ├─ DirectoryDO (SQLite + durability)                                  │
+│   ├─ McpfsDirectory (SQLite + durability)                               │
 │   │    email <-> username registry, passwordless OTP/link challenges    │
 │   ├─ Cloud Code Mode Runner (env.LOADER — Cloudflare Dynamic Workers)   │
 │   │    ephemeral isolate ID, globalOutbound: null, McpfsToolBridge RPC  │
-│   └─ Routes O(1) to AccountDO(userId) via verified device/session token │
+│   └─ Routes O(1) to McpfsAccount(userId) via verified device/session    │
 │                               │                                         │
 │                               ▼                                         │
-│   AccountDO (SQLite + durability, 1 per user)                           │
+│   McpfsAccount (SQLite + durability, 1 per user)                        │
 │     ├─ Verifies SHA-256(device token) / HttpOnly cookie + CSRF / OAuth  │
 │     ├─ AES-GCM vault (MCPFS_MASTER_KEY): servers, REST connectors,      │
 │     │    AI providers (Cloudflare, Claude, OpenAI / Codex)              │
@@ -54,7 +54,7 @@
 │                               │                                         │
 │                               ▼                                         │
 │   Cloudflare Artifacts Namespace ("mcpfs")                              │
-│     ├─ u-<userSlug>-servers    (RO for clients; written by AccountDO)   │
+│     ├─ u-<userSlug>-servers    (RO for clients; written by McpfsAccount)│
 │     ├─ u-<userSlug>-skills     (RW; also editable via /skills API)      │
 │     └─ u-<userSlug>-ws-<name>  (RW; 1 repo per workspace + /w/:name IDE)│
 └─────────────────────────────────────────────────────────────────────────┘
@@ -73,9 +73,9 @@
   - `/settings` — **Settings → Providers** (encrypted Cloudflare, Claude, and OpenAI / Codex keys) and `POST /api/sessions/revoke-others`
 - **R2 Logo CDN (`src/routes/cdn.ts`):** All 409+ verified MCP server and REST connector logos are served from the `mcpfs-cdn` R2 bucket (`env.CDN`) fronted by the Cloudflare Workers Cache API.
 
-## AccountDO SQLite Schema
+## McpfsAccount SQLite Schema
 
-Each user has an isolated `AccountDO` with SQLite storage managed in `packages/mcpfs-server/src/account/store.ts`:
+Each user has an isolated `McpfsAccount` with SQLite storage managed in `packages/mcpfs-server/src/account/store.ts`:
 
 | Table | Purpose |
 | --- | --- |
@@ -96,19 +96,19 @@ Each user has an isolated `AccountDO` with SQLite storage managed in `packages/m
 
 ### 1. Passwordless Email Setup & Bootstrap (`npx mcpfs-cli setup`)
 
-1. The CLI initiates email sign-in via `DirectoryDO` (`EMAIL` Send Email binding sends a 1-click magic link and 6-digit OTP).
-2. On first sign-in, the user claims `<username>` in `DirectoryDO`, establishing `https://<username>.mcpfs.xyz`.
-3. `AccountDO(userId)` creates a device session and returns:
+1. The CLI initiates email sign-in via `McpfsDirectory` (`EMAIL` Send Email binding sends a 1-click magic link and 6-digit OTP).
+2. On first sign-in, the user claims `<username>` in `McpfsDirectory`, establishing `https://<username>.mcpfs.xyz`.
+3. `McpfsAccount(userId)` creates a device session and returns:
    ```text
    mcpfs_dev_<base64url(userId)>.<32-random-bytes-base64url>
    ```
-   Only `SHA-256(token)` is stored in SQLite. The prefix enables O(1) Durable Object routing without a central lookup database while verification remains strictly unforgeable inside `AccountDO`.
+   Only `SHA-256(token)` is stored in SQLite. The prefix enables O(1) Durable Object routing without a central lookup database while verification remains strictly unforgeable inside `McpfsAccount`.
 4. The CLI stores the token in **macOS Keychain** (`dev.leostera.mcpfs`), installs the bundled agent skill (`mcpfs skill --install`), and starts `mcpfsd` (`mcpfs daemon start|stop|restart|status|logs`).
 5. `mcpfsd` calls `GET /api/bootstrap`, receives short-lived repo-scoped Artifacts Git tokens, and mounts `/Volumes/mcpfs/` over a local loopback NFSv3 server (`nfsserve`).
 
 ### 2. Remote MCP Servers & OAuth 2.0 / API-Key REST Connectors
 
-- **Remote MCP servers (`src/mcp-client.ts`, `src/account/discover.ts`):** `AccountDO` encrypts auth headers/OAuth tokens with AES-GCM, connects (`initialize` + `tools/list`, with manual redirect validation to block SSRF/credential leaks), updates `tool_catalog`, and projects typed TypeScript modules via `src/projection/projector.ts` into `u-<user>-servers`.
+- **Remote MCP servers (`src/mcp-client.ts`, `src/account/discover.ts`):** `McpfsAccount` encrypts auth headers/OAuth tokens with AES-GCM, connects (`initialize` + `tools/list`, with manual redirect validation to block SSRF/credential leaks), updates `tool_catalog`, and projects typed TypeScript modules via `src/projection/projector.ts` into `u-<user>-servers`.
 - **REST Connectors (`src/connectors/*`):** Bridges non-MCP services (`gmail`, `google-calendar`, `google-drive`, `spotify`, `strava`, `github-rest`, `discord`, `slack`, `hetzner`, `wise`, plus custom OAuth 2.0 / Bearer / API-key REST definitions) directly into the same typed MCP tool surface plus a bounded `request` escape hatch.
   - Enforces strict per-connector **host allowlisting** (`src/connectors/http.ts`) and manual redirect guards so upstream redirects can never exfiltrate credentials to unapproved hosts.
   - Refreshes OAuth 2.0 tokens automatically under a monotonic `oauth_generation` guard and redacts secrets on every response/error.
@@ -118,12 +118,12 @@ Each user has an isolated `AccountDO` with SQLite storage managed in `packages/m
 Remote and cloud agents authenticate to `https://<username>.mcpfs.xyz/mcp` via MCP OAuth 2.1 (`src/account/mcp-oauth-as.ts`) and receive `search_tools`, `describe_tool`, `call_tool`, `run_code`, account management tools (`src/account/mcp-self.ts`), standard MCP Resources (`resources/list`, `resources/read`, `resources/templates/list`), the Final **SEP-2640** Skills extension (`io.modelcontextprotocol/skills` with `directoryRead: true`: `skills/list`, `skills/get`, `resources/directory/read` in `src/account/mcp/resources.ts`), and the **MCP Filesystems** extension (`io.modelcontextprotocol/resource-operations`: `resources/stat`, `resources/write`, `resources/delete` with atomic revision preconditions & secret scanning in `src/account/mcp/resource-ops.ts`) over `file:///skills/...` and `file:///workspaces/<name>/...`.
 
 When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`):
-1. The Worker queries `AccountDO.queryToolCatalog()` scoped to the caller's `allowedServers` and synthesizes typed `mcpfs.<server>.<tool>(args)` stubs.
+1. The Worker queries `McpfsAccount.queryToolCatalog()` scoped to the caller's `allowedServers` and synthesizes typed `mcpfs.<server>.<tool>(args)` stubs.
 2. The Worker spawns an ephemeral **Cloudflare Dynamic Worker** via `env.LOADER.get(ephemeralId, ...)` with:
    - **`globalOutbound: null`** — zero outbound internet egress from user/agent code.
    - **Ephemeral isolate ID** — no cross-run memory reuse.
    - **`McpfsToolBridge extends RpcTarget`** — the sole capability passed into the isolate, enforcing `allowedServers`, concurrency/call/timeout/output budgets (default 30s / ceiling 60s, default 32 / ceiling 100 tool calls, max 4 concurrent, 64 KiB script ceiling, 256 KiB output ceiling), and full `act_<base62>` logging on every tool call.
-3. Tool calls cross the RPC bridge back into `AccountDO.invokeTool()`, where credentials stay encrypted, responses are redacted, and results return to the sandbox.
+3. Tool calls cross the RPC bridge back into `McpfsAccount.invokeTool()`, where credentials stay encrypted, responses are redacted, and results return to the sandbox.
 
 ### 4. Local Execution (`codemode`) & Writable Git Repos
 
@@ -140,10 +140,10 @@ When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`
 
 | Path | Role |
 | --- | --- |
-| `packages/mcpfs-server/cloudflare.config.ts` | Cloudflare `cf` CLI config: Worker, Static Assets, `CDN` R2 (`mcpfs-cdn`), `ARTIFACTS`, `AccountDO`, `DirectoryDO`, `EMAIL`, and `LOADER` (Dynamic Workers) |
+| `packages/mcpfs-server/cloudflare.config.ts` | Cloudflare `cf` CLI config: Worker, Static Assets, `CDN` R2 (`mcpfs-cdn`), `ARTIFACTS`, `McpfsAccount`, `McpfsDirectory`, `EMAIL`, and `LOADER` (Dynamic Workers) |
 | `packages/mcpfs-server/src/index.ts` & `src/routes/*` | Hono + Zod v4 API, OAuth 2.1 endpoints, `/mcp`, `/api/*`, R2 CDN cache route, and SPA asset routing |
 | `packages/mcpfs-server/src/codemode-runner.ts` | Cloud Code Mode (`run_code`): Dynamic Worker launcher (`env.LOADER`), `globalOutbound: null`, `McpfsToolBridge` RPC, and execution budgets |
-| `packages/mcpfs-server/src/account-do.ts` & `src/account/*` | Per-user `AccountDO` (SQLite vault, catalog, providers, agents, repo files, `act_<base62>` `call_log`, self-MCP) |
+| `packages/mcpfs-server/src/account-do.ts` & `src/account/*` | Per-user `McpfsAccount` (SQLite vault, catalog, providers, agents, repo files, `act_<base62>` `call_log`, self-MCP) |
 | `packages/mcpfs-server/src/connectors/*` | OAuth 2.0 & API-key REST connector templates, host-allowlisted HTTP client, and auto-refreshing OAuth flow |
 | `packages/mcpfs-server/src/secrets.ts` | AES-GCM envelope encryption + runtime secret redaction |
 | `packages/mcpfs-server/src/projection/` | Schema → typed code-mode TypeScript generator |

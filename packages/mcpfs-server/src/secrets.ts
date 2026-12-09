@@ -138,9 +138,9 @@ export function isDeviceTokenFormat(token: string): boolean {
 }
 
 /**
- * Parse a device token for O(1) AccountDO routing without touching storage.
+ * Parse a device token for O(1) McpfsAccount routing without touching storage.
  * Returns null if the token is malformed. Cryptographic verification happens
- * inside AccountDO via SHA-256 lookup against `device_sessions`.
+ * inside McpfsAccount via SHA-256 lookup against `device_sessions`.
  */
 export function parseDeviceToken(token: string): ParsedDeviceToken | null {
   if (!token.startsWith(DEVICE_TOKEN_PREFIX)) return null;
@@ -352,7 +352,7 @@ export async function encryptHeaders(params: {
 }
 
 /**
- * Decrypt an AES-256-GCM envelope stored in AccountDO SQLite.
+ * Decrypt an AES-256-GCM envelope stored in McpfsAccount SQLite.
  */
 export async function decryptHeaders(params: {
   envelopeJson: string;

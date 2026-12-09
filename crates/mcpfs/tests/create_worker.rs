@@ -163,19 +163,19 @@ fn renders_valid_scaffold_with_domain_and_email() {
     assert!(cf_cfg.contains(r#"htmlHandling: "none""#));
     assert!(cf_cfg.contains(r#"notFoundHandling: "single-page-application""#));
     assert!(cf_cfg.contains(r#"ARTIFACTS: bindings.artifacts({ namespace: "acme-mcpfs", dev: { remote: false } })"#));
-    assert!(cf_cfg.contains(r#"ACCOUNTS: bindings.durableObject({ worker: "acme-mcpfs", exportName: "AccountDO" })"#));
-    assert!(cf_cfg.contains(r#"DIRECTORY: bindings.durableObject({ worker: "acme-mcpfs", exportName: "DirectoryDO" })"#));
+    assert!(cf_cfg.contains(r#"ACCOUNTS: bindings.durableObject({ worker: "acme-mcpfs", exportName: "McpfsAccount" })"#));
+    assert!(cf_cfg.contains(r#"DIRECTORY: bindings.durableObject({ worker: "acme-mcpfs", exportName: "McpfsDirectory" })"#));
     assert!(cf_cfg.contains(r#"EMAIL: bindings.sendEmail()"#));
     assert!(cf_cfg.contains(r#"MCPFS_MASTER_KEY: bindings.secret()"#));
     assert!(cf_cfg.contains(r#"MCPFS_EMAIL_FROM: bindings.text("login@mcpfs.lostera.me.cloudflare.dev")"#));
-    assert!(cf_cfg.contains(r#"AccountDO: exports.durableObject({ storage: "sqlite" })"#));
-    assert!(cf_cfg.contains(r#"DirectoryDO: exports.durableObject({ storage: "sqlite" })"#));
+    assert!(cf_cfg.contains(r#"McpfsAccount: exports.durableObject({ storage: "sqlite" })"#));
+    assert!(cf_cfg.contains(r#"McpfsDirectory: exports.durableObject({ storage: "sqlite" })"#));
 
-    // src/index.ts must be <= 10 lines and re-export AccountDO, DirectoryDO, and default createMcpfsWorker()
+    // src/index.ts must be <= 10 lines and re-export McpfsAccount, McpfsDirectory, and default createMcpfsWorker()
     let index_ts = file_map("src/index.ts");
     assert!(index_ts.lines().count() <= 10);
-    assert!(index_ts.contains(r#"import { AccountDO, DirectoryDO, createMcpfsWorker } from "@mcpfs/worker";"#));
-    assert!(index_ts.contains("export { AccountDO, DirectoryDO };"));
+    assert!(index_ts.contains(r#"import { McpfsAccount, McpfsDirectory, createMcpfsWorker } from "@mcpfs/worker";"#));
+    assert!(index_ts.contains("export { McpfsAccount, McpfsDirectory };"));
     assert!(index_ts.contains("export default createMcpfsWorker();"));
 
     let gitignore = file_map(".gitignore");

@@ -1,4 +1,4 @@
-// Formal specification of DirectoryDO email magic-link authentication,
+// Formal specification of McpfsDirectory email magic-link authentication,
 // loopback redirect protection, and atomic unique username claiming:
 // 1. Single-use 6-digit codes: once verified, a code is consumed and cannot be replayed.
 // 2. Attempt limit: after MAX_ATTEMPTS (5) failed verify attempts, the challenge is

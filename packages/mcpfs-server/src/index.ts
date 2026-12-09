@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { AccountDO } from "./account-do";
+import { McpfsAccount } from "./account-do";
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth";
 import {
   McpfsToolBridge,
@@ -7,7 +7,7 @@ import {
   runAccountCodemode,
   type CodemodeLoader,
 } from "./codemode-runner";
-import { DirectoryDO } from "./account/directory-do";
+import { McpfsDirectory } from "./account/directory-do";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   parseAccountHintCookie,
@@ -55,7 +55,7 @@ import { createMcpRoutes } from "./routes/mcp";
 import { createOAuthRoutes } from "./routes/oauth";
 import { HttpError, isRecord } from "./types";
 
-export { AccountDO, DirectoryDO, McpfsToolBridge, executeCodemode, runAccountCodemode };
+export { McpfsAccount, McpfsDirectory, McpfsToolBridge, executeCodemode, runAccountCodemode };
 export type {
   AccountStub,
   AccountStubResolver,
@@ -501,9 +501,9 @@ export function createMcpfsWorker(
       return handleWorkerRequest(
         request,
         extractAuthEnv(env),
-        (userId) => ctx.exports.AccountDO.getByName(userId),
+        (userId) => ctx.exports.McpfsAccount.getByName(userId),
         {
-          resolveDirectoryStub: () => ctx.exports.DirectoryDO.getByName("global"),
+          resolveDirectoryStub: () => ctx.exports.McpfsDirectory.getByName("global"),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),
           waitUntil: (promise) => ctx.waitUntil(promise),

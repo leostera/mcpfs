@@ -103,7 +103,7 @@ export interface ClaimUsernameResult {
  * - `username_claims`: short-lived hashed claim tokens for first-time signup.
  * - `DurabilityScheduler` + `DurabilityAlarms` prune expired challenges/claims.
  */
-export class DirectoryDO extends DurableObject<Env> {
+export class McpfsDirectory extends DurableObject<Env> {
   private readonly scheduler: DurabilityScheduler;
   private readonly authLock = new AsyncMutex();
   private readonly alarms: InstanceType<typeof DurabilityAlarms<"pruneExpiredAuth">>;

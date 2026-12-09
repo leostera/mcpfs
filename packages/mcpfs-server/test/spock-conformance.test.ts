@@ -1,5 +1,5 @@
 // Runtime trace conformance tests using `vitest-spock`:
-// Runs the REAL Cloudflare Worker (`cf dev` with real AccountDO SQLite, durability,
+// Runs the REAL Cloudflare Worker (`cf dev` with real McpfsAccount SQLite, durability,
 // and local Cloudflare Artifacts), records genuinely observed state transitions via
 // `createTrace`, and verifies every run step-for-step against `specs/*.spock`.
 
@@ -133,7 +133,7 @@ function authedRemote(remote: string, token: string): string {
   return parsed.toString();
 }
 
-traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Artifacts)", () => {
+traceDescribe("McpfsAccount runtime trace conformance (vitest-spock + cf dev + Artifacts)", () => {
   let workDir = "";
   let server: { stop: () => Promise<void>; getLogs: () => string } | null = null;
 
@@ -149,7 +149,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     }
   });
 
-  test("real AccountDO multi-repo provisioning & serialized sync conform to specs/account_sync.spock", async () => {
+  test("real McpfsAccount multi-repo provisioning & serialized sync conform to specs/account_sync.spock", async () => {
     const trace = createTrace({
       servers_repo_ready: false,
       skills_repo_ready: false,
@@ -300,7 +300,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     await expect(trace).toConformTo("specs/account_sync.spock", { model: "safe" });
   });
 
-  test("real AccountDO device session login, use, and revocation conform to specs/device_session_lifecycle.spock", async () => {
+  test("real McpfsAccount device session login, use, and revocation conform to specs/device_session_lifecycle.spock", async () => {
     // Clear any prior sessions from previous test cleanly first.
     await jsonFetch("/api/sessions", { method: "DELETE" });
 
@@ -380,7 +380,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     await expect(trace).toConformTo("specs/device_session_lifecycle.spock", { model: "safe" });
   });
 
-  test("real AccountDO encrypted storage & Varlock RPC redaction conform to specs/secret_redaction.spock", async () => {
+  test("real McpfsAccount encrypted storage & Varlock RPC redaction conform to specs/secret_redaction.spock", async () => {
     const trace = createTrace({
       storage: "Empty",
       rpc_response: "NoneSent",
@@ -472,7 +472,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     });
   });
 
-  test("real DirectoryDO email magic-link signup, username claiming, returning login, tenant 403, and open-redirect 400 conform to specs/email_auth_claim.spock", async () => {
+  test("real McpfsDirectory email magic-link signup, username claiming, returning login, tenant 403, and open-redirect 400 conform to specs/email_auth_claim.spock", async () => {
     const trace = createTrace({
       alice_challenge: "Absent",
       alice_claim: "NoClaim",
@@ -662,7 +662,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(bobStepB.status).toBe("authenticated");
     const bobToken = requireString(bobStepB, "token");
 
-    // 8. Account isolation via /api/*: Bob only sees his own AccountDO (zero servers)
+    // 8. Account isolation via /api/*: Bob only sees his own McpfsAccount (zero servers)
     const bobServers = await jsonFetch("/api/servers", {
       headers: bearerHeaders(bobToken),
     });
@@ -683,7 +683,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     await expect(trace).toConformTo("specs/email_auth_claim.spock", { model: "safe" });
   });
 
-  test("real DirectoryDO 5-attempt lockout conforms to specs/email_auth_claim.spock", async () => {
+  test("real McpfsDirectory 5-attempt lockout conforms to specs/email_auth_claim.spock", async () => {
     const trace = createTrace({
       alice_challenge: "Absent",
       alice_claim: "NoClaim",
@@ -729,7 +729,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     await expect(trace).toConformTo("specs/email_auth_claim.spock", { model: "safe" });
   });
 
-  test("real AccountDO OAuth 2.1, sealed flow cookie CSRF, device allowlist & metadata-only audit conform to specs/mcp_oauth_and_audit.spock", async () => {
+  test("real McpfsAccount OAuth 2.1, sealed flow cookie CSRF, device allowlist & metadata-only audit conform to specs/mcp_oauth_and_audit.spock", async () => {
     const trace = createTrace({
       host: "HostA",
       grant_host: "HostA",
@@ -982,7 +982,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
           expect(allowedAuditKeys.has(key), `Unexpected audit field: ${key}`).toBe(true);
         }
         expect(typeof entry.id === "string" && /^act_[0-9A-Za-z]{22}$/.test(entry.id)).toBe(true);
-        // Live GET /api/audit/:id round-trip against real AccountDO
+        // Live GET /api/audit/:id round-trip against real McpfsAccount
         const detail = await jsonFetch(`/api/audit/${encodeURIComponent(String(entry.id))}`);
         expect(detail.call).toEqual(entry);
       }
@@ -1090,7 +1090,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(isRecord(descStruct.inputSchema)).toBe(true);
     expect(typeof descStruct.typescriptSignature).toBe("string");
 
-    // 6. call_tool executes upstream tool through AccountDO with Varlock redaction!
+    // 6. call_tool executes upstream tool through McpfsAccount with Varlock redaction!
     const invoked = await callMcp(ownerToken, {
       jsonrpc: "2.0",
       id: 6,
@@ -2462,7 +2462,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(forbiddenRun.body.toolCalls).toBe(0);
     trace1.step("call_forbidden_server", { scope_violation: false });
 
-    // 4. Real tool calls through McpfsToolBridge -> AccountDO -> fixture MCP server with Varlock redaction
+    // 4. Real tool calls through McpfsToolBridge -> McpfsAccount -> fixture MCP server with Varlock redaction
     const allowedRun = await runApi(ownerToken, {
       code: `
         const first = await mcpfs["cm-demo"].reflect_auth({ note: "spock-1" });

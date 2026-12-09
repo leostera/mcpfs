@@ -1,4 +1,4 @@
-// Formal specification of AccountDO multi-repo provisioning, serialized
+// Formal specification of McpfsAccount multi-repo provisioning, serialized
 // syncServers pushes, pre-commit secret check invariant, and config-version
 // monotonicity on Cloudflare Artifacts.
 //
@@ -117,7 +117,7 @@ impl State {
     }
 
     // An upstream tool description accidentally echoes a stored secret into
-    // projected TS files. With CHECK_SECRETS_BEFORE_PUSH, AccountDO aborts the
+    // projected TS files. With CHECK_SECRETS_BEFORE_PUSH, McpfsAccount aborts the
     // push before committing; without it, the secret lands in Artifacts Git.
     action finish_sync_with_tainted_projection(self, w: Worker) -> State {
         require let Syncing(_) = self.workers[w];

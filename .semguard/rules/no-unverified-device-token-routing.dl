@@ -1,4 +1,4 @@
-% Never trust parseDeviceToken() in src/ without cryptographic verifyDeviceToken() in AccountDO.
+% Never trust parseDeviceToken() in src/ without cryptographic verifyDeviceToken() in McpfsAccount.
 %
 % The userId segment of mcpfs_dev_<base64url(userId)>.<random> is only an O(1) routing hint.
 ts:expr(_, Scope, "call", "parseDeviceToken", File, Line),

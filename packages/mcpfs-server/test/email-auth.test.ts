@@ -426,7 +426,7 @@ describe("Worker email auth endpoints and /api/* O(1) device-token routing", () 
     const resolve = (uid: string) => {
       routed.push(uid);
       const s = stubs.get(uid);
-      if (!s) throw new Error(`Unexpected AccountDO: ${uid}`);
+      if (!s) throw new Error(`Unexpected McpfsAccount: ${uid}`);
       return s;
     };
 
@@ -467,7 +467,7 @@ describe("Worker email auth endpoints and /api/* O(1) device-token routing", () 
       apiBase: "https://mcpfs.example.com/api",
     });
 
-    // Device token routes O(1) to the owning AccountDO on /api/*
+    // Device token routes O(1) to the owning McpfsAccount on /api/*
     const okWhoami = await handleWorkerRequest(
       new Request("https://mcpfs.example.com/api/whoami", {
         headers: { Authorization: `Bearer ${aliceToken}` },

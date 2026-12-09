@@ -20,7 +20,7 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 │   ├── mcpfs/                   # Rust daemon (mcpfsd), NFSv3 filesystem, CLI, DST & spock_trace tests
 │   └── mcpfs-sync-core/         # Loom-verifiable concurrency primitives
 ├── packages/
-│   ├── mcpfs-server/            # Cloudflare Worker, AccountDO, DirectoryDO, projector, tests & cf config
+│   ├── mcpfs-server/            # Cloudflare Worker, McpfsAccount, McpfsDirectory, projector, tests & cf config
 │   └── mcpfs-cli/               # Fat npm package template (all platform binaries, self-optimizing launcher)
 ├── sites/mcpfs.leostera.dev/    # Documentation & landing site (Vite + cf CLI)
 ├── scripts/                     # End-to-end smokes (smoke-e2e.ts, smoke-volume.ts) and npm packaging
@@ -107,8 +107,8 @@ git twig remove ../feat-my-change
 - **Clean cutovers:** Replace superseded designs completely rather than keeping unused compatibility shims.
 - **Parse, don't validate:** Parse untrusted HTTP, JSON, path, and header inputs into precise domain types at the boundary (`src/types.ts`).
 - **Explicit invariants:** Encode critical invariants in types, Spock specs (`specs/`), and SemGuard rules (`semguard.toml`).
-- **Zero secrets in Git or disk plaintext:** Upstream MCP credentials stay AES-GCM encrypted inside `AccountDO`; local device tokens live in macOS Keychain; never commit tokens or test credentials.
-- **Durable Objects use `durability`:** All scheduled work, retries, and alarms in `AccountDO` go through `DurabilityScheduler`, `Durability`, and `DurabilityAlarms`.
+- **Zero secrets in Git or disk plaintext:** Upstream MCP credentials stay AES-GCM encrypted inside `McpfsAccount`; local device tokens live in macOS Keychain; never commit tokens or test credentials.
+- **Durable Objects use `durability`:** All scheduled work, retries, and alarms in `McpfsAccount` go through `DurabilityScheduler`, `Durability`, and `DurabilityAlarms`.
 
 ## Versioning & Releases
 

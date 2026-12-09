@@ -1,5 +1,5 @@
 // Formal specification of web handoff tokens, HttpOnly cookie CSRF protection,
-// immediate logout revocation, and atomic CLI device deduplication in AccountDO:
+// immediate logout revocation, and atomic CLI device deduplication in McpfsAccount:
 // 1. Single-use 60s web handoff tokens cannot be replayed or redeemed after expiry.
 // 2. Re-authenticating the same CLI device name atomically revokes its prior session
 //    (zero duplicate active CLI rows) while preserving other CLI devices and web sessions.

@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import type { AccountDO, DoResult } from "../account-do";
+import type { McpfsAccount, DoResult } from "../account-do";
 import {
   applyThemeCookieToHtml,
   assertCookieCsrf,
@@ -13,7 +13,7 @@ import {
   extractBearerToken,
   type ControlPlaneAuthEnv,
 } from "../auth";
-import type { DirectoryDO } from "../account/directory-do";
+import type { McpfsDirectory } from "../account/directory-do";
 import {
   extractTenantSubdomain,
   isPublicDomainHost,
@@ -29,7 +29,7 @@ import type { CodemodeLoader } from "../codemode-runner";
 export const DEFAULT_APP_PATH = "/mcp_servers";
 
 export type AccountStub = Pick<
-  AccountDO,
+  McpfsAccount,
   | "login"
   | "verifyDeviceToken"
   | "listSessions"
@@ -62,14 +62,14 @@ export type AccountStub = Pick<
 >;
 
 export type DirectoryStub = Pick<
-  DirectoryDO,
+  McpfsDirectory,
   | "createChallenge"
   | "verifyChallenge"
   | "claimUsername"
   | "registerOAuthClient"
   | "getOAuthClient"
 > & {
-  readonly getAccountProfile?: DirectoryDO["getAccountProfile"];
+  readonly getAccountProfile?: McpfsDirectory["getAccountProfile"];
 };
 
 export type AccountStubResolver = (userId: string) => AccountStub;

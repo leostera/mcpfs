@@ -1,7 +1,7 @@
 % User-facing UI and auth email copy must not expose internal infrastructure jargon.
 %
-% Never mention Artifacts, Durable Object, NFSv3, AccountDO, or DirectoryDO in web/ or email-auth.ts strings.
+% Never mention Artifacts, Durable Object, NFSv3, AccountDO, DirectoryDO, McpfsAccount, or McpfsDirectory in web/ or email-auth.ts strings.
 ts:expr(_, _, Kind, Value, File, Line),
 matchesRegex(File, "^(packages/mcpfs-server/web/|packages/mcpfs-server/src/email-auth\.ts$)"),
 matchesRegex(Kind, "^(string|template)$"),
-matchesRegex(Value, "(?i)(\bArtifacts\b|Durable Object|NFSv3|AccountDO|DirectoryDO)")
+matchesRegex(Value, "(?i)(\bArtifacts\b|Durable Object|NFSv3|AccountDO|DirectoryDO|McpfsAccount|McpfsDirectory)")

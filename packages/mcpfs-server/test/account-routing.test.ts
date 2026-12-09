@@ -54,15 +54,15 @@ function makeResolver(stubsByName: Map<string, AccountStub>) {
     routedNames.push(userId);
     const stub = stubsByName.get(userId);
     if (!stub) {
-      throw new Error(`Unexpected AccountDO name: ${userId}`);
+      throw new Error(`Unexpected McpfsAccount name: ${userId}`);
     }
     return stub;
   };
   return { resolve, routedNames };
 }
 
-describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
-  it("routes device tokens directly to AccountDO(userId) without any central DB", async () => {
+describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
+  it("routes device tokens directly to McpfsAccount(userId) without any central DB", async () => {
     const userId = "alice@example.com";
     const token = generateDeviceToken(userId);
     const stub = makeStub({
@@ -618,7 +618,7 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
     );
     expect(crossSubStatus.status).toBe(403);
 
-    // Structured Cloudflare Access error response from AccountDO surfaces cleanly as JSON
+    // Structured Cloudflare Access error response from McpfsAccount surfaces cleanly as JSON
     const accessStub = makeStub({
       verifyDeviceToken: vi.fn(async () => ({
         deviceId: "dev-1",

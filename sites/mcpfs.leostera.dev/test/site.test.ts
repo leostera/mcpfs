@@ -21,7 +21,7 @@ import { handle } from '../src/worker.ts';
 
 const FORBIDDEN_V1_TERMS = /\b(bundles?|packs?)\b/i;
 const INTERNAL_INFRA_JARGON =
-  /\b(AccountDO|Durable Object|AES-GCM|Unix socket|mcpfsd|Artifacts|Varlock|macFUSE|NFSv3|JSON Schema|repo\.fork|Dynamic Worker|SQLite|Hono|Zod)\b/i;
+  /\b(AccountDO|DirectoryDO|McpfsAccount|McpfsDirectory|Durable Object|AES-GCM|Unix socket|mcpfsd|Artifacts|Varlock|macFUSE|NFSv3|JSON Schema|repo\.fork|Dynamic Worker|SQLite|Hono|Zod)\b/i;
 
 function mustRespond(request: Request): Response {
   const response = handle(request);

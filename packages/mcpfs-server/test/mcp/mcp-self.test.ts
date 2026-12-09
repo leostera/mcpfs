@@ -266,7 +266,7 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
       expect(isRecord(body) && isRecord(body.result) && body.result.isError).toBe(true);
     }
 
-    // search_tools forwards allowedServers to AccountDO
+    // search_tools forwards allowedServers to McpfsAccount
     await handleWorkerRequest(
       mcpReq(
         "https://mcpfs.xyz/mcp",
@@ -641,7 +641,7 @@ describe("Cloud Code Mode (run_code) via Dynamic Workers", () => {
     }
   });
 
-  it("enforces allowedServers scope confinement and never calls forbidden servers on AccountDO", async () => {
+  it("enforces allowedServers scope confinement and never calls forbidden servers on McpfsAccount", async () => {
     const scopedToken = generateDeviceToken("alice");
     const { loader } = createTestCodemodeLoader();
     const invokeSpy = vi.fn(async (_userId: string, _input: { server: string; tool: string }) => ({
