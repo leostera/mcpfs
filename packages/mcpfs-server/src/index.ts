@@ -509,23 +509,6 @@ export function createMcpfsWorker(
       const loader = extractWorkerLoader(env);
       const cache = resolveDefaultEdgeCache();
       const masterKey = extractMasterKey(env);
-      const resolveAccount = (userId: string) => ctx.exports.Account.getByName(userId);
-      const resolveIdentity = (email: string) =>
-        ctx.exports.Identity.getByName(`mcpfs:email:${email}`);
-      const resolveLegacyDirectory = () => ctx.exports.McpfsDirectory.getByName("global");
-
-      if (!legacyBackfillTriggered) {
-        legacyBackfillTriggered = true;
-        ctx.waitUntil(
-          backfillLegacyDirectoryUsers({
-            resolveIdentity,
-            resolveAccount,
-            resolveLegacyDirectory,
-          }).catch(() => {
-            legacyBackfillTriggered = false;
-          }),
-        );
-      }
 
       return handleWorkerRequest(
         request,

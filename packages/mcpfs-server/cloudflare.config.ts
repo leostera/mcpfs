@@ -45,7 +45,6 @@ export default defineConfig(({ mode }) => {
       exports: {
         Account: exports.durableObject({ storage: "sqlite" }),
         Identity: exports.durableObject({ storage: "sqlite" }),
-        McpfsDirectory: exports.durableObject({ state: "deleted" }),
       },
     },
   };
