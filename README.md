@@ -37,10 +37,20 @@ return urgent.slice(0, 5);
 ## Works with every agent runtime
 
 - **Local coding agents** (Pi, Claude Code, Codex, Cursor): mount `/Volumes/mcpfs/` (`servers/`, `skills/`, `workspace/<task>/`) and execute typed server modules via `codemode`. On Linux, CI, or sandboxes without a mount, plain `git clone` gives you the same files.
-- **Hosted & filesystem-less agents** (Cloudflare Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT): connect one single personal MCP URL — **`https://<username>.mcpfs.xyz/mcp`** — exposing:
+- **Hosted & cloud agents** (Cloudflare Managed Agents, Claude Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT): configure scoped sessions on **`/agents`** or connect one single personal MCP URL — **`https://<username>.mcpfs.xyz/mcp`** — exposing:
   - Tool discovery & execution: `search_tools`, `describe_tool`, `call_tool`
   - Server management: `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `sync_mcp_servers`
   - Workspaces & visibility: `list_workspaces`, `create_workspace`, `audit_log`
+
+## Web dashboard (`https://<username>.mcpfs.xyz`)
+
+- **`/mcp_servers`** — connect and manage remote MCP servers in one click
+- **`/agents`** — launch and manage Cloudflare and Claude Managed Agents with scoped MCP sessions
+- **`/skills`** — browse and edit shared `SKILL.md` guides and scripts synced across machines
+- **`/workspaces`** — inspect isolated per-task Git workspaces
+- **`/devices`** — monitor mounted devices and revoke access immediately
+- **`/activity`** — review metadata-only tool call activity
+- **`/settings`** — manage account settings and revoke other web sessions
 
 ## What lives in `/Volumes/mcpfs/`
 
@@ -72,7 +82,7 @@ return urgent.slice(0, 5);
 - **Runtime response redaction:** Accidental secrets are automatically scrubbed from tool responses and errors before they ever reach an agent.
 - **Device token in macOS Keychain:** Local device credentials stay in macOS Keychain — never plaintext on disk.
 - **Pre-commit secret scanning:** Edits in `skills/` and `workspace/` are scanned for leaked keys before anything syncs.
-- **1-click revocation & activity log:** Review metadata-only tool activity on **`/activity`** and revoke any device immediately on **`/devices`** (at `https://<username>.mcpfs.xyz`).
+- **1-click revocation & activity log:** Review metadata-only tool activity on **`/activity`**, revoke any device on **`/devices`**, and revoke other web sessions on **`/settings`** (at `https://<username>.mcpfs.xyz`).
 - **No secrets in shell history:** `mcpfs add` supports automatic OAuth browser sign-in with polling, hidden prompts, `--header`, 1Password `op://` references, and `--cf-access`.
 
 ## CLI reference
@@ -80,6 +90,7 @@ return urgent.slice(0, 5);
 | Command | What it does |
 | --- | --- |
 | `npx mcpfs-cli setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, and open `/mcp_servers` |
+| `mcpfs create-worker [dir]` | Scaffold a ready-to-deploy self-hosted deployment on your own domain |
 | `mcpfs add <name> <url>` | Connect an MCP server (OAuth auto-open/poll, `--header`, `op://`, `--cf-access`) |
 | `mcpfs rm <name>` | Disconnect an MCP server and delete its stored credentials |
 | `mcpfs ls` | List connected MCP servers and sync status |
@@ -88,12 +99,16 @@ return urgent.slice(0, 5);
 | `mcpfs status` | Show account URL, mount health, synced servers, and active workspaces |
 | `mcpfs whoami` | Show the currently signed-in account |
 | `mcpfs workspace <ls\|create\|rm>` | List, create, or remove isolated workspaces under `/Volumes/mcpfs/workspace/` |
+| `mcpfs start \| stop \| restart` | Start, unmount/stop, or restart the background mount service |
 | `mcpfs logout` | Unmount and sign out this device (`--all` to sign out every device) |
-| `mcpfs stop` | Unmount `/Volumes/mcpfs/` and stop the background service |
 
 ## Self-hosting & Docs
 
-Want to run your own deployment or inspect the internals?
+Want to run your own deployment on your own domain or inspect the internals?
+
+```bash
+mcpfs create-worker my-mcpfs
+```
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — system design, request flows, Cloudflare Workers / Durable Objects / Artifacts storage layout, loopback NFSv3 mount, and security invariants
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — local setup, testing, Spock specs, SemGuard rules, and release workflow

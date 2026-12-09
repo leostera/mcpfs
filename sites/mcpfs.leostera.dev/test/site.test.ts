@@ -51,6 +51,13 @@ test('the landing page uses ui-sdk primitives, transitions tokens, /mcp_servers,
   expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.leostera.dev/setup.md to set up mcpfs.');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp_servers');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp');
+  for (const route of ['/agents', '/skills', '/workspaces', '/devices', '/activity', '/settings']) {
+    expect(page).toContain(route);
+  }
+  expect(page).toContain('mcpfs create-worker');
+  expect(page).toContain('mcpfs start');
+  expect(page).toContain('mcpfs stop');
+  expect(page).toContain('mcpfs restart');
   expect(page).not.toContain('/apps');
   expect(page).toContain('codemode');
   expect(page).toContain('/Volumes/mcpfs/');
@@ -178,6 +185,11 @@ test('llms.txt is a complete plain-text version of the site covering /mcp_server
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp_servers');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp');
+  for (const route of ['/agents', '/skills', '/workspaces', '/devices', '/activity', '/settings']) {
+    expect(text).toContain(route);
+  }
+  expect(text).toContain('mcpfs create-worker');
+  expect(text).toContain('mcpfs start | stop | restart');
   expect(text).not.toContain('/apps');
   expect(text).toContain('codemode');
   expect(text).toContain('## Works with every agent runtime');
@@ -209,6 +221,7 @@ test('setup.md provides step-by-step agent onboarding using codemode, /mcp_serve
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   for (const cmd of [
     'mcpfs setup',
+    'mcpfs create-worker',
     'mcpfs add',
     'mcpfs rm',
     'mcpfs ls',
@@ -217,10 +230,13 @@ test('setup.md provides step-by-step agent onboarding using codemode, /mcp_serve
     'mcpfs status',
     'mcpfs whoami',
     'mcpfs workspace',
+    'mcpfs start | stop | restart',
     'mcpfs logout',
-    'mcpfs stop',
   ]) {
     expect(text).toContain(cmd);
+  }
+  for (const route of ['/agents', '/skills', '/workspaces', '/devices', '/activity', '/settings']) {
+    expect(text).toContain(route);
   }
   expect(text).not.toContain('mcpfs refresh');
   expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
@@ -283,8 +299,9 @@ test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look 
 
   const runtimes = renderRuntimes();
   expect(runtimes).toContain('Local coding agents');
-  expect(runtimes).toContain('Hosted &amp; mobile agents');
-  expect(runtimes).toContain('1-click /mcp_servers dashboard');
+  expect(runtimes).toContain('Hosted &amp; cloud agents');
+  expect(runtimes).toContain('Web dashboard');
+  expect(runtimes).toContain('Self-hostable CLI');
 
   const safety = renderSafetyList();
   expect(safety).toContain('Encrypted in the cloud');

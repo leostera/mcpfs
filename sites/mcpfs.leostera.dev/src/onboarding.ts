@@ -58,7 +58,17 @@ return open;
 ## Works with every agent runtime
 
 - **Local coding agents** (Pi, Claude Code, Codex, Cursor): mount \`/Volumes/mcpfs/\` (\`servers/\`, \`skills/\`, \`workspace/<task>/\`) and execute typed tools via \`codemode\`.
-- **Hosted & filesystem-less agents** (Cloudflare Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT): connect one personal MCP URL — \`https://<username>.mcpfs.xyz/mcp\` — exposing \`search_tools\`, \`describe_tool\`, \`call_tool\`, \`list_mcp_servers\`, \`add_mcp_server\`, \`remove_mcp_server\`, \`sync_mcp_servers\`, \`list_workspaces\`, \`create_workspace\`, and \`audit_log\`.
+- **Hosted & cloud agents** (Cloudflare Managed Agents, Claude Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT): configure scoped sessions on \`/agents\` or connect one personal MCP URL — \`https://<username>.mcpfs.xyz/mcp\` — exposing \`search_tools\`, \`describe_tool\`, \`call_tool\`, \`list_mcp_servers\`, \`add_mcp_server\`, \`remove_mcp_server\`, \`sync_mcp_servers\`, \`list_workspaces\`, \`create_workspace\`, and \`audit_log\`.
+
+## Web dashboard (\`https://<username>.mcpfs.xyz\`)
+
+- \`/mcp_servers\` — connect and manage remote MCP servers in one click
+- \`/agents\` — configure Cloudflare and Claude Managed Agents with scoped MCP sessions
+- \`/skills\` — browse and edit shared skills synced across machines
+- \`/workspaces\` — inspect isolated per-task Git workspaces
+- \`/devices\` — monitor mounted devices and revoke access in one click
+- \`/activity\` — review metadata-only tool call activity
+- \`/settings\` — manage your account email and revoke other web sessions
 
 ## What lives in /Volumes/mcpfs/
 
@@ -73,11 +83,12 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 - **Encrypted in the cloud:** Upstream OAuth tokens and API keys stay encrypted in the cloud and never live in local config files, env vars, or Git.
 - **Runtime response redaction:** Accidental secrets are scrubbed from tool responses and errors before they ever reach an agent.
 - **macOS Keychain & pre-commit checks:** Your local device token lives in macOS Keychain, and edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
-- **1-click revocation & activity log:** Inspect metadata-only activity on \`/activity\` and revoke any device instantly on \`/devices\` (at \`https://<username>.mcpfs.xyz\`).
+- **1-click revocation & activity log:** Inspect metadata-only activity on \`/activity\` and revoke devices or other sessions instantly on \`/devices\` and \`/settings\` (at \`https://<username>.mcpfs.xyz\`).
 
 ## CLI commands
 
 - \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/mcp_servers\`
+- \`mcpfs create-worker [dir]\` — scaffold a ready-to-deploy self-hosted deployment on your own domain
 - \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
 - \`mcpfs ls\` — list connected MCP servers and sync status
@@ -86,8 +97,8 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 - \`mcpfs status\` — show account URL, mount health, synced servers, and active workspaces
 - \`mcpfs whoami\` — show the currently signed-in account
 - \`mcpfs workspace\` — list, create, or remove isolated workspaces
+- \`mcpfs start | stop | restart\` — start, unmount/stop, or restart the background mount service
 - \`mcpfs logout\` — unmount and sign out
-- \`mcpfs stop\` — unmount \`/Volumes/mcpfs/\` and stop the background service
 `;
 
 /** /setup.md: step-by-step onboarding instructions for coding agents. */
@@ -118,7 +129,8 @@ Guide the user through the interactive flow:
 4. Setup automatically installs the bundled agent skill (\`mcpfs skill\`), mounts \`/Volumes/mcpfs/\`,
    and opens \`https://<username>.mcpfs.xyz/mcp_servers\` so the user can connect MCP servers
    (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs) in one
-   click. Manage devices at \`/devices\` and inspect tool activity at \`/activity\`.
+   click. The web dashboard also includes \`/agents\` (Cloudflare and Claude Managed Agents),
+   \`/skills\`, \`/workspaces\`, \`/devices\`, \`/activity\`, and \`/settings\`.
 
 ## 2. Connect an MCP server from the CLI (optional)
 
@@ -163,6 +175,7 @@ Desktop/iOS, ChatGPT), configure one single personal MCP URL:
 ## CLI commands
 
 - \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/mcp_servers\`
+- \`mcpfs create-worker [dir]\` — scaffold a ready-to-deploy self-hosted deployment on your own domain
 - \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
 - \`mcpfs ls\` — list connected MCP servers and sync status
@@ -171,8 +184,8 @@ Desktop/iOS, ChatGPT), configure one single personal MCP URL:
 - \`mcpfs status\` — show account URL, mount health, synced servers, and active workspaces
 - \`mcpfs whoami\` — show the currently signed-in account
 - \`mcpfs workspace\` — list, create, or remove isolated workspaces under \`/Volumes/mcpfs/workspace/\`
+- \`mcpfs start | stop | restart\` — start, unmount/stop, or restart the background mount service
 - \`mcpfs logout\` — unmount and sign out
-- \`mcpfs stop\` — unmount \`/Volumes/mcpfs/\` and stop the background service
 
 Source: ${REPO_URL}
 `;

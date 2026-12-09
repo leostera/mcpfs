@@ -266,14 +266,19 @@ export const RUNTIMES: readonly RuntimeSpec[] = [
       'Pi, Claude Code, Codex, and Cursor mount /Volumes/mcpfs/ and execute typed server modules via codemode — or git clone in Linux and CI.',
   },
   {
-    title: 'Hosted & mobile agents',
+    title: 'Hosted & cloud agents',
     detail:
-      'Managed Agents, Grokbot, Claude Desktop/iOS, and ChatGPT connect one personal MCP URL — https://<username>.mcpfs.xyz/mcp — with search_tools, describe_tool, call_tool, server management, workspaces, and audit_log.',
+      'Launch scoped sessions for Cloudflare and Claude Managed Agents on /agents, or connect Grokbot, Claude Desktop/iOS, and ChatGPT to https://<username>.mcpfs.xyz/mcp.',
   },
   {
-    title: '1-click /mcp_servers dashboard',
+    title: 'Web dashboard',
     detail:
-      'Open https://<username>.mcpfs.xyz/mcp_servers to connect Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs in one click.',
+      'Manage everything on https://<username>.mcpfs.xyz — connect servers on /mcp_servers, configure /agents, browse /skills and /workspaces, audit /activity, and control /devices and /settings.',
+  },
+  {
+    title: 'Self-hostable CLI',
+    detail:
+      'Run mcpfs create-worker to scaffold your own deployment on your domain, and manage your local mount with mcpfs start, mcpfs stop, and mcpfs restart.',
   },
 ];
 
@@ -292,7 +297,7 @@ export const SAFETY_ITEMS: readonly SafetyItem[] = [
   },
   {
     title: '1-click revocation & activity log',
-    detail: 'Inspect metadata-only tool activity on /activity and revoke any device immediately on /devices.',
+    detail: 'Inspect metadata-only tool activity on /activity and revoke devices or other browser sessions immediately on /devices and /settings.',
   },
 ];
 
