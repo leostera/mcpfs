@@ -513,7 +513,8 @@ export function createMcpfsWorker(
       const cache = resolveDefaultEdgeCache();
       const masterKey = extractMasterKey(env);
       const resolveAccount = (userId: string) => ctx.exports.Account.getByName(userId);
-      const resolveIdentity = (email: string) => ctx.exports.Identity.getByName(email);
+      const resolveIdentity = (email: string) =>
+        ctx.exports.Identity.getByName(`mcpfs:email:${email}`);
       const resolveLegacyDirectory = () => ctx.exports.McpfsDirectory.getByName("global");
 
       if (!legacyBackfillTriggered) {
