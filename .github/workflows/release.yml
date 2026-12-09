@@ -117,6 +117,59 @@ jobs:
           else
             npm publish --provenance --access public --loglevel=verbose "$package"
           fi
+  crates:
+    # Publish workspace crates to crates.io via OIDC trusted publishing
+    # (no stored CARGO_REGISTRY_TOKEN secret).
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Authenticate with crates.io (OIDC)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish mcpfs-sync-core and mcpfs
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for crate in mcpfs-sync-core mcpfs; do
+            status=$(curl -sS -o /dev/null -w "%{http_code}" -H "User-Agent: mcpfs-release" \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            if [ "$status" = "200" ]; then
+              echo "$crate@$version is already on crates.io"
+            else
+              cargo publish --locked -p "$crate"
+            fi
+          done
+  verify-crates-oidc:
+    # Manual dry check of crates.io trusted publishing from release.yml in the
+    # release environment, without tagging or publishing anything.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify crates.io OIDC token exchange without publishing
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Assert token received
+        env:
+          CRATES_OIDC_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: |
+          if [ -z "$CRATES_OIDC_TOKEN" ]; then
+            echo "crates.io OIDC token exchange returned empty token" >&2
+            exit 1
+          fi
+          echo "crates.io OIDC token exchange succeeded (token redacted)."
   verify-npm-oidc:
     # Manual dry check of npm trusted publishing from release.yml in the
     # release environment, without tagging or publishing anything.
