@@ -260,6 +260,12 @@ export interface ServersRepoInfo extends RepoTokenInfo {
   readonly commit: string;
 }
 
+export interface WorkspaceLastCommit {
+  readonly oid: string;
+  readonly message: string;
+  readonly timestamp: number;
+}
+
 export interface WorkspaceRepoInfo {
   readonly name: string;
   readonly repo: string;
@@ -267,6 +273,8 @@ export interface WorkspaceRepoInfo {
   readonly token: string;
   readonly expiresAt: string;
   readonly createdAt?: string;
+  readonly lastCommit?: WorkspaceLastCommit | null;
+  readonly fileCount?: number;
 }
 
 export interface BootstrapPayload {

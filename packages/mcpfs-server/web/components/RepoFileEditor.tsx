@@ -29,7 +29,7 @@ interface RepoFileEditorProps {
   readonly onDelete: (path: string) => Promise<void>;
 }
 
-function isMarkdownPath(path: string): boolean {
+export function isMarkdownPath(path: string): boolean {
   const lower = path.toLowerCase();
   return lower.endsWith(".md") || lower.endsWith(".mdx") || lower.endsWith(".markdown");
 }
@@ -63,7 +63,7 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return parts;
 }
 
-function MarkdownPreview({ content }: { readonly content: string }) {
+export function MarkdownPreview({ content }: { readonly content: string }) {
   const normalized = content.replace(/\r\n/g, "\n");
   let frontmatterLines: string[] = [];
   let body = normalized;

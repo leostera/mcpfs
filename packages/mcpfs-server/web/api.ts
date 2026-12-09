@@ -179,11 +179,19 @@ export interface SkillsListResponse {
   readonly commits: readonly RepoCommitEntry[];
 }
 
+export interface WorkspaceLastCommit {
+  readonly oid: string;
+  readonly message: string;
+  readonly timestamp: number;
+}
+
 export interface WorkspaceSummary {
   readonly name: string;
   readonly repo: string;
   readonly remote: string;
   readonly createdAt: string;
+  readonly lastCommit?: WorkspaceLastCommit | null;
+  readonly fileCount?: number;
 }
 
 export interface WorkspacesListResponse {
@@ -480,6 +488,7 @@ export function sanitizeNextPath(raw: string | null): string {
     trimmed === "/workspaces" ||
     trimmed.startsWith("/workspaces/") ||
     trimmed.startsWith("/workspaces?") ||
+    trimmed.startsWith("/w/") ||
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||

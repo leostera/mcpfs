@@ -84,6 +84,8 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
           repo: ws.repo,
           remote: ws.remote,
           createdAt: ws.createdAt,
+          lastCommit: ws.lastCommit ?? null,
+          fileCount: ws.fileCount ?? 0,
         })),
       });
     }

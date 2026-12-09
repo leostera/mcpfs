@@ -57,7 +57,10 @@ export function Navbar({
 
         <nav className="topbar-nav" aria-label="Primary">
           {NAV_ITEMS.map((item) => {
-            const active = pathname === item.path || pathname.startsWith(`${item.path}/`);
+            const active =
+              pathname === item.path ||
+              pathname.startsWith(`${item.path}/`) ||
+              (item.path === "/workspaces" && pathname.startsWith("/w/"));
             return (
               <a
                 key={item.path}

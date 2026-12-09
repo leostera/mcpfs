@@ -17,6 +17,8 @@ import {
   type RepoFileWriteResult,
   type SkillSummary,
   type SkillsListResult,
+  type WorkspaceLastCommit,
+  type WorkspaceRepoInfo,
   type WorkspaceTreeResult,
 } from "../types";
 import { collectStoredAccountSecretPatterns } from "./oauth-flow";
@@ -348,6 +350,81 @@ async function cloneMainIntoMemory(params: {
   });
   const headCommit = await git.resolveRef({ fs, dir, ref: "HEAD" });
   return { fs, dir, remote: minted.remote, auth, headCommit };
+}
+
+async function readWorkspaceRepoSummaryFromMinted(
+  remote: string,
+  token: string,
+): Promise<{ readonly lastCommit: WorkspaceLastCommit | null; readonly fileCount: number }> {
+  try {
+    const auth = () => ({ username: "x", password: token });
+    const fs = new MemoryFS();
+    const dir = "/repo";
+    const refs = await git.listServerRefs({
+      http,
+      url: remote,
+      prefix: "refs/heads/main",
+      onAuth: auth,
+    });
+    const hasMain = refs.some((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
+    if (!hasMain) {
+      return { lastCommit: null, fileCount: 0 };
+    }
+    await git.clone({
+      fs,
+      http,
+      dir,
+      url: remote,
+      ref: "main",
+      singleBranch: true,
+      depth: 1,
+      onAuth: auth,
+    });
+    const headEntries = await git.log({ fs, dir, ref: "HEAD", depth: 1 });
+    const head = headEntries[0];
+    const lastCommit: WorkspaceLastCommit | null = head
+      ? {
+          oid: head.oid,
+          message: head.commit.message.trim(),
+          timestamp: head.commit.author.timestamp * 1000,
+        }
+      : null;
+    const fileCount = fs
+      .listWorkingFiles(dir)
+      .filter((relPath) => relPath !== ".gitkeep").length;
+    return { lastCommit, fileCount };
+  } catch {
+    return { lastCommit: null, fileCount: 0 };
+  }
+}
+
+const WORKSPACE_SUMMARY_CONCURRENCY = 4;
+
+export async function enrichWorkspacesWithSummaries(
+  workspaces: readonly WorkspaceRepoInfo[],
+): Promise<WorkspaceRepoInfo[]> {
+  if (workspaces.length === 0) return [];
+  const results: WorkspaceRepoInfo[] = new Array(workspaces.length);
+  let cursor = 0;
+
+  async function runWorker(): Promise<void> {
+    const idx = cursor++;
+    if (idx >= workspaces.length) return;
+    const ws = workspaces[idx];
+    if (ws) {
+      const summary = await readWorkspaceRepoSummaryFromMinted(ws.remote, ws.token);
+      results[idx] = {
+        ...ws,
+        lastCommit: summary.lastCommit,
+        fileCount: summary.fileCount,
+      };
+    }
+    return runWorker();
+  }
+
+  const workerCount = Math.min(WORKSPACE_SUMMARY_CONCURRENCY, workspaces.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
 }
 
 async function readRecentCommits(

@@ -6,12 +6,13 @@ vi.mock("cloudflare:workers", () => ({
 
 import {
   assertNoSecretsInRepoContent,
+  enrichWorkspacesWithSummaries,
   executeAccountRepoFileAction,
   normalizeRepoRelativePath,
   parseSkillFrontmatter,
 } from "../src/account/repo-files";
 import { AsyncMutex } from "../src/sync-lock";
-import { SESSION_COOKIE_NAME } from "../src/account/web-auth";
+import { sanitizeWebReturnTo, SESSION_COOKIE_NAME } from "../src/account/web-auth";
 import { handleWorkerRequest, type AccountStub } from "../src/index";
 import { generateDeviceToken } from "../src/secrets";
 import { HttpError, type RepoFileEntry, type WorkspaceRepoInfo } from "../src/types";
@@ -94,14 +95,20 @@ function makeInMemoryFilesAccountStub(options?: {
     getSyncOperation: unimplemented,
     listWorkspaces: async () => ({
       ok: true,
-      value: [...workspaces.keys()].map(
-        (name): WorkspaceRepoInfo => ({
+      value: [...workspaces.entries()].map(
+        ([name, filesMap]): WorkspaceRepoInfo => ({
           name,
           repo: `u-alice-ws-${name}`,
           remote: `https://artifacts.example/u-alice-ws-${name}.git`,
           token: "secret-git-write-token-should-not-leak-to-web",
           expiresAt: "2026-12-31T00:00:00.000Z",
           createdAt: "2026-01-01T00:00:00.000Z",
+          lastCommit: {
+            oid: "8e405bd1234567890abcdef1234567890abcdef1",
+            message: "initialize workspace",
+            timestamp: 1_700_000_000_000,
+          },
+          fileCount: [...filesMap.keys()].filter((p) => p !== ".gitkeep").length,
         }),
       ),
     }),
@@ -337,16 +344,75 @@ describe("Skills & Workspaces HTTP API + SPA routes", () => {
       }),
   };
 
-  it("serves SPA index with private, no-cache for /skills and /workspaces (and subpaths)", async () => {
+  it("serves SPA index with private, no-cache for /skills, /workspaces, and /w/:name routes", async () => {
     const { stub } = makeInMemoryFilesAccountStub();
     const handle = (req: Request) => handleWorkerRequest(req, {}, () => stub, { assets: fakeAssets });
 
-    for (const path of ["/skills", "/skills/code-review", "/workspaces", "/workspaces/hello-world"]) {
+    for (const path of [
+      "/skills",
+      "/skills/code-review",
+      "/workspaces",
+      "/workspaces/hello-world",
+      "/w/my-workspace",
+      "/w/my-workspace/",
+    ]) {
       const res = await handle(new Request(`https://alice.mcpfs.xyz${path}`));
       expect(res.status).toBe(200);
       expect(res.headers.get("Cache-Control")).toBe("private, no-cache");
       expect(await res.text()).toContain("id='root'");
     }
+
+    const postIde = await handle(
+      new Request("https://alice.mcpfs.xyz/w/my-workspace", { method: "POST" }),
+    );
+    expect(postIde.status).toBe(405);
+    expect(postIde.headers.get("Allow")).toBe("GET");
+
+    expect(sanitizeWebReturnTo("/w/my-workspace")).toBe("/w/my-workspace");
+  });
+
+  it("returns lastCommit and fileCount on GET /api/workspaces without leaking git tokens to web", async () => {
+    const { stub } = makeInMemoryFilesAccountStub();
+    const handle = (req: Request) => handleWorkerRequest(req, {}, () => stub, { assets: fakeAssets });
+
+    const res = await handle(
+      new Request("https://alice.mcpfs.xyz/api/workspaces", {
+        headers: { Cookie: cookieHeader },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const rawText = await res.text();
+    expect(rawText).not.toContain("secret-git-write-token");
+    const parsed: {
+      workspaces: Array<{
+        name: string;
+        fileCount: number;
+        lastCommit: { oid: string; message: string; timestamp: number } | null;
+      }>;
+    } = JSON.parse(rawText);
+    expect(parsed.workspaces).toHaveLength(1);
+    expect(parsed.workspaces[0]).toMatchObject({
+      name: "hello-world",
+      fileCount: 1,
+      lastCommit: {
+        oid: "8e405bd1234567890abcdef1234567890abcdef1",
+        message: "initialize workspace",
+        timestamp: 1_700_000_000_000,
+      },
+    });
+
+    // enrichWorkspacesWithSummaries falls back cleanly if a remote cannot be reached
+    const enriched = await enrichWorkspacesWithSummaries([
+      {
+        name: "offline",
+        repo: "u-alice-ws-offline",
+        remote: "http://127.0.0.1:1/unreachable.git",
+        token: "tok",
+        expiresAt: "2026-12-31T00:00:00.000Z",
+      },
+    ]);
+    expect(enriched[0]?.lastCommit).toBeNull();
+    expect(enriched[0]?.fileCount).toBe(0);
   });
 
   it("supports full skills CRUD, blocks traversal and secret leaks, and enforces CSRF + scope", async () => {

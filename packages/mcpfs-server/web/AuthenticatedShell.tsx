@@ -25,6 +25,9 @@ const SkillsPage = lazy(() =>
 const WorkspacesPage = lazy(() =>
   import("./pages/WorkspacesPage").then((m) => ({ default: m.WorkspacesPage })),
 );
+const WorkspaceIdePage = lazy(() =>
+  import("./pages/WorkspaceIdePage").then((m) => ({ default: m.WorkspaceIdePage })),
+);
 const DevicesPage = lazy(() =>
   import("./pages/DevicesPage").then((m) => ({ default: m.DevicesPage })),
 );
@@ -43,6 +46,19 @@ function extractActivityDetailId(pathname: string): string | null {
     return decodeURIComponent(raw);
   } catch {
     return raw;
+  }
+}
+
+function extractWorkspaceIdeName(pathname: string): string | null {
+  if (!pathname.startsWith("/w/")) return null;
+  const raw = pathname.slice("/w/".length).replace(/\/+$/, "");
+  const slash = raw.indexOf("/");
+  const segment = slash === -1 ? raw : raw.slice(0, slash);
+  if (!segment) return null;
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
   }
 }
 const SettingsPage = lazy(() =>
@@ -146,6 +162,8 @@ export function AuthenticatedShell({
     onSignedOut();
   }, [onSignedOut]);
 
+  const workspaceIdeName = extractWorkspaceIdeName(pathname);
+
   return (
     <div className="app-shell">
       <Navbar
@@ -159,9 +177,16 @@ export function AuthenticatedShell({
         onSignOut={handleSignOut}
       />
 
-      <main className="app-content">
+      <main className={workspaceIdeName ? "app-content app-content-ide" : "app-content"}>
         <Suspense fallback={<div className="boot-screen" aria-busy="true" />}>
-          {pathname === "/agents/new" || pathname === "/agents/new/" ? (
+          {workspaceIdeName !== null ? (
+            <WorkspaceIdePage
+              workspaceName={workspaceIdeName}
+              onNavigate={(to) => onNavigate(to)}
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNotify={showToast}
+            />
+          ) : pathname === "/agents/new" || pathname === "/agents/new/" ? (
             <NewAgentPage
               onNavigate={(to, opts) => onNavigate(to, opts)}
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
@@ -179,6 +204,7 @@ export function AuthenticatedShell({
             <SkillsPage onSignedOut={() => onSignedOut(`${pathname}${search}`)} onNotify={showToast} />
           ) : pathname === "/workspaces" || pathname.startsWith("/workspaces/") ? (
             <WorkspacesPage
+              onNavigate={(to) => onNavigate(to)}
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
             />

@@ -49,7 +49,10 @@ import {
 } from "./account/oauth-flow";
 import { executeAccountAgentAction } from "./account/agents";
 import { executeAccountProviderAction } from "./account/providers";
-import { executeAccountRepoFileAction } from "./account/repo-files";
+import {
+  enrichWorkspacesWithSummaries,
+  executeAccountRepoFileAction,
+} from "./account/repo-files";
 import {
   generateOAuthAuthCode,
   hashOAuthAuthCode,
@@ -1407,7 +1410,7 @@ export class AccountDO extends DurableObject<Env> {
     return captureDoResult(async () => {
       await ensureAccountMetaRow(this.ctx.storage.sql, userId);
       const rows = readWorkspaceRows(this.ctx.storage.sql);
-      return Promise.all(
+      const mintedRows = await Promise.all(
         rows.map(async (row): Promise<WorkspaceRepoInfo> => {
           const minted = await mintRepoToken(
             this.env.ARTIFACTS,
@@ -1425,6 +1428,7 @@ export class AccountDO extends DurableObject<Env> {
           };
         }),
       );
+      return enrichWorkspacesWithSummaries(mintedRows);
     });
   }
 

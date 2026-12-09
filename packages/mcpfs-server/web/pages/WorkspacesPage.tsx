@@ -7,475 +7,372 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import {
-  FilePlus2Icon,
-  FileTextIcon,
+  ArrowUpRightIcon,
   FolderGit2Icon,
   PlusIcon,
   SearchIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
   apiRequest,
-  formatBytes,
-  type RepoFileDeleteResponse,
-  type RepoFileReadResponse,
-  type RepoFileWriteResponse,
+  formatRelativeTime,
   type WorkspacesListResponse,
   type WorkspaceSummary,
-  type WorkspaceTreeResponse,
 } from "../api";
-import { RepoFileEditor } from "../components/RepoFileEditor";
 
 interface WorkspacesPageProps {
+  readonly onNavigate: (to: string) => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
 }
 
-function pickNextWorkspace(
-  workspaces: readonly WorkspaceSummary[],
-  current: string | null,
-  preferWs?: string,
-): string | null {
-  if (preferWs && workspaces.some((w) => w.name === preferWs)) return preferWs;
-  if (current && workspaces.some((w) => w.name === current)) return current;
-  return workspaces[0]?.name ?? null;
+function isPlainLeftClick(e: React.MouseEvent): boolean {
+  return !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0;
 }
 
-function pickNextWorkspaceFile(
-  res: WorkspaceTreeResponse,
-  current: string | null,
-  preferFile?: string,
-): string | null {
-  if (preferFile) return preferFile;
-  if (current && res.files.some((f) => f.path === current)) return current;
-  const firstReadable = res.files.find((f) => f.path !== ".gitkeep") ?? res.files[0];
-  return firstReadable?.path ?? null;
+function workspaceHref(name: string): string {
+  return `/w/${encodeURIComponent(name)}`;
 }
 
-export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
+function excludeWorkspaceByName(
+  list: readonly WorkspaceSummary[],
+  name: string,
+): readonly WorkspaceSummary[] {
+  return list.filter((ws) => ws.name !== name);
+}
+
+export function WorkspacesPage({
+  onNavigate,
+  onSignedOut,
+  onNotify,
+}: WorkspacesPageProps) {
   const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
-  const [wsLoading, setWsLoading] = useState(true);
-  const [selectedWs, setSelectedWs] = useState<string | null>(null);
-  const [tree, setTree] = useState<WorkspaceTreeResponse | null>(null);
-  const [treeLoading, setTreeLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [activeFile, setActiveFile] = useState<RepoFileReadResponse | null>(null);
-  const [fileLoading, setFileLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [editorError, setEditorError] = useState<{ message: string; code?: string } | null>(null);
-
-  const [newWsOpen, setNewWsOpen] = useState(false);
-  const [newWsName, setNewWsName] = useState("");
-  const [creatingWs, setCreatingWs] = useState(false);
+  const [newOpen, setNewOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [creating, setCreating] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
 
-  const [newFileOpen, setNewFileOpen] = useState(false);
-  const [newFilePath, setNewFilePath] = useState("");
-  const [creatingFile, setCreatingFile] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deletingName, setDeletingName] = useState<string | null>(null);
 
-  const loadWorkspaces = useCallback(
-    async (preferWs?: string) => {
-      setWsLoading(true);
-      try {
-        const res = await apiRequest<WorkspacesListResponse>("GET", "/api/workspaces");
-        setWorkspaces(res.workspaces);
-        setSelectedWs((current) => pickNextWorkspace(res.workspaces, current, preferWs));
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          onSignedOut();
-          return;
-        }
-        setEditorError({
-          message: err instanceof Error ? err.message : "Failed to load workspaces",
-        });
-      } finally {
-        setWsLoading(false);
+  const loadWorkspaces = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<WorkspacesListResponse>("GET", "/api/workspaces");
+      setWorkspaces(res.workspaces);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
       }
-    },
-    [onSignedOut],
-  );
+      setError(err instanceof Error ? err.message : "Failed to load workspaces");
+    } finally {
+      setLoading(false);
+    }
+  }, [onSignedOut]);
 
   useEffect(() => {
     void loadWorkspaces();
   }, [loadWorkspaces]);
 
-  const loadTree = useCallback(
-    async (wsName: string, preferFile?: string) => {
-      setTreeLoading(true);
-      setEditorError(null);
-      try {
-        const res = await apiRequest<WorkspaceTreeResponse>(
-          "GET",
-          `/api/workspaces/${encodeURIComponent(wsName)}/tree`,
-        );
-        setTree(res);
-        setSelectedPath((current) => pickNextWorkspaceFile(res, current, preferFile));
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          onSignedOut();
-          return;
-        }
-        setTree(null);
-        setEditorError({
-          message: err instanceof Error ? err.message : `Failed to load workspace "${wsName}"`,
-        });
-      } finally {
-        setTreeLoading(false);
-      }
-    },
-    [onSignedOut],
-  );
-
   useEffect(() => {
-    if (!selectedWs) {
-      setTree(null);
-      setSelectedPath(null);
-      setActiveFile(null);
-      return;
-    }
-    setSelectedPath(null);
-    setActiveFile(null);
-    void loadTree(selectedWs);
-  }, [selectedWs, loadTree]);
-
-  const loadFile = useCallback(
-    async (wsName: string, relPath: string) => {
-      setFileLoading(true);
-      setEditorError(null);
-      try {
-        const res = await apiRequest<RepoFileReadResponse>(
-          "GET",
-          `/api/workspaces/${encodeURIComponent(wsName)}/file?path=${encodeURIComponent(relPath)}`,
-        );
-        setActiveFile(res);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          onSignedOut();
-          return;
-        }
-        setActiveFile(null);
-        setEditorError({
-          message: err instanceof Error ? err.message : `Failed to read ${relPath}`,
-          code: err instanceof ApiError ? err.code : undefined,
-        });
-      } finally {
-        setFileLoading(false);
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable)
+      ) {
+        return;
       }
-    },
-    [onSignedOut],
-  );
-
-  useEffect(() => {
-    if (!selectedWs || !selectedPath) {
-      setActiveFile(null);
-      return;
+      e.preventDefault();
+      searchRef.current?.focus();
     }
-    void loadFile(selectedWs, selectedPath);
-  }, [selectedWs, selectedPath, loadFile]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
-  const filteredFiles = useMemo(() => {
-    const list = tree?.files ?? [];
+  const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((f) => f.path.toLowerCase().includes(q));
-  }, [tree, query]);
+    if (!q) return workspaces;
+    return workspaces.filter(
+      (ws) =>
+        ws.name.toLowerCase().includes(q) ||
+        (ws.lastCommit?.message ?? "").toLowerCase().includes(q),
+    );
+  }, [workspaces, query]);
 
-  const handleSaveFile = async (path: string, content: string, message?: string) => {
-    if (!selectedWs) return;
-    setSaving(true);
-    setEditorError(null);
-    try {
-      const res = await apiRequest<RepoFileWriteResponse>(
-        "PUT",
-        `/api/workspaces/${encodeURIComponent(selectedWs)}/file`,
-        {
-          path,
-          content,
-          ...(message ? { message } : {}),
-        },
-      );
-      await loadTree(selectedWs, path);
-      await loadFile(selectedWs, path);
-      onNotify(res.changed ? `Saved ${path}` : "No changes");
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setEditorError({
-        message: err instanceof Error ? err.message : "Failed to save file",
-        code: err instanceof ApiError ? err.code : undefined,
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDeleteFile = async (path: string) => {
-    if (!selectedWs) return;
-    setDeleting(true);
-    setEditorError(null);
-    try {
-      await apiRequest<RepoFileDeleteResponse>(
-        "DELETE",
-        `/api/workspaces/${encodeURIComponent(selectedWs)}/file?path=${encodeURIComponent(path)}`,
-      );
-      if (selectedPath === path) {
-        setSelectedPath(null);
-      }
-      await loadTree(selectedWs);
-      onNotify(`Deleted ${path}`);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setEditorError({
-        message: err instanceof Error ? err.message : "Failed to delete file",
-        code: err instanceof ApiError ? err.code : undefined,
-      });
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  const handleCreateWorkspace = async (e: FormEvent) => {
+  async function handleCreateWorkspace(e: FormEvent) {
     e.preventDefault();
-    const cleaned = newWsName.trim().toLowerCase();
-    if (!cleaned) {
-      setModalError("Enter a workspace name (lowercase letters, numbers, hyphens).");
+    const trimmed = newName.trim().toLowerCase();
+    if (!trimmed) {
+      setModalError("Workspace name is required.");
       return;
     }
-    setCreatingWs(true);
+    setCreating(true);
     setModalError(null);
     try {
-      await apiRequest("POST", `/api/workspaces/${encodeURIComponent(cleaned)}`);
-      setNewWsOpen(false);
-      setNewWsName("");
-      await loadWorkspaces(cleaned);
-      onNotify(`Created workspace ${cleaned}`);
+      await apiRequest("POST", `/api/workspaces/${encodeURIComponent(trimmed)}`);
+      setNewOpen(false);
+      setNewName("");
+      onNotify(`Created workspace ${trimmed}`);
+      onNavigate(workspaceHref(trimmed));
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
       setModalError(err instanceof Error ? err.message : "Failed to create workspace");
     } finally {
-      setCreatingWs(false);
+      setCreating(false);
     }
-  };
+  }
 
-  const handleDeleteWorkspace = async (wsName: string) => {
-    if (!window.confirm(`Delete workspace "${wsName}"?`)) {
-      return;
-    }
-    setDeleting(true);
-    setEditorError(null);
+  async function handleDeleteWorkspace(name: string) {
+    setDeletingName(name);
+    setError(null);
     try {
-      await apiRequest("DELETE", `/api/workspaces/${encodeURIComponent(wsName)}`);
-      if (selectedWs === wsName) {
-        setSelectedWs(null);
+      await apiRequest("DELETE", `/api/workspaces/${encodeURIComponent(name)}`);
+      setConfirmDelete(null);
+      setWorkspaces((prev) => excludeWorkspaceByName(prev, name));
+      onNotify(`Deleted ${name}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
       }
-      await loadWorkspaces();
-      onNotify(`Deleted workspace ${wsName}`);
-    } catch (err) {
-      setEditorError({
-        message: err instanceof Error ? err.message : "Failed to delete workspace",
-      });
+      setError(err instanceof Error ? err.message : "Failed to delete workspace");
     } finally {
-      setDeleting(false);
+      setDeletingName(null);
     }
-  };
-
-  const handleCreateFile = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!selectedWs) return;
-    const cleaned = newFilePath.trim();
-    if (!cleaned) {
-      setModalError("Enter a relative file path (e.g. README.md or src/index.ts).");
-      return;
-    }
-    setCreatingFile(true);
-    setModalError(null);
-    try {
-      await apiRequest<RepoFileWriteResponse>(
-        "PUT",
-        `/api/workspaces/${encodeURIComponent(selectedWs)}/file`,
-        {
-          path: cleaned,
-          content: cleaned.endsWith(".md") ? `# ${selectedWs}\n\n` : "",
-          message: `Create ${cleaned}`,
-        },
-      );
-      setNewFileOpen(false);
-      setNewFilePath("");
-      await loadTree(selectedWs, cleaned);
-      onNotify(`Created ${cleaned}`);
-    } catch (err) {
-      setModalError(err instanceof Error ? err.message : "Failed to create file");
-    } finally {
-      setCreatingFile(false);
-    }
-  };
+  }
 
   return (
-    <div className="apps-layout">
-      <aside className="apps-sidebar repo-sidebar" aria-label="Workspaces explorer">
-        <div className="repo-rail-head">
-          <div>
-            <h1 className="repo-rail-title">Workspaces</h1>
-            <p className="repo-rail-sub">
-              {wsLoading ? "Loading…" : `${workspaces.length} workspace${workspaces.length === 1 ? "" : "s"}`}
-            </p>
-          </div>
-          <div className="repo-rail-actions">
+    <section className="page-container" aria-label="Workspaces">
+      <div className="page-head">
+        <h1 className="page-title">Workspaces</h1>
+        <button
+          type="button"
+          className="btn-primary"
+          onClick={() => {
+            setModalError(null);
+            setNewName("");
+            setNewOpen(true);
+          }}
+        >
+          <PlusIcon size={14} aria-hidden="true" />
+          <span>New workspace</span>
+        </button>
+      </div>
+
+      <div className="ws-toolbar">
+        <div className="activity-search-wrap">
+          <SearchIcon size={15} aria-hidden="true" className="activity-search-icon" />
+          <input
+            ref={searchRef}
+            type="search"
+            className="activity-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter workspaces…"
+            aria-label="Filter workspaces"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {query ? (
             <button
               type="button"
-              className="btn btn-primary btn-sm"
+              className="activity-search-clear"
               onClick={() => {
-                setModalError(null);
-                setNewWsOpen(true);
+                setQuery("");
+                searchRef.current?.focus();
               }}
+              aria-label="Clear filter"
             >
-              <PlusIcon size={13} aria-hidden="true" />
-              <span>New</span>
+              <XIcon size={14} aria-hidden="true" />
             </button>
-          </div>
+          ) : null}
         </div>
+      </div>
 
-        <div className="repo-section">
-          <div className="repo-section-label">WORKSPACES</div>
-          {wsLoading && workspaces.length === 0 ? (
-            <div className="repo-tree-skeleton" aria-busy="true">
-              <div className="skeleton-line skeleton-title" />
-            </div>
-          ) : workspaces.length === 0 ? (
-            <div className="repo-tree-empty">
-              <p>No workspaces yet</p>
+      {error ? (
+        <div className="alert-banner alert-error" role="alert">
+          {error}
+        </div>
+      ) : null}
+
+      {loading && workspaces.length === 0 ? (
+        <div className="list-surface" aria-busy="true">
+          {Array.from({ length: 4 }, (_, i) => (
+            <div key={i} className="list-row skeleton-row" />
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="empty-state">
+          <h2 className="empty-title">
+            {workspaces.length === 0 ? "No workspaces yet" : "No matching workspaces"}
+          </h2>
+          {workspaces.length === 0 ? (
+            <div style={{ marginTop: 14 }}>
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn-primary"
                 onClick={() => {
                   setModalError(null);
-                  setNewWsOpen(true);
+                  setNewName("");
+                  setNewOpen(true);
                 }}
               >
-                New workspace
+                <PlusIcon size={14} aria-hidden="true" />
+                <span>New workspace</span>
               </button>
             </div>
           ) : (
-            <div className="repo-list">
-              {workspaces.map((ws) => {
-                const active = selectedWs === ws.name;
-                return (
-                  <div key={ws.name} className="repo-ws-row" data-active={active ? "true" : undefined}>
-                    <button
-                      type="button"
-                      className="repo-ws-select"
-                      onClick={() => setSelectedWs(ws.name)}
-                    >
-                      <FolderGit2Icon size={14} aria-hidden="true" />
-                      <span className="repo-ws-name">{ws.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="repo-ws-delete"
-                      aria-label={`Delete workspace ${ws.name}`}
-                      disabled={deleting}
-                      onClick={() => void handleDeleteWorkspace(ws.name)}
-                    >
-                      <Trash2Icon size={12} aria-hidden="true" />
-                    </button>
-                  </div>
-                );
-              })}
+            <div style={{ marginTop: 12 }}>
+              <button type="button" className="btn-secondary" onClick={() => setQuery("")}>
+                Clear filter
+              </button>
             </div>
           )}
         </div>
+      ) : (
+        <div className="list-surface ws-table-wrap">
+          <table className="ws-table">
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col" className="ws-col-commit">Last change</th>
+                <th scope="col" className="ws-col-files">Files</th>
+                <th scope="col" className="ws-col-actions">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((ws) => {
+                const href = workspaceHref(ws.name);
+                const confirming = confirmDelete === ws.name;
+                const deleting = deletingName === ws.name;
+                const commit = ws.lastCommit ?? null;
+                const fileCount = ws.fileCount ?? 0;
 
-        {selectedWs ? (
-          <>
-            <div className="repo-section-head">
-              <span className="repo-section-label">FILES IN {selectedWs.toUpperCase()}</span>
-              <button
-                type="button"
-                className="repo-inline-action"
-                onClick={() => {
-                  setModalError(null);
-                  setNewFilePath("");
-                  setNewFileOpen(true);
-                }}
-              >
-                <FilePlus2Icon size={12} aria-hidden="true" />
-                <span>New file</span>
-              </button>
-            </div>
+                return (
+                  <tr
+                    key={ws.name}
+                    className="ws-row"
+                    onClick={() => onNavigate(href)}
+                  >
+                    <td className="ws-cell-name">
+                      <a
+                        href={href}
+                        className="ws-name-link"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!isPlainLeftClick(e)) return;
+                          e.preventDefault();
+                          onNavigate(href);
+                        }}
+                      >
+                        <FolderGit2Icon size={15} aria-hidden="true" className="ws-row-icon" />
+                        <span className="ws-name-text">{ws.name}</span>
+                      </a>
+                      {commit ? (
+                        <div className="ws-mobile-commit">
+                          <code className="mono ws-commit-sha">{commit.oid.slice(0, 7)}</code>
+                          <span aria-hidden="true">·</span>
+                          <span className="ws-commit-msg">{commit.message}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatRelativeTime(new Date(commit.timestamp).toISOString())}</span>
+                        </div>
+                      ) : null}
+                    </td>
 
-            <div className="search-wrap">
-              <SearchIcon size={14} className="search-icon" aria-hidden="true" />
-              <input
-                type="search"
-                className="search-input"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter files…"
-                aria-label="Filter workspace files"
-              />
-            </div>
+                    <td className="ws-col-commit">
+                      {commit ? (
+                        <div className="ws-commit-line">
+                          <code className="mono ws-commit-sha">{commit.oid.slice(0, 7)}</code>
+                          <span aria-hidden="true" className="ws-dot">·</span>
+                          <span className="ws-commit-msg">{commit.message}</span>
+                          <span aria-hidden="true" className="ws-dot">·</span>
+                          <span className="ws-commit-time">
+                            {formatRelativeTime(new Date(commit.timestamp).toISOString())}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="muted-sm">—</span>
+                      )}
+                    </td>
 
-            <div className="repo-tree-scroll">
-              {treeLoading && !tree ? (
-                <div className="repo-tree-skeleton" aria-busy="true">
-                  <div className="skeleton-line skeleton-desc" />
-                  <div className="skeleton-line skeleton-desc" />
-                </div>
-              ) : filteredFiles.length === 0 ? (
-                <div className="repo-tree-empty">
-                  <p>No files match</p>
-                </div>
-              ) : (
-                <div className="repo-list">
-                  {filteredFiles.map((f) => (
-                    <button
-                      key={f.path}
-                      type="button"
-                      className="repo-file-btn"
-                      data-active={selectedPath === f.path ? "true" : undefined}
-                      onClick={() => setSelectedPath(f.path)}
+                    <td className="ws-col-files mono">{fileCount}</td>
+
+                    <td
+                      className="ws-col-actions"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      <FileTextIcon size={12} aria-hidden="true" />
-                      <span className="repo-file-label">{f.path}</span>
-                      <span className="repo-file-bytes">{formatBytes(f.size)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </>
-        ) : null}
-      </aside>
+                      {confirming ? (
+                        <div className="repo-delete-confirm">
+                          <button
+                            type="button"
+                            className="btn-danger-sm"
+                            disabled={deleting}
+                            onClick={() => void handleDeleteWorkspace(ws.name)}
+                          >
+                            {deleting ? "Deleting…" : "Confirm"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            disabled={deleting}
+                            onClick={() => setConfirmDelete(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="ws-row-actions">
+                          <a
+                            href={href}
+                            className="btn-ghost-sm ws-open-btn"
+                            onClick={(e) => {
+                              if (!isPlainLeftClick(e)) return;
+                              e.preventDefault();
+                              onNavigate(href);
+                            }}
+                          >
+                            <span>Open</span>
+                            <ArrowUpRightIcon size={12} aria-hidden="true" />
+                          </a>
+                          <button
+                            type="button"
+                            className="btn-ghost-danger-sm"
+                            aria-label={`Delete ${ws.name}`}
+                            onClick={() => setConfirmDelete(ws.name)}
+                          >
+                            <Trash2Icon size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
 
-      <section className="apps-main repo-main">
-        <RepoFileEditor
-          file={activeFile}
-          loading={fileLoading}
-          syncHint={
-            selectedWs ? `/Volumes/mcpfs/workspaces/${selectedWs}/` : "/Volumes/mcpfs/workspaces/"
-          }
-          commits={tree?.commits ?? []}
-          saving={saving}
-          deleting={deleting}
-          error={editorError}
-          onClearError={() => setEditorError(null)}
-          onSave={handleSaveFile}
-          onDelete={handleDeleteFile}
-        />
-      </section>
-
-      <Dialog open={newWsOpen} onOpenChange={setNewWsOpen}>
-        <DialogBackdrop className="backdrop" />
+      <Dialog open={newOpen} onOpenChange={setNewOpen}>
+        <DialogBackdrop className="dialog-backdrop" />
         <DialogContent className="dialog-content">
           <div className="dialog-header">
             <div>
@@ -483,68 +380,37 @@ export function WorkspacesPage({ onSignedOut, onNotify }: WorkspacesPageProps) {
               <DialogDescription className="sr-only">Create a new workspace</DialogDescription>
             </div>
             <DialogClose className="icon-btn" aria-label="Close">
-              <XIcon size={16} />
+              <XIcon size={16} aria-hidden="true" />
             </DialogClose>
           </div>
           <form className="form-stack" onSubmit={(e) => void handleCreateWorkspace(e)}>
             <label className="field">
-              <span className="field-label">Workspace name</span>
+              <span className="field-label">Name</span>
               <input
                 type="text"
                 className="field-input mono"
-                value={newWsName}
-                onChange={(e) => setNewWsName(e.target.value)}
-                placeholder="hello-world"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="notes"
                 required
                 autoFocus
+                spellCheck={false}
               />
             </label>
-            {modalError ? <p className="field-error">{modalError}</p> : null}
+            {modalError ? (
+              <div className="alert-banner alert-error" role="alert">
+                {modalError}
+              </div>
+            ) : null}
             <div className="dialog-actions">
               <DialogClose className="btn">Cancel</DialogClose>
-              <button type="submit" className="btn btn-primary" disabled={creatingWs}>
-                {creatingWs ? "Creating…" : "Create workspace"}
+              <button type="submit" className="btn btn-primary" disabled={creating}>
+                {creating ? "Creating…" : "Create"}
               </button>
             </div>
           </form>
         </DialogContent>
       </Dialog>
-
-      <Dialog open={newFileOpen} onOpenChange={setNewFileOpen}>
-        <DialogBackdrop className="backdrop" />
-        <DialogContent className="dialog-content">
-          <div className="dialog-header">
-            <div>
-              <DialogTitle className="dialog-title">New file in {selectedWs}</DialogTitle>
-              <DialogDescription className="sr-only">Create a new workspace file</DialogDescription>
-            </div>
-            <DialogClose className="icon-btn" aria-label="Close">
-              <XIcon size={16} />
-            </DialogClose>
-          </div>
-          <form className="form-stack" onSubmit={(e) => void handleCreateFile(e)}>
-            <label className="field">
-              <span className="field-label">Relative path</span>
-              <input
-                type="text"
-                className="field-input mono"
-                value={newFilePath}
-                onChange={(e) => setNewFilePath(e.target.value)}
-                placeholder="notes/plan.md"
-                required
-                autoFocus
-              />
-            </label>
-            {modalError ? <p className="field-error">{modalError}</p> : null}
-            <div className="dialog-actions">
-              <DialogClose className="btn">Cancel</DialogClose>
-              <button type="submit" className="btn btn-primary" disabled={creatingFile}>
-                {creatingFile ? "Creating…" : "Create file"}
-              </button>
-            </div>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </div>
+    </section>
   );
 }
