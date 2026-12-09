@@ -13,8 +13,10 @@ import {
 } from "../../src/account/store";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
+  applyThemeCookieToHtml,
   parseAccountHintCookie,
   SESSION_COOKIE_NAME,
+  THEME_COOKIE_NAME,
   WEB_SESSION_RENEW_THRESHOLD_MS,
   WEB_SESSION_TTL_SECONDS,
 } from "../../src/account/web-auth";
@@ -24,6 +26,11 @@ import { generateDeviceToken } from "../../src/secrets";
 import { isRecord } from "../../src/types";
 import { decideMeNavigation, loadMeWithRetry } from "../../web/me-loader";
 import { clearSwrCache, createSwrSlot } from "../../web/swr-cache";
+import {
+  buildThemeCookieString,
+  parseThemePreference,
+  resolveTheme,
+} from "../../web/theme-core";
 
 function createMemoryEdgeCache(): {
   readonly cache: EdgeCache;
@@ -524,5 +531,44 @@ describe("session persistence, apex hint redirect, and edge caching", () => {
     expect(testSlot.get()).toEqual([{ name: "linear" }]);
     clearSwrCache();
     expect(testSlot.get()).toBeUndefined();
+  });
+
+  it("resolves theme preference, builds mcpfs_theme cookies, and applies cookie theme to server-rendered HTML", async () => {
+    expect(parseThemePreference("dark")).toBe("dark");
+    expect(parseThemePreference("light")).toBe("light");
+    expect(parseThemePreference("system")).toBe("system");
+    expect(parseThemePreference("bogus")).toBe("system");
+
+    expect(resolveTheme("system", true)).toBe("dark");
+    expect(resolveTheme("system", false)).toBe("light");
+    expect(resolveTheme("light", true)).toBe("light");
+    expect(resolveTheme("dark", false)).toBe("dark");
+
+    expect(buildThemeCookieString("dark", "leostera.mcpfs.xyz", true)).toContain(
+      `${THEME_COOKIE_NAME}=dark; Path=/; Max-Age=31536000; SameSite=Lax; Domain=.mcpfs.xyz; Secure`,
+    );
+    expect(buildThemeCookieString("system", "leostera.mcpfs.xyz", true)).toContain(
+      `${THEME_COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Lax; Domain=.mcpfs.xyz; Secure`,
+    );
+    expect(buildThemeCookieString("light", "127.0.0.1", false)).toBe(
+      `${THEME_COOKIE_NAME}=light; Path=/; Max-Age=31536000; SameSite=Lax`,
+    );
+
+    expect(applyThemeCookieToHtml('<!doctype html><html lang="en"></html>', "dark")).toContain(
+      '<html lang="en" data-theme="dark">',
+    );
+    expect(applyThemeCookieToHtml('<!doctype html><html lang="en"></html>', "evil")).toBe(
+      '<!doctype html><html lang="en"></html>',
+    );
+
+    const clickRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/auth/click?code=482913", {
+        headers: { Cookie: `${THEME_COOKIE_NAME}=dark` },
+      }),
+      {},
+      () => makeMinimalStub(),
+    );
+    expect(clickRes.status).toBe(200);
+    expect(await clickRes.text()).toContain('<html lang="en" data-theme="dark">');
   });
 });

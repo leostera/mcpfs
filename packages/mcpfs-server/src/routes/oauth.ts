@@ -121,7 +121,12 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
       params = parseAuthorizeParams(url.searchParams);
     } catch (err) {
       const msg = err instanceof HttpError ? err.message : "Invalid authorization request";
-      return renderOAuthPage(400, renderOAuthErrorHtml("Invalid authorization request", msg));
+      return renderOAuthPage(
+        400,
+        renderOAuthErrorHtml("Invalid authorization request", msg),
+        undefined,
+        c.req.raw,
+      );
     }
 
     const directory = requireDirectoryStub(options);
@@ -133,6 +138,8 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
           "Unregistered MCP client",
           "The client_id or redirect_uri is not registered. Please retry from your MCP client.",
         ),
+        undefined,
+        c.req.raw,
       );
     }
 
@@ -143,7 +150,7 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
         returnTo: `${url.pathname}${url.search}`,
         tenantSubdomain: extractTenantSubdomain(url.hostname),
       });
-      return renderOAuthPage(200, html);
+      return renderOAuthPage(200, html, undefined, c.req.raw);
     }
 
     const { servers } = await auth.stub.listServers();
@@ -156,9 +163,12 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
       servers,
       csrfToken,
     });
-    return renderOAuthPage(200, html, {
-      "Set-Cookie": buildOAuthCsrfCookie(csrfToken, isHttps),
-    });
+    return renderOAuthPage(
+      200,
+      html,
+      { "Set-Cookie": buildOAuthCsrfCookie(csrfToken, isHttps) },
+      c.req.raw,
+    );
   });
 
   app.post("/oauth/authorize", async (c) => {

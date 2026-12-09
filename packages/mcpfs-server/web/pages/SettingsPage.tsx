@@ -5,6 +5,7 @@ import {
   CopyIcon,
   KeyRoundIcon,
   LogOutIcon,
+  PaletteIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
   UserIcon,
@@ -18,6 +19,7 @@ import {
   type ProvidersListResponse,
 } from "../api";
 import { ConnectProviderDialog, replaceProviderInList } from "../components/ConnectProviderDialog";
+import { ThemeSegmentedControl } from "../components/ThemeToggle";
 
 interface SettingsPageProps {
   readonly me: AuthenticatedMe;
@@ -226,6 +228,24 @@ export function SettingsPage({
               )}
               <span>{copiedField === "mcp" ? "Copied" : "Copy"}</span>
             </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card" aria-labelledby="settings-appearance-heading">
+        <div className="settings-card-head">
+          <PaletteIcon size={15} aria-hidden="true" />
+          <h2 id="settings-appearance-heading" className="settings-card-title">
+            Appearance
+          </h2>
+        </div>
+
+        <div className="settings-rows">
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">Theme</span>
+            </div>
+            <ThemeSegmentedControl />
           </div>
         </div>
       </section>

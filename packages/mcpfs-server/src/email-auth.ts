@@ -603,7 +603,7 @@ export function renderAuthClickHtml(code: string): string {
         font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       }
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-theme="light"]) {
           --bg: #09090b;
           --surface: #111114;
           --surface-subtle: #16161a;
@@ -612,6 +612,15 @@ export function renderAuthClickHtml(code: string): string {
           --hair: rgba(255, 255, 255, 0.1);
           color-scheme: dark;
         }
+      }
+      :root[data-theme="dark"] {
+        --bg: #09090b;
+        --surface: #111114;
+        --surface-subtle: #16161a;
+        --ink: #fafafa;
+        --ink-2: #a1a1aa;
+        --hair: rgba(255, 255, 255, 0.1);
+        color-scheme: dark;
       }
       * { box-sizing: border-box; }
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }

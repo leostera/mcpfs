@@ -2,10 +2,12 @@ import { Hono } from "hono";
 import {
   appendClearWebSessionCookies,
   appendWebSessionCookies,
+  applyThemeCookieToHtml,
   assertCookieCsrf,
   extractSessionRequestMeta,
   parseWebHandoffToken,
   SESSION_COOKIE_NAME,
+  THEME_COOKIE_NAME,
   WEB_SESSION_TTL_SECONDS,
 } from "../account/web-auth";
 import { isLoopbackHost } from "../auth";
@@ -126,8 +128,13 @@ function oauthHtmlResponse(
     readonly message: string;
     readonly serverLogo?: OAuthResultServerLogo;
   },
+  request?: Request,
 ): Response {
-  return new Response(renderOAuthResultHtml(page), {
+  const html = renderOAuthResultHtml(page);
+  const themedHtml = request
+    ? applyThemeCookieToHtml(html, readCookieValue(request.headers.get("Cookie"), THEME_COOKIE_NAME))
+    : html;
+  return new Response(themedHtml, {
     status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
@@ -361,7 +368,11 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       );
     }
 
-    return new Response(renderAuthClickHtml(code), {
+    const clickHtml = applyThemeCookieToHtml(
+      renderAuthClickHtml(code),
+      readCookieValue(c.req.raw.headers.get("Cookie"), THEME_COOKIE_NAME),
+    );
+    return new Response(clickHtml, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
@@ -595,23 +606,33 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const rawState = url.searchParams.get("state") ?? "";
 
     if (!rawState || (!oauthError && !code)) {
-      return oauthHtmlResponse(400, clearCookie, {
-        ok: false,
-        title: "Sign-in cancelled",
-        message: oauthError
-          ? `The ${providerLabel} declined sign-in (${oauthError}).`
-          : "Missing OAuth authorization code or state.",
-      });
+      return oauthHtmlResponse(
+        400,
+        clearCookie,
+        {
+          ok: false,
+          title: "Sign-in cancelled",
+          message: oauthError
+            ? `The ${providerLabel} declined sign-in (${oauthError}).`
+            : "Missing OAuth authorization code or state.",
+        },
+        request,
+      );
     }
 
     const masterKey = resolveMasterKeyMaterial(masterKeyMaterial, url.hostname);
     const state = await unsealFlowState(rawState, masterKey);
     if (!state) {
-      return oauthHtmlResponse(400, clearCookie, {
-        ok: false,
-        title: "Sign-in expired",
-        message: "This OAuth state is invalid or has expired. Start sign-in again.",
-      });
+      return oauthHtmlResponse(
+        400,
+        clearCookie,
+        {
+          ok: false,
+          title: "Sign-in expired",
+          message: "This OAuth state is invalid or has expired. Start sign-in again.",
+        },
+        request,
+      );
     }
 
     assertSubdomainMatchesUser(url.hostname, state.accountId);
@@ -619,11 +640,16 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const cookieNonce = readCookieValue(request.headers.get("Cookie"), cookieName);
     const cookieValid = await verifyFlowCookieMatchesState(cookieNonce, state.nonceHash);
     if (!cookieValid || !cookieNonce) {
-      return oauthHtmlResponse(403, clearCookie, {
-        ok: false,
-        title: "Sign-in blocked",
-        message: "This sign-in callback did not match the browser session that started it.",
-      });
+      return oauthHtmlResponse(
+        403,
+        clearCookie,
+        {
+          ok: false,
+          title: "Sign-in blocked",
+          message: "This sign-in callback did not match the browser session that started it.",
+        },
+        request,
+      );
     }
 
     const stub = resolveAccountStub(state.accountId);
@@ -650,11 +676,16 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
           },
         });
       }
-      return oauthHtmlResponse(result.status, clearCookie, {
-        ok: false,
-        title: oauthError ? "Sign-in cancelled" : "Sign-in failed",
-        message: result.error,
-      });
+      return oauthHtmlResponse(
+        result.status,
+        clearCookie,
+        {
+          ok: false,
+          title: oauthError ? "Sign-in cancelled" : "Sign-in failed",
+          message: result.error,
+        },
+        request,
+      );
     }
 
     if (normalizeAppReturnTo(result.value.returnTo) === DEFAULT_APP_PATH) {
@@ -673,12 +704,17 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       result.value.toolsCount !== undefined
         ? `${result.value.toolsCount} ${result.value.toolsCount === 1 ? "tool" : "tools"} ready across your devices and agents.`
         : "Ready across your devices and agents.";
-    return oauthHtmlResponse(200, clearCookie, {
-      ok: true,
-      title: `${displayName} connected`,
-      message: toolsSummary,
-      serverLogo,
-    });
+    return oauthHtmlResponse(
+      200,
+      clearCookie,
+      {
+        ok: true,
+        title: `${displayName} connected`,
+        message: toolsSummary,
+        serverLogo,
+      },
+      request,
+    );
   }
 
   app.get("/auth/mcp/start", (c) =>

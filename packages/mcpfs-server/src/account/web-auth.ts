@@ -9,6 +9,7 @@ import { HttpError, isRecord, type SessionRequestMeta } from "../types";
 
 export const SESSION_COOKIE_NAME = "mcpfs_session";
 export const ACCOUNT_HINT_COOKIE_NAME = "mcpfs_account";
+export const THEME_COOKIE_NAME = "mcpfs_theme";
 export const WEB_HANDOFF_TTL_MS = 60_000;
 export const WEB_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 export const WEB_SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
@@ -159,6 +160,19 @@ export function appendWebSessionCookies(
   if (hint) {
     headers.append("Set-Cookie", hint);
   }
+}
+
+export function parseThemeCookie(raw: string | null | undefined): "light" | "dark" | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "light" || trimmed === "dark") return trimmed;
+  return null;
+}
+
+export function applyThemeCookieToHtml(html: string, rawThemeCookie: string | null | undefined): string {
+  const theme = parseThemeCookie(rawThemeCookie);
+  if (!theme) return html;
+  return html.replace('<html lang="en">', `<html lang="en" data-theme="${theme}">`);
 }
 
 export function appendClearWebSessionCookies(

@@ -1,10 +1,12 @@
 import type { Context } from "hono";
 import type { AccountDO, DoResult } from "../account-do";
 import {
+  applyThemeCookieToHtml,
   assertCookieCsrf,
   extractSessionRequestMeta,
   sanitizeWebReturnTo,
   SESSION_COOKIE_NAME,
+  THEME_COOKIE_NAME,
 } from "../account/web-auth";
 import {
   authenticateControlPlane,
@@ -379,8 +381,12 @@ export function renderOAuthPage(
   status: number,
   html: string,
   extraHeaders?: Record<string, string>,
+  request?: Request,
 ): Response {
-  return new Response(html, {
+  const themedHtml = request
+    ? applyThemeCookieToHtml(html, readCookieValue(request.headers.get("Cookie"), THEME_COOKIE_NAME))
+    : html;
+  return new Response(themedHtml, {
     status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",

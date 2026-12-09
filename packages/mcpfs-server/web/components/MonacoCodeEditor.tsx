@@ -5,7 +5,8 @@ import htmlWorker from "monaco-editor/language/html/html.worker?worker";
 import jsonWorker from "monaco-editor/language/json/json.worker?worker";
 import tsWorker from "monaco-editor/language/typescript/ts.worker?worker";
 import editorWorker from "monaco-editor/editor/editor.worker?worker";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
+import { useThemePreference } from "../theme";
 
 let monacoConfigured = false;
 
@@ -91,24 +92,6 @@ export function detectMonacoLanguage(filePath: string): string {
   return EXTENSION_LANGUAGE_MAP[ext] ?? "plaintext";
 }
 
-function useSystemDarkMode(): boolean {
-  const [dark, setDark] = useState<boolean>(() =>
-    typeof window !== "undefined"
-      ? window.matchMedia("(prefers-color-scheme: dark)").matches
-      : false,
-  );
-
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (e: MediaQueryListEvent) => setDark(e.matches);
-    setDark(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  return dark;
-}
-
 interface MonacoCodeEditorProps {
   readonly path: string;
   readonly value: string;
@@ -124,7 +107,8 @@ export function MonacoCodeEditor({
   onSave,
   onQuickOpen,
 }: MonacoCodeEditorProps) {
-  const isDark = useSystemDarkMode();
+  const { resolved } = useThemePreference();
+  const isDark = resolved === "dark";
   const onSaveRef = useRef(onSave);
   const onQuickOpenRef = useRef(onQuickOpen);
 

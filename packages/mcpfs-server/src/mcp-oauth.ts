@@ -491,7 +491,7 @@ export function renderOAuthResultHtml(params: {
         font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       }
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-theme="light"]) {
           --bg: #09090b;
           --surface: #111114;
           --surface-2: #18181b;
@@ -507,6 +507,22 @@ export function renderOAuthResultHtml(params: {
           --err-bg: rgba(239, 68, 68, 0.16);
           color-scheme: dark;
         }
+      }
+      :root[data-theme="dark"] {
+        --bg: #09090b;
+        --surface: #111114;
+        --surface-2: #18181b;
+        --ink: #fafafa;
+        --ink-2: #a1a1aa;
+        --hair: rgba(255, 255, 255, 0.1);
+        --accent: #4ecbb9;
+        --primary: #fafafa;
+        --primary-ink: #09090b;
+        --ok: #4ade80;
+        --ok-bg: rgba(34, 197, 94, 0.14);
+        --err: #f87171;
+        --err-bg: rgba(239, 68, 68, 0.16);
+        color-scheme: dark;
       }
       * { box-sizing: border-box; }
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }

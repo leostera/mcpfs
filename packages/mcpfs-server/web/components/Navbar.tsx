@@ -8,6 +8,7 @@ import {
   SparklesIcon,
 } from "lucide-react";
 import { McpfsLogo } from "./Logo";
+import { ThemeSegmentedControl } from "./ThemeToggle";
 
 interface NavbarProps {
   readonly pathname: string;
@@ -121,6 +122,10 @@ export function Navbar({
               <SettingsIcon size={14} aria-hidden="true" />
               <span>Settings</span>
             </MenuItem>
+            <MenuSeparator className="menu-sep" />
+            <div className="menu-theme-row">
+              <ThemeSegmentedControl compact />
+            </div>
             <MenuSeparator className="menu-sep" />
             <MenuItem value="sign-out" className="menu-item menu-item-danger">
               <LogOutIcon size={14} aria-hidden="true" />

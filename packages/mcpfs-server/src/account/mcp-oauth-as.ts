@@ -861,7 +861,7 @@ const OAUTH_UI_CSS = `
   caret-color: var(--accent);
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #09090b;
     --surface: #111114;
     --surface-subtle: #16161a;
@@ -879,6 +879,24 @@ const OAUTH_UI_CSS = `
     --err: #f87171;
     color-scheme: dark;
   }
+}
+:root[data-theme="dark"] {
+  --bg: #09090b;
+  --surface: #111114;
+  --surface-subtle: #16161a;
+  --ink: #fafafa;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --hair: rgba(255, 255, 255, 0.1);
+  --hair-strong: rgba(255, 255, 255, 0.2);
+  --accent: #4ecbb9;
+  --primary: #fafafa;
+  --primary-ink: #09090b;
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --ok: #4ade80;
+  --err-bg: rgba(239, 68, 68, 0.16);
+  --err: #f87171;
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

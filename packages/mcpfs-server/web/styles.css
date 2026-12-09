@@ -61,7 +61,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #09090b;
     --surface: #111114;
     --surface-hover: #18181c;
@@ -85,6 +85,31 @@
     --shadow-popup: 0 20px 48px rgba(0, 0, 0, 0.52);
     color-scheme: dark;
   }
+}
+
+:root[data-theme="dark"] {
+  --bg: #09090b;
+  --surface: #111114;
+  --surface-hover: #18181c;
+  --surface-subtle: #16161a;
+  --ink: #fafafa;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --hair: rgba(255, 255, 255, 0.1);
+  --hair-strong: rgba(255, 255, 255, 0.2);
+  --accent: #4ecbb9;
+  --accent-bg: rgba(78, 203, 185, 0.12);
+  --primary: #fafafa;
+  --primary-ink: #09090b;
+  --ok: #4ade80;
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --warn: #fbbf24;
+  --warn-bg: rgba(245, 158, 11, 0.15);
+  --err: #f87171;
+  --err-bg: rgba(239, 68, 68, 0.16);
+  --backdrop: rgba(0, 0, 0, 0.62);
+  --shadow-popup: 0 20px 48px rgba(0, 0, 0, 0.52);
+  color-scheme: dark;
 }
 
 *,
@@ -4778,6 +4803,68 @@ button:disabled {
     z-index: 24;
     box-shadow: -8px 0 24px rgba(0, 0, 0, 0.2);
   }
+}
+
+/* Theme segmented control */
+.theme-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--hair);
+}
+
+.theme-segment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-smooth-out),
+    color var(--duration-quick) var(--ease-smooth-out),
+    border-color var(--duration-quick) var(--ease-smooth-out);
+}
+
+.theme-segment-btn:hover {
+  color: var(--ink);
+}
+
+.theme-segment-btn[data-active="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--hair);
+}
+
+.theme-segment-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.menu-theme-row {
+  padding: 4px 6px;
+}
+
+.theme-segment-compact {
+  width: 100%;
+}
+
+.theme-segment-compact .theme-segment-btn {
+  flex: 1;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 12px;
+  gap: 4px;
 }
 
 /* Accessibility */
