@@ -888,12 +888,14 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
                     2 => Ok(McpAuthStatusResponse {
                         flow_state: McpAuthFlowState::Pending,
                         server: None,
+                        tools_count: None,
                         error: None,
                         message: None,
                     }),
                     _ => Ok(McpAuthStatusResponse {
                         flow_state: McpAuthFlowState::Ready,
                         server: None,
+                        tools_count: Some(4),
                         error: None,
                         message: None,
                     }),
@@ -913,6 +915,7 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
             Ok(McpAuthStatusResponse {
                 flow_state: McpAuthFlowState::Failed,
                 server: None,
+                tools_count: None,
                 error: Some("access_denied".into()),
                 message: None,
             })
@@ -957,6 +960,7 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
             Ok(McpAuthStatusResponse {
                 flow_state: McpAuthFlowState::Pending,
                 server: None,
+                tools_count: None,
                 error: None,
                 message: None,
             })
@@ -976,6 +980,7 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
             Ok(McpAuthStatusResponse {
                 flow_state: McpAuthFlowState::Pending,
                 server: None,
+                tools_count: None,
                 error: None,
                 message: None,
             })

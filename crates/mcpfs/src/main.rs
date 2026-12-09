@@ -1338,17 +1338,34 @@ async fn submit_add_server(
         }
     };
 
+    if res.needs_oauth_client() && res.clean_sign_in_url().is_none() {
+        let srv_name = res
+            .server
+            .as_ref()
+            .map(mcpfs::client::ServerRef::name)
+            .unwrap_or(&args.name);
+        ui.warning(&format!(
+            "'{srv_name}' requires an OAuth client ID before signing in."
+        ));
+        ui.remark(&format!(
+            "Configure its OAuth client in your dashboard at {}/mcp_servers, then retry.",
+            cfg.worker_url.trim_end_matches('/')
+        ));
+        ui.outro("OAuth client required");
+        return Ok(());
+    }
+
     if res.needs_sign_in() {
         let pending = PendingServerSignIn {
             name: res
                 .server
                 .as_ref()
-                .map(|s| s.name.as_str())
+                .map(mcpfs::client::ServerRef::name)
                 .unwrap_or(&args.name),
             mcp_url: res
                 .server
                 .as_ref()
-                .map(|s| s.url.as_str())
+                .and_then(mcpfs::client::ServerRef::url)
                 .unwrap_or(&args.mcp_url),
             sign_in_url: res.clean_sign_in_url(),
             flow_id: res.clean_flow_id(),
@@ -1357,9 +1374,16 @@ async fn submit_add_server(
         return handle_pending_server_sign_in(ui, client, cfg, pending).await;
     }
 
-    let (srv_name, srv_url, has_headers) = match &res.server {
+    let (srv_name, srv_url, has_headers) = match res.server.as_ref().and_then(mcpfs::client::ServerRef::info) {
         Some(srv) => (srv.name.as_str(), srv.url.as_str(), srv.has_headers),
-        None => (args.name.as_str(), args.mcp_url.as_str(), !headers.is_empty()),
+        None => (
+            res.server
+                .as_ref()
+                .map(mcpfs::client::ServerRef::name)
+                .unwrap_or(args.name.as_str()),
+            args.mcp_url.as_str(),
+            !headers.is_empty(),
+        ),
     };
     print_server_added(ui, srv_name, srv_url, has_headers, args.no_sync).await;
     Ok(())

@@ -480,6 +480,7 @@ async fn handle_migrate_request(
                 202,
                 json!({
                     "status": "pending_auth",
+                    "server": "cloudflare",
                     "flowId": "flow_cf_migrate",
                     "signInUrl": "/api/auth/mcp/start?flow=flow_cf_migrate",
                     "expiresInSeconds": 60
@@ -493,17 +494,14 @@ async fn handle_migrate_request(
                     .filter(|(m, p, _)| m == "GET" && p == "/api/auth/mcp/status")
                     .count();
                 if polls < 2 {
-                    (200, json!({ "status": "pending" }))
+                    (200, json!({ "status": "pending", "server": "cloudflare" }))
                 } else {
                     (
                         200,
                         json!({
                             "status": "ready",
-                            "server": {
-                                "name": "cloudflare",
-                                "url": "https://mcp.cloudflare.com/mcp",
-                                "hasHeaders": false
-                            }
+                            "server": "cloudflare",
+                            "toolsCount": 12
                         }),
                     )
                 }

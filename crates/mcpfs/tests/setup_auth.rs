@@ -303,6 +303,7 @@ async fn handle_mock_request(
                     202,
                     json!({
                         "status": "pending_auth",
+                        "server": "cf",
                         "flowId": "flow_cf_ok",
                         "signInUrl": "/api/auth/mcp/start?flow=flow_cf_ok",
                         "expiresInSeconds": 300
@@ -318,6 +319,7 @@ async fn handle_mock_request(
                     202,
                     json!({
                         "status": "pending_auth",
+                        "server": "expired",
                         "flowId": "flow_expired",
                         "signInUrl": "/api/auth/mcp/start?flow=flow_expired",
                         "expiresInSeconds": 300
@@ -329,7 +331,7 @@ async fn handle_mock_request(
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
             } else if target.contains("flow=flow_expired") {
-                (200, json!({ "status": "expired" }))
+                (200, json!({ "status": "expired", "server": "expired" }))
             } else if target.contains("flow=flow_cf_ok") {
                 let polls = seen_paths
                     .lock()
@@ -338,18 +340,14 @@ async fn handle_mock_request(
                     .filter(|p| p.as_str() == "GET /api/auth/mcp/status")
                     .count();
                 if polls < 3 {
-                    (200, json!({ "status": "pending" }))
+                    (200, json!({ "status": "pending", "server": "cf" }))
                 } else {
                     (
                         200,
                         json!({
                             "status": "ready",
-                            "server": {
-                                "name": "cf",
-                                "url": "https://mcp.cloudflare.com/mcp",
-                                "hasHeaders": false,
-                                "status": "ready"
-                            }
+                            "server": "cf",
+                            "toolsCount": 7
                         }),
                     )
                 }
@@ -1904,6 +1902,7 @@ async fn round3_cli_add_multi_account_aliases_rm_not_found_and_oauth_polling() {
                             if name == "oauth-srv" {
                                 let body = serde_json::json!({
                                     "status": "pending_auth",
+                                    "server": "oauth-srv",
                                     "flowId": "flow_round3",
                                     "signInUrl": "/auth/mcp/start?flow=flow_round3",
                                     "expiresInSeconds": 10,
@@ -2078,4 +2077,90 @@ async fn round3_cli_add_multi_account_aliases_rm_not_found_and_oauth_polling() {
         "expected non-zero exit when server returns deleted=false"
     );
     assert!(String::from_utf8_lossy(&rm_missing.stderr).contains("not found"));
+}
+
+#[test]
+fn server_upsert_and_oauth_status_wire_contract() {
+    use mcpfs::client::{AddServerResponse, McpAuthFlowState, McpAuthStatusResponse};
+
+    // 1. ServerUpsertResult pending_auth branch (server is a bare name string)
+    let pending: AddServerResponse = serde_json::from_value(json!({
+        "status": "pending_auth",
+        "server": "stripe",
+        "signInUrl": "https://leostera.mcpfs.xyz/auth/mcp/start?flow=abc",
+        "flowId": "flow_stripe_1"
+    }))
+    .expect("pending_auth with server: string must deserialize");
+    assert!(pending.needs_sign_in());
+    assert!(!pending.needs_oauth_client());
+    assert_eq!(pending.server.as_ref().map(|s| s.name()), Some("stripe"));
+    assert_eq!(
+        pending.clean_sign_in_url(),
+        Some("https://leostera.mcpfs.xyz/auth/mcp/start?flow=abc")
+    );
+    assert_eq!(pending.clean_flow_id(), Some("flow_stripe_1"));
+
+    // 2. ServerUpsertResult needs_client branch (server is a bare name string, signInUrl is null)
+    let needs_client: AddServerResponse = serde_json::from_value(json!({
+        "status": "needs_client",
+        "server": "custom-oauth",
+        "signInUrl": null,
+        "flowId": "flow_client_2"
+    }))
+    .expect("needs_client with server: string must deserialize");
+    assert!(needs_client.needs_oauth_client());
+    assert!(needs_client.needs_sign_in());
+    assert_eq!(needs_client.clean_sign_in_url(), None);
+    assert_eq!(
+        needs_client.server.as_ref().map(|s| s.name()),
+        Some("custom-oauth")
+    );
+
+    // 3. ServerUpsertResult ready branch (server is a full PublicServerInfo object)
+    let ready: AddServerResponse = serde_json::from_value(json!({
+        "server": {
+            "name": "docs",
+            "url": "https://docs.mcp.cloudflare.com/mcp",
+            "hasHeaders": false,
+            "status": "ready"
+        }
+    }))
+    .expect("ready with PublicServerInfo object must deserialize");
+    assert!(!ready.needs_sign_in());
+    assert_eq!(ready.server.as_ref().map(|s| s.name()), Some("docs"));
+    assert_eq!(
+        ready.server.as_ref().and_then(|s| s.url()),
+        Some("https://docs.mcp.cloudflare.com/mcp")
+    );
+
+    // 4. OAuthFlowStatusResponse branches (server is always a bare name string on the worker)
+    let poll_pending: McpAuthStatusResponse = serde_json::from_value(json!({
+        "status": "pending",
+        "server": "stripe"
+    }))
+    .expect("pending OAuth status with server: string must deserialize");
+    assert_eq!(poll_pending.flow_state, McpAuthFlowState::Pending);
+    assert_eq!(
+        poll_pending.server.as_ref().map(|s| s.name()),
+        Some("stripe")
+    );
+
+    let poll_ready: McpAuthStatusResponse = serde_json::from_value(json!({
+        "status": "ready",
+        "server": "stripe",
+        "toolsCount": 18
+    }))
+    .expect("ready OAuth status with server: string and toolsCount must deserialize");
+    assert_eq!(poll_ready.flow_state, McpAuthFlowState::Ready);
+    assert_eq!(poll_ready.tools_count, Some(18));
+    assert_eq!(poll_ready.server.as_ref().map(|s| s.name()), Some("stripe"));
+
+    let poll_failed: McpAuthStatusResponse = serde_json::from_value(json!({
+        "status": "failed",
+        "server": "stripe",
+        "error": "access_denied"
+    }))
+    .expect("failed OAuth status with server: string must deserialize");
+    assert_eq!(poll_failed.flow_state, McpAuthFlowState::Failed);
+    assert_eq!(poll_failed.error_detail(), Some("access_denied"));
 }

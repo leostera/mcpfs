@@ -259,10 +259,37 @@ pub struct ServersResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerRef {
+    Info(ServerInfo),
+    Name(String),
+}
+
+impl ServerRef {
+    pub fn info(&self) -> Option<&ServerInfo> {
+        match self {
+            Self::Info(info) => Some(info),
+            Self::Name(_) => None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Info(info) => info.name.as_str(),
+            Self::Name(name) => name.as_str(),
+        }
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        self.info().map(|info| info.url.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddServerResponse {
     #[serde(default)]
-    pub server: Option<ServerInfo>,
+    pub server: Option<ServerRef>,
     #[serde(default)]
     pub sync: Option<SyncRecord>,
     #[serde(default)]
@@ -280,18 +307,24 @@ pub struct AddServerResponse {
 }
 
 impl AddServerResponse {
+    pub fn needs_oauth_client(&self) -> bool {
+        matches!(self.status.as_deref(), Some("needs_client"))
+            || matches!(self.code.as_deref(), Some("needs_client"))
+    }
+
     pub fn needs_sign_in(&self) -> bool {
-        matches!(
-            self.status.as_deref(),
-            Some("pending_auth" | "needs_sign_in")
-        ) || matches!(
-            self.code.as_deref(),
-            Some("pending_auth" | "needs_sign_in")
-        ) || self
-            .server
-            .as_ref()
-            .map(ServerInfo::needs_sign_in)
-            .unwrap_or(false)
+        self.needs_oauth_client()
+            || matches!(
+                self.status.as_deref(),
+                Some("pending_auth" | "needs_sign_in")
+            )
+            || matches!(self.code.as_deref(), Some("pending_auth" | "needs_sign_in"))
+            || self
+                .server
+                .as_ref()
+                .and_then(ServerRef::info)
+                .map(ServerInfo::needs_sign_in)
+                .unwrap_or(false)
             || self
                 .sign_in_url
                 .as_deref()
@@ -304,7 +337,12 @@ impl AddServerResponse {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.server.as_ref().and_then(ServerInfo::clean_sign_in_url))
+            .or_else(|| {
+                self.server
+                    .as_ref()
+                    .and_then(ServerRef::info)
+                    .and_then(ServerInfo::clean_sign_in_url)
+            })
     }
 
     pub fn clean_flow_id(&self) -> Option<&str> {
@@ -312,7 +350,12 @@ impl AddServerResponse {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.server.as_ref().and_then(ServerInfo::clean_flow_id))
+            .or_else(|| {
+                self.server
+                    .as_ref()
+                    .and_then(ServerRef::info)
+                    .and_then(ServerInfo::clean_flow_id)
+            })
     }
 }
 
@@ -335,7 +378,9 @@ pub struct McpAuthStatusResponse {
     #[serde(rename = "status")]
     pub flow_state: McpAuthFlowState,
     #[serde(default)]
-    pub server: Option<ServerInfo>,
+    pub server: Option<ServerRef>,
+    #[serde(default)]
+    pub tools_count: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
