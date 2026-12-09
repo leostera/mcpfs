@@ -14,7 +14,7 @@ import {
   TREE_FILES,
 } from '../src/comparison.ts';
 import { esc } from '../src/html.ts';
-import { QUICKSTART_COMMANDS, SETUP_COMMAND } from '../src/landing.ts';
+import { HOSTED_MCP_CONFIG, QUICKSTART_COMMANDS, SETUP_COMMAND } from '../src/landing.ts';
 import { NPM_PACKAGE, onboardPrompt, ORIGIN, REPO_URL } from '../src/onboarding.ts';
 import { paint, SESSIONS } from '../src/sessions.ts';
 import { handle } from '../src/worker.ts';
@@ -29,7 +29,7 @@ function mustRespond(request: Request): Response {
   return response;
 }
 
-test('the landing page highlights /apps, /mcp, codemode, Finder preview, and stays free of internal infra jargon', async () => {
+test('the landing page uses ui-sdk primitives, transitions tokens, /apps, /mcp, codemode, and zero internal jargon', async () => {
   expect(ORIGIN).toBe('https://mcpfs.leostera.dev');
 
   const response = mustRespond(new Request(`${ORIGIN}/`));
@@ -39,13 +39,13 @@ test('the landing page highlights /apps, /mcp, codemode, Finder preview, and sta
   expect(response.headers.get('content-security-policy')).toContain("default-src 'none'");
 
   const page = await response.text();
+  expect(page).toContain('<meta property="csp-nonce">');
   expect(page).toContain('<h1 id="title">mcpfs</h1>');
   expect(page).toContain('<p class="tagline">cloudflare-native mcpfs for all your agents</p>');
   expect(page).toContain(
     '<p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>',
   );
   expect(page).toContain('src="/github.svg"');
-  expect(page).not.toContain('<svg ');
   expect(page).toContain('src="/mcpfs.svg"');
   expect(page).toContain('https://mcpfs.leostera.dev/setup.md');
   expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.leostera.dev/setup.md to set up mcpfs.');
@@ -57,6 +57,15 @@ test('the landing page highlights /apps, /mcp, codemode, Finder preview, and sta
   expect(page).toContain(REPO_URL);
   expect(page).toContain(`https://www.npmjs.com/package/${NPM_PACKAGE}`);
   expect(page).toContain(SETUP_COMMAND);
+
+  // ui-sdk primitives: segmented control, vertical tabs with indicator, and expandable tree.
+  expect(page).toContain('<ui-segmented-control');
+  expect(page).toContain('<ui-segmented-control-indicator></ui-segmented-control-indicator>');
+  expect(page).toContain('<ui-tabs class="turn"');
+  expect(page).toContain('<ui-tabs-indicator></ui-tabs-indicator>');
+  expect(page).toContain('<ui-tree data-finder-tree');
+  expect(page).toContain(esc('https://<username>.mcpfs.xyz/mcp'));
+  expect(HOSTED_MCP_CONFIG).toContain('https://<username>.mcpfs.xyz/mcp');
 
   // Quickstart + TypeScript codemode snippet.
   expect(QUICKSTART_COMMANDS).toEqual([
@@ -70,14 +79,14 @@ test('the landing page highlights /apps, /mcp, codemode, Finder preview, and sta
     'import</span> linear <span class="kw">from</span> <span class="s">&quot;/Volumes/mcpfs/servers/linear/index.ts&quot;</span>',
   );
 
-  // Interactive walkthrough steps, Finder preview tabs, folders, runtimes, safety, and comparison rows.
+  // Walkthrough tabs, Finder tree items & panels, folders, runtimes, safety, and comparison rows.
   for (const session of SESSIONS) {
-    expect(page).toContain(`id="tab-${session.id}"`);
-    expect(page).toContain(`role="tabpanel" id="shot-${session.id}"`);
+    expect(page).toContain(`<ui-tabs-tab value="${session.id}">`);
+    expect(page).toContain(`<ui-tabs-panel value="${session.id}">`);
   }
   for (const file of TREE_FILES) {
-    expect(page).toContain(`id="file-tab-${file.id}"`);
-    expect(page).toContain(`id="file-panel-${file.id}"`);
+    expect(page).toContain(`value="${file.id}"`);
+    expect(page).toContain(`data-ql-panel="${file.id}"`);
   }
   for (const folder of FOLDERS) {
     expect(page).toContain(esc(folder.path));
@@ -103,6 +112,16 @@ test('the landing page highlights /apps, /mcp, codemode, Finder preview, and sta
   expect(page).not.toContain('·');
   expect(page).not.toContain('class="badge"');
   expect(page).not.toContain('class="small"');
+});
+
+test('site.css declares @layer ui-sdk, transitions-polish motion tokens, and prefers-reduced-motion', () => {
+  const css = readFileSync(join(import.meta.dir, '../public/site.css'), 'utf8');
+  expect(css.startsWith('@layer ui-sdk;')).toBe(true);
+  expect(css).toContain('--duration-quick: 150ms');
+  expect(css).toContain('--duration-fast: 250ms');
+  expect(css).toContain('--ease-smooth-out: cubic-bezier(0.22, 1, 0.36, 1)');
+  expect(css).toContain('--blur-small: 2px');
+  expect(css).toContain('prefers-reduced-motion: reduce');
 });
 
 test('user-facing CLI walkthrough outputs show setup -> skill -> /apps -> /mcp with zero infra jargon', () => {
@@ -236,9 +255,12 @@ test('paint escapes HTML and highlights prompts, checkmarks, diffs, comments, TS
   );
 });
 
-test('macOS Finder explorer, folders, runtimes, safety list, and comparison table render cleanly', () => {
+test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look panels', () => {
   const explorer = renderFileExplorer();
   expect(explorer).toContain('class="finder"');
+  expect(explorer).toContain('<ui-tree data-finder-tree');
+  expect(explorer).toContain('<ui-tree-item-indicator>');
+  expect(explorer).toContain('<ui-tree-group>');
   expect(explorer).toContain('class="finder-sidebar"');
   expect(explorer).toContain('class="finder-pathbar"');
   expect(explorer).toContain('/Volumes/mcpfs/servers/linear/listIssues.ts');

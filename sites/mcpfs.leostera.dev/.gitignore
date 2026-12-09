@@ -2,3 +2,4 @@ node_modules/
 .cloudflare/
 .wrangler/
 dist/
+public/site.js

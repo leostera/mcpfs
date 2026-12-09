@@ -3,12 +3,17 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cf dev",
-    "build": "cf build",
+    "build:client": "bun build src/client.ts --outfile public/site.js --target browser --format esm --minify",
+    "dev": "bun run build:client && cf dev",
+    "build": "bun run build:client && cf build",
     "types": "cf workers types >/dev/null",
-    "typecheck": "bun run types && tsc -p tsconfig.json",
+    "typecheck": "bun run types && tsc -p tsconfig.json && tsc -p tsconfig.client.json",
     "test": "bun test",
-    "deploy": "cf deploy"
+    "deploy": "bun run build:client && cf deploy"
+  },
+  "dependencies": {
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/web": "0.1.0-beta.23"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.0.0-beta.0",

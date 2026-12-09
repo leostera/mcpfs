@@ -1,7 +1,3 @@
-/**
- * The mcpfs landing page: warm paper, restrained layout, zero internal jargon, focused on what
- * developers and coding agents get.
- */
 import { comparisonTable, renderFileExplorer, renderFolders, renderRuntimes, renderSafetyList } from './comparison.ts';
 import { esc } from './html.ts';
 import { AUTHOR_URL, NPM_PACKAGE, NPM_URL, onboardPrompt, ORG_URL, ORIGIN, REPO_URL } from './onboarding.ts';
@@ -22,6 +18,27 @@ const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
 return open;`;
 
+export const HOSTED_MCP_CONFIG = `{
+  "mcpServers": {
+    "mcpfs": {
+      "url": "https://<username>.mcpfs.xyz/mcp"
+    }
+  }
+}`;
+
+const COPY_MORPH_ICONS =
+  '<span class="copy-icons" aria-hidden="true">' +
+  '<svg class="ico-copy" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/></svg>' +
+  '<svg class="ico-check" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.8"/></svg>' +
+  '</span>';
+
+function renderCopyBlock(renderedHtml: string, rawText: string, label: string): string {
+  return `<div class="code-box">
+      <pre class="code"><code>${renderedHtml}</code></pre>
+      <button type="button" class="code-copy" aria-label="${esc(label)}" title="${esc(label)}" data-copy="${esc(rawText)}">${COPY_MORPH_ICONS}</button>
+    </div>`;
+}
+
 function renderQuickstartCommands(): string {
   return QUICKSTART_COMMANDS.map((cmd) => `<span class="p">$</span> ${esc(cmd)}`).join('\n');
 }
@@ -37,15 +54,17 @@ export function landing(): string {
 
   const tabs = SESSIONS.map(
     (session, index) =>
-      `<button type="button" role="tab" id="tab-${session.id}" aria-controls="shot-${session.id}" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}"><span class="n">${index + 1}</span><span><b>${esc(session.name)}</b> ${esc(session.caption)}</span></button>`,
-  ).join('\n      ');
+      `<ui-tabs-tab value="${session.id}"><button type="button"><span class="n">${index + 1}</span><span><b>${esc(session.name)}</b> ${esc(session.caption)}</span></button></ui-tabs-tab>`,
+  ).join('\n        ');
 
   const panels = SESSIONS.map(
-    (session, index) =>
-      `<figure class="panel ${session.look}" role="tabpanel" id="shot-${session.id}" aria-labelledby="tab-${session.id}"${index === 0 ? '' : ' hidden'}>
-        <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(session.title)}</span></div>
-        <pre>${paint(session.text)}</pre>
-      </figure>`,
+    (session) =>
+      `<ui-tabs-panel value="${session.id}">
+        <figure class="panel ${session.look}">
+          <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(session.title)}</span></div>
+          <pre>${paint(session.text)}</pre>
+        </figure>
+      </ui-tabs-panel>`,
   ).join('\n      ');
 
   return `<!doctype html>
@@ -54,14 +73,15 @@ export function landing(): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#faf8f4" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#131615" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#111413" media="(prefers-color-scheme: dark)">
+<meta property="csp-nonce">
 <meta name="description" content="Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
 <meta property="og:title" content="mcpfs: cloudflare-native mcpfs for all your agents">
 <meta property="og:description" content="Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
 <meta property="og:url" content="${ORIGIN}">
 <link rel="icon" type="image/svg+xml" href="/mcpfs.svg">
 <link rel="stylesheet" href="/site.css">
-<script src="/site.js" defer></script>
+<script type="module" src="/site.js"></script>
 <title>mcpfs: cloudflare-native mcpfs for all your agents</title>
 </head>
 <body>
@@ -81,30 +101,45 @@ export function landing(): string {
   <p class="install">
     or set it up yourself:
     <span class="install-action">
-      <button type="button" class="install-command" title="Copy setup command" data-copy="${esc(SETUP_COMMAND)}" data-toast="Setup command copied"><code>${esc(SETUP_COMMAND)}</code></button>
+      <button type="button" class="install-command" title="Copy setup command" data-copy="${esc(SETUP_COMMAND)}" data-toast="Setup command copied"><code>${esc(SETUP_COMMAND)}</code>${COPY_MORPH_ICONS}</button>
       <span class="copy-toast" role="status" hidden></span>
     </span>
   </p>
 </header>
 <main>
   <section class="section" aria-labelledby="quickstart">
-    <h2 id="quickstart">One command, then connect your apps</h2>
-    <p>Sign in with your email, auto-install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/apps</code> to connect apps in one click — or run <code>mcpfs add</code>:</p>
-    <pre class="code"><code>${renderQuickstartCommands()}</code></pre>
-    <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
-    <pre class="code"><code>${renderQuickstartTs()}</code></pre>
+    <div class="section-head">
+      <h2 id="quickstart">One command, then connect your apps</h2>
+      <ui-segmented-control data-runtime-switch aria-label="Agent runtime" default-value="local">
+        <ui-segmented-control-indicator></ui-segmented-control-indicator>
+        <ui-segmented-control-item value="local">Local agents</ui-segmented-control-item>
+        <ui-segmented-control-item value="hosted">Hosted agents</ui-segmented-control-item>
+      </ui-segmented-control>
+    </div>
+    <div class="runtime-panel" data-runtime-panel="local">
+      <p>Sign in with your email, auto-install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/apps</code> to connect apps in one click — or run <code>mcpfs add</code>:</p>
+      ${renderCopyBlock(renderQuickstartCommands(), QUICKSTART_COMMANDS.join('\n'), 'Copy setup commands')}
+      <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
+      ${renderCopyBlock(renderQuickstartTs(), QUICKSTART_TS, 'Copy TypeScript example')}
+    </div>
+    <div class="runtime-panel" data-runtime-panel="hosted" hidden>
+      <p>For hosted or mobile agents without a local filesystem (Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT), plug in one personal MCP URL:</p>
+      ${renderCopyBlock(paint(HOSTED_MCP_CONFIG), HOSTED_MCP_CONFIG, 'Copy hosted MCP config')}
+      <p>Exposes <code>search_tools</code>, <code>describe_tool</code>, <code>call_tool</code>, <code>list_mcp_servers</code>, <code>add_mcp_server</code>, <code>remove_mcp_server</code>, <code>sync_mcp_servers</code>, <code>list_workspaces</code>, <code>create_workspace</code>, and <code>audit_log</code>.</p>
+    </div>
   </section>
   <section class="section shots" aria-labelledby="walkthrough">
     <h2 id="walkthrough">How it works</h2>
     <p>Connect an MCP server once, use it from local agents as TypeScript files or from hosted agents over one personal MCP URL.</p>
-    <div class="turn">
-      <div class="steps" role="tablist" aria-orientation="vertical" aria-label="Walkthrough steps">
-      ${tabs}
-      </div>
+    <ui-tabs class="turn" data-walkthrough-tabs default-value="setup" orientation="vertical">
+      <ui-tabs-list class="steps" aria-label="Walkthrough steps">
+        <ui-tabs-indicator></ui-tabs-indicator>
+        ${tabs}
+      </ui-tabs-list>
       <div class="screen">
       ${panels}
       </div>
-    </div>
+    </ui-tabs>
   </section>
   <section class="section" aria-labelledby="layout">
     <h2 id="layout">What lives in /Volumes/mcpfs/</h2>

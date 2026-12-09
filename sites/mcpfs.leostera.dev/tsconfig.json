@@ -23,5 +23,8 @@
     "test",
     "cloudflare.config.ts",
     ".cloudflare/types"
+  ],
+  "exclude": [
+    "src/client.ts"
   ]
 }
