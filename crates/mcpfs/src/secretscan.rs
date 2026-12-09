@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -8,6 +9,10 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+const STREAM_SCAN_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+const STREAM_OVERLAP_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretFinding {
@@ -38,12 +43,12 @@ fn secret_rules() -> &'static [SecretRule] {
         vec![
             SecretRule {
                 name: "mcpfs-device-token",
-                pattern: Regex::new(r"\bmcpfs_dev_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{16,}\b")
+                pattern: Regex::new(r"\bmcpfs_dev_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{16,}")
                     .expect("valid regex"),
             },
             SecretRule {
                 name: "artifacts-token",
-                pattern: Regex::new(r"\bart_v2_[A-Za-z0-9_-]{16,}\b").expect("valid regex"),
+                pattern: Regex::new(r"\bart_v2_[A-Za-z0-9_-]{16,}").expect("valid regex"),
             },
             SecretRule {
                 name: "github-token",
@@ -55,7 +60,7 @@ fn secret_rules() -> &'static [SecretRule] {
             },
             SecretRule {
                 name: "openai-anthropic-key",
-                pattern: Regex::new(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b")
+                pattern: Regex::new(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")
                     .expect("valid regex"),
             },
             SecretRule {
@@ -64,7 +69,7 @@ fn secret_rules() -> &'static [SecretRule] {
             },
             SecretRule {
                 name: "slack-token",
-                pattern: Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b").expect("valid regex"),
+                pattern: Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}").expect("valid regex"),
             },
             SecretRule {
                 name: "linear-api-key",
@@ -117,7 +122,7 @@ fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Option<String> {
 }
 
 fn looks_like_bomless_utf16(bytes: &[u8], little_endian: bool) -> bool {
-    if bytes.len() < 16 || !bytes.len().is_multiple_of(2) {
+    if bytes.len() < 16 {
         return false;
     }
     let sample_len = bytes.len().min(512);
@@ -200,27 +205,267 @@ fn scan_symlink_target(rel_path: &str, target: &str) -> Vec<SecretFinding> {
     findings
 }
 
-/// Scans a single file's bytes for leaked secrets. Decodes UTF-16LE/BE text
-/// (with or without BOM) and skips genuine binary blobs.
-pub fn scan_content(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
-    let Some(text) = decode_scannable_text(data) else {
-        return Vec::new();
-    };
+fn decode_json_escapes(line: &str) -> Option<String> {
+    if !line.contains('\\') {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                b'u' if i + 6 <= bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                        i += 6;
+                        changed = true;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = line[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+fn scan_text_lines(
+    rel_path: &str,
+    text: &str,
+    line_offset: usize,
+    findings: &mut Vec<SecretFinding>,
+) {
     let rules = secret_rules();
-    let mut findings = Vec::new();
     for (idx, line) in text.lines().enumerate() {
+        let line_no = line_offset + idx + 1;
+        let mut matched_rules: HashSet<&'static str> = HashSet::new();
         for rule in rules {
             if let Some(m) = rule.pattern.find(line) {
+                matched_rules.insert(rule.name);
                 findings.push(SecretFinding {
                     file: rel_path.to_string(),
-                    line: idx + 1,
+                    line: line_no,
                     rule: rule.name.to_string(),
                     preview: redact_preview(m.as_str()),
                 });
             }
         }
+        if let Some(unescaped) = decode_json_escapes(line) {
+            for rule in rules {
+                if matched_rules.contains(rule.name) {
+                    continue;
+                }
+                if let Some(m) = rule.pattern.find(&unescaped) {
+                    matched_rules.insert(rule.name);
+                    findings.push(SecretFinding {
+                        file: rel_path.to_string(),
+                        line: line_no,
+                        rule: rule.name.to_string(),
+                        preview: redact_preview(m.as_str()),
+                    });
+                }
+            }
+        }
     }
+}
+
+/// Scans a single file's bytes for leaked secrets. Decodes UTF-16LE/BE text
+/// (with or without BOM), handles JSON string escapes, and skips genuine binary blobs.
+pub fn scan_content(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
+    let Some(text) = decode_scannable_text(data) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    scan_text_lines(rel_path, &text, 0, &mut findings);
     findings
+}
+
+#[derive(Clone, Copy)]
+enum StreamEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Binary,
+}
+
+#[derive(Clone, Copy)]
+struct StreamHeader {
+    encoding: StreamEncoding,
+    bom_len: usize,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct FindingKey {
+    line: usize,
+    rule: String,
+}
+
+fn detect_stream_encoding(head: &[u8]) -> StreamHeader {
+    if head.starts_with(&[0xFF, 0xFE]) {
+        return StreamHeader {
+            encoding: StreamEncoding::Utf16Le,
+            bom_len: 2,
+        };
+    }
+    if head.starts_with(&[0xFE, 0xFF]) {
+        return StreamHeader {
+            encoding: StreamEncoding::Utf16Be,
+            bom_len: 2,
+        };
+    }
+    if looks_like_bomless_utf16(head, true) {
+        return StreamHeader {
+            encoding: StreamEncoding::Utf16Le,
+            bom_len: 0,
+        };
+    }
+    if looks_like_bomless_utf16(head, false) {
+        return StreamHeader {
+            encoding: StreamEncoding::Utf16Be,
+            bom_len: 0,
+        };
+    }
+    if is_binary_content(head) {
+        return StreamHeader {
+            encoding: StreamEncoding::Binary,
+            bom_len: 0,
+        };
+    }
+    StreamHeader {
+        encoding: StreamEncoding::Utf8,
+        bom_len: 0,
+    }
+}
+
+fn scan_large_file_streaming(rel_path: &str, mut file: File) -> Result<Vec<SecretFinding>> {
+    let mut read_buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let first_n = file
+        .read(&mut read_buf)
+        .with_context(|| format!("read {rel_path} for secret scan"))?;
+    if first_n == 0 {
+        return Ok(Vec::new());
+    }
+    let header = detect_stream_encoding(&read_buf[..first_n]);
+    if matches!(header.encoding, StreamEncoding::Binary) {
+        return Ok(Vec::new());
+    }
+
+    let mut findings = Vec::new();
+    let mut window = read_buf[header.bom_len..first_n].to_vec();
+    let mut line_offset = 0usize;
+    let mut seen: HashSet<FindingKey> = HashSet::new();
+
+    loop {
+        let decoded = match header.encoding {
+            StreamEncoding::Utf8 => String::from_utf8_lossy(&window).into_owned(),
+            StreamEncoding::Utf16Le => decode_utf16_bytes(&window, true).unwrap_or_default(),
+            StreamEncoding::Utf16Be => decode_utf16_bytes(&window, false).unwrap_or_default(),
+            StreamEncoding::Binary => break,
+        };
+        let mut chunk_findings = Vec::new();
+        scan_text_lines(rel_path, &decoded, line_offset, &mut chunk_findings);
+        for f in chunk_findings {
+            let key = FindingKey {
+                line: f.line,
+                rule: f.rule.clone(),
+            };
+            if seen.insert(key) {
+                findings.push(f);
+            }
+        }
+
+        let n = file
+            .read(&mut read_buf)
+            .with_context(|| format!("read {rel_path} for secret scan"))?;
+        if n == 0 {
+            break;
+        }
+        let overlap = window.len().min(STREAM_OVERLAP_BYTES);
+        let even_overlap = if matches!(
+            header.encoding,
+            StreamEncoding::Utf16Le | StreamEncoding::Utf16Be
+        ) {
+            overlap - (overlap % 2)
+        } else {
+            overlap
+        };
+        let prefix_len = window.len() - even_overlap;
+        line_offset += match header.encoding {
+            StreamEncoding::Utf8 => window[..prefix_len].iter().filter(|&&b| b == b'\n').count(),
+            StreamEncoding::Utf16Le => decode_utf16_bytes(&window[..prefix_len], true)
+                .map(|s| s.matches('\n').count())
+                .unwrap_or(0),
+            StreamEncoding::Utf16Be => decode_utf16_bytes(&window[..prefix_len], false)
+                .map(|s| s.matches('\n').count())
+                .unwrap_or(0),
+            StreamEncoding::Binary => 0,
+        };
+        let tail = window[prefix_len..].to_vec();
+        window.clear();
+        window.extend_from_slice(&tail);
+        window.extend_from_slice(&read_buf[..n]);
+    }
+    Ok(findings)
+}
+
+fn scan_file_path(rel_path: &str, abs: &Path) -> Result<Vec<SecretFinding>> {
+    let mut file = match File::open(abs) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("open {rel_path} for secret scan")),
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if size > STREAM_SCAN_THRESHOLD_BYTES {
+        return scan_large_file_streaming(rel_path, file);
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut data)
+        .with_context(|| format!("read {rel_path} for secret scan"))?;
+    Ok(scan_content(rel_path, &data))
 }
 
 /// Scans modified and untracked files in a Git working tree before staging.
@@ -247,12 +492,7 @@ pub fn scan_worktree(dir: &Path) -> Result<Vec<SecretFinding>> {
         if !meta.file_type().is_file() {
             continue;
         }
-        let data = match fs::read(&abs) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("read {rel} for secret scan")),
-        };
-        findings.extend(scan_content(&rel, &data));
+        findings.extend(scan_file_path(&rel, &abs)?);
     }
     Ok(findings)
 }
@@ -332,7 +572,7 @@ fn staged_index_paths(dir: &Path) -> Result<Vec<String>> {
         .current_dir(dir)
         .arg("-C")
         .arg(dir)
-        .args(["diff", "--cached", "--name-only", "--diff-filter=AMCR", "-z"])
+        .args(["diff", "--cached", "--name-only", "--diff-filter=AMCRT", "-z"])
         .output()
         .context("spawn git diff --cached --name-only")?;
     if !out.status.success() {
@@ -415,8 +655,7 @@ fn scan_all_files(root: &Path) -> Result<Vec<SecretFinding>> {
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let data = fs::read(&path)?;
-                findings.extend(scan_content(&rel, &data));
+                findings.extend(scan_file_path(&rel, &path)?);
             }
         }
     }

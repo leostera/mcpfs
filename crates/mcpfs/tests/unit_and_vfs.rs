@@ -13,7 +13,10 @@ use nfsserve::vfs::{NFSFileSystem, VFSCapabilities};
 use tempfile::TempDir;
 
 use mcpfs::client::{RpcForwarder, RpcRequest, RpcResponse, WorkspaceBootstrap, WorkspaceProvisioner};
-use mcpfs::config::{CliConfig, DaemonRecord, ResourceKind, matches_daemon_command, validate_name};
+use mcpfs::config::{
+    CliConfig, DaemonLifecycleLock, DaemonRecord, ResourceKind, matches_daemon_command,
+    validate_name,
+};
 use mcpfs::fs::UnifiedVolumeFS;
 use mcpfs::gitrepo::{
     GitFileEntry, ReadOnlyGitRepo, ReadOnlyRepoSpec, TreeSnapshot, WorkspaceRegistry,
@@ -184,11 +187,12 @@ async fn unified_vfs_ro_servers_rw_skills_and_lazy_workspace() {
 
     // 1. Root listing includes client.ts, package.json, servers, skills, workspace
     let root_entries = vfs.readdir(vfs.root_dir(), 0, 50).await.unwrap();
-    let root_names: Vec<String> = root_entries
+    let mut root_names: Vec<String> = root_entries
         .entries
         .iter()
         .map(|e| String::from_utf8_lossy(&e.name.0).to_string())
         .collect();
+    root_names.sort();
     assert_eq!(
         root_names,
         vec!["client.ts", "package.json", "servers", "skills", "workspace"]
@@ -1144,4 +1148,336 @@ async fn socket_inode_ownership_and_vfs_edge_cases() {
         art_findings.iter().any(|f| f.rule == "artifacts-token"),
         "expected art_v2_ token detection, got {art_findings:?}"
     );
+}
+
+#[tokio::test]
+async fn round2_vfs_readdir_pagination_setattr_nofollow_and_hidden_git() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let wt_dir = tmp.path().join("wt/skills");
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        Default::default(),
+    ));
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(60),
+        None,
+    ));
+    let vfs = UnifiedVolumeFS::new(servers_repo, skills_repo, ws_reg);
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    // 1. Create 4 files so readdir pagination requires multiple pages.
+    let mut created_ids = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let (fid, _) = vfs
+            .create(skills_id, &name.as_bytes()[..].into(), empty_sattr())
+            .await
+            .unwrap();
+        vfs.write(fid, 0, b"payload-1234567890").await.unwrap();
+        created_ids.push(fid);
+    }
+
+    // Page 1 returns 2 entries; unlink the cursor entry (entries[1]) before page 2!
+    let p1 = vfs.readdir(skills_id, 0, 2).await.unwrap();
+    assert_eq!(p1.entries.len(), 2);
+    assert!(!p1.end);
+    let cursor_name = String::from_utf8_lossy(&p1.entries[1].name.0).to_string();
+    let cursor_fid = p1.entries[1].fileid;
+    vfs.remove(skills_id, &cursor_name.as_bytes()[..].into())
+        .await
+        .unwrap();
+
+    // Monotonic fileid pagination MUST still yield the remaining 2 entries (zero truncation!).
+    let p2 = vfs.readdir(skills_id, cursor_fid, 10).await.unwrap();
+    assert!(p2.end);
+    let p2_names: Vec<String> = p2
+        .entries
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.name.0).to_string())
+        .collect();
+    assert_eq!(p2_names, vec!["c.txt", "d.txt"]);
+
+    // Rename the cursor entry of a new page to "z.txt" (lexicographically last) and "0.txt" (first):
+    // monotonic fileid pagination must NEVER skip remaining entries or infinite-loop!
+    let r1 = vfs.readdir(skills_id, 0, 1).await.unwrap();
+    let r1_name = String::from_utf8_lossy(&r1.entries[0].name.0).to_string();
+    let r1_fid = r1.entries[0].fileid;
+    vfs.rename(
+        skills_id,
+        &r1_name.as_bytes()[..].into(),
+        skills_id,
+        &b"z.txt"[..].into(),
+    )
+    .await
+    .unwrap();
+    let r2 = vfs.readdir(skills_id, r1_fid, 10).await.unwrap();
+    assert!(r2.end);
+    let r2_names: Vec<String> = r2
+        .entries
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.name.0).to_string())
+        .collect();
+    assert_eq!(r2_names, vec!["c.txt", "d.txt"]);
+
+    // 2. setattr: directory truncate returns NFS3ERR_ISDIR; mode clamps setuid bits; symlink escapes fail!
+    let (sub_id, _) = vfs.mkdir(skills_id, &b"sub"[..].into()).await.unwrap();
+    let mut dir_trunc = empty_sattr();
+    dir_trunc.size = set_size3::size(0);
+    assert!(matches!(
+        vfs.setattr(sub_id, dir_trunc).await,
+        Err(nfsstat3::NFS3ERR_ISDIR)
+    ));
+
+    let c_id = vfs.lookup(skills_id, &b"c.txt"[..].into()).await.unwrap();
+    let mut suid_attr = empty_sattr();
+    suid_attr.mode = set_mode3::mode(0o4755);
+    suid_attr.size = set_size3::size(7);
+    let after = vfs.setattr(c_id, suid_attr).await.unwrap();
+    assert_eq!(after.size, 7);
+    assert_eq!(after.mode & 0o7000, 0, "setuid/setgid bits must be stripped");
+
+    // External symlink & nested .git must be hidden from readdir and rejected by setattr.
+    let outside = tmp.path().join("outside-secret.txt");
+    std::fs::write(&outside, "untouched-outside").unwrap();
+    std::os::unix::fs::symlink(&outside, wt_dir.join("sub/escape.lnk")).unwrap();
+    std::fs::create_dir_all(wt_dir.join("sub/.git")).unwrap();
+    let sub_entries = vfs.readdir(sub_id, 0, 50).await.unwrap();
+    assert!(
+        sub_entries.entries.is_empty(),
+        "nested .git and symlinks must be hidden from readdir: {:?}",
+        sub_entries.entries
+    );
+
+    // Swap c.txt for a symlink on disk while c_id is cached; setattr MUST refuse without truncating outside!
+    std::fs::remove_file(wt_dir.join("c.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt_dir.join("c.txt")).unwrap();
+    let mut trunc_zero = empty_sattr();
+    trunc_zero.size = set_size3::size(0);
+    assert!(matches!(
+        vfs.setattr(c_id, trunc_zero).await,
+        Err(nfsstat3::NFS3ERR_ACCES)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "untouched-outside",
+        "setattr must never follow symlinks to truncate outside files"
+    );
+
+    // 3. create() must NOT silently resurrect a concurrently deleted parent directory.
+    let (temp_dir_id, _) = vfs.mkdir(skills_id, &b"ephemeral"[..].into()).await.unwrap();
+    std::fs::remove_dir(wt_dir.join("ephemeral")).unwrap();
+    assert!(matches!(
+        vfs.create(temp_dir_id, &b"ghost.txt"[..].into(), empty_sattr())
+            .await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    ));
+    assert!(!wt_dir.join("ephemeral").exists());
+}
+
+#[tokio::test]
+async fn round2_secretscan_bypasses_and_large_streaming() {
+    let tmp = TempDir::new().unwrap();
+    let ghp = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+
+    // 1. Odd-length BOM-less UTF-16LE and UTF-16BE must not bypass scanning.
+    let raw_secret = format!("token = \"{ghp}\"\n");
+    let mut bomless_le = Vec::new();
+    for u in raw_secret.encode_utf16() {
+        bomless_le.extend_from_slice(&u.to_le_bytes());
+    }
+    bomless_le.push(b'\n'); // odd trailing byte
+    assert!(
+        scan_content("bomless-le.txt", &bomless_le)
+            .iter()
+            .any(|f| f.rule == "github-token"),
+        "odd-length BOM-less UTF-16LE bypassed secret scanner"
+    );
+
+    let mut bomless_be = Vec::new();
+    for u in raw_secret.encode_utf16() {
+        bomless_be.extend_from_slice(&u.to_be_bytes());
+    }
+    bomless_be.push(b'\n');
+    assert!(
+        scan_content("bomless-be.txt", &bomless_be)
+            .iter()
+            .any(|f| f.rule == "github-token"),
+        "odd-length BOM-less UTF-16BE bypassed secret scanner"
+    );
+
+    // 2. Hyphen-terminated base64url tokens must not bypass trailing word-boundary check.
+    let trailing_dash_art = "const t = \"art_v2_0123456789abcde-\";";
+    assert!(
+        scan_content("dash.ts", trailing_dash_art.as_bytes())
+            .iter()
+            .any(|f| f.rule == "artifacts-token")
+    );
+    let trailing_dash_dev = "const d = \"mcpfs_dev_abc.0123456789abcde-\";";
+    assert!(
+        scan_content("dash.ts", trailing_dash_dev.as_bytes())
+            .iter()
+            .any(|f| f.rule == "mcpfs-device-token")
+    );
+
+    // 3. JSON-escaped secrets (\n, \t, \u00XX) must be detected.
+    let json_nl = format!("{{\"note\":\"hello\\n{ghp}\"}}");
+    assert!(
+        scan_content("payload.json", json_nl.as_bytes())
+            .iter()
+            .any(|f| f.rule == "github-token"),
+        "JSON \\n-prefixed secret bypassed scanner"
+    );
+    let json_unicode = format!("{{\"k\":\"\\u0067{}\"}}", &ghp[1..]);
+    assert!(
+        scan_content("unicode.json", json_unicode.as_bytes())
+            .iter()
+            .any(|f| f.rule == "github-token"),
+        "JSON \\u0067-escaped secret bypassed scanner"
+    );
+
+    // 4. Staged type-change (T: tracked regular file replaced with unsafe symlink) must be blocked!
+    let bare = tmp.path().join("skills.git");
+    init_bare_repo(&bare);
+    let wt = tmp.path().join("wt");
+    let repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    std::fs::write(wt.join("tracked.md"), "safe initial content\n").unwrap();
+    repo.mark_dirty();
+    repo.flush_now().await.unwrap();
+
+    // Replace tracked.md with a symlink escaping the repo.
+    std::fs::remove_file(wt.join("tracked.md")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", wt.join("tracked.md")).unwrap();
+    run_git(Some(&wt), &["add", "-A"]).await.unwrap();
+    let staged_findings = scan_staged_index(&wt).unwrap();
+    assert!(
+        staged_findings.iter().any(|f| f.rule == "unsafe-symlink"),
+        "scan_staged_index missed type-change (T) to unsafe symlink: {staged_findings:?}"
+    );
+
+    // WritableGitRepo::flush_now must refuse and recover after remediation.
+    repo.mark_dirty();
+    assert!(repo.flush_now().await.is_err());
+    std::fs::remove_file(wt.join("tracked.md")).unwrap();
+    std::fs::write(wt.join("tracked.md"), "remediated clean content\n").unwrap();
+    repo.mark_dirty();
+    repo.flush_now().await.unwrap();
+    assert!(repo.last_findings().is_empty());
+
+    // 5. Large file (> 4 MiB) with a secret near EOF must be detected via streaming scan.
+    let mut big = vec![b'a'; 4 * 1024 * 1024 + 8192];
+    big.extend_from_slice(format!("\n{ghp}\n").as_bytes());
+    std::fs::write(wt.join("big.log"), &big).unwrap();
+    let big_findings = mcpfs::secretscan::scan_worktree(&wt).unwrap();
+    assert!(
+        big_findings.iter().any(|f| f.rule == "github-token"),
+        "streaming scan missed secret past 4 MiB boundary: {big_findings:?}"
+    );
+}
+
+#[test]
+fn round2_daemon_lifecycle_lock_spaces_cmdline_and_log_redaction() {
+    let tmp = TempDir::new().unwrap();
+    let lock_path = tmp.path().join("daemon.lock");
+
+    // 1. Advisory flock mutual exclusion & 0600 permissions.
+    let guard = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(
+        DaemonLifecycleLock::try_acquire_at(&lock_path)
+            .unwrap()
+            .is_none(),
+        "second concurrent lock attempt must fail while lock is held"
+    );
+    drop(guard);
+    assert!(
+        DaemonLifecycleLock::try_acquire_at(&lock_path)
+            .unwrap()
+            .is_some(),
+        "lock must become available immediately after drop"
+    );
+
+    // 2. matches_daemon_command with spaces in binary path AND mountpoint, vs collisions/recycled PIDs.
+    let spaced_rec = DaemonRecord {
+        pid: 4242,
+        port: 12345,
+        mount_point: "/Users/Jane Doe/mcpfs".into(),
+        socket_path: "/tmp/mcpfsd.sock".into(),
+        worker_url: "https://mcpfs.example.com".into(),
+        user_id: None,
+        started_at: String::new(),
+        log_path: String::new(),
+    };
+    assert!(matches_daemon_command(
+        "/Users/Jane Doe/bin/mcpfs daemon --foreground --mountpoint /Users/Jane Doe/mcpfs --refresh-secs 5",
+        &spaced_rec
+    ));
+    assert!(matches_daemon_command(
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint=/Users/Jane Doe/mcpfs",
+        &spaced_rec
+    ));
+    let prefix_rec = DaemonRecord {
+        mount_point: "/Users/Jane".into(),
+        ..spaced_rec.clone()
+    };
+    assert!(
+        !matches_daemon_command(
+            "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Users/Jane Doe/mcpfs --refresh-secs 5",
+            &prefix_rec
+        ),
+        "prefix path must not match longer spaced mountpoint"
+    );
+    assert!(
+        !matches_daemon_command(
+            "grep mcpfs daemon --mountpoint /Users/Jane Doe/mcpfs",
+            &spaced_rec
+        ),
+        "recycled PID running grep must not match daemon"
+    );
+    assert!(
+        !matches_daemon_command(
+            "/usr/bin/python3 /tmp/mcpfs daemon --mountpoint /Users/Jane Doe/mcpfs",
+            &spaced_rec
+        ),
+        "recycled PID running python3 with mcpfs arg must not match daemon"
+    );
+
+    // 3. Extended credential redaction for daemon logs & errors.
+    let raw = "err Cf-Access-Jwt-Assertion: eyJsecret.jwt.tok url=https://x:pass@h.test/a?token=tok123&access_token=acc456&claim_token=clm789 Bearer b999 art_v2_secret1234567890";
+    let safe = redact_url_credentials(raw);
+    for leaked in [
+        "eyJsecret.jwt.tok",
+        "pass",
+        "tok123",
+        "acc456",
+        "clm789",
+        "b999",
+        "art_v2_secret1234567890",
+    ] {
+        assert!(
+            !safe.contains(leaked),
+            "credential {leaked:?} leaked after redaction: {safe}"
+        );
+    }
 }

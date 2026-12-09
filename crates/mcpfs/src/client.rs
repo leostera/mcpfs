@@ -10,8 +10,12 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{CliConfig, ResourceKind, validate_name};
+use crate::config::{CliConfig, ResourceKind, redact_url_credentials, validate_name};
 use crate::keychain::{TokenStore, token_account_for_config};
+
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ERROR_BODY_CHARS: usize = 240;
 
 #[derive(Debug, thiserror::Error)]
 #[error("HTTP {status}: {message}")]
@@ -432,6 +436,7 @@ struct HttpHeader<'a> {
 
 struct RawHttpResponse {
     status: StatusCode,
+    location: Option<String>,
     body: Vec<u8>,
 }
 
@@ -458,8 +463,19 @@ impl ApiClient {
         account: impl Into<String>,
         token_store: Option<Arc<dyn TokenStore>>,
     ) -> Result<Self> {
+        Self::with_timeout(worker_url, account, token_store, DEFAULT_HTTP_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        worker_url: impl Into<String>,
+        account: impl Into<String>,
+        token_store: Option<Arc<dyn TokenStore>>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
+            .timeout(timeout)
             .build()
             .context("build reqwest client")?;
         let origin = worker_url.into().trim_end_matches('/').to_string();
@@ -515,11 +531,17 @@ impl ApiClient {
         let resp = req
             .send()
             .await
-            .with_context(|| format!("{method} {url} failed"))?;
+            .with_context(|| format!("{method} {} failed", redact_url_credentials(&url)))?;
         let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
         let bytes = resp.bytes().await?.to_vec();
         Ok(RawHttpResponse {
             status,
+            location,
             body: bytes,
         })
     }
@@ -536,7 +558,11 @@ impl ApiClient {
             .send_api_raw(method.clone(), rel_path, body, extra_headers, use_device_token)
             .await?;
         if !resp.status.is_success() {
-            return Err(format_api_error(resp.status, &resp.body));
+            return Err(format_api_error(
+                resp.status,
+                resp.location.as_deref(),
+                &resp.body,
+            ));
         }
         serde_json::from_slice(&resp.body)
             .with_context(|| format!("invalid JSON response from {method} /api{rel_path}"))
@@ -711,7 +737,11 @@ impl ApiClient {
             .send_api_raw(reqwest::Method::DELETE, &path, None, &[], true)
             .await?;
         if !resp.status.is_success() {
-            return Err(format_api_error(resp.status, &resp.body));
+            return Err(format_api_error(
+                resp.status,
+                resp.location.as_deref(),
+                &resp.body,
+            ));
         }
         Ok(())
     }
@@ -721,7 +751,11 @@ impl ApiClient {
             .send_api_raw(reqwest::Method::DELETE, "/sessions", None, &[], true)
             .await?;
         if !resp.status.is_success() {
-            return Err(format_api_error(resp.status, &resp.body));
+            return Err(format_api_error(
+                resp.status,
+                resp.location.as_deref(),
+                &resp.body,
+            ));
         }
         Ok(())
     }
@@ -743,7 +777,11 @@ impl WorkspaceProvisioner for ApiClient {
             .send_api_raw(reqwest::Method::DELETE, &path, None, &[], true)
             .await?;
         if !resp.status.is_success() {
-            return Err(format_api_error(resp.status, &resp.body));
+            return Err(format_api_error(
+                resp.status,
+                resp.location.as_deref(),
+                &resp.body,
+            ));
         }
         Ok(())
     }
@@ -763,7 +801,67 @@ impl RpcForwarder for ApiClient {
     }
 }
 
-fn format_api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
+fn looks_like_html(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    let prefix: String = trimmed.chars().take(32).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+        || lower.starts_with("<title")
+}
+
+fn sanitize_raw_error_body(status: StatusCode, bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string();
+    }
+    if looks_like_html(trimmed) {
+        return format!("upstream returned HTML error page (HTTP {})", status.as_u16());
+    }
+    let redacted = redact_url_credentials(trimmed);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_ERROR_BODY_CHARS {
+        let truncated: String = collapsed.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        format!("{truncated}…")
+    } else {
+        collapsed
+    }
+}
+
+fn format_api_error(status: StatusCode, location: Option<&str>, bytes: &[u8]) -> anyhow::Error {
+    if status.is_redirection() {
+        let loc_lower = location.unwrap_or("").to_ascii_lowercase();
+        let is_access = loc_lower.contains("cloudflareaccess.com")
+            || loc_lower.contains("/cdn-cgi/access/login");
+        let (code, message) = if is_access {
+            (
+                Some("cloudflare_access_required".to_string()),
+                "Cloudflare Access authentication required (redirect not followed)".to_string(),
+            )
+        } else {
+            (
+                Some("unexpected_redirect".to_string()),
+                format!(
+                    "refused HTTP {} redirect to protect credentials",
+                    status.as_u16()
+                ),
+            )
+        };
+        return anyhow::Error::new(ApiHttpError {
+            status: status.as_u16(),
+            message,
+            code,
+            sign_in_url: None,
+            flow_id: None,
+        });
+    }
+
     let parsed = serde_json::from_slice::<Value>(bytes).ok();
     let code = parsed
         .as_ref()
@@ -796,8 +894,8 @@ fn format_api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).trim().to_string());
+        .map(redact_url_credentials)
+        .unwrap_or_else(|| sanitize_raw_error_body(status, bytes));
     anyhow::Error::new(ApiHttpError {
         status: status.as_u16(),
         message,
@@ -813,11 +911,8 @@ pub fn fetch_cloudflared_access_token(app_url: &str) -> Result<String> {
         .output()
         .context("failed to run `cloudflared access token`")?;
     if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "cloudflared access token failed (try `mcpfs login {app_url} --access`): {}",
-            msg.trim()
-        );
+        let msg = redact_url_credentials(String::from_utf8_lossy(&out.stderr).trim());
+        bail!("cloudflared access token failed (try `mcpfs login {app_url} --access`): {msg}");
     }
     let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if tok.is_empty() {

@@ -20,7 +20,7 @@ use crate::config::{
 use crate::fs::UnifiedVolumeFS;
 use crate::gitrepo::{
     DEFAULT_WRITE_DEBOUNCE, ReadOnlyGitRepo, ReadOnlyRepoSpec, WorkspaceRegistry, WritableGitRepo,
-    WritableRepoSpec,
+    WritableRepoSpec, redact_url_credentials,
 };
 use crate::keychain::{default_token_store, token_account_for_config};
 use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
@@ -81,13 +81,22 @@ impl DaemonInner {
 
         let boot = self.api_client.bootstrap().await?;
         if let Err(e) = self.servers_repo.update_token(&boot.servers_repo.token).await {
-            tracing::warn!("update servers repo token failed: {e}");
+            tracing::warn!(
+                "update servers repo token failed: {}",
+                redact_url_credentials(&format!("{e:#}"))
+            );
         }
         if let Err(e) = self.skills_repo.update_token(&boot.skills_repo.token).await {
-            tracing::warn!("update skills repo token failed: {e}");
+            tracing::warn!(
+                "update skills repo token failed: {}",
+                redact_url_credentials(&format!("{e:#}"))
+            );
         }
         if let Err(e) = self.workspaces.sync_from_bootstrap(&boot.workspaces).await {
-            tracing::warn!("sync workspaces from bootstrap failed: {e}");
+            tracing::warn!(
+                "sync workspaces from bootstrap failed: {}",
+                redact_url_credentials(&format!("{e:#}"))
+            );
         }
 
         {
@@ -133,7 +142,10 @@ impl DaemonInner {
             .await
             .context("fetch servers repo")?;
         if let Err(e) = self.skills_repo.pull_if_clean().await {
-            tracing::warn!("pull skills repo failed: {e}");
+            tracing::warn!(
+                "pull skills repo failed: {}",
+                redact_url_credentials(&format!("{e:#}"))
+            );
         }
         self.workspaces.pull_all().await;
         Ok(self.status_snapshot().await)
@@ -417,7 +429,10 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     }
 
     if let Err(e) = daemon.skills_repo.close().await {
-        tracing::warn!("flush skills on shutdown failed: {e}");
+        tracing::warn!(
+            "flush skills on shutdown failed: {}",
+            redact_url_credentials(&format!("{e:#}"))
+        );
     }
     daemon.workspaces.close_all().await;
     sock_server.close();
@@ -448,7 +463,10 @@ fn spawn_refresh_loop(
                 () = stop.notified() => break,
                 _ = token_ticker.tick() => {
                     if let Err(e) = daemon.refresh_bootstrap(true).await {
-                        tracing::warn!("proactive token refresh failed: {e}");
+                        tracing::warn!(
+                            "proactive token refresh failed: {}",
+                            redact_url_credentials(&format!("{e:#}"))
+                        );
                     }
                 }
                 _ = async {
@@ -458,10 +476,16 @@ fn spawn_refresh_loop(
                     }
                 } => {
                     if let Err(e) = daemon.servers_repo.fetch().await {
-                        tracing::warn!("background servers fetch failed: {e}");
+                        tracing::warn!(
+                            "background servers fetch failed: {}",
+                            redact_url_credentials(&format!("{e:#}"))
+                        );
                     }
                     if let Err(e) = daemon.skills_repo.pull_if_clean().await {
-                        tracing::warn!("background skills pull failed: {e}");
+                        tracing::warn!(
+                            "background skills pull failed: {}",
+                            redact_url_credentials(&format!("{e:#}"))
+                        );
                     }
                     daemon.workspaces.pull_all().await;
                 }
@@ -479,7 +503,10 @@ fn spawn_refresh_loop(
                                 short_sha(&st.skills_commit)
                             );
                         }
-                        Err(e) => tracing::warn!("SIGHUP refresh failed: {e}"),
+                        Err(e) => tracing::warn!(
+                            "SIGHUP refresh failed: {}",
+                            redact_url_credentials(&format!("{e:#}"))
+                        ),
                     }
                 }
             }

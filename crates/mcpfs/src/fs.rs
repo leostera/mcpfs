@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::FileTimes;
 use std::io::{ErrorKind, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use nfsserve::fs_util::{metadata_to_fattr3, path_setattr};
+use nfsserve::fs_util::metadata_to_fattr3;
 use nfsserve::nfs::{
-    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_mode3, specdata3,
+    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime, set_mode3,
+    set_mtime, set_size3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -533,12 +535,15 @@ impl UnifiedVolumeFS {
         let mut by_name: BTreeMap<String, DirEntry> = BTreeMap::new();
         while let Some(entry) = rd.next_entry().await.map_err(|e| io_err_to_nfs(&e))? {
             let name = entry.file_name().to_string_lossy().to_string();
-            if sub_rel.is_empty() && name == ".git" {
+            if name == ".git" {
                 continue;
             }
             let Ok(meta) = entry.metadata().await else {
                 continue;
             };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let child_path = format!("{clean}/{name}");
             let fid = self.id_for_path(&child_path);
             by_name.insert(
@@ -645,7 +650,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     return self.stat_path(id, &clean).await;
                 }
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
-                path_setattr(&abs, &setattr).await?;
+                safe_worktree_setattr(&abs, &setattr).await?;
                 repo.mark_dirty();
                 self.stat_path(id, &clean).await
             }
@@ -769,12 +774,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
-                if let Some(p) = abs.parent() {
-                    tokio::fs::create_dir_all(p)
-                        .await
-                        .map_err(|e| io_err_to_nfs(&e))?;
-                }
-                let _file = tokio::fs::OpenOptions::new()
+                let file = tokio::fs::OpenOptions::new()
                     .create(true)
                     .truncate(true)
                     .write(true)
@@ -783,10 +783,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
                 if let set_mode3::mode(m) = attr.mode {
-                    let _ = std::fs::set_permissions(
-                        &abs,
-                        std::fs::Permissions::from_mode(m & 0o777),
-                    );
+                    let _ = file
+                        .set_permissions(std::fs::Permissions::from_mode(m & 0o777))
+                        .await;
                 }
                 repo.mark_dirty();
                 let fid = self.id_for_path(&child_path);
@@ -970,15 +969,17 @@ impl NFSFileSystem for UnifiedVolumeFS {
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
         let clean = self.path_for_id(dirid)?;
-        let all = self.list_dir_entries(&clean).await?;
+        let mut all = self.list_dir_entries(&clean).await?;
+        // Order strictly by monotonic fileid so cookie (= fileid) pagination
+        // never truncates, skips entries, or loops under concurrent unlink/rename.
+        all.sort_by_key(|e| e.fileid);
 
         let start_idx = if start_after == 0 {
             0
         } else {
-            match all.iter().position(|e| e.fileid == start_after) {
-                Some(idx) => idx + 1,
-                None => all.len(),
-            }
+            all.iter()
+                .position(|e| e.fileid > start_after)
+                .unwrap_or(all.len())
         };
 
         let remaining = &all[start_idx..];
@@ -1024,4 +1025,93 @@ async fn remove_file_or_empty_dir(path: &Path) -> Result<(), nfsstat3> {
             .await
             .map_err(|e| io_err_to_nfs(&e))
     }
+}
+
+fn nfs_time_to_system(t: nfstime3) -> SystemTime {
+    UNIX_EPOCH + Duration::new(t.seconds as u64, t.nseconds)
+}
+
+fn build_file_times(setattr: &sattr3) -> Option<FileTimes> {
+    let mut times = FileTimes::new();
+    let mut any = false;
+    match setattr.atime {
+        set_atime::SET_TO_SERVER_TIME => {
+            times = times.set_accessed(SystemTime::now());
+            any = true;
+        }
+        set_atime::SET_TO_CLIENT_TIME(t) => {
+            times = times.set_accessed(nfs_time_to_system(t));
+            any = true;
+        }
+        set_atime::DONT_CHANGE => {}
+    }
+    match setattr.mtime {
+        set_mtime::SET_TO_SERVER_TIME => {
+            times = times.set_modified(SystemTime::now());
+            any = true;
+        }
+        set_mtime::SET_TO_CLIENT_TIME(t) => {
+            times = times.set_modified(nfs_time_to_system(t));
+            any = true;
+        }
+        set_mtime::DONT_CHANGE => {}
+    }
+    any.then_some(times)
+}
+
+/// Applies NFSv3 `SETATTR` strictly via an `O_NOFOLLOW` file descriptor so
+/// concurrent symlink replacement can never escape the worktree, and clamps
+/// permissions to `0o777` (disallowing setuid/setgid/sticky escalation).
+async fn safe_worktree_setattr(abs: &Path, setattr: &sattr3) -> Result<(), nfsstat3> {
+    let meta = tokio::fs::symlink_metadata(abs)
+        .await
+        .map_err(|e| io_err_to_nfs(&e))?;
+    if meta.file_type().is_symlink() {
+        return Err(nfsstat3::NFS3ERR_ACCES);
+    }
+
+    let wants_size = matches!(setattr.size, set_size3::size(_));
+    if meta.is_dir() && wants_size {
+        return Err(nfsstat3::NFS3ERR_ISDIR);
+    }
+
+    let file = if meta.is_dir() {
+        tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(abs)
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?
+    } else if wants_size {
+        tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(abs)
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?
+    } else {
+        tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(abs)
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?
+    };
+
+    if let set_size3::size(new_size) = setattr.size {
+        file.set_len(new_size)
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?;
+    }
+    if let set_mode3::mode(m) = setattr.mode {
+        file.set_permissions(std::fs::Permissions::from_mode(m & 0o777))
+            .await
+            .map_err(|e| io_err_to_nfs(&e))?;
+    }
+    if let Some(times) = build_file_times(setattr) {
+        let std_file = file.into_std().await;
+        let _ = std_file.set_times(times);
+    }
+    Ok(())
 }

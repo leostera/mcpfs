@@ -1466,4 +1466,64 @@ mod loom_tests {
             assert!(coord.is_closed());
         });
     }
+
+    #[test]
+    fn loom_dirty_flush_interleaved_unlink_truncate_secret_recovery() {
+        // Simulates a secret write blocked by secretscan, followed by concurrent
+        // remediating unlink/truncate and forced flush recovery — verifies mutual
+        // exclusion, zero lost remediating writes, and exact final durability.
+        loom::model(|| {
+            let coord = Arc::new(DirtyFlushCoordinator::new());
+            let active_flushes = Arc::new(AtomicUsize::new(0));
+            let remediated = Arc::new(loom::sync::atomic::AtomicBool::new(false));
+
+            // Initial tainted write triggers dirty_gen = 1.
+            coord.mark_dirty();
+
+            let c_flush = coord.clone();
+            let f_active = active_flushes.clone();
+            let f_rem = remediated.clone();
+            let flusher = thread::spawn(move || {
+                for _ in 0..2 {
+                    if let Some(ticket) = c_flush.try_begin_flush() {
+                        assert_eq!(f_active.fetch_add(1, Ordering::SeqCst), 0);
+                        thread::yield_now();
+                        let outcome = if f_rem.load(Ordering::Acquire) {
+                            FlushOutcome::Succeeded
+                        } else {
+                            FlushOutcome::Failed
+                        };
+                        assert_eq!(f_active.fetch_sub(1, Ordering::SeqCst), 1);
+                        c_flush.finish_flush(ticket, outcome);
+                    } else {
+                        thread::yield_now();
+                    }
+                }
+            });
+
+            let c_fix = coord.clone();
+            let r_rem = remediated.clone();
+            let remediator = thread::spawn(move || {
+                // Remediate (truncate/unlink secret) and mark dirty (dirty_gen = 2).
+                r_rem.store(true, Ordering::Release);
+                c_fix.mark_dirty();
+            });
+
+            flusher.join().unwrap();
+            remediator.join().unwrap();
+
+            // Final post-join forced flush drain MUST succeed and flush dirty_gen == 2.
+            if let Some(ticket) = coord.try_begin_flush_forced() {
+                assert_eq!(active_flushes.fetch_add(1, Ordering::SeqCst), 0);
+                assert!(remediated.load(Ordering::Acquire));
+                assert_eq!(active_flushes.fetch_sub(1, Ordering::SeqCst), 1);
+                coord.finish_flush(ticket, FlushOutcome::Succeeded);
+            }
+            let stats = coord.stats();
+            assert_eq!(stats.dirty_gen, 2);
+            assert_eq!(stats.flushed_gen, 2);
+            assert!(!stats.flushing);
+            assert!(!coord.has_pending_work());
+        });
+    }
 }

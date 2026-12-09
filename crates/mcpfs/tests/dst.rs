@@ -738,3 +738,117 @@ async fn dst_background_pull_never_clobbers_dirty_writes_and_recovers_stale_lock
         "recovered\n"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn dst_concurrent_vfs_truncate_rename_unlink_readdir_and_flush() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        Default::default(),
+    ));
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_millis(500),
+    })
+    .await
+    .unwrap();
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_millis(500),
+        None,
+    ));
+    let vfs = Arc::new(UnifiedVolumeFS::new(
+        servers_repo,
+        skills_repo.clone(),
+        ws_reg,
+    ));
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    // Seed files f0..f5 and interleave writes, truncates, overwrite-renames, unlinks,
+    // paginated readdir sweeps, and debounced flushes under deterministic paused time.
+    let mut fids = Vec::new();
+    for i in 0..6u32 {
+        let name = format!("f{i}.txt");
+        let (fid, _) = vfs
+            .create(skills_id, &name.as_bytes()[..].into(), empty_sattr())
+            .await
+            .unwrap();
+        vfs.write(fid, 0, format!("initial-content-{i}\n").as_bytes())
+            .await
+            .unwrap();
+        fids.push(fid);
+    }
+
+    // Start a paginated readdir sweep (page size 2) while mutating the directory mid-sweep.
+    let page1 = vfs.readdir(skills_id, 0, 2).await.unwrap();
+    assert_eq!(page1.entries.len(), 2);
+    let cursor1 = page1.entries[1].fileid;
+
+    // Concurrently unlink f1 (the cursor!), overwrite-rename f2 -> f3, truncate f4, and advance debounce.
+    vfs.remove(skills_id, &b"f1.txt"[..].into()).await.unwrap();
+    vfs.rename(
+        skills_id,
+        &b"f2.txt"[..].into(),
+        skills_id,
+        &b"f3.txt"[..].into(),
+    )
+    .await
+    .unwrap();
+    // Evicted overwritten handle f3 (fids[3]) MUST now return NFS3ERR_STALE.
+    assert!(matches!(
+        vfs.getattr(fids[3]).await,
+        Err(nfsserve::nfs::nfsstat3::NFS3ERR_STALE)
+    ));
+    let mut trunc = empty_sattr();
+    trunc.size = set_size3::size(7);
+    vfs.setattr(fids[4], trunc).await.unwrap();
+    vfs.write(fids[5], 0, b"final-f5\n").await.unwrap();
+    let mut trunc_f5 = empty_sattr();
+    trunc_f5.size = set_size3::size(9);
+    vfs.setattr(fids[5], trunc_f5).await.unwrap();
+
+    // Resume readdir from cursor1 — MUST still visit f3 (formerly f2), f4, f5 cleanly with no loop!
+    let mut visited = Vec::new();
+    let mut cookie = cursor1;
+    for _ in 0..10 {
+        let pg = vfs.readdir(skills_id, cookie, 2).await.unwrap();
+        for e in &pg.entries {
+            visited.push(String::from_utf8_lossy(&e.name.0).to_string());
+            cookie = e.fileid;
+        }
+        if pg.end {
+            break;
+        }
+    }
+    assert!(visited.contains(&"f3.txt".to_string()), "missed f3.txt: {visited:?}");
+    assert!(visited.contains(&"f4.txt".to_string()), "missed f4.txt: {visited:?}");
+    assert!(visited.contains(&"f5.txt".to_string()), "missed f5.txt: {visited:?}");
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    skills_repo.close().await.unwrap();
+
+    // Verify bare remote has the exact post-truncate, post-rename, post-unlink tree!
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:f3.txt"]),
+        "initial-content-2\n"
+    );
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:f4.txt"]),
+        "initial"
+    );
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:f5.txt"]),
+        "final-f5\n"
+    );
+    let tree = run_git_sync(&skills_bare, &["ls-tree", "--name-only", "refs/heads/main"]);
+    assert!(!tree.contains("f1.txt"), "unlinked f1.txt still in tree: {tree}");
+    assert!(!tree.contains("f2.txt"), "renamed f2.txt still in tree: {tree}");
+}

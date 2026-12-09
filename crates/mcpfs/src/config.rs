@@ -1,6 +1,7 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -172,6 +173,75 @@ pub fn daemon_record_path() -> Result<PathBuf> {
     Ok(config_root()?.join("daemon.json"))
 }
 
+pub fn daemon_lock_path() -> Result<PathBuf> {
+    Ok(config_root()?.join("daemon.lock"))
+}
+
+/// Cross-process exclusive advisory `flock(2)` guard serializing `mcpfs start`,
+/// `mcpfs stop`, and `mcpfs restart` so concurrent invocations cannot double-mount
+/// or clobber a freshly started daemon's socket/PID record.
+#[derive(Debug)]
+pub struct DaemonLifecycleLock {
+    _file: File,
+}
+
+impl DaemonLifecycleLock {
+    pub fn acquire() -> Result<Self> {
+        Self::acquire_at(&daemon_lock_path()?)
+    }
+
+    pub fn try_acquire() -> Result<Option<Self>> {
+        Self::try_acquire_at(&daemon_lock_path()?)
+    }
+
+    pub fn acquire_at(path: &Path) -> Result<Self> {
+        let file = open_daemon_lock_file_at(path)?;
+        loop {
+            // SAFETY: file.as_raw_fd() is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("acquire daemon lifecycle lock");
+        }
+    }
+
+    pub fn try_acquire_at(path: &Path) -> Result<Option<Self>> {
+        let file = open_daemon_lock_file_at(path)?;
+        // SAFETY: file.as_raw_fd() is a valid open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(err).context("try_acquire daemon lifecycle lock")
+    }
+}
+
+fn open_daemon_lock_file_at(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open daemon lock {}", path.display()))?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(file)
+}
+
 pub fn daemon_log_path() -> Result<PathBuf> {
     Ok(config_root()?.join("logs").join("mcpfsd.log"))
 }
@@ -336,26 +406,69 @@ pub fn is_daemon_alive(rec: &DaemonRecord) -> bool {
     matches_daemon_command(cmdline.trim(), rec)
 }
 
+struct ParsedDaemonCmdline<'a> {
+    exe_part: &'a str,
+    args_part: &'a str,
+}
+
+fn split_daemon_cmdline(cmdline: &str) -> Option<ParsedDaemonCmdline<'_>> {
+    for sub in [" daemon", " _daemon"] {
+        if let Some(pos) = cmdline.find(sub) {
+            let after = &cmdline[pos + sub.len()..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return Some(ParsedDaemonCmdline {
+                    exe_part: cmdline[..pos].trim(),
+                    args_part: after,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn matches_mountpoint_flag(args_part: &str, mp: &str) -> bool {
+    for prefix in [
+        format!(" --mountpoint {mp}"),
+        format!(" --mountpoint={mp}"),
+        format!(" --mount {mp}"),
+        format!(" --mount={mp}"),
+    ] {
+        let mut rest = args_part;
+        while let Some(pos) = rest.find(&prefix) {
+            let tail = &rest[pos + prefix.len()..];
+            let trimmed_tail = tail.trim_start();
+            if tail.is_empty()
+                || trimmed_tail.is_empty()
+                || (tail.starts_with(char::is_whitespace) && trimmed_tail.starts_with('-'))
+            {
+                return true;
+            }
+            rest = &rest[pos + 1..];
+        }
+    }
+    false
+}
+
 pub fn matches_daemon_command(cmdline: &str, rec: &DaemonRecord) -> bool {
-    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
-    let has_mcpfs = tokens
-        .first()
-        .map(|bin| bin.contains("mcpfs"))
-        .unwrap_or(false);
-    let has_daemon = tokens.iter().any(|&tok| tok == "daemon" || tok == "_daemon");
-    if !has_mcpfs || !has_daemon {
+    let Some(parsed) = split_daemon_cmdline(cmdline) else {
+        return false;
+    };
+    if parsed.exe_part.is_empty()
+        || parsed.exe_part.contains(" /")
+        || parsed.exe_part.contains(" -")
+    {
         return false;
     }
-    if !rec.mount_point.is_empty() {
-        let mp = rec.mount_point.as_str();
-        let exact_match = tokens.iter().any(|&tok| {
-            tok == mp
-                || tok.strip_prefix("--mountpoint=") == Some(mp)
-                || tok.strip_prefix("--mount=") == Some(mp)
-        });
-        if !exact_match {
-            return false;
-        }
+    let bin_name = parsed
+        .exe_part
+        .rsplit('/')
+        .next()
+        .unwrap_or(parsed.exe_part);
+    if !bin_name.starts_with("mcpfs") {
+        return false;
+    }
+    if !rec.mount_point.is_empty() && !matches_mountpoint_flag(parsed.args_part, &rec.mount_point) {
+        return false;
     }
     true
 }
@@ -404,4 +517,85 @@ pub fn short_sha_or_dash(sha: &str) -> &str {
     } else {
         short_sha(sha)
     }
+}
+
+/// Redacts embedded credentials from URLs (`scheme://user:pass@host` ->
+/// `scheme://***@host`) and any raw mcpfs/artifacts/Bearer/Access tokens before
+/// logging or formatting errors.
+pub fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '\'' | '"' | ')' | '>' | ']'
+                )
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    redact_token_prefixes(&out)
+}
+
+fn redact_token_prefixes(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in ["art_v2_", "mcpfs_dev_"] {
+        out = redact_after_marker(&out, prefix, false);
+    }
+    for header_prefix in [
+        "Bearer ",
+        "Basic ",
+        "bearer ",
+        "basic ",
+        "Cf-Access-Jwt-Assertion: ",
+        "cf-access-jwt-assertion: ",
+        "token=",
+        "access_token=",
+        "claim_token=",
+    ] {
+        out = redact_after_marker(&out, header_prefix, true);
+    }
+    out
+}
+
+fn redact_after_marker(input: &str, marker: &str, keep_marker: bool) -> String {
+    let mut next = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(marker) {
+        next.push_str(&rest[..pos]);
+        let after_marker = if keep_marker {
+            next.push_str(marker);
+            &rest[pos + marker.len()..]
+        } else {
+            &rest[pos..]
+        };
+        let tok_end = after_marker
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '@' | '/' | '?' | '#' | ')' | '>' | ']' | ',' | ';' | '&'
+                    )
+            })
+            .unwrap_or(after_marker.len());
+        if tok_end > 0 {
+            next.push_str("[REDACTED]");
+        }
+        rest = &after_marker[tok_end..];
+    }
+    next.push_str(rest);
+    next
 }

@@ -1193,76 +1193,7 @@ impl WorkspaceRegistry {
     }
 }
 
-/// Redacts embedded credentials from URLs (`scheme://user:pass@host` ->
-/// `scheme://***@host`) and any raw mcpfs/artifacts tokens before logging or
-/// formatting subprocess errors.
-pub fn redact_url_credentials(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(scheme_pos) = rest.find("://") {
-        let after_scheme = scheme_pos + 3;
-        out.push_str(&rest[..after_scheme]);
-        let tail = &rest[after_scheme..];
-        let auth_end = tail
-            .find(|c: char| {
-                matches!(
-                    c,
-                    '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '\'' | '"' | ')' | '>' | ']'
-                )
-            })
-            .unwrap_or(tail.len());
-        let authority = &tail[..auth_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            out.push_str("***@");
-            out.push_str(&authority[at_pos + 1..]);
-        } else {
-            out.push_str(authority);
-        }
-        rest = &tail[auth_end..];
-    }
-    out.push_str(rest);
-    redact_token_prefixes(&out)
-}
-
-fn redact_token_prefixes(input: &str) -> String {
-    let mut out = input.to_string();
-    for prefix in ["art_v2_", "mcpfs_dev_"] {
-        out = redact_after_marker(&out, prefix, false);
-    }
-    for header_prefix in ["Bearer ", "Basic ", "bearer ", "basic "] {
-        out = redact_after_marker(&out, header_prefix, true);
-    }
-    out
-}
-
-fn redact_after_marker(input: &str, marker: &str, keep_marker: bool) -> String {
-    let mut next = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(marker) {
-        next.push_str(&rest[..pos]);
-        let after_marker = if keep_marker {
-            next.push_str(marker);
-            &rest[pos + marker.len()..]
-        } else {
-            &rest[pos..]
-        };
-        let tok_end = after_marker
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '\'' | '"' | '@' | '/' | '?' | '#' | ')' | '>' | ']' | ',' | ';'
-                    )
-            })
-            .unwrap_or(after_marker.len());
-        if tok_end > 0 {
-            next.push_str("[REDACTED]");
-        }
-        rest = &after_marker[tok_end..];
-    }
-    next.push_str(rest);
-    next
-}
+pub use crate::config::redact_url_credentials;
 
 async fn cleanup_stale_git_locks(git_dir: &Path) {
     for rel in ["index.lock", "HEAD.lock", "config.lock", "shallow.lock"] {

@@ -1,0 +1,351 @@
+// Formal model of Round-2 Rust daemon & client safety invariants:
+//   1. NFSv3 monotonic fileid-cookie readdir pagination under concurrent unlink/rename
+//   2. O_NOFOLLOW protection on NFSv3 SETATTR / CREATE against symlink escape
+//   3. Secret scanner staged type-change (T) & JSON-escape / UTF-16 blocking
+//   4. ApiClient Policy::none() preventing Bearer / Cf-Access-Jwt-Assertion redirect leaks
+//   5. Cross-process DaemonLifecycleLock (flock) serializing concurrent start/stop/restart
+
+type ReaddirPhase = Idle | Page1Done | Complete;
+
+type CursorEntry = Present | Unlinked | Renamed;
+
+type LockHolder = Unlocked | ProcA | ProcB;
+
+type StagedThreat = Clean | TypeChangeSymlink | JsonEscapedSecret;
+
+const GUARD_MONOTONIC_COOKIE: Bool;
+const GUARD_O_NOFOLLOW: Bool;
+const GUARD_STAGED_TYPE_CHANGE: Bool;
+const GUARD_NO_REDIRECT: Bool;
+const GUARD_LIFECYCLE_FLOCK: Bool;
+
+struct State {
+    readdir_phase: ReaddirPhase,
+    cursor_entry: CursorEntry,
+    readdir_truncated: Bool,
+    symlink_escaped: Bool,
+    staged_threat: StagedThreat,
+    unsafe_staged_committed: Bool,
+    redirect_token_leaked: Bool,
+    lock_holder: LockHolder,
+    active_lifecycle_ops: Int,
+    live_daemon_clobbered: Bool,
+}
+
+impl State {
+    action init() -> State {
+        Self {
+            readdir_phase: Idle,
+            cursor_entry: Present,
+            readdir_truncated: false,
+            symlink_escaped: false,
+            staged_threat: Clean,
+            unsafe_staged_committed: false,
+            redirect_token_leaked: false,
+            lock_holder: Unlocked,
+            active_lifecycle_ops: 0,
+            live_daemon_clobbered: false,
+        }
+    }
+
+    // 1. NFSv3 readdir monotonic cookie pagination
+
+    action readdir_page1(self) -> State {
+        require self.readdir_phase == Idle;
+        Self {
+            ..self,
+            readdir_phase: Page1Done,
+        }
+    }
+
+    action unlink_cursor_entry(self) -> State {
+        require self.readdir_phase == Page1Done;
+        require self.cursor_entry == Present;
+        Self {
+            ..self,
+            cursor_entry: Unlinked,
+        }
+    }
+
+    action rename_cursor_entry(self) -> State {
+        require self.readdir_phase == Page1Done;
+        require self.cursor_entry == Present;
+        Self {
+            ..self,
+            cursor_entry: Renamed,
+        }
+    }
+
+    action readdir_page2(self) -> State {
+        require self.readdir_phase == Page1Done;
+        if GUARD_MONOTONIC_COOKIE {
+            Self {
+                ..self,
+                readdir_phase: Complete,
+            }
+        } else if self.cursor_entry != Present {
+            Self {
+                ..self,
+                readdir_phase: Complete,
+                readdir_truncated: true,
+            }
+        } else {
+            Self {
+                ..self,
+                readdir_phase: Complete,
+            }
+        }
+    }
+
+    // 2. NFSv3 O_NOFOLLOW on SETATTR / CREATE
+
+    action setattr_on_symlink(self) -> State {
+        if GUARD_O_NOFOLLOW {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                symlink_escaped: true,
+            }
+        }
+    }
+
+    // 3. Secret scanner staged type-change (T) & JSON-escape
+
+    action stage_type_change_symlink(self) -> State {
+        require self.staged_threat == Clean;
+        Self {
+            ..self,
+            staged_threat: TypeChangeSymlink,
+        }
+    }
+
+    action stage_json_escaped_secret(self) -> State {
+        require self.staged_threat == Clean;
+        Self {
+            ..self,
+            staged_threat: JsonEscapedSecret,
+        }
+    }
+
+    action scan_and_commit_staged(self) -> State {
+        require self.staged_threat != Clean;
+        if GUARD_STAGED_TYPE_CHANGE {
+            Self {
+                ..self,
+                staged_threat: Clean,
+            }
+        } else if self.staged_threat == TypeChangeSymlink {
+            Self {
+                ..self,
+                staged_threat: Clean,
+                unsafe_staged_committed: true,
+            }
+        } else {
+            Self {
+                ..self,
+                staged_threat: Clean,
+            }
+        }
+    }
+
+    // 4. ApiClient redirect non-leakage
+
+    action api_receives_redirect(self) -> State {
+        if GUARD_NO_REDIRECT {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                redirect_token_leaked: true,
+            }
+        }
+    }
+
+    // 5. DaemonLifecycleLock (flock) mutual exclusion
+
+    action proc_a_begin_lifecycle(self) -> State {
+        require self.lock_holder != ProcA;
+        require !GUARD_LIFECYCLE_FLOCK || self.lock_holder == Unlocked;
+        let clobbered = !GUARD_LIFECYCLE_FLOCK && self.active_lifecycle_ops > 0;
+        Self {
+            ..self,
+            lock_holder: ProcA,
+            active_lifecycle_ops: self.active_lifecycle_ops + 1,
+            live_daemon_clobbered: self.live_daemon_clobbered || clobbered,
+        }
+    }
+
+    action proc_a_end_lifecycle(self) -> State {
+        require self.lock_holder == ProcA;
+        require self.active_lifecycle_ops > 0;
+        let next_ops = self.active_lifecycle_ops - 1;
+        let next_holder = if next_ops == 0 { Unlocked } else { ProcB };
+        Self {
+            ..self,
+            lock_holder: next_holder,
+            active_lifecycle_ops: next_ops,
+        }
+    }
+
+    action proc_b_begin_lifecycle(self) -> State {
+        require self.lock_holder != ProcB;
+        require !GUARD_LIFECYCLE_FLOCK || self.lock_holder == Unlocked;
+        let clobbered = !GUARD_LIFECYCLE_FLOCK && self.active_lifecycle_ops > 0;
+        Self {
+            ..self,
+            lock_holder: ProcB,
+            active_lifecycle_ops: self.active_lifecycle_ops + 1,
+            live_daemon_clobbered: self.live_daemon_clobbered || clobbered,
+        }
+    }
+
+    action proc_b_end_lifecycle(self) -> State {
+        require self.lock_holder == ProcB;
+        require self.active_lifecycle_ops > 0;
+        let next_ops = self.active_lifecycle_ops - 1;
+        let next_holder = if next_ops == 0 { Unlocked } else { ProcA };
+        Self {
+            ..self,
+            lock_holder: next_holder,
+            active_lifecycle_ops: next_ops,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.readdir_page1(),
+            self.unlink_cursor_entry(),
+            self.rename_cursor_entry(),
+            self.readdir_page2(),
+            self.setattr_on_symlink(),
+            self.stage_type_change_symlink(),
+            self.stage_json_escaped_secret(),
+            self.scan_and_commit_staged(),
+            self.api_receives_redirect(),
+            self.proc_a_begin_lifecycle(),
+            self.proc_a_end_lifecycle(),
+            self.proc_b_begin_lifecycle(),
+            self.proc_b_end_lifecycle(),
+        }
+    }
+
+    // Safety invariants
+
+    fn no_readdir_truncation(self) -> Bool {
+        !self.readdir_truncated
+    }
+
+    fn no_symlink_escape(self) -> Bool {
+        !self.symlink_escaped
+    }
+
+    fn no_unsafe_staged_commit(self) -> Bool {
+        !self.unsafe_staged_committed
+    }
+
+    fn no_redirect_token_leak(self) -> Bool {
+        !self.redirect_token_leaked
+    }
+
+    fn lifecycle_mutual_exclusion(self) -> Bool {
+        self.active_lifecycle_ops >= 0
+            && self.active_lifecycle_ops <= 1
+            && (self.lock_holder == Unlocked) == (self.active_lifecycle_ops == 0)
+    }
+
+    fn no_live_daemon_clobber(self) -> Bool {
+        !self.live_daemon_clobbered
+    }
+}
+
+model safe {
+    const GUARD_MONOTONIC_COOKIE = true;
+    const GUARD_O_NOFOLLOW = true;
+    const GUARD_STAGED_TYPE_CHANGE = true;
+    const GUARD_NO_REDIRECT = true;
+    const GUARD_LIFECYCLE_FLOCK = true;
+
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_readdir_truncation,
+        State::no_symlink_escape,
+        State::no_unsafe_staged_commit,
+        State::no_redirect_token_leak,
+        State::lifecycle_mutual_exclusion,
+        State::no_live_daemon_clobber,
+    ];
+    inductive = [
+        State::no_readdir_truncation,
+        State::no_symlink_escape,
+        State::no_unsafe_staged_commit,
+        State::no_redirect_token_leak,
+        State::lifecycle_mutual_exclusion,
+        State::no_live_daemon_clobber,
+    ];
+    deadlock = false;
+}
+
+model safe_unbounded {
+    const GUARD_MONOTONIC_COOKIE = true;
+    const GUARD_O_NOFOLLOW = true;
+    const GUARD_STAGED_TYPE_CHANGE = true;
+    const GUARD_NO_REDIRECT = true;
+    const GUARD_LIFECYCLE_FLOCK = true;
+
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_readdir_truncation,
+        State::no_symlink_escape,
+        State::no_unsafe_staged_commit,
+        State::no_redirect_token_leak,
+        State::lifecycle_mutual_exclusion,
+        State::no_live_daemon_clobber,
+    ];
+    inductive = [
+        State::no_readdir_truncation,
+        State::no_symlink_escape,
+        State::no_unsafe_staged_commit,
+        State::no_redirect_token_leak,
+        State::lifecycle_mutual_exclusion,
+        State::no_live_daemon_clobber,
+    ];
+    deadlock = false;
+}
+
+model bug_name_ordered_readdir_truncates {
+    ..safe;
+    const GUARD_MONOTONIC_COOKIE = false;
+    inductive = [];
+    expect = invariant(State::no_readdir_truncation);
+}
+
+model bug_path_setattr_follows_symlink {
+    ..safe;
+    const GUARD_O_NOFOLLOW = false;
+    inductive = [];
+    expect = invariant(State::no_symlink_escape);
+}
+
+model bug_staged_scan_misses_type_change {
+    ..safe;
+    const GUARD_STAGED_TYPE_CHANGE = false;
+    inductive = [];
+    expect = invariant(State::no_unsafe_staged_commit);
+}
+
+model bug_client_follows_redirect_leaks_token {
+    ..safe;
+    const GUARD_NO_REDIRECT = false;
+    inductive = [];
+    expect = invariant(State::no_redirect_token_leak);
+}
+
+model bug_concurrent_start_clobbers_live_daemon {
+    ..safe;
+    const GUARD_LIFECYCLE_FLOCK = false;
+    inductive = [];
+    expect = invariant(State::lifecycle_mutual_exclusion);
+}

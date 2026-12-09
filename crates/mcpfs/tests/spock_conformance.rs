@@ -20,12 +20,14 @@ use tempfile::TempDir;
 use mcpfs::client::{RpcForwarder, RpcRequest, RpcResponse, WorkspaceBootstrap, WorkspaceProvisioner};
 use mcpfs::fs::UnifiedVolumeFS;
 use mcpfs::gitrepo::{
-    ReadOnlyGitRepo, ReadOnlyRepoSpec, WorkspaceRegistry, WritableGitRepo, WritableRepoSpec,
+    ReadOnlyGitRepo, ReadOnlyRepoSpec, TreeSnapshot, WorkspaceRegistry, WritableGitRepo,
+    WritableRepoSpec,
 };
 use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
 
 const SPEC_PATH: &str = "../../specs/volume_mount.spock";
 const DAEMON_SPEC_PATH: &str = "../../specs/daemon_lifecycle.spock";
+const ROUND2_SPEC_PATH: &str = "../../specs/vfs_client_lifecycle.spock";
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -628,4 +630,202 @@ fn init_daemon_lifecycle_trace() -> Trace {
         "dropped_clean_write_on_shutdown": false,
     }));
     trace
+}
+
+#[test]
+fn spock_model_check_vfs_client_lifecycle_safe_in_process() {
+    spock_trace::assert_model_ok(ROUND2_SPEC_PATH, Some("safe"));
+}
+
+#[tokio::test]
+async fn runtime_trace_vfs_client_lifecycle_conforms_to_spec() {
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use mcpfs::client::ApiClient;
+    use mcpfs::config::DaemonLifecycleLock;
+    use mcpfs::secretscan::scan_staged_index;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let wt_dir = tmp.path().join("wt/skills");
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        Default::default(),
+    ));
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(60),
+        None,
+    ));
+    let vfs = UnifiedVolumeFS::new(servers_repo, skills_repo.clone(), ws_reg);
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    let trace = Trace::for_test("vfs_client_lifecycle_runtime").unwrap();
+    trace.init(json!({
+        "readdir_phase": "Idle",
+        "cursor_entry": "Present",
+        "readdir_truncated": false,
+        "symlink_escaped": false,
+        "staged_threat": "Clean",
+        "unsafe_staged_committed": false,
+        "redirect_token_leaked": false,
+        "lock_holder": "Unlocked",
+        "active_lifecycle_ops": 0,
+        "live_daemon_clobbered": false,
+    }));
+
+    // 1. Real monotonic readdir pagination across concurrent unlink.
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let (fid, _) = vfs
+            .create(skills_id, &name.as_bytes()[..].into(), empty_sattr())
+            .await
+            .unwrap();
+        vfs.write(fid, 0, b"clean\n").await.unwrap();
+    }
+    let p1 = vfs.readdir(skills_id, 0, 2).await.unwrap();
+    trace.step("readdir_page1", (), json!({ "readdir_phase": "Page1Done" }));
+    let cur_name = String::from_utf8_lossy(&p1.entries[1].name.0).to_string();
+    let cur_fid = p1.entries[1].fileid;
+    vfs.remove(skills_id, &cur_name.as_bytes()[..].into())
+        .await
+        .unwrap();
+    trace.step(
+        "unlink_cursor_entry",
+        (),
+        json!({ "cursor_entry": "Unlinked" }),
+    );
+    let p2 = vfs.readdir(skills_id, cur_fid, 10).await.unwrap();
+    assert_eq!(p2.entries.len(), 1);
+    trace.step(
+        "readdir_page2",
+        (),
+        json!({ "readdir_phase": "Complete", "readdir_truncated": false }),
+    );
+
+    // 2. Real O_NOFOLLOW setattr rejection on symlink.
+    let outside = tmp.path().join("outside.txt");
+    std::fs::write(&outside, "keep-me").unwrap();
+    let a_id = vfs.lookup(skills_id, &b"a.txt"[..].into()).await.unwrap();
+    std::fs::remove_file(wt_dir.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt_dir.join("a.txt")).unwrap();
+    let mut trunc = empty_sattr();
+    trunc.size = set_size3::size(0);
+    assert!(matches!(
+        vfs.setattr(a_id, trunc).await,
+        Err(nfsstat3::NFS3ERR_ACCES)
+    ));
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep-me");
+    trace.step(
+        "setattr_on_symlink",
+        (),
+        json!({ "symlink_escaped": false }),
+    );
+
+    // 3. Real staged type-change (T) caught by scan_staged_index.
+    std::fs::remove_file(wt_dir.join("a.txt")).unwrap();
+    std::fs::write(wt_dir.join("a.txt"), "tracked\n").unwrap();
+    skills_repo.mark_dirty();
+    skills_repo.flush_now().await.unwrap();
+    std::fs::remove_file(wt_dir.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt_dir.join("a.txt")).unwrap();
+    run_git_sync(&wt_dir, &["add", "-A"]);
+    trace.step(
+        "stage_type_change_symlink",
+        (),
+        json!({ "staged_threat": "TypeChangeSymlink" }),
+    );
+    assert!(!scan_staged_index(&wt_dir).unwrap().is_empty());
+    assert!(skills_repo.flush_now().await.is_err());
+    std::fs::remove_file(wt_dir.join("a.txt")).unwrap();
+    trace.step(
+        "scan_and_commit_staged",
+        (),
+        json!({ "staged_threat": "Clean", "unsafe_staged_committed": false }),
+    );
+
+    // 4. Real ApiClient 302 redirect refusal (Policy::none()).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let svc = service_fn(|_req: Request<Incoming>| async {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, "https://attacker.invalid/steal")
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap(),
+                )
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }
+    });
+    let client = ApiClient::new(format!("http://{addr}"), "acct", None).unwrap();
+    assert!(client.whoami().await.is_err());
+    trace.step(
+        "api_receives_redirect",
+        (),
+        json!({ "redirect_token_leaked": false }),
+    );
+
+    // 5. Real DaemonLifecycleLock (flock) mutual exclusion.
+    let lock_path = tmp.path().join("daemon.lock");
+    let guard_a = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    trace.step(
+        "proc_a_begin_lifecycle",
+        (),
+        json!({
+            "lock_holder": "ProcA",
+            "active_lifecycle_ops": 1,
+            "live_daemon_clobbered": false,
+        }),
+    );
+    assert!(
+        DaemonLifecycleLock::try_acquire_at(&lock_path)
+            .unwrap()
+            .is_none()
+    );
+    drop(guard_a);
+    trace.step(
+        "proc_a_end_lifecycle",
+        (),
+        json!({ "lock_holder": "Unlocked", "active_lifecycle_ops": 0 }),
+    );
+    let guard_b = DaemonLifecycleLock::acquire_at(&lock_path).unwrap();
+    trace.step(
+        "proc_b_begin_lifecycle",
+        (),
+        json!({
+            "lock_holder": "ProcB",
+            "active_lifecycle_ops": 1,
+            "live_daemon_clobbered": false,
+        }),
+    );
+    drop(guard_b);
+    trace.step(
+        "proc_b_end_lifecycle",
+        (),
+        json!({ "lock_holder": "Unlocked", "active_lifecycle_ops": 0 }),
+    );
+
+    trace.assert_conforms(ROUND2_SPEC_PATH, Some("safe"));
 }

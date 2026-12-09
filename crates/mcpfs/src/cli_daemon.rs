@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,13 +11,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use mcpfs::config::{
-    CliConfig, DaemonRecord, daemon_log_path, dashboard_url_for_config, default_mount_point,
-    default_socket_path, is_daemon_alive, launch_agent_path, load_config, load_daemon_record,
-    remove_daemon_record_if_pid, render_launch_agent_plist, save_config, servers_cache_dir,
-    worktrees_root_dir,
+    CliConfig, DaemonLifecycleLock, DaemonRecord, daemon_log_path, dashboard_url_for_config,
+    default_mount_point, default_socket_path, is_daemon_alive, launch_agent_path, load_config,
+    load_daemon_record, remove_daemon_record_if_pid, render_launch_agent_plist, save_config,
+    servers_cache_dir, worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
-use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
+use mcpfs::gitrepo::{DEFAULT_WRITE_DEBOUNCE, redact_url_credentials};
 use mcpfs::keychain::{default_token_store, token_account_for_config};
 use mcpfs::socket::{SocketClient, is_daemon_unavailable};
 use mcpfs::ui::CliUi;
@@ -176,9 +177,16 @@ pub(crate) async fn cmd_daemon_start(mountpoint: Option<PathBuf>) -> Result<()> 
     Ok(())
 }
 
+async fn acquire_lifecycle_lock_async() -> Result<DaemonLifecycleLock> {
+    tokio::task::spawn_blocking(DaemonLifecycleLock::acquire)
+        .await
+        .context("join daemon lifecycle lock task")?
+}
+
 pub(crate) async fn cmd_daemon_stop() -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs stop");
+    let _lifecycle_lock = acquire_lifecycle_lock_async().await?;
     let Ok(rec) = load_daemon_record() else {
         cleanup_orphan_stale_socket().await;
         ui.info("Mount service is not running.");
@@ -206,9 +214,12 @@ async fn cleanup_orphan_stale_socket() {
 pub(crate) async fn cmd_daemon_restart(mountpoint: Option<PathBuf>) -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs restart");
+    let _lifecycle_lock = acquire_lifecycle_lock_async().await?;
     let saved = load_saved_daemon_config(mountpoint)?;
     if let Ok(rec) = load_daemon_record() {
         let _ = stop_running_daemon_quiet(&rec).await;
+    } else {
+        cleanup_orphan_stale_socket().await;
     }
     ensure_mountpoint_dir(&saved.mount_point)?;
     let spinner = ui.spinner(&format!("Restarting {}...", saved.mount_point.display()));
@@ -288,7 +299,7 @@ pub(crate) fn cmd_logs() -> Result<()> {
     let path = daemon_log_path()?;
     let text = fs::read_to_string(&path)
         .with_context(|| format!("read service log {}", path.display()))?;
-    print!("{text}");
+    print!("{}", redact_url_credentials(&text));
     Ok(())
 }
 
@@ -356,6 +367,7 @@ fn daemon_options_for_config(cfg: &CliConfig, target_mount: PathBuf) -> Result<D
 }
 
 pub(crate) async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
+    let _lifecycle_lock = acquire_lifecycle_lock_async().await?;
     let target_mount = cfg
         .mount_point
         .as_deref()
@@ -408,11 +420,22 @@ pub(crate) async fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> 
             }
         }
     }
-    if !rec.mount_point.is_empty() {
-        unmount_volume(Path::new(&rec.mount_point));
-    }
-    if !rec.socket_path.is_empty() {
-        let _ = fs::remove_file(&rec.socket_path);
+    let replaced_by_live = load_daemon_record()
+        .ok()
+        .is_some_and(|cur| cur.pid != rec.pid && is_daemon_alive(&cur));
+    if !replaced_by_live {
+        if !rec.mount_point.is_empty() {
+            unmount_volume(Path::new(&rec.mount_point));
+        }
+        if !rec.socket_path.is_empty() {
+            let live_other_socket = SocketClient::new(PathBuf::from(&rec.socket_path))
+                .status()
+                .await
+                .is_ok_and(|st| st.pid != rec.pid);
+            if !live_other_socket {
+                let _ = fs::remove_file(&rec.socket_path);
+            }
+        }
     }
     remove_daemon_record_if_pid(rec.pid);
     Ok(())
@@ -479,12 +502,15 @@ fn spawn_background_daemon(opts: &DaemonOptions) -> Result<()> {
     };
     if let Some(parent) = log_path.parent() {
         fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&log_path)
         .with_context(|| format!("open log {}", log_path.display()))?;
+    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
     let log_err = log_file.try_clone()?;
 
     // Create a pipe so the child can signal READY synchronously without blind sleeps.
@@ -548,5 +574,5 @@ fn read_last_lines(path: &Path, count: usize) -> String {
     };
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(count);
-    lines[start..].join("\n")
+    redact_url_credentials(&lines[start..].join("\n"))
 }

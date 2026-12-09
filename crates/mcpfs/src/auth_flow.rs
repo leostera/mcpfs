@@ -16,10 +16,12 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use url::Url;
 
 const MAX_CALLBACK_REQUEST_BYTES: usize = 8 * 1024;
+const MAX_CONCURRENT_CALLBACK_CONNS: usize = 32;
+const CALLBACK_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 const HANDOFF_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -198,11 +200,17 @@ impl LoopbackAuthListener {
     /// Waits for `GET /callback?code=...&state=...` with a matching state nonce.
     /// Each accepted connection is handled concurrently so speculative idle
     /// browser sockets, `/favicon.ico`, and mismatched states never block the
-    /// valid callback connection.
+    /// valid callback connection. Non-winning connections are cancelled on exit
+    /// or timeout so no idle tasks leak on Ctrl+C or manual code entry.
     pub async fn wait_for_callback(self) -> Result<CapturedCallback> {
         let expected_state = Arc::new(self.expected_state);
         let (capture_tx, mut capture_rx) = oneshot::channel::<CapturedCallback>();
         let shared_tx = Arc::new(Mutex::new(Some(capture_tx)));
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACK_CONNS));
+        let cancel_idle = Arc::new(Notify::new());
+        let _cancel_guard = CancelIdleOnDrop {
+            cancel: Arc::clone(&cancel_idle),
+        };
 
         loop {
             tokio::select! {
@@ -210,16 +218,46 @@ impl LoopbackAuthListener {
                     return res.context("local sign-in callback listener closed");
                 }
                 accepted = self.listener.accept() => {
-                    let (stream, _) = accepted.context("accept local sign-in callback")?;
-                    spawn_callback_connection(
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(err) if is_transient_accept_error(&err) => continue,
+                        Err(err) => return Err(err).context("accept local sign-in callback"),
+                    };
+                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    spawn_callback_connection(CallbackConnArgs {
                         stream,
-                        Arc::clone(&expected_state),
-                        Arc::clone(&shared_tx),
-                    );
+                        expected_state: Arc::clone(&expected_state),
+                        shared_tx: Arc::clone(&shared_tx),
+                        cancel_idle: Arc::clone(&cancel_idle),
+                        permit,
+                    });
                 }
             }
         }
     }
+}
+
+struct CancelIdleOnDrop {
+    cancel: Arc<Notify>,
+}
+
+impl Drop for CancelIdleOnDrop {
+    fn drop(&mut self) {
+        self.cancel.notify_waiters();
+    }
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
 }
 
 struct CallbackParams {
@@ -318,26 +356,44 @@ fn validate_callback_request(
     Ok(params.code)
 }
 
-fn spawn_callback_connection(
+struct CallbackConnArgs {
     stream: TcpStream,
     expected_state: Arc<String>,
     shared_tx: Arc<Mutex<Option<oneshot::Sender<CapturedCallback>>>>,
-) {
+    cancel_idle: Arc<Notify>,
+    permit: OwnedSemaphorePermit,
+}
+
+fn spawn_callback_connection(args: CallbackConnArgs) {
+    let CallbackConnArgs {
+        stream,
+        expected_state,
+        shared_tx,
+        cancel_idle,
+        permit,
+    } = args;
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let conn_done_slot = Arc::new(Mutex::new(Some(done_rx)));
+    let captured_won = Arc::new(AtomicBool::new(false));
+    let won_for_service = Arc::clone(&captured_won);
+    let won_notify = Arc::new(Notify::new());
+    let won_notify_service = Arc::clone(&won_notify);
 
     tokio::spawn(async move {
+        let _permit = permit;
         let service = service_fn(move |req: Request<Incoming>| {
             let expected = Arc::clone(&expected_state);
             let tx_slot = Arc::clone(&shared_tx);
             let done_slot = Arc::clone(&conn_done_slot);
+            let won_flag = Arc::clone(&won_for_service);
+            let won_sig = Arc::clone(&won_notify_service);
             async move {
                 let code = match validate_callback_request(&req, &expected) {
                     Ok(c) => c,
                     Err(resp) => return Ok::<_, Infallible>(resp),
                 };
                 let Some(tx) = tx_slot.lock().expect("callback slot lock").take() else {
-                    return Ok(html_response(StatusCode::OK, SUCCESS_HTML));
+                    return Ok(html_response(StatusCode::GONE, INVALID_HTML));
                 };
                 let conn_done = done_slot.lock().expect("conn done lock").take();
                 let (reply_tx, reply_rx) = oneshot::channel::<CallbackReply>();
@@ -349,8 +405,10 @@ fn spawn_callback_connection(
                     },
                 };
                 if tx.send(captured).is_err() {
-                    return Ok(html_response(StatusCode::OK, SUCCESS_HTML));
+                    return Ok(html_response(StatusCode::GONE, INVALID_HTML));
                 }
+                won_flag.store(true, Ordering::Release);
+                won_sig.notify_waiters();
                 let resp = match tokio::time::timeout(HANDOFF_WAIT_TIMEOUT, reply_rx).await {
                     Ok(Ok(CallbackReply::Redirect(url))) => redirect_response(&url),
                     Ok(Ok(CallbackReply::SuccessHtml)) | Ok(Err(_)) | Err(_) => {
@@ -361,14 +419,25 @@ fn spawn_callback_connection(
             }
         });
 
-        let _ = tokio::time::timeout(
-            HANDOFF_WAIT_TIMEOUT + HANDOFF_FLUSH_TIMEOUT,
-            server_http1::Builder::new()
-                .keep_alive(false)
-                .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
-                .serve_connection(TokioIo::new(stream), service),
-        )
-        .await;
+        let conn = server_http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
+            .serve_connection(TokioIo::new(stream), service);
+        tokio::pin!(conn);
+
+        let header_deadline = tokio::time::sleep(CALLBACK_HEADER_TIMEOUT);
+        tokio::pin!(header_deadline);
+
+        let continue_for_handoff = tokio::select! {
+            _ = &mut conn => false,
+            () = won_notify.notified() => true,
+            () = cancel_idle.notified(), if !captured_won.load(Ordering::Acquire) => false,
+            () = &mut header_deadline, if !captured_won.load(Ordering::Acquire) => false,
+        };
+        if continue_for_handoff {
+            let _ = tokio::time::timeout(HANDOFF_WAIT_TIMEOUT + HANDOFF_FLUSH_TIMEOUT, &mut conn)
+                .await;
+        }
         let _ = done_tx.send(());
     });
 }

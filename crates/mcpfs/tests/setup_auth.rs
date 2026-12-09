@@ -1640,3 +1640,227 @@ async fn loopback_callback_not_blocked_by_idle_preconnect_and_escapes_redirect_h
         "expected HTML-escaped href in fallback body: {body}"
     );
 }
+
+#[tokio::test]
+async fn round2_api_client_refuses_redirects_sanitizes_html_and_times_out() {
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    // 1. Secondary "attacker" server that records if ANY redirected request ever arrives.
+    let evil_hits = Arc::new(AtomicUsize::new(0));
+    let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evil_addr = evil_listener.local_addr().unwrap();
+    let evil_hits_srv = evil_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = evil_listener.accept().await {
+            let hits = evil_hits_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from("ok")))) }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Primary mock upstream returning:
+    //    - /api/whoami -> 302 to evil server
+    //    - /api/servers -> 302 to cloudflareaccess.com login
+    //    - /api/workspaces -> 502 with huge HTML page
+    //    - /api/bootstrap -> 500 plain text echoing a Bearer token
+    //    - /api/sync -> stalled response (never replies within 150ms)
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let evil_url = format!("http://{evil_addr}/steal");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = primary_listener.accept().await {
+            let evil_target = evil_url.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let target = evil_target.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if path == "/api/whoami" {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(header::LOCATION, target)
+                                    .body(Full::new(bytes::Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        if path == "/api/servers" {
+                            return Ok(Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(
+                                    header::LOCATION,
+                                    "https://team.cloudflareaccess.com/cdn-cgi/access/login/mcpfs",
+                                )
+                                .body(Full::new(bytes::Bytes::new()))
+                                .unwrap());
+                        }
+                        if path == "/api/workspaces" {
+                            let huge_html = format!(
+                                "<!DOCTYPE html><html><head><title>502</title></head><body>{}</body></html>",
+                                "x".repeat(4096)
+                            );
+                            return Ok(Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(Full::new(bytes::Bytes::from(huge_html)))
+                                .unwrap());
+                        }
+                        if path == "/api/bootstrap" {
+                            return Ok(Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(Full::new(bytes::Bytes::from(
+                                    "upstream failed with Bearer mcpfs_dev_abc.secret12345678901234",
+                                )))
+                                .unwrap());
+                        }
+                        if path == "/api/sync" {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            return Ok(Response::new(Full::new(bytes::Bytes::from("{}"))));
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(bytes::Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let store = Arc::new(MemoryTokenStore::default());
+    store
+        .save("test-acct", &SecretToken::new("mcpfs_dev_test.secret1234567890"))
+        .unwrap();
+    let client = ApiClient::with_timeout(
+        format!("http://{primary_addr}"),
+        "test-acct",
+        Some(store),
+        Duration::from_millis(250),
+    )
+    .unwrap();
+
+    // Redirect to evil host MUST be refused with 0 hits to evil server!
+    let err = client.whoami().await.unwrap_err();
+    let api_err = err.downcast_ref::<ApiHttpError>().expect("expected ApiHttpError");
+    assert_eq!(api_err.status, 302);
+    assert_eq!(api_err.code.as_deref(), Some("unexpected_redirect"));
+    assert_eq!(
+        evil_hits.load(Ordering::SeqCst),
+        0,
+        "ApiClient MUST NOT follow redirects and leak Bearer token"
+    );
+
+    // Redirect to Cloudflare Access login is classified cleanly.
+    let err = client.list_servers().await.unwrap_err();
+    let api_err = err.downcast_ref::<ApiHttpError>().expect("expected ApiHttpError");
+    assert!(api_err.requires_cf_access());
+
+    // HTML error body is summarized compactly without raw HTML markup.
+    let err = client.list_workspaces().await.unwrap_err();
+    let api_err = err.downcast_ref::<ApiHttpError>().expect("expected ApiHttpError");
+    assert_eq!(api_err.status, 502);
+    assert!(
+        api_err.message.contains("HTML error page") && !api_err.message.contains("<html>"),
+        "expected sanitized HTML error summary, got: {}",
+        api_err.message
+    );
+
+    // Plain-text error echoing a token is redacted.
+    let err = client.bootstrap().await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        !msg.contains("secret12345678901234"),
+        "token leaked in error message: {msg}"
+    );
+
+    // Stalled upstream hits timeout promptly.
+    let start = std::time::Instant::now();
+    assert!(client.sync(mcpfs::client::SyncMode::Blocking).await.is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "stalled upstream request did not respect timeout"
+    );
+}
+
+#[tokio::test]
+async fn round2_loopback_listener_timeout_cleans_idle_conns_and_late_callback_returns_410() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = LoopbackAuthListener::bind().await.unwrap();
+    let callback_url = listener.callback_url().to_string();
+    let addr = url::Url::parse(&callback_url)
+        .unwrap()
+        .socket_addrs(|| None)
+        .unwrap()[0];
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let mut stdin = StdinLineReader::from_reader(ChannelBufReader {
+        rx,
+        buf: Vec::new(),
+        pos: 0,
+    });
+
+    let race = tokio::spawn(async move {
+        wait_for_auth_code(listener, &mut stdin, Duration::from_secs(5)).await
+    });
+
+    // Open an idle preconnect socket; after manual input wins, the idle socket MUST be closed promptly!
+    let mut idle_sock = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Paste code via stdin so manual input wins the race.
+    tx.send("654321\n".to_string()).unwrap();
+
+    let source = race.await.unwrap().unwrap();
+    assert_eq!(source.code(), "654321");
+    assert!(!source.is_callback());
+
+    // The idle preconnect socket must see EOF immediately (cancelled on listener exit), not hang 185s!
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_millis(500), idle_sock.read(&mut buf))
+        .await
+        .expect("idle socket was not cleaned up when auth race ended")
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF on cancelled idle preconnect socket");
+
+    // Also verify a duplicate/second valid callback on a live listener gets 410 Gone (not 200 OK).
+    let listener2 = LoopbackAuthListener::bind().await.unwrap();
+    let cb2 = listener2.callback_url().to_string();
+    let st2 = listener2.state().to_string();
+    let wait2 = tokio::spawn(async move { listener2.wait_for_callback().await });
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url2 = format!("{cb2}?code=111222&state={st2}");
+    let first_req = tokio::spawn({
+        let h = http.clone();
+        let u = url2.clone();
+        async move { h.get(u).send().await.unwrap() }
+    });
+    let captured = wait2.await.unwrap().unwrap();
+    assert_eq!(captured.code, "111222");
+    captured.handoff.finish_success_page().await;
+    assert_eq!(first_req.await.unwrap().status(), 200);
+    // Listener is now dropped so further connections are refused cleanly (no dangling port!).
+    assert!(http.get(&url2).send().await.is_err());
+    drop(tx);
+}
