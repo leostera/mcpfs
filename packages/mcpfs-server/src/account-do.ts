@@ -1024,6 +1024,20 @@ export class AccountDO extends DurableObject<Env> {
         }
       }
 
+      // Write-ahead durable sync: enqueue follow-up sync BEFORE committing the server
+      // row so even an abrupt DO eviction / output-gate break right after commit still
+      // converges Artifacts + tool_catalog automatically on the next alarm tick.
+      const preCommitMeta = readAccountMetaRow(this.ctx.storage.sql);
+      if (preCommitMeta) {
+        await scheduleFollowupSyncOp(
+          this.ops,
+          userId,
+          preCommitMeta.user_slug,
+          preCommitMeta.config_version + 1,
+          params.selfOrigin,
+        );
+      }
+
       const updatedAt = new Date(now).toISOString();
       let generation: number;
       if (existingRow) {
@@ -1798,6 +1812,14 @@ async function reconcileAccountDurability(
   // absent or wedged >60s in the past (e.g. after an output-gate break).
   const isImminentWakeup = alarmAt !== null && alarmAt >= now - 60_000 && alarmAt <= now + 5_000;
   if (alarmAt === null || alarmAt < now - 60_000) {
+    // Immediately purge already-expired rows that missed their alarm during an outage/eviction,
+    // and clear any wedged past physical alarm so DurabilityScheduler re-arms a fresh future alarm.
+    storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", now);
+    storage.sql.exec("DELETE FROM call_log WHERE at_ms <= ?", now - CALL_LOG_RETENTION_MS);
+    pruneExpiredPendingOAuthRows(storage.sql, now);
+    if (alarmAt !== null && alarmAt < now - 60_000) {
+      await storage.deleteAlarm();
+    }
     await rescheduleAccountAlarms(storage.sql, alarms, "all");
   } else if (!isImminentWakeup) {
     await healFailedMaintenanceAlarms(storage.sql, alarms);
