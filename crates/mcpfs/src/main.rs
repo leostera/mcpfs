@@ -18,9 +18,10 @@ use mcpfs::client::{
 };
 use mcpfs::config::{
     CliConfig, DEFAULT_SERVER_URL, DaemonRecord, ResourceKind, ServerOrigin, daemon_log_path,
-    default_mount_point, default_socket_path, is_daemon_alive, launch_agent_path, load_config,
-    load_daemon_record, remove_config, remove_daemon_record, render_launch_agent_plist,
-    resolve_server_url, save_config, servers_cache_dir, validate_name, worktrees_root_dir,
+    default_account_url, default_mount_point, default_socket_path, is_daemon_alive,
+    launch_agent_path, load_config, load_daemon_record, remove_config, remove_daemon_record,
+    render_launch_agent_plist, resolve_server_url, save_config, servers_cache_dir, validate_name,
+    worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
@@ -43,7 +44,7 @@ struct Cli {
 
 #[derive(Args)]
 struct SetupArgs {
-    /// Server URL (defaults to https://mcpfs.leostera.dev)
+    /// Server URL (defaults to https://mcpfs.xyz)
     #[arg(long, env = "MCPFS_SERVER", default_value = DEFAULT_SERVER_URL)]
     server: String,
     /// Email address to sign in with
@@ -542,7 +543,7 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     }
 
     let resolved_account_url = if account_url.trim().is_empty() {
-        format!("{server_origin}/u/{username}")
+        default_account_url(ServerOrigin(&server_origin), &username)
     } else {
         resolve_server_url(ServerOrigin(&server_origin), &account_url)
     };
@@ -736,6 +737,18 @@ async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
     spawn_background_daemon(&opts)
 }
 
+fn print_server_sign_in_prompt(worker_url: &str, name: &str, sign_in_url: Option<&str>) {
+    match sign_in_url {
+        Some(raw) => {
+            let resolved = resolve_server_url(ServerOrigin(worker_url), raw);
+            println!("  Sign in to connect {name}: {resolved}");
+        }
+        None => {
+            println!("  Sign in required to connect {name}.");
+        }
+    }
+}
+
 async fn cmd_add(
     name: &str,
     mcp_url: &str,
@@ -764,14 +777,37 @@ async fn cmd_add(
     } else {
         SyncPolicy::SyncNow
     };
-    let res = client
+    let res = match client
         .add_server(AddServerRequest {
             name,
             server_url: mcp_url,
             headers: &headers,
             sync_policy,
         })
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
+                && http_err.needs_sign_in()
+            {
+                println!("✓ Added {name} ({mcp_url}) [sign-in required]");
+                print_server_sign_in_prompt(
+                    &cfg.worker_url,
+                    name,
+                    http_err.sign_in_url.as_deref(),
+                );
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
+
+    if res.needs_sign_in() {
+        println!("✓ Added {} ({}) [sign-in required]", res.server.name, res.server.url);
+        print_server_sign_in_prompt(&cfg.worker_url, &res.server.name, res.clean_sign_in_url());
+        return Ok(());
+    }
 
     let auth_tag = if res.server.has_headers { " [auth]" } else { "" };
     println!("✓ Added {} ({}){}", res.server.name, res.server.url, auth_tag);
@@ -804,8 +840,20 @@ async fn cmd_list() -> Result<()> {
         return Ok(());
     }
     for srv in &res.servers {
-        let auth_tag = if srv.has_headers { " [auth]" } else { "" };
-        println!("{:<16} {}{}", srv.name, srv.url, auth_tag);
+        let tag = if srv.needs_sign_in() {
+            " [sign-in required]"
+        } else if srv.has_headers {
+            " [auth]"
+        } else {
+            ""
+        };
+        println!("{:<16} {}{}", srv.name, srv.url, tag);
+        if srv.needs_sign_in()
+            && let Some(raw_url) = srv.clean_sign_in_url()
+        {
+            let resolved = resolve_server_url(ServerOrigin(&cfg.worker_url), raw_url);
+            println!("  sign in: {resolved}");
+        }
     }
     Ok(())
 }
@@ -818,7 +866,22 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
     } else {
         SyncMode::Blocking
     };
-    let res = client.sync(mode).await?;
+    let res = match client.sync(mode).await {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
+                && http_err.needs_sign_in()
+            {
+                print_server_sign_in_prompt(
+                    &cfg.worker_url,
+                    "your server",
+                    http_err.sign_in_url.as_deref(),
+                );
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
     if let Some(op_id) = &res.operation_id
         && !op_id.is_empty()
     {

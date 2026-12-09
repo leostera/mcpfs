@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub const KEYCHAIN_SERVICE: &str = "dev.leostera.mcpfs";
 pub const LAUNCH_AGENT_LABEL: &str = "dev.leostera.mcpfsd";
 pub const DEFAULT_DARWIN_MOUNTPOINT: &str = "/Volumes/mcpfs";
-pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.leostera.dev";
+pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.xyz";
 
 /// Non-secret CLI configuration stored at `~/.config/mcpfs/config.json` (mode 0600).
 /// Device credentials are NEVER written here; they live exclusively in `TokenStore`.
@@ -48,6 +48,19 @@ pub fn resolve_server_url(origin: ServerOrigin<'_>, raw: &str) -> String {
     } else {
         format!("{origin}/{trimmed}")
     }
+}
+
+/// Builds the default display URL for an account when the server omits `accountUrl`.
+/// Uses `https://<username>.mcpfs.xyz` for the hosted `mcpfs.xyz` origin, and falls
+/// back to `<origin>/u/<username>` for local or custom self-hosted origins.
+pub fn default_account_url(origin: ServerOrigin<'_>, username: &str) -> String {
+    let trimmed = origin.0.trim_end_matches('/');
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && matches!(parsed.host_str(), Some("mcpfs.xyz" | "www.mcpfs.xyz"))
+    {
+        return format!("https://{username}.mcpfs.xyz");
+    }
+    format!("{trimmed}/u/{username}")
 }
 
 /// Metadata tracking the single persistent `mcpfsd` daemon process.

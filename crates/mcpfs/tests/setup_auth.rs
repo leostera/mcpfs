@@ -16,7 +16,10 @@ use mcpfs::client::{
     ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse, RpcForwarder, RpcRequest,
     UsernameClaimCompletion,
 };
-use mcpfs::config::{CliConfig, ServerOrigin, resolve_server_url};
+use mcpfs::config::{
+    CliConfig, DEFAULT_SERVER_URL, ServerOrigin, default_account_url, resolve_server_url,
+    save_config,
+};
 use mcpfs::keychain::{MemoryTokenStore, SecretToken, TokenStore};
 
 struct MockAuthServer {
@@ -222,8 +225,53 @@ async fn handle_mock_request(
                     200,
                     json!({
                         "servers": [
-                            { "name": "linear", "url": "https://mcp.linear.app/mcp", "hasHeaders": true }
+                            {
+                                "name": "linear",
+                                "url": "https://mcp.linear.app/mcp",
+                                "hasHeaders": false,
+                                "code": "needs_sign_in",
+                                "signInUrl": "/api/oauth/linear/start"
+                            },
+                            {
+                                "name": "github",
+                                "url": "https://api.githubcopilot.com/mcp",
+                                "hasHeaders": true
+                            }
                         ]
+                    }),
+                )
+            }
+        }
+        ("POST", "/api/servers/linear") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    200,
+                    json!({
+                        "code": "needs_sign_in",
+                        "signInUrl": "/api/oauth/linear/start",
+                        "server": {
+                            "name": "linear",
+                            "url": "https://mcp.linear.app/mcp",
+                            "hasHeaders": false,
+                            "code": "needs_sign_in",
+                            "signInUrl": "/api/oauth/linear/start"
+                        }
+                    }),
+                )
+            }
+        }
+        ("POST", "/api/servers/notion") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    401,
+                    json!({
+                        "error": "sign in required",
+                        "code": "needs_sign_in",
+                        "signInUrl": "https://alice.mcpfs.xyz/oauth/notion/start"
                     }),
                 )
             }
@@ -263,16 +311,22 @@ fn state_nonce_and_code_normalization() {
     assert_eq!(normalize_pasted_code("123-456"), "123456");
     assert_eq!(normalize_pasted_code("   \n"), "");
 
+    assert_eq!(DEFAULT_SERVER_URL, "https://mcpfs.xyz");
     assert_eq!(
-        resolve_server_url(ServerOrigin("https://mcpfs.leostera.dev/"), "/u/leo/"),
-        "https://mcpfs.leostera.dev/u/leo"
+        default_account_url(ServerOrigin("https://mcpfs.xyz"), "leo"),
+        "https://leo.mcpfs.xyz"
     );
     assert_eq!(
-        resolve_server_url(
-            ServerOrigin("https://mcpfs.leostera.dev"),
-            "https://custom.example/u/leo/"
-        ),
-        "https://custom.example/u/leo"
+        default_account_url(ServerOrigin("http://127.0.0.1:8787"), "leo"),
+        "http://127.0.0.1:8787/u/leo"
+    );
+    assert_eq!(
+        resolve_server_url(ServerOrigin("https://mcpfs.xyz/"), "/api/oauth/linear/start/"),
+        "https://mcpfs.xyz/api/oauth/linear/start"
+    );
+    assert_eq!(
+        resolve_server_url(ServerOrigin("https://mcpfs.xyz"), "https://leo.mcpfs.xyz/"),
+        "https://leo.mcpfs.xyz"
     );
 }
 
@@ -467,7 +521,9 @@ async fn auth_contract_and_direct_api_routing() {
     assert_eq!(who.user_id, "alice");
 
     let list = authed.list_servers().await.unwrap();
-    assert_eq!(list.servers.len(), 1);
+    assert_eq!(list.servers.len(), 2);
+    assert!(list.servers[0].needs_sign_in());
+    assert!(!list.servers[1].needs_sign_in());
 
     let rpc_resp = authed
         .call_rpc(&RpcRequest {
@@ -724,4 +780,105 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
         "mcpfs setup failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(stdout.contains(&format!("✓ Signed in as alice ({}/u/alice)", srv.base_url)));
+}
+
+#[tokio::test]
+async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
+    let srv = start_mock_auth_server(MockUserMode::ExistingUser).await;
+    let xdg = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_mcpfs");
+
+    let cfg = CliConfig {
+        worker_url: srv.base_url.clone(),
+        account_url: Some("https://alice.mcpfs.xyz".into()),
+        user_id: Some("alice".into()),
+        device_id: Some("dev_alice".into()),
+        device_name: Some("macbook".into()),
+        mount_point: Some("/Volumes/mcpfs".into()),
+    };
+    let cfg_dir = xdg.path().join("mcpfs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.json");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let _ = save_config; // keep helper referenced for type checks
+
+    // 1. `mcpfs add` handling 200 OK + code: "needs_sign_in" with relative signInUrl
+    let xdg_path = xdg.path().to_path_buf();
+    let add_linear = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["add", "linear", "https://mcp.linear.app/mcp"])
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let add_linear_out = String::from_utf8_lossy(&add_linear.stdout);
+    assert!(
+        add_linear.status.success(),
+        "mcpfs add linear failed: {}",
+        String::from_utf8_lossy(&add_linear.stderr)
+    );
+    assert!(add_linear_out.contains("[sign-in required]"));
+    assert!(add_linear_out.contains(&format!(
+        "Sign in to connect linear: {}/api/oauth/linear/start",
+        srv.base_url
+    )));
+
+    // 2. `mcpfs add` handling 401 + code: "needs_sign_in" with absolute signInUrl
+    let xdg_path = xdg.path().to_path_buf();
+    let add_notion = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["add", "notion", "https://mcp.notion.com/mcp"])
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let add_notion_out = String::from_utf8_lossy(&add_notion.stdout);
+    assert!(
+        add_notion.status.success(),
+        "mcpfs add notion failed: {}",
+        String::from_utf8_lossy(&add_notion.stderr)
+    );
+    assert!(add_notion_out.contains("[sign-in required]"));
+    assert!(add_notion_out.contains(
+        "Sign in to connect notion: https://alice.mcpfs.xyz/oauth/notion/start"
+    ));
+
+    // 3. `mcpfs ls` renders [sign-in required] + resolved sign-in URL cleanly
+    let xdg_path = xdg.path().to_path_buf();
+    let ls_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .arg("ls")
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(
+        ls_out.status.success(),
+        "mcpfs ls failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    assert!(ls_stdout.contains("linear"));
+    assert!(ls_stdout.contains("[sign-in required]"));
+    assert!(ls_stdout.contains(&format!("sign in: {}/api/oauth/linear/start", srv.base_url)));
+    assert!(ls_stdout.contains("github"));
+    assert!(ls_stdout.contains("[auth]"));
+
+    // Verify ZERO infrastructure jargon in add/ls output
+    let combined = format!("{add_linear_out}\n{add_notion_out}\n{ls_stdout}").to_ascii_lowercase();
+    for forbidden in ["cloudflare", "artifacts", "durable object", "worker", "mcpfsd", "http 401"] {
+        assert!(
+            !combined.contains(forbidden),
+            "CLI output must not leak {forbidden:?}:\n{combined}"
+        );
+    }
 }

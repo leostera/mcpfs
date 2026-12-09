@@ -18,6 +18,14 @@ use crate::keychain::{TokenStore, token_account_for_config};
 pub struct ApiHttpError {
     pub status: u16,
     pub message: String,
+    pub code: Option<String>,
+    pub sign_in_url: Option<String>,
+}
+
+impl ApiHttpError {
+    pub fn needs_sign_in(&self) -> bool {
+        self.code.as_deref() == Some("needs_sign_in")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +146,34 @@ pub struct ServerInfo {
     pub has_headers: bool,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub auth_status: Option<String>,
+    #[serde(default)]
+    pub sign_in_url: Option<String>,
+}
+
+impl ServerInfo {
+    pub fn needs_sign_in(&self) -> bool {
+        self.code.as_deref() == Some("needs_sign_in")
+            || self.status.as_deref() == Some("needs_sign_in")
+            || self.auth_status.as_deref() == Some("needs_sign_in")
+            || self
+                .sign_in_url
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    pub fn clean_sign_in_url(&self) -> Option<&str> {
+        self.sign_in_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +222,32 @@ pub struct AddServerResponse {
     pub server: ServerInfo,
     #[serde(default)]
     pub sync: Option<SyncRecord>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub sign_in_url: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl AddServerResponse {
+    pub fn needs_sign_in(&self) -> bool {
+        self.code.as_deref() == Some("needs_sign_in")
+            || self.server.needs_sign_in()
+            || self
+                .sign_in_url
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    pub fn clean_sign_in_url(&self) -> Option<&str> {
+        self.sign_in_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.server.clean_sign_in_url())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,17 +649,38 @@ impl RpcForwarder for ApiClient {
 }
 
 fn format_api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
-    let message = if let Ok(val) = serde_json::from_slice::<Value>(bytes)
-        && let Some(msg) = val.get("error").and_then(Value::as_str)
-        && !msg.is_empty()
-    {
-        msg.to_string()
-    } else {
-        String::from_utf8_lossy(bytes).trim().to_string()
-    };
+    let parsed = serde_json::from_slice::<Value>(bytes).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let sign_in_url = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("signInUrl")
+                .or_else(|| v.get("sign_in_url"))
+                .or_else(|| v.get("authorizeUrl"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.get("error").or_else(|| v.get("message")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).trim().to_string());
     anyhow::Error::new(ApiHttpError {
         status: status.as_u16(),
         message,
+        code,
+        sign_in_url,
     })
 }
 

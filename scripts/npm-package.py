@@ -43,9 +43,9 @@ def manifest(version: str, include_license: bool = False) -> dict:
     return {
         "name": "mcpfs-cli",
         "version": version,
-        "description": "Mount MCP servers, skills, and workspaces as a native filesystem powered by Cloudflare Artifacts",
+        "description": "Mount your MCP servers, skills, and workspaces as local files",
         "license": "MIT",
-        "homepage": "https://mcpfs.leostera.dev",
+        "homepage": "https://mcpfs.xyz",
         "repository": {"type": "git", "url": "git+https://github.com/leostera/mcpfs.git"},
         "bugs": "https://github.com/leostera/mcpfs/issues",
         "keywords": ["mcp", "nfs", "cloudflare", "artifacts", "agents", "code-mode", "cli"],

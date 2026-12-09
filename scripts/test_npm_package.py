@@ -57,6 +57,7 @@ class NpmPackage(unittest.TestCase):
             manifest = json.loads((package / "package.json").read_text())
             self.assertEqual(manifest["name"], "mcpfs-cli")
             self.assertEqual(manifest["version"], "0.2.0")
+            self.assertEqual(manifest["homepage"], "https://mcpfs.xyz")
             self.assertEqual(manifest["bin"], {"mcpfs": "bin/mcpfs.js"})
             self.assertEqual(manifest["scripts"], {"postinstall": "node install.js"})
             self.assertNotIn("dependencies", manifest)
