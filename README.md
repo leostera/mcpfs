@@ -1,83 +1,99 @@
 # mcpfs
 
-**Use every MCP server as plain TypeScript files on `/Volumes/mcpfs/` — zero schema bloat, zero secrets on your machine.**
+Use `mcpfs-cli` to give your agents `mcpfs` tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.
 
-`mcpfs` implements Anthropic's [Code execution with MCP](https://www.anthropic.com/engineering/code-execution-with-mcp) pattern as a hosted service on **Cloudflare Artifacts**, **Workers**, and **Durable Objects**.
-
-Instead of stuffing 50,000+ tokens of MCP tool definitions into every agent prompt — and copying OAuth tokens and API keys across laptops, containers, and sandboxes — you register each MCP server once on Cloudflare and mount your account at `/Volumes/mcpfs/`.
+Mount all your remote MCP servers as typed TypeScript files under `/Volumes/mcpfs/` for local coding agents — or plug one personal MCP URL (`https://<username>.mcpfs.xyz/mcp`) into hosted and filesystem-less agents.
 
 ## Quickstart
 
+Run one command to sign in, install the bundled agent skill, mount `/Volumes/mcpfs/`, and open your personal apps dashboard:
+
 ```bash
 npx mcpfs-cli setup
+```
+
+During setup:
+1. Enter your email and confirm via the 1-click link or 6-digit code.
+2. Claim your username (`https://<username>.mcpfs.xyz`) on first sign-in.
+3. `mcpfs` automatically installs its bundled agent skill (`mcpfs skill`), mounts `/Volumes/mcpfs/`, and opens **`https://<username>.mcpfs.xyz/apps`** so you can connect MCP apps (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or any custom MCP) in one click.
+
+You can also connect any MCP server directly from your terminal:
+
+```bash
 mcpfs add linear https://mcp.linear.app/mcp
 ```
 
-Now any coding agent (Pi, Claude Code, Codex, Cursor, or a Cloudflare Sandbox) can discover tools with `ls` / `cat` and call them in plain TypeScript:
+Then any coding agent executes typed modules from `/Volumes/mcpfs/servers/` via `codemode` — filtering and composing in code instead of flooding context with huge tool schemas or raw payloads:
 
 ```ts
-import linear from "/Volumes/mcpfs/servers/linear";
+import linear from "/Volumes/mcpfs/servers/linear/index.ts";
 
 const urgent = (await linear.listIssues({ team: "ENG" }))
   .filter((issue) => issue.priority <= 2);
 
-console.log(urgent.slice(0, 5));
+return urgent.slice(0, 5);
 ```
 
-No MCP client config in your agent. No intermediate 10,000-row payloads flooding context. No Linear API key on your laptop.
+## Works with every agent runtime
+
+- **Local coding agents** (Pi, Claude Code, Codex, Cursor): mount `/Volumes/mcpfs/` (`servers/`, `skills/`, `workspace/<task>/`) and execute typed server modules via `codemode`. On Linux, CI, or sandboxes without a mount, plain `git clone` gives you the same files.
+- **Hosted & filesystem-less agents** (Cloudflare Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT): connect one single personal MCP URL — **`https://<username>.mcpfs.xyz/mcp`** — exposing:
+  - Tool discovery & execution: `search_tools`, `describe_tool`, `call_tool`
+  - Server management: `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `sync_mcp_servers`
+  - Workspaces & visibility: `list_workspaces`, `create_workspace`, `audit_log`
 
 ## What lives in `/Volumes/mcpfs/`
 
 ```text
 /Volumes/mcpfs/
-├── client.ts                # zero-secret RPC client (talks to mcpfsd or Cloudflare Worker)
-├── servers/                 # read-only Artifacts repo: compiled TS bindings for your MCP servers
+├── servers/                 # read-only typed TypeScript modules for your connected MCP servers
 │   ├── linear/
-│   │   ├── listIssues.ts    # typed input/output interfaces + export async function
-│   │   └── index.ts         # named + default exports
+│   │   ├── index.ts
+│   │   ├── listIssues.ts
+│   │   └── createIssue.ts
 │   └── cfdocs/
 │       └── index.ts
-├── skills/                  # read-write Artifacts repo: agent-authored reusable scripts + SKILL.md
-└── workspace/
-    ├── q4-leads/            # its own Artifacts repo (just mkdir to create a new one)
-    └── incident-42/         # isolated quota, independent Git history, instant repo.fork()
+├── skills/                  # read-write reusable scripts and SKILL.md synced everywhere
+│   └── triage-urgent/
+│       ├── SKILL.md
+│       └── run.ts
+└── workspace/               # every subfolder is its own isolated Git repository
+    ├── eng-sprint-42/
+    └── incident-881/
 ```
 
-Every top-level folder maps directly to **Cloudflare Artifacts** Git repositories:
+- **`servers/` (read-only):** Typed `.ts` modules compiled from each connected MCP server. Every upstream tool change lands as a Git diff you can inspect and pin by commit SHA.
+- **`skills/` (read-write):** Save reusable helper scripts and `SKILL.md` guides that sync across every machine and sandbox.
+- **`workspace/<name>/` (isolated per-task repos):** Every folder you `mkdir` becomes its own isolated Git repository with independent history, ready to clone or fork for parallel tasks.
 
-- **`servers/` (read-only):** `mcpfs add` discovers an MCP server's tools, compiles typed `.ts` modules from their JSON Schemas, and commits them to your `servers` repo. Every upstream schema change is a reviewable `git diff` and pinnable by commit SHA.
-- **`skills/` (read-write):** When an agent writes a reusable helper script + `SKILL.md` on top of `../servers/`, `mcpfsd` commits and syncs it to your `skills` repo across all your machines and sandboxes.
-- **`workspace/<folder>/` (infinite isolated workspaces):** Each subfolder under `workspace/` is its own Cloudflare Artifacts repository. Run `mkdir /Volumes/mcpfs/workspace/my-task` to get a fresh Git-backed workspace with its own storage quota and instant `repo.fork()` hand-off to sub-agents or Cloudflare Sandboxes.
+## Your tools on disk, your secrets in the cloud
 
-## Security: Schemas for agents, secrets for humans
+- **Upstream credentials encrypted in the cloud:** OAuth tokens and API keys never live in local config files, environment variables, or Git.
+- **Runtime response redaction:** Accidental secrets are automatically scrubbed from tool responses and errors before they ever reach an agent.
+- **Device token in macOS Keychain:** Local device credentials stay in macOS Keychain — never plaintext on disk.
+- **Pre-commit secret scanning:** Edits in `skills/` and `workspace/` are scanned for leaked keys before anything syncs.
+- **1-click revocation & activity log:** Review metadata-only tool activity and revoke any device immediately from **`https://<username>.mcpfs.xyz/apps`**.
+- **No secrets in shell history:** `mcpfs add` supports automatic OAuth browser sign-in with polling, hidden prompts, `--header`, 1Password `op://` references, and `--cf-access`.
 
-Inspired by [Varlock](https://github.com/dmno-dev/varlock), `mcpfs` separates tool discovery from credential custody:
-
-- **Upstream secrets never leave Cloudflare.** OAuth tokens and API keys for Linear, Sentry, GitHub, etc. are stored AES-GCM encrypted inside your per-account `AccountDO` Durable Object — never in Git and never on your laptop.
-- **Single revocation point.** All tool executions route through your Cloudflare Worker (`/api/rpc`). Revoking a laptop (`DELETE /api/sessions/:deviceId`) or removing a server (`mcpfs rm linear`) takes effect immediately everywhere.
-- **Zero plaintext device token on disk.** On macOS, `mcpfsd` stores your device session token in macOS Keychain (`dev.leostera.mcpfs`). Scripts importing `/Volumes/mcpfs/client.ts` call `mcpfsd` over a `0600` Unix domain socket and never see the token.
-- **Runtime secret redaction.** `AccountDO` scrubs registered secret values (≥ 12 characters, avoiding short-string collisions) from upstream MCP responses and errors before returning to the agent.
-- **Pre-commit leak scanning.** Before `mcpfsd` commits writes in `skills/` or `workspace/*` to Artifacts, it scans diffs for leaked keys/tokens and blocks the commit if a secret is present.
-- **No secrets in shell history.** `mcpfs add` accepts credentials via hidden TTY prompt, stdin, or 1Password `op://` references.
-
-## Works with or without a mount
-
-- **macOS (native volume):** `mcpfsd` mounts `/Volumes/mcpfs/` over loopback NFSv3 with zero `sudo` kernel extensions and zero macFUSE.
-- **CI, Docker, Cloudflare Sandboxes:** Plain `git clone` your Artifacts repo and set `MCPFS_URL` + a scoped `MCPFS_TOKEN` — `client.ts` automatically routes straight to your Worker's `/api/rpc`.
-
-## Commands
+## CLI reference
 
 | Command | What it does |
 | --- | --- |
-| `npx mcpfs-cli setup` | Sign in by email (magic link or code), claim your username, and mount `/Volumes/mcpfs/` |
-| `mcpfs add <name> <mcp-url>` | Register an MCP server on Cloudflare and compile `/Volumes/mcpfs/servers/<name>/` |
-| `mcpfs ls` | List registered MCP servers and sync status |
-| `mcpfs sync` | Force re-discovery and re-compilation of `servers/` |
-| `mcpfs rm <name>` | Remove an MCP server and delete its encrypted credentials |
-| `mcpfs status` | Show daemon health, mounted commit SHAs, and active workspaces |
-| `mcpfs logout` | Revoke this device session and remove Keychain credentials |
+| `npx mcpfs-cli setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, and open `/apps` |
+| `mcpfs add <name> <url>` | Connect an MCP server (OAuth auto-open/poll, `--header`, `op://`, `--cf-access`) |
+| `mcpfs rm <name>` | Disconnect an MCP server and delete its stored credentials |
+| `mcpfs ls` | List connected MCP servers and sync status |
+| `mcpfs sync` | Unified cloud + local sync for tool schemas and your mounted folder |
+| `mcpfs skill [--install]` | Print or install the bundled agent skill into local agent directories |
+| `mcpfs status` | Show account URL, mount health, synced servers, and active workspaces |
+| `mcpfs whoami` | Show the currently signed-in account |
+| `mcpfs workspace <ls\|create\|rm>` | List, create, or remove isolated workspaces under `/Volumes/mcpfs/workspace/` |
+| `mcpfs logout` | Unmount and sign out this device (`--all` to sign out every device) |
+| `mcpfs stop` | Unmount `/Volumes/mcpfs/` and stop the background service |
 
-## Docs
+## Self-hosting & Docs
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — system design, request flows, storage layout, and invariants
-- [CONTRIBUTING.md](./CONTRIBUTING.md) — local setup, testing, Spock specs, SemGuard, and release workflow
+Want to run your own deployment or inspect the internals?
+
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — system design, request flows, Cloudflare Workers / Durable Objects / Artifacts storage layout, loopback NFSv3 mount, and security invariants
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — local setup, testing, Spock specs, SemGuard rules, and release workflow

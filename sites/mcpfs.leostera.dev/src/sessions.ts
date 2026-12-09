@@ -1,6 +1,6 @@
 /**
- * Interactive walkthrough grounded in mcpfs: zero-friction setup, typed TypeScript imports,
- * diffable tool updates, shared skills & workspaces, and zero secrets on disk.
+ * Interactive walkthrough grounded in mcpfs: 1-command setup -> /apps, executing tools via
+ * codemode, one personal /mcp URL for hosted agents, shared skills & workspaces, and revocation.
  */
 import { esc } from './html.ts';
 
@@ -18,8 +18,8 @@ export const SESSIONS: readonly Session[] = [
     id: 'setup',
     title: 'npx mcpfs-cli setup',
     look: 'terminal',
-    name: 'Sign in & mount',
-    caption: 'enter your email, confirm with the link or code, claim your username, and /Volumes/mcpfs/ is ready.',
+    name: 'Sign in & open /apps',
+    caption: 'email sign-in installs the agent skill, mounts /Volumes/mcpfs/, and opens /apps to connect MCPs in 1 click.',
     text: `$ npx mcpfs-cli setup
 Email: leo@example.com
 ✓ Sent sign-in link and code to leo@example.com
@@ -28,39 +28,41 @@ Code: 482-917
 ✓ Signed in as leo@example.com
 Choose your username: leostera
 ✓ Claimed https://leostera.mcpfs.xyz
+✓ Installed agent skill (mcpfs skill)
 ✓ Mounted /Volumes/mcpfs — ready for your agents
+✓ Opened https://leostera.mcpfs.xyz/apps
 
 $ mcpfs add linear https://mcp.linear.app/mcp
 ✓ Connected linear (18 tools ready in /Volumes/mcpfs/servers/linear/)`,
   },
   {
     id: 'code',
-    title: 'agent-task.ts',
+    title: 'codemode',
     look: 'editor',
-    name: 'Write TypeScript',
-    caption: 'agents import typed functions and filter data in code instead of bloating their context window.',
-    text: `import linear from "/Volumes/mcpfs/servers/linear";
+    name: 'Execute via codemode',
+    caption: 'local coding agents import typed modules from /Volumes/mcpfs/servers/ and filter results in code.',
+    text: `import linear from "/Volumes/mcpfs/servers/linear/index.ts";
 
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
 
-console.log(open.map((i) => i.identifier));`,
+return open.map((i) => i.identifier);`,
   },
   {
-    id: 'diff',
-    title: 'git diff servers/',
+    id: 'hosted',
+    title: 'leostera.mcpfs.xyz/mcp',
     look: 'editor',
-    name: 'Diff every tool change',
-    caption: 'upstream MCP tool updates land as ordinary Git commits you can inspect and pin by SHA.',
-    text: `diff --git a/linear/listIssues.ts b/linear/listIssues.ts
---- a/linear/listIssues.ts
-+++ b/linear/listIssues.ts
-@@ -4,6 +4,8 @@ export interface ListIssuesInput {
-   team: string;
-+  /** Filter by priority (1 = Urgent, 4 = Low). */
-+  priority?: 1 | 2 | 3 | 4;
-   limit?: number;
- }`,
+    name: 'One URL for hosted agents',
+    caption: 'filesystem-less agents connect one personal /mcp URL with tool search, execution, and server management.',
+    text: `{
+  "url": "https://leostera.mcpfs.xyz/mcp",
+  "tools": [
+    "search_tools", "describe_tool", "call_tool",
+    "list_mcp_servers", "add_mcp_server",
+    "remove_mcp_server", "sync_mcp_servers",
+    "list_workspaces", "create_workspace", "audit_log"
+  ]
+}`,
   },
   {
     id: 'folders',
@@ -70,7 +72,7 @@ console.log(open.map((i) => i.identifier));`,
     caption: 'save reusable scripts in skills/ and create isolated, Git-backed folders under workspace/.',
     text: `$ cat > /Volumes/mcpfs/skills/triage-urgent/SKILL.md <<'EOF'
 # Triage Urgent Issues
-Import /Volumes/mcpfs/servers/linear and write P1/P2 digests to workspace/.
+Use codemode to import /Volumes/mcpfs/servers/linear/index.ts and save digests.
 EOF
 ✓ Synced skills/triage-urgent/SKILL.md to all your machines
 
@@ -82,12 +84,13 @@ $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
     title: 'mcpfs status',
     look: 'terminal',
     name: 'Zero secrets on disk',
-    caption: 'agents only ever see typed schemas; your OAuth tokens and API keys stay off your machine.',
+    caption: 'inspect connected servers, audit activity, or revoke any device in 1 click on /apps.',
     text: `$ mcpfs status
   account  https://leostera.mcpfs.xyz
+  apps     https://leostera.mcpfs.xyz/apps
+  mcp      https://leostera.mcpfs.xyz/mcp
   volume   /Volumes/mcpfs (mounted)
   servers  linear (18 tools)
-  skills   synced
   secrets  none on disk
 
 $ grep -rn "lin_api_" /Volumes/mcpfs/
@@ -151,7 +154,9 @@ export function paint(text: string): string {
       if (line.startsWith('#') || line.trimStart().startsWith('//')) {
         return `<span class="c">${escaped}</span>`;
       }
-      if (/^\s{2}(Click the link|account\s|volume\s|servers\s|skills\s|secrets\s|\(0 matches)/.test(line)) {
+      if (
+        /^\s{2}(Click the link|account\s|apps\s|mcp\s|volume\s|servers\s|skills\s|secrets\s|\(0 matches)/.test(line)
+      ) {
         return `<span class="d">${escaped}</span>`;
       }
       if (TS_LINE_START.test(line)) {

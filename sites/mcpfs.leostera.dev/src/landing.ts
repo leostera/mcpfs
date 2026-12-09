@@ -2,7 +2,7 @@
  * The mcpfs landing page: warm paper, restrained layout, zero internal jargon, focused on what
  * developers and coding agents get.
  */
-import { comparisonTable, renderFileExplorer, renderFolders, renderSafetyList } from './comparison.ts';
+import { comparisonTable, renderFileExplorer, renderFolders, renderRuntimes, renderSafetyList } from './comparison.ts';
 import { esc } from './html.ts';
 import { AUTHOR_URL, NPM_PACKAGE, NPM_URL, onboardPrompt, ORG_URL, ORIGIN, REPO_URL } from './onboarding.ts';
 import { paint, SESSIONS } from './sessions.ts';
@@ -16,10 +16,11 @@ export const QUICKSTART_COMMANDS = [
   'mcpfs add linear https://mcp.linear.app/mcp',
 ] as const;
 
-export const QUICKSTART_TS = `import linear from "/Volumes/mcpfs/servers/linear";
+export const QUICKSTART_TS = `import linear from "/Volumes/mcpfs/servers/linear/index.ts";
 
 const open = (await linear.listIssues({ team: "ENG" }))
-  .filter((i) => i.priority <= 2);`;
+  .filter((i) => i.priority <= 2);
+return open;`;
 
 function renderQuickstartCommands(): string {
   return QUICKSTART_COMMANDS.map((cmd) => `<span class="p">$</span> ${esc(cmd)}`).join('\n');
@@ -87,15 +88,15 @@ export function landing(): string {
 </header>
 <main>
   <section class="section" aria-labelledby="quickstart">
-    <h2 id="quickstart">Two commands, then write TypeScript</h2>
-    <p>Sign in with your email, claim your username at <code>https://&lt;username&gt;.mcpfs.xyz</code>, and add an MCP server.</p>
+    <h2 id="quickstart">One command, then connect your apps</h2>
+    <p>Sign in with your email, auto-install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/apps</code> to connect apps in one click — or run <code>mcpfs add</code>:</p>
     <pre class="code"><code>${renderQuickstartCommands()}</code></pre>
-    <p>Then any coding agent imports typed modules straight from <code>/Volumes/mcpfs/servers/</code>:</p>
+    <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
     <pre class="code"><code>${renderQuickstartTs()}</code></pre>
   </section>
   <section class="section shots" aria-labelledby="walkthrough">
     <h2 id="walkthrough">How it works</h2>
-    <p>Connect an MCP server once, use it from any coding agent as plain files, and review every tool change like code.</p>
+    <p>Connect an MCP server once, use it from local agents as TypeScript files or from hosted agents over one personal MCP URL.</p>
     <div class="turn">
       <div class="steps" role="tablist" aria-orientation="vertical" aria-label="Walkthrough steps">
       ${tabs}
@@ -111,14 +112,19 @@ export function landing(): string {
 ${renderFileExplorer()}
 ${renderFolders()}
   </section>
+  <section class="section" aria-labelledby="runtimes">
+    <h2 id="runtimes">Works with every agent runtime</h2>
+    <p>Use mounted TypeScript files locally and one personal MCP URL everywhere else.</p>
+${renderRuntimes()}
+  </section>
   <section class="section" aria-labelledby="safety">
     <h2 id="safety">Your tools on disk, your secrets in the cloud</h2>
     <p>Your agents get full TypeScript autocomplete and Git history without ever handling a credential.</p>
 ${renderSafetyList()}
   </section>
   <section class="section" aria-labelledby="compare">
-    <h2 id="compare">Mount on macOS or clone anywhere</h2>
-    <p>Use the mounted volume locally, or run <code>git clone</code> in CI and sandboxes.</p>
+    <h2 id="compare">Local files, hosted MCP, one account</h2>
+    <p>Every connected app stays in sync across <code>/Volumes/mcpfs/</code> and <code>https://&lt;username&gt;.mcpfs.xyz/mcp</code>.</p>
 ${comparisonTable()}
   </section>
 </main>

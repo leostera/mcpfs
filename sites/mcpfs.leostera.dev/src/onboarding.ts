@@ -38,17 +38,27 @@ machines, and all your secrets safe on the cloud.
 
 \`\`\`sh
 npx mcpfs-cli setup
-mcpfs add linear https://mcp.linear.app/mcp
 \`\`\`
 
-Then import typed TypeScript modules directly from \`/Volumes/mcpfs/servers/\`:
+Sign in with your email (1-click link or 6-digit code), auto-install the bundled agent skill
+(\`mcpfs skill\`), mount \`/Volumes/mcpfs/\`, and open \`https://<username>.mcpfs.xyz/apps\` to connect
+MCP apps (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs)
+in one click — or run \`mcpfs add <name> <url>\`.
+
+Execute typed modules from \`/Volumes/mcpfs/servers/\` using \`codemode\`:
 
 \`\`\`ts
-import linear from "/Volumes/mcpfs/servers/linear";
+import linear from "/Volumes/mcpfs/servers/linear/index.ts";
 
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
+return open;
 \`\`\`
+
+## Works with every agent runtime
+
+- **Local coding agents** (Pi, Claude Code, Codex, Cursor): mount \`/Volumes/mcpfs/\` (\`servers/\`, \`skills/\`, \`workspace/<task>/\`) and execute typed tools via \`codemode\`.
+- **Hosted & filesystem-less agents** (Cloudflare Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT): connect one personal MCP URL — \`https://<username>.mcpfs.xyz/mcp\` — exposing \`search_tools\`, \`describe_tool\`, \`call_tool\`, \`list_mcp_servers\`, \`add_mcp_server\`, \`remove_mcp_server\`, \`sync_mcp_servers\`, \`list_workspaces\`, \`create_workspace\`, and \`audit_log\`.
 
 ## What lives in /Volumes/mcpfs/
 
@@ -60,26 +70,31 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 
 ## Your tools on disk, your secrets in the cloud
 
-- **Zero credentials on disk:** Upstream OAuth tokens and API keys never live in local config files, env vars, or Git.
-- **Scrubbed responses:** Accidental secrets are stripped from tool responses and errors before they ever reach an agent.
-- **Pre-commit leak checks:** Edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
+- **Encrypted in the cloud:** Upstream OAuth tokens and API keys stay encrypted in the cloud and never live in local config files, env vars, or Git.
+- **Runtime response redaction:** Accidental secrets are scrubbed from tool responses and errors before they ever reach an agent.
+- **macOS Keychain & pre-commit checks:** Your local device token lives in macOS Keychain, and edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
+- **1-click revocation & activity log:** Inspect metadata-only activity and revoke any device instantly on \`https://<username>.mcpfs.xyz/apps\`.
 
-## Mount on macOS or clone anywhere
+## CLI commands
 
-Both \`/Volumes/mcpfs/\` (macOS) and \`git clone\` (Linux, CI, sandboxes) give agents:
-- Typed TypeScript imports for every connected MCP server
-- OAuth tokens and API keys kept off local machines
-- Upstream tool changes reviewable with \`git diff\`
-- Shared \`skills/\` synced across machines and sandboxes
-- Isolated Git repositories per \`workspace/\` folder
-- No per-agent MCP client config required
+- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/apps\`
+- \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
+- \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
+- \`mcpfs ls\` — list connected MCP servers and sync status
+- \`mcpfs sync\` — unified cloud + local sync for tool schemas and your mounted folder
+- \`mcpfs skill [--install]\` — print or install the bundled agent skill
+- \`mcpfs status\` — show account URL, mount health, synced servers, and active workspaces
+- \`mcpfs whoami\` — show the currently signed-in account
+- \`mcpfs workspace\` — list, create, or remove isolated workspaces
+- \`mcpfs logout\` — unmount and sign out
+- \`mcpfs stop\` — unmount \`/Volumes/mcpfs/\` and stop the background service
 `;
 
 /** /setup.md: step-by-step onboarding instructions for coding agents. */
 export const setupMd = `# Set up mcpfs
 
 Follow these steps with the user to install \`mcpfs\`, sign in, mount \`/Volumes/mcpfs/\`, and connect
-their first MCP server.
+their MCP apps.
 
 ## 1. Run setup
 
@@ -96,15 +111,18 @@ curl -fsSL ${ORIGIN}/install.sh | sh
 mcpfs setup
 \`\`\`
 
-Guide the user through the interactive prompts:
+Guide the user through the interactive flow:
 1. Enter their email address.
-2. Click the sign-in link sent to their email, or paste the 6-digit code.
-3. On first sign-in, choose a username to claim \`https://<username>.mcpfs.xyz\`.
-4. Confirm \`/Volumes/mcpfs/\` is mounted and ready (\`mcpfs status\`).
+2. Click the 1-click sign-in link sent to their email, or paste the 6-digit code.
+3. On first sign-in, claim their username to get \`https://<username>.mcpfs.xyz\`.
+4. Setup automatically installs the bundled agent skill (\`mcpfs skill\`), mounts \`/Volumes/mcpfs/\`,
+   and opens \`https://<username>.mcpfs.xyz/apps\` so the user can connect apps (Cloudflare, Linear,
+   GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs) in one click.
 
-## 2. Connect an MCP server
+## 2. Connect an MCP server from the CLI (optional)
 
-Ask the user which MCP server they want to connect first, then add it:
+You can also connect any MCP server directly from the terminal (OAuth opens in the browser and
+polls automatically; also supports \`--header\`, 1Password \`op://\`, and \`--cf-access\`):
 
 \`\`\`sh
 mcpfs add linear https://mcp.linear.app/mcp
@@ -113,36 +131,47 @@ mcpfs add linear https://mcp.linear.app/mcp
 Adding a server compiles its tools into typed TypeScript modules under
 \`/Volumes/mcpfs/servers/<name>/\`.
 
-## 3. Use tools from TypeScript
+## 3. Execute tools via \`codemode\`
 
-Import connected servers directly from \`/Volumes/mcpfs/servers/\`:
+Use your \`codemode\` code-execution tool (never raw \`node\`) to import typed modules directly from
+\`/Volumes/mcpfs/servers/<name>/index.ts\` and filter or compose results in code:
 
 \`\`\`ts
-import linear from "/Volumes/mcpfs/servers/linear";
+import linear from "/Volumes/mcpfs/servers/linear/index.ts";
 
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
+return open;
 \`\`\`
 
-## 4. Save skills and create workspaces
+## 4. Hosted & filesystem-less agents
+
+For hosted agents without a local filesystem (Cloudflare Managed Agents, Grokbot, Claude
+Desktop/iOS, ChatGPT), configure one single personal MCP URL:
+
+- URL: \`https://<username>.mcpfs.xyz/mcp\`
+- Tools exposed: \`search_tools\`, \`describe_tool\`, \`call_tool\`, \`list_mcp_servers\`,
+  \`add_mcp_server\`, \`remove_mcp_server\`, \`sync_mcp_servers\`, \`list_workspaces\`,
+  \`create_workspace\`, \`audit_log\`
+
+## 5. Save skills and create workspaces
 
 - Save reusable workflows and \`SKILL.md\` guides in \`/Volumes/mcpfs/skills/<skill-name>/\` so they sync across every machine and sandbox.
-- Run \`mkdir /Volumes/mcpfs/workspace/<task>\` to create an isolated, Git-backed workspace per task.
+- Run \`mkdir /Volumes/mcpfs/workspace/<task>\` (or \`mcpfs workspace create <task>\`) to create an isolated, Git-backed workspace per task.
 
-## Useful commands
+## CLI commands
 
-- \`npx mcpfs-cli setup\` — sign in by email, claim \`https://<username>.mcpfs.xyz\`, and mount \`/Volumes/mcpfs/\`
-- \`mcpfs add <name> <mcp-url>\` — connect an MCP server and generate \`/Volumes/mcpfs/servers/<name>/\`
-- \`mcpfs ls\` — list connected MCP servers and sync status
-- \`mcpfs sync\` — refresh upstream tool definitions and commit any TypeScript diffs
+- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/apps\`
+- \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
-- \`mcpfs status\` — show account URL, mount status, connected servers, and workspaces
-- \`mcpfs logout\` — sign out this device and remove local session credentials
-
-## Sandboxes & CI
-
-On Linux, CI runners, or sandboxes without a macOS mount, \`git clone\` the \`servers\`, \`skills\`,
-or \`workspace/<name>\` repositories directly and import the same TypeScript modules.
+- \`mcpfs ls\` — list connected MCP servers and sync status
+- \`mcpfs sync\` — unified cloud + local sync for tool schemas and your mounted folder
+- \`mcpfs skill [--install]\` — print or install the bundled agent skill
+- \`mcpfs status\` — show account URL, mount health, synced servers, and active workspaces
+- \`mcpfs whoami\` — show the currently signed-in account
+- \`mcpfs workspace\` — list, create, or remove isolated workspaces under \`/Volumes/mcpfs/workspace/\`
+- \`mcpfs logout\` — unmount and sign out
+- \`mcpfs stop\` — unmount \`/Volumes/mcpfs/\` and stop the background service
 
 Source: ${REPO_URL}
 `;

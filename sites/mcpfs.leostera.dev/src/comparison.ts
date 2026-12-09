@@ -1,6 +1,6 @@
 /**
- * Interactive macOS Finder lookalike for /Volumes/mcpfs/, folder guide, secret-safety summary,
- * and comparison table shown on mcpfs.xyz.
+ * Interactive macOS Finder lookalike for /Volumes/mcpfs/, folder guide, agent runtime overview,
+ * security summary, and comparison table shown on mcpfs.leostera.dev.
  */
 import { esc } from './html.ts';
 import { paintCode } from './sessions.ts';
@@ -12,6 +12,11 @@ export interface FolderSpec {
   readonly summary: string;
 }
 
+export interface RuntimeSpec {
+  readonly title: string;
+  readonly detail: string;
+}
+
 export interface SafetyItem {
   readonly title: string;
   readonly detail: string;
@@ -20,7 +25,7 @@ export interface SafetyItem {
 export interface CapabilityRow {
   readonly capability: string;
   readonly mounted: SupportLevel;
-  readonly cloned: SupportLevel;
+  readonly hosted: SupportLevel;
   readonly direct: SupportLevel;
 }
 
@@ -105,20 +110,20 @@ export async function createIssue(input: CreateIssueInput) {
 }`,
   },
   {
-    id: 'cfdocs-index',
+    id: 'github-index',
     name: 'index.ts',
     folder: 'servers',
-    path: '/Volumes/mcpfs/servers/cfdocs/index.ts',
+    path: '/Volumes/mcpfs/servers/github/index.ts',
     kindLabel: 'TypeScript',
     mode: 'Read-only',
     depth: 2,
     content: `import { callTool } from "../../client.ts";
 
-export async function searchDocs(input: { query: string }) {
-  return callTool("cfdocs", "search_docs", input);
+export async function listPullRequests(input: { repo: string }) {
+  return callTool("github", "list_pull_requests", input);
 }
 
-export default { searchDocs };`,
+export default { listPullRequests };`,
   },
   {
     id: 'skill-md',
@@ -132,7 +137,7 @@ export default { searchDocs };`,
 
 Use this skill whenever asked to review urgent engineering work.
 
-1. Run ./run.ts to fetch P1/P2 Linear issues for ENG.
+1. Use codemode to run ./run.ts and fetch P1/P2 Linear issues for ENG.
 2. Save the digest inside the active workspace/ folder.
 3. Summarize blockers before opening any new issues.`,
   },
@@ -145,13 +150,14 @@ Use this skill whenever asked to review urgent engineering work.
     mode: 'Read-write',
     depth: 2,
     content: `import { writeFile } from "node:fs/promises";
-import linear from "../../servers/linear";
+import linear from "../../servers/linear/index.ts";
 
 const urgent = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
 
 const md = urgent.map((i) => \`- [\${i.identifier}] \${i.title}\`).join("\\n");
-await writeFile("/Volumes/mcpfs/workspace/eng-sprint-42/digest.md", md);`,
+await writeFile("/Volumes/mcpfs/workspace/eng-sprint-42/digest.md", md);
+return urgent.length;`,
   },
   {
     id: 'ws-digest',
@@ -195,8 +201,8 @@ export const TREE_ENTRIES: readonly TreeEntry[] = [
   { kind: 'file', file: byId('linear-index') },
   { kind: 'file', file: byId('linear-list') },
   { kind: 'file', file: byId('linear-create') },
-  { kind: 'dir', name: 'cfdocs', depth: 1 },
-  { kind: 'file', file: byId('cfdocs-index') },
+  { kind: 'dir', name: 'github', depth: 1 },
+  { kind: 'file', file: byId('github-index') },
   { kind: 'dir', name: 'skills', depth: 0 },
   { kind: 'dir', name: 'triage-urgent', depth: 1 },
   { kind: 'file', file: byId('skill-md') },
@@ -226,28 +232,50 @@ export const FOLDERS: readonly FolderSpec[] = [
   },
 ];
 
+export const RUNTIMES: readonly RuntimeSpec[] = [
+  {
+    title: 'Local coding agents',
+    detail:
+      'Pi, Claude Code, Codex, and Cursor mount /Volumes/mcpfs/ and execute typed server modules via codemode — or git clone in Linux and CI.',
+  },
+  {
+    title: 'Hosted & mobile agents',
+    detail:
+      'Managed Agents, Grokbot, Claude Desktop/iOS, and ChatGPT connect one personal MCP URL — https://<username>.mcpfs.xyz/mcp — with search_tools, describe_tool, call_tool, server management, workspaces, and audit_log.',
+  },
+  {
+    title: '1-click /apps dashboard',
+    detail:
+      'Open https://<username>.mcpfs.xyz/apps to connect Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs in one click.',
+  },
+];
+
 export const SAFETY_ITEMS: readonly SafetyItem[] = [
   {
-    title: 'Zero credentials on disk',
-    detail: 'Upstream OAuth tokens and API keys never live in local config files, env vars, or Git.',
+    title: 'Encrypted in the cloud',
+    detail: 'Upstream OAuth tokens and API keys stay encrypted in the cloud — never in local config files, env vars, or Git.',
   },
   {
-    title: 'Scrubbed responses',
-    detail: 'Accidental secrets are stripped from tool responses and errors before they ever reach an agent.',
+    title: 'Runtime response redaction',
+    detail: 'Accidental secrets are scrubbed from tool responses and errors before they ever reach an agent.',
   },
   {
-    title: 'Pre-commit leak checks',
-    detail: 'Edits in skills/ and workspace/ are scanned for leaked keys before anything syncs.',
+    title: 'Keychain & pre-commit scans',
+    detail: 'Your local device token lives in macOS Keychain, and edits in skills/ and workspace/ are scanned for leaked keys before syncing.',
+  },
+  {
+    title: '1-click revocation & activity log',
+    detail: 'Inspect metadata-only tool activity and revoke any device immediately from your /apps page.',
   },
 ];
 
 export const CAPABILITIES: readonly CapabilityRow[] = [
-  { capability: 'Import MCP tools as typed TypeScript', mounted: 'yes', cloned: 'yes', direct: 'no' },
-  { capability: 'Keep OAuth tokens & API keys off your machine', mounted: 'yes', cloned: 'yes', direct: 'no' },
-  { capability: 'Review upstream tool changes as git diff', mounted: 'yes', cloned: 'yes', direct: 'no' },
-  { capability: 'Share skills/ across machines and sandboxes', mounted: 'yes', cloned: 'yes', direct: 'no' },
-  { capability: 'Isolated Git repo per workspace/ folder', mounted: 'yes', cloned: 'yes', direct: 'no' },
-  { capability: 'No per-agent MCP config required', mounted: 'yes', cloned: 'yes', direct: 'no' },
+  { capability: 'Execute MCP tools as typed TypeScript via codemode', mounted: 'yes', hosted: 'no', direct: 'no' },
+  { capability: 'One single MCP URL for hosted & mobile agents', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Keep OAuth tokens & API keys encrypted in the cloud', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Review upstream tool changes as git diff', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: 'Share skills/ and isolated workspace/ repos everywhere', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: '1-click device revocation & metadata activity log', mounted: 'yes', hosted: 'yes', direct: 'no' },
 ];
 
 function renderCodeLines(content: string): string {
@@ -335,6 +363,16 @@ export function renderFolders(): string {
   return `    <dl class="detail-list">\n${rows}\n    </dl>`;
 }
 
+export function renderRuntimes(): string {
+  const rows = RUNTIMES.map(
+    (item) => `      <div class="detail-row">
+        <dt>${esc(item.title)}</dt>
+        <dd>${esc(item.detail)}</dd>
+      </div>`,
+  ).join('\n');
+  return `    <dl class="detail-list">\n${rows}\n    </dl>`;
+}
+
 export function renderSafetyList(): string {
   const rows = SAFETY_ITEMS.map(
     (item) => `      <div class="detail-row">
@@ -350,7 +388,7 @@ export function comparisonTable(): string {
     (row) => `      <tr>
         <th scope="row">${esc(row.capability)}</th>
         ${renderCell(row.mounted, true)}
-        ${renderCell(row.cloned, false)}
+        ${renderCell(row.hosted, false)}
         ${renderCell(row.direct, false)}
       </tr>`,
   ).join('\n');
@@ -361,7 +399,7 @@ export function comparisonTable(): string {
           <tr>
             <th scope="col">Capability</th>
             <th scope="col" class="us">/Volumes/mcpfs/</th>
-            <th scope="col">git clone</th>
+            <th scope="col">/mcp URL</th>
             <th scope="col">Direct MCP</th>
           </tr>
         </thead>
