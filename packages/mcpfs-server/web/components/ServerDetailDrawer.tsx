@@ -8,11 +8,12 @@ import {
   DrawerBackdrop,
   DrawerClose,
   DrawerContent,
-  DrawerDescription,
   DrawerTitle,
 } from "@ui-sdk/react/drawer";
 import {
+  CheckIcon,
   ChevronDownIcon,
+  CopyIcon,
   ExternalLinkIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -28,6 +29,7 @@ import {
 } from "../../src/account/apps-catalog";
 import {
   apiRequest,
+  type ConnectorTemplateInfo,
   type ServerInfo,
   type ServerToolsResponse,
   type ToolSummary,
@@ -44,12 +46,14 @@ export interface AppCardModel {
   readonly host: string;
   readonly category: AppCategoryId | "custom";
   readonly curated?: CuratedAppEntry;
+  readonly connectorTemplate?: ConnectorTemplateInfo;
   readonly connections: readonly ServerInfo[];
 }
 
 interface ServerDetailDrawerProps {
   readonly app: AppCardModel | null;
   readonly allServerNames: readonly string[];
+  readonly callbackUrl: string;
   readonly onClose: () => void;
   readonly onRefresh: (toast?: string) => Promise<void>;
 }
@@ -123,6 +127,33 @@ function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
   );
 }
 
+function ConnectorCallbackRow({ callbackUrl }: { readonly callbackUrl: string }) {
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(callbackUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable.
+    }
+  }
+
+  return (
+    <div className="field-group">
+      <span className="field-label">Redirect URI</span>
+      <div className="callback-copy-row">
+        <code className="callback-uri mono">{callbackUrl}</code>
+        <button type="button" className="btn-secondary-sm" onClick={() => void handleCopy()}>
+          {copied ? <CheckIcon size={12} aria-hidden="true" /> : <CopyIcon size={12} aria-hidden="true" />}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function statusLabel(status: ServerInfo["status"]): { text: string; tone: string } {
   if (status === "needs_sign_in") return { text: "Sign in needed", tone: "warn" };
   if (status === "needs_client") return { text: "Needs OAuth client", tone: "warn" };
@@ -130,9 +161,157 @@ function statusLabel(status: ServerInfo["status"]): { text: string; tone: string
   return { text: "Connected", tone: "ok" };
 }
 
+function ConnectorTemplateConnectForm({
+  template,
+  alias,
+  callbackUrl,
+  busy,
+  onAliasChange,
+  onSubmit,
+  onCancel,
+}: {
+  readonly template: ConnectorTemplateInfo;
+  readonly alias: string;
+  readonly callbackUrl: string;
+  readonly busy: boolean;
+  readonly onAliasChange: (val: string) => void;
+  readonly onSubmit: (payload: Record<string, unknown>) => Promise<void>;
+  readonly onCancel?: () => void;
+}) {
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [apiKey, setApiKey] = useState("");
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (template.kind === "apikey_api") {
+      await onSubmit({
+        kind: "apikey_api",
+        templateId: template.id,
+        apiKey: apiKey.trim(),
+        sync: true,
+        returnTo: "/mcp_servers",
+      });
+      return;
+    }
+    await onSubmit({
+      kind: "oauth_api",
+      templateId: template.id,
+      ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
+      ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
+      sync: true,
+      returnTo: "/mcp_servers",
+    });
+  }
+
+  const needsManualOAuthClient =
+    template.kind === "oauth_api" && !template.oauth?.hasBuiltInClient;
+
+  return (
+    <form className="form-stack" onSubmit={(e) => void handleSubmit(e)}>
+      <label className="field-group">
+        <span className="field-label">Alias</span>
+        <input
+          className="field-input mono"
+          type="text"
+          required
+          pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
+          value={alias}
+          onChange={(e) => onAliasChange(e.target.value)}
+        />
+      </label>
+
+      {template.kind === "apikey_api" ? (
+        <label className="field-group">
+          <div className="headers-section-head">
+            <span className="field-label">API key</span>
+            {template.apiKey?.helpUrl ? (
+              <a
+                href={template.apiKey.helpUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-ghost-sm"
+              >
+                <span>Get key</span>
+                <ExternalLinkIcon size={11} aria-hidden="true" />
+              </a>
+            ) : null}
+          </div>
+          <input
+            className="field-input mono"
+            type="password"
+            required
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={template.apiKey?.placeholder ?? "API token"}
+            autoFocus
+          />
+        </label>
+      ) : null}
+
+      {needsManualOAuthClient ? (
+        <>
+          <label className="field-group">
+            <div className="headers-section-head">
+              <span className="field-label">OAuth Client ID</span>
+              {template.oauth?.consoleUrl ? (
+                <a
+                  href={template.oauth.consoleUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-ghost-sm"
+                >
+                  <span>Developer console</span>
+                  <ExternalLinkIcon size={11} aria-hidden="true" />
+                </a>
+              ) : null}
+            </div>
+            <input
+              className="field-input mono"
+              type="text"
+              required
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              placeholder="oauth-client-id"
+              autoFocus
+            />
+          </label>
+          <label className="field-group">
+            <span className="field-label">Client secret (optional)</span>
+            <input
+              className="field-input mono"
+              type="password"
+              value={clientSecret}
+              onChange={(e) => setClientSecret(e.target.value)}
+              placeholder="Blank for public PKCE"
+            />
+          </label>
+          <ConnectorCallbackRow callbackUrl={callbackUrl} />
+        </>
+      ) : null}
+
+      <div className="add-profile-actions">
+        {onCancel ? (
+          <button type="button" className="btn-secondary-sm" onClick={onCancel}>
+            Cancel
+          </button>
+        ) : null}
+        <button type="submit" className="btn-primary" disabled={busy}>
+          {busy
+            ? "Connecting…"
+            : template.kind === "oauth_api"
+              ? `Sign in to ${template.title}`
+              : `Connect ${template.title}`}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export function ServerDetailDrawer({
   app,
   allServerNames,
+  callbackUrl,
   onClose,
   onRefresh,
 }: ServerDetailDrawerProps) {
@@ -159,26 +338,14 @@ export function ServerDetailDrawer({
     }
   }, [app, allServerNames]);
 
-  async function connectAlias(alias: string, targetUrl: string, apiKey?: string) {
+  async function submitConnect(alias: string, payload: Record<string, unknown>) {
     setError(null);
     setBusyAction(`connect:${alias}`);
-    const trimmedKey = apiKey?.trim() ?? "";
-    const authHeader =
-      trimmedKey.length === 0
-        ? undefined
-        : /^Bearer\s+/i.test(trimmedKey)
-          ? trimmedKey
-          : `Bearer ${trimmedKey}`;
     try {
       const res = await apiRequest<UpsertServerResponse>(
         "POST",
         `/api/servers/${encodeURIComponent(alias)}`,
-        {
-          url: targetUrl,
-          ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
-          sync: true,
-          returnTo: "/mcp_servers",
-        },
+        payload,
       );
       if (res.status === "pending_auth" && res.signInUrl) {
         window.location.assign(res.signInUrl);
@@ -193,7 +360,7 @@ export function ServerDetailDrawer({
       setBearerToken("");
       await onRefresh(`Connected ${alias}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to connect server");
+      setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {
       setBusyAction(null);
     }
@@ -274,6 +441,9 @@ export function ServerDetailDrawer({
     }
   }
 
+  const iconColor = app?.curated?.color ?? app?.connectorTemplate?.color;
+  const iconSvg = app?.curated?.iconSvg ?? app?.connectorTemplate?.iconSvg;
+
   return (
     <Drawer
       side="right"
@@ -290,17 +460,11 @@ export function ServerDetailDrawer({
               <div className="drawer-title-row">
                 <span
                   className="app-icon-badge app-icon-lg"
-                  style={
-                    app.curated
-                      ? { backgroundColor: app.curated.color, color: "#ffffff" }
-                      : undefined
-                  }
+                  style={iconColor ? { backgroundColor: iconColor, color: "#ffffff" } : undefined}
                   aria-hidden="true"
-                  dangerouslySetInnerHTML={
-                    app.curated ? { __html: app.curated.iconSvg } : undefined
-                  }
+                  dangerouslySetInnerHTML={iconSvg ? { __html: iconSvg } : undefined}
                 >
-                  {app.curated ? undefined : app.title.slice(0, 2).toUpperCase()}
+                  {iconSvg ? undefined : app.title.slice(0, 2).toUpperCase()}
                 </span>
                 <div>
                   <DrawerTitle className="drawer-title">{app.title}</DrawerTitle>
@@ -313,8 +477,6 @@ export function ServerDetailDrawer({
             </div>
 
             <div className="drawer-body">
-              <DrawerDescription className="drawer-desc">{app.description}</DrawerDescription>
-
               {error ? (
                 <div className="alert-banner alert-error" role="alert">
                   {error}
@@ -322,61 +484,88 @@ export function ServerDetailDrawer({
               ) : null}
 
               {app.connections.length === 0 ? (
-                <div className="drawer-empty-connect">
-                  {app.curated?.auth === "bearer" ? (
-                    <form
-                      className="form-stack"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void connectAlias(
-                          suggestNextConnectionAlias(app.baseName, allServerNames),
-                          app.url,
-                          bearerToken,
-                        );
-                      }}
-                    >
-                      <label className="field-group">
-                        <span className="field-label">API key / Bearer token</span>
-                        <input
-                          className="field-input mono"
-                          type="password"
-                          required
-                          placeholder="Bearer … or API token"
-                          value={bearerToken}
-                          onChange={(e) => setBearerToken(e.target.value)}
-                          autoFocus
-                        />
-                      </label>
+                app.connectorTemplate ? (
+                  <ConnectorTemplateConnectForm
+                    template={app.connectorTemplate}
+                    alias={profileAlias}
+                    callbackUrl={callbackUrl}
+                    busy={busyAction !== null}
+                    onAliasChange={setProfileAlias}
+                    onSubmit={(payload) =>
+                      submitConnect(profileAlias.trim() || app.baseName, payload)
+                    }
+                  />
+                ) : (
+                  <div className="drawer-empty-connect">
+                    {app.curated?.auth === "bearer" ? (
+                      <form
+                        className="form-stack"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const trimmedKey = bearerToken.trim();
+                          const authHeader =
+                            trimmedKey.length === 0
+                              ? undefined
+                              : /^Bearer\s+/i.test(trimmedKey)
+                                ? trimmedKey
+                                : `Bearer ${trimmedKey}`;
+                          void submitConnect(
+                            suggestNextConnectionAlias(app.baseName, allServerNames),
+                            {
+                              url: app.url,
+                              ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
+                              sync: true,
+                              returnTo: "/mcp_servers",
+                            },
+                          );
+                        }}
+                      >
+                        <label className="field-group">
+                          <span className="field-label">API key / Bearer token</span>
+                          <input
+                            className="field-input mono"
+                            type="password"
+                            required
+                            placeholder="Bearer … or API token"
+                            value={bearerToken}
+                            onChange={(e) => setBearerToken(e.target.value)}
+                            autoFocus
+                          />
+                        </label>
+                        <button
+                          type="submit"
+                          className="btn-primary"
+                          disabled={busyAction !== null}
+                        >
+                          {busyAction?.startsWith("connect:")
+                            ? "Connecting…"
+                            : `Connect ${app.title}`}
+                        </button>
+                      </form>
+                    ) : (
                       <button
-                        type="submit"
+                        type="button"
                         className="btn-primary"
                         disabled={busyAction !== null}
+                        onClick={() =>
+                          void submitConnect(
+                            suggestNextConnectionAlias(app.baseName, allServerNames),
+                            { url: app.url, sync: true, returnTo: "/mcp_servers" },
+                          )
+                        }
                       >
-                        {busyAction?.startsWith("connect:") ? "Connecting…" : `Connect ${app.title}`}
+                        {busyAction?.startsWith("connect:")
+                          ? "Connecting…"
+                          : `Connect ${app.title}`}
                       </button>
-                    </form>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={busyAction !== null}
-                      onClick={() =>
-                        connectAlias(
-                          suggestNextConnectionAlias(app.baseName, allServerNames),
-                          app.url,
-                        )
-                      }
-                    >
-                      {busyAction?.startsWith("connect:") ? "Connecting…" : `Connect ${app.title}`}
-                    </button>
-                  )}
-                </div>
+                    )}
+                  </div>
+                )
               ) : (
                 <div className="profiles-section">
                   <div className="section-head-row">
                     <h3 className="section-label">
-                      Connected {app.connections.length === 1 ? "profile" : "profiles"} (
-                      {app.connections.length})
+                      Connected ({app.connections.length})
                     </h3>
                   </div>
 
@@ -401,7 +590,7 @@ export function ServerDetailDrawer({
                                   type="button"
                                   className="btn-primary-sm"
                                   disabled={busyAction !== null}
-                                  onClick={() => handleSignIn(srv.name)}
+                                  onClick={() => void handleSignIn(srv.name)}
                                 >
                                   <ExternalLinkIcon size={12} aria-hidden="true" />
                                   <span>Sign in</span>
@@ -411,7 +600,7 @@ export function ServerDetailDrawer({
                                 type="button"
                                 className="btn-secondary-sm"
                                 disabled={busyAction !== null}
-                                onClick={() => handleSync(srv.name)}
+                                onClick={() => void handleSync(srv.name)}
                               >
                                 <RefreshCwIcon
                                   size={12}
@@ -425,11 +614,9 @@ export function ServerDetailDrawer({
                                   type="button"
                                   className="btn-danger-sm"
                                   disabled={busyAction !== null}
-                                  onClick={() => handleDisconnect(srv.name)}
+                                  onClick={() => void handleDisconnect(srv.name)}
                                 >
-                                  {busyAction === `delete:${srv.name}`
-                                    ? "Removing…"
-                                    : "Confirm disconnect"}
+                                  {busyAction === `delete:${srv.name}` ? "Removing…" : "Confirm"}
                                 </button>
                               ) : (
                                 <button
@@ -450,10 +637,10 @@ export function ServerDetailDrawer({
                           {showClientForm ? (
                             <form
                               className="inline-client-form"
-                              onSubmit={(e) => handleSaveClient(e, srv.name)}
+                              onSubmit={(e) => void handleSaveClient(e, srv.name)}
                             >
                               <input
-                                className="field-input"
+                                className="field-input mono"
                                 type="text"
                                 required
                                 placeholder="OAuth Client ID"
@@ -461,7 +648,7 @@ export function ServerDetailDrawer({
                                 onChange={(e) => setClientId(e.target.value)}
                               />
                               <input
-                                className="field-input"
+                                className="field-input mono"
                                 type="password"
                                 placeholder="Client secret (optional)"
                                 value={clientSecret}
@@ -489,13 +676,13 @@ export function ServerDetailDrawer({
               !app.connections.some((c) => c.name === clientCredServer) ? (
                 <form
                   className="profile-card form-stack"
-                  onSubmit={(e) => handleSaveClient(e, clientCredServer)}
+                  onSubmit={(e) => void handleSaveClient(e, clientCredServer)}
                 >
                   <p className="field-label">
-                    OAuth client credentials for <code className="mono">{clientCredServer}</code>
+                    OAuth client · <code className="mono">{clientCredServer}</code>
                   </p>
                   <input
-                    className="field-input"
+                    className="field-input mono"
                     type="text"
                     required
                     placeholder="OAuth Client ID"
@@ -503,7 +690,7 @@ export function ServerDetailDrawer({
                     onChange={(e) => setClientId(e.target.value)}
                   />
                   <input
-                    className="field-input"
+                    className="field-input mono"
                     type="password"
                     placeholder="Client secret (optional)"
                     value={clientSecret}
@@ -518,56 +705,84 @@ export function ServerDetailDrawer({
               {app.connections.length > 0 ? (
                 <div className="add-profile-box">
                   {addingProfile ? (
-                    <form
-                      className="add-profile-form"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const alias = profileAlias.trim();
-                        if (alias) void connectAlias(alias, app.url, bearerToken);
-                      }}
-                    >
-                      <label className="field-group">
-                        <span className="field-label">New profile alias</span>
-                        <input
-                          className="field-input mono"
-                          type="text"
-                          required
-                          pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
-                          value={profileAlias}
-                          onChange={(e) => setProfileAlias(e.target.value)}
-                          autoFocus
-                        />
-                      </label>
-                      {app.curated?.auth === "bearer" ? (
+                    app.connectorTemplate ? (
+                      <ConnectorTemplateConnectForm
+                        template={app.connectorTemplate}
+                        alias={profileAlias}
+                        callbackUrl={callbackUrl}
+                        busy={busyAction !== null}
+                        onAliasChange={setProfileAlias}
+                        onCancel={() => setAddingProfile(false)}
+                        onSubmit={(payload) =>
+                          submitConnect(profileAlias.trim() || app.baseName, payload)
+                        }
+                      />
+                    ) : (
+                      <form
+                        className="add-profile-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const alias = profileAlias.trim();
+                          if (alias) {
+                            const trimmedKey = bearerToken.trim();
+                            const authHeader =
+                              trimmedKey.length === 0
+                                ? undefined
+                                : /^Bearer\s+/i.test(trimmedKey)
+                                  ? trimmedKey
+                                  : `Bearer ${trimmedKey}`;
+                            void submitConnect(alias, {
+                              url: app.url,
+                              ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
+                              sync: true,
+                              returnTo: "/mcp_servers",
+                            });
+                          }
+                        }}
+                      >
                         <label className="field-group">
-                          <span className="field-label">API key / Bearer token</span>
+                          <span className="field-label">New profile alias</span>
                           <input
                             className="field-input mono"
-                            type="password"
+                            type="text"
                             required
-                            placeholder="Bearer … or API token"
-                            value={bearerToken}
-                            onChange={(e) => setBearerToken(e.target.value)}
+                            pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
+                            value={profileAlias}
+                            onChange={(e) => setProfileAlias(e.target.value)}
+                            autoFocus
                           />
                         </label>
-                      ) : null}
-                      <div className="add-profile-actions">
-                        <button
-                          type="button"
-                          className="btn-secondary-sm"
-                          onClick={() => setAddingProfile(false)}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="submit"
-                          className="btn-primary-sm"
-                          disabled={busyAction !== null}
-                        >
-                          {busyAction?.startsWith("connect:") ? "Connecting…" : "Connect profile"}
-                        </button>
-                      </div>
-                    </form>
+                        {app.curated?.auth === "bearer" ? (
+                          <label className="field-group">
+                            <span className="field-label">API key / Bearer token</span>
+                            <input
+                              className="field-input mono"
+                              type="password"
+                              required
+                              placeholder="Bearer … or API token"
+                              value={bearerToken}
+                              onChange={(e) => setBearerToken(e.target.value)}
+                            />
+                          </label>
+                        ) : null}
+                        <div className="add-profile-actions">
+                          <button
+                            type="button"
+                            className="btn-secondary-sm"
+                            onClick={() => setAddingProfile(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            className="btn-primary-sm"
+                            disabled={busyAction !== null}
+                          >
+                            {busyAction?.startsWith("connect:") ? "Connecting…" : "Connect profile"}
+                          </button>
+                        </div>
+                      </form>
+                    )
                   ) : (
                     <button
                       type="button"

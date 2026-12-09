@@ -8,10 +8,10 @@ import {
   OAUTH_CSRF_COOKIE_NAME,
   parseOAuthRegisterInput,
   validateOAuthRedirectUri,
-} from "../src/account/mcp-oauth-as";
-import { SESSION_COOKIE_NAME } from "../src/account/web-auth";
-import { handleWorkerRequest, type AccountStub, type DirectoryStub } from "../src/index";
-import { generateDeviceToken } from "../src/secrets";
+} from "../../src/account/mcp-oauth-as";
+import { SESSION_COOKIE_NAME } from "../../src/account/web-auth";
+import { handleWorkerRequest, type AccountStub, type DirectoryStub } from "../../src/index";
+import { generateDeviceToken } from "../../src/secrets";
 
 function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
   const unimplemented = () => {

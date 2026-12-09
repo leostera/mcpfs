@@ -12,10 +12,15 @@ export interface AuthenticatedMe {
 export type MeResponse = AuthenticatedMe | { readonly authenticated: false };
 
 export type ServerStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
+export type ServerKind = "mcp" | "oauth_api" | "apikey_api";
 
 export interface ServerInfo {
   readonly name: string;
   readonly url: string;
+  readonly kind?: ServerKind;
+  readonly templateId?: string | null;
+  readonly hosts?: readonly string[];
+  readonly authHeaderName?: string | null;
   readonly hasHeaders: boolean;
   readonly updatedAt: string;
   readonly status?: ServerStatus;
@@ -24,6 +29,50 @@ export interface ServerInfo {
   readonly toolsCount?: number;
   readonly lastError?: string | null;
   readonly signInUrl?: string | null;
+}
+
+export interface ConnectorTemplateInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly title: string;
+  readonly category:
+    | "cloud"
+    | "observability"
+    | "developer"
+    | "ai-data"
+    | "productivity"
+    | "design"
+    | "comms"
+    | "finance"
+    | "security";
+  readonly kind: "oauth_api" | "apikey_api";
+  readonly apiOrigin: string;
+  readonly hosts: readonly string[];
+  readonly reference: string;
+  readonly badge: string;
+  readonly color: string;
+  readonly iconSvg: string;
+  readonly description: string;
+  readonly toolsCount: number;
+  readonly toolNames: readonly string[];
+  readonly oauth?: {
+    readonly authorizeUrl: string;
+    readonly tokenUrl: string;
+    readonly consoleUrl: string;
+    readonly scopes: readonly string[];
+    readonly hasBuiltInClient: boolean;
+  };
+  readonly apiKey?: {
+    readonly helpUrl: string;
+    readonly authHeaderName: string;
+    readonly authHeaderPrefix: string;
+    readonly placeholder: string;
+  };
+}
+
+export interface ConnectorTemplatesResponse {
+  readonly templates: readonly ConnectorTemplateInfo[];
+  readonly callbackUrl: string;
 }
 
 export interface ServersListResponse {

@@ -1,0 +1,238 @@
+import { createUpstreamClient } from "./discover";
+import { extractAuthEnv, prepareOAuthForServerRow } from "./oauth-flow";
+import {
+  markServerNeedsSignInRow,
+  readServerRow,
+  type ServerRow,
+} from "./store";
+import { McpAuthRequiredError } from "../mcp-client";
+import { OAuthError, type OAuthGrant } from "../mcp-oauth";
+import {
+  collectRedactionPatterns,
+  redactError,
+  redactToolCallResult,
+} from "../secrets";
+import {
+  HttpError,
+  type McpToolCallResult,
+  type RpcCallInput,
+  type ServerConnectionStatus,
+  type UpstreamServerConfig,
+} from "../types";
+import { invokeConnectorTool } from "../connectors/registry";
+import {
+  ConnectorUnauthorizedError,
+  parseConnectorConfigJson,
+  type StoredConnectorConfig,
+} from "../connectors/types";
+
+export interface ExecuteConnectorRpcParams {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
+  readonly userId: string;
+  readonly targetRow: ServerRow;
+  readonly targetServer: UpstreamServerConfig;
+  readonly input: RpcCallInput;
+  readonly selfOrigin: string;
+  readonly redactionPatterns: readonly string[];
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+}
+
+/**
+ * Execute a REST API connector tool call through AccountDO:
+ * - Always applies Varlock redaction (`redactToolCallResult` / `redactError`)
+ * - For `oauth_api` connectors on 401, verifies monotonic `oauth_generation`,
+ *   refreshes the grant AT MOST ONCE, and retries once; otherwise downgrades
+ *   to `needs_sign_in` with a fresh sign-in link.
+ */
+export async function executeConnectorRpc(
+  params: ExecuteConnectorRpcParams,
+): Promise<McpToolCallResult> {
+  const { targetRow, targetServer, input, redactionPatterns } = params;
+  const connectorConfig = parseConnectorConfigJson(targetRow.connector_config_json);
+  if (!connectorConfig) {
+    throw new HttpError(500, `Connector "${targetRow.name}" has malformed configuration`);
+  }
+
+  try {
+    const rawResult = await invokeConnectorTool({
+      config: connectorConfig,
+      authHeaders: targetServer.headers ?? {},
+      toolName: input.tool,
+      args: input.arguments,
+    });
+    return redactToolCallResult(rawResult, redactionPatterns);
+  } catch (err) {
+    if (err instanceof ConnectorUnauthorizedError && connectorConfig.kind === "oauth_api") {
+      return retryConnectorAfterUnauthorized(params, connectorConfig);
+    }
+    if (err instanceof ConnectorUnauthorizedError) {
+      throw new HttpError(
+        401,
+        `Connector "${targetRow.name}" API key was rejected (HTTP 401 Unauthorized)`,
+      );
+    }
+    throw redactError(err, redactionPatterns);
+  }
+}
+
+async function retryConnectorAfterUnauthorized(
+  params: ExecuteConnectorRpcParams,
+  connectorConfig: StoredConnectorConfig,
+): Promise<McpToolCallResult> {
+  const { storage, env, armPrunePendingOAuth, userId, targetRow, input, selfOrigin, redactionPatterns } =
+    params;
+  const latestRow = readServerRow(storage.sql, targetRow.name);
+  if (!latestRow) {
+    throw new HttpError(404, `Unknown connector "${targetRow.name}"`);
+  }
+  if (latestRow.oauth_generation > targetRow.oauth_generation) {
+    throw new HttpError(
+      401,
+      `Connector "${targetRow.name}" credentials rotated during request; retry`,
+      undefined,
+      "credentials_rotated",
+      { server: targetRow.name },
+    );
+  }
+
+  if (latestRow.oauth_grant_enc) {
+    const renewed = await params.renewGrant(latestRow, true);
+    if (renewed) {
+      const retryHeaders = { Authorization: `Bearer ${renewed.accessToken}` };
+      const retryPatterns = collectRedactionPatterns(
+        [retryHeaders],
+        [...redactionPatterns, renewed.accessToken, renewed.refreshToken],
+      );
+      try {
+        const retryResult = await invokeConnectorTool({
+          config: connectorConfig,
+          authHeaders: retryHeaders,
+          toolName: input.tool,
+          args: input.arguments,
+        });
+        return redactToolCallResult(retryResult, retryPatterns);
+      } catch (retryErr) {
+        if (!(retryErr instanceof ConnectorUnauthorizedError)) {
+          throw redactError(retryErr, retryPatterns);
+        }
+      }
+    }
+  }
+
+  markServerNeedsSignInRow(
+    storage.sql,
+    latestRow.name,
+    latestRow.oauth_generation,
+    "Upstream API returned HTTP 401 Unauthorized",
+  );
+  const fallbackPrep: { status: ServerConnectionStatus; signInUrl: string | null } = {
+    status: "needs_sign_in",
+    signInUrl: null,
+  };
+  const prep = await prepareOAuthForServerRow(
+    storage,
+    env,
+    armPrunePendingOAuth,
+    userId,
+    latestRow.name,
+    selfOrigin,
+    null,
+    latestRow.oauth_generation,
+  ).catch(() => fallbackPrep);
+  const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
+  throw new HttpError(401, `Connector "${latestRow.name}" requires sign-in`, undefined, code, {
+    server: latestRow.name,
+    ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
+  });
+}
+
+export async function handleUpstreamRpcAuthRequired(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+  readonly userId: string;
+  readonly targetRow: ServerRow;
+  readonly input: RpcCallInput;
+  readonly selfOrigin: string;
+  readonly authErr: McpAuthRequiredError;
+  readonly redactionPatterns: readonly string[];
+}): Promise<McpToolCallResult> {
+  const {
+    storage,
+    env,
+    armPrunePendingOAuth,
+    renewGrant,
+    userId,
+    targetRow,
+    input,
+    selfOrigin,
+    authErr,
+    redactionPatterns,
+  } = params;
+  const latestRow = readServerRow(storage.sql, targetRow.name);
+  if (!latestRow) throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
+  if (latestRow.oauth_generation > targetRow.oauth_generation) {
+    throw new HttpError(
+      401,
+      `MCP server "${targetRow.name}" credentials rotated during request; retry`,
+      undefined,
+      "credentials_rotated",
+      { server: targetRow.name },
+    );
+  }
+  if (latestRow.oauth_grant_enc) {
+    const renewed = await renewGrant(latestRow, true);
+    if (renewed) {
+      const retryServer: UpstreamServerConfig = {
+        name: latestRow.name,
+        url: latestRow.url,
+        headers: { Authorization: `Bearer ${renewed.accessToken}` },
+      };
+      const retryPatterns = collectRedactionPatterns(
+        [retryServer.headers],
+        [...redactionPatterns, renewed.accessToken, renewed.refreshToken],
+      );
+      const retryClient = createUpstreamClient(retryServer, selfOrigin, extractAuthEnv(env));
+      try {
+        return redactToolCallResult(
+          await retryClient.callTool(input.tool, input.arguments),
+          retryPatterns,
+        );
+      } catch (retryErr) {
+        if (!(retryErr instanceof McpAuthRequiredError)) throw redactError(retryErr, retryPatterns);
+      }
+    }
+  }
+  markServerNeedsSignInRow(
+    storage.sql,
+    latestRow.name,
+    latestRow.oauth_generation,
+    "Upstream MCP server returned HTTP 401 Unauthorized",
+  );
+  let prep: { status: ServerConnectionStatus; signInUrl: string | null } = {
+    status: "needs_sign_in",
+    signInUrl: null,
+  };
+  try {
+    prep = await prepareOAuthForServerRow(
+      storage,
+      env,
+      armPrunePendingOAuth,
+      userId,
+      latestRow.name,
+      selfOrigin,
+      authErr.wwwAuthenticate,
+      latestRow.oauth_generation,
+    );
+  } catch (err) {
+    if (!(err instanceof OAuthError)) prep = { status: "needs_sign_in", signInUrl: null };
+  }
+  const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
+  throw new HttpError(401, `MCP server "${latestRow.name}" requires sign-in`, undefined, code, {
+    server: latestRow.name,
+    ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
+  });
+}

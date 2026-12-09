@@ -3797,6 +3797,51 @@ button:disabled {
   color: var(--ok);
 }
 
+/* API connector dialog & drawer controls */
+.dialog-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+}
+
+.dialog-mode-tabs .segmented-btn {
+  justify-content: center;
+  height: 30px;
+}
+
+.field-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.callback-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.callback-uri {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+@media (max-width: 640px) {
+  .field-row-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Accessibility */
 .sr-only {
   position: absolute;

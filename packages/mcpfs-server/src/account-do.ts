@@ -8,9 +8,34 @@ import {
   type DurableCall,
   type DurableOperationResult,
 } from "durability";
+import {
+  healFailedMaintenanceAlarms,
+  reconcileAccountDurability,
+  rescheduleAccountAlarms,
+  scheduleFollowupSyncOp,
+  type MaintenanceAlarmChannel,
+  type SyncServersPayload,
+} from "./account/alarms";
 import { createOAuthFetch, createUpstreamClient, discoverAllServers } from "./account/discover";
+import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/connector-rpc";
+import {
+  buildConnectorAuthorizationUrl,
+  buildConnectorOAuthCallbackUrl,
+  buildConnectorOAuthStartUrl,
+  exchangeConnectorOAuthCode,
+  resolveEnvOAuthClient,
+} from "./connectors/oauth";
+import { buildValidatedConnectorConfig } from "./connectors/registry";
+import { findConnectorTemplate } from "./connectors/templates";
+import {
+  parseConnectorConfigJson,
+  parseServerKind,
+  serializeConnectorConfig,
+  type StoredConnectorConfig,
+} from "./connectors/types";
 import {
   armPendingOAuthPruneAlarm,
+  backfillMissingToolCatalog,
   createOAuthFlowLinkRow,
   decryptServerRowsWithOAuth,
   extractAuthEnv,
@@ -19,6 +44,7 @@ import {
   recordTerminalPendingStatus,
   executeSingleOAuthRefresh,
   resolveMasterKeyForEnv,
+  stagePendingConnectorOAuthServer,
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
 import { executeAccountAgentAction } from "./account/agents";
@@ -54,14 +80,11 @@ import {
   pruneExpiredSessionsAndPauseAgentsAtomic,
   queryAuditCalls,
   queryCatalogedServerNames,
-  queryEarliestCallLogAt,
   queryEarliestOAuthExpiry,
-  queryEarliestPendingOAuthExpiry,
   queryEarliestSessionExpiry,
   queryToolCatalogRows,
   readAccountMetaRow,
   getAuditCallOrThrow,
-  readFailedMaintenanceAlarmNames,
   readLatestPendingOAuthServerByName,
   readOAuthFlowRow,
   readPendingOAuthServerByFlowHash,
@@ -81,7 +104,6 @@ import {
   touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
   upsertServerRowAtomic,
-  upsertServerToolCatalogAtomic,
   writeSyncStateRow,
   type AccountMetaRow,
   type ServerRow,
@@ -208,22 +230,10 @@ export interface OpenedOAuthFlow {
   readonly serverName: string;
 }
 
-interface SyncServersPayload {
-  userId: string;
-  selfOrigin: string;
-  configVersion: number;
-}
-
 interface CountRow {
   [key: string]: SqlStorageValue;
   count: number;
 }
-
-type MaintenanceAlarmChannel =
-  | "pruneExpiredSessions"
-  | "refreshOAuthGrants"
-  | "pruneCallLog"
-  | "prunePendingOAuth";
 
 /**
  * SQLite-backed per-user Durable Object for mcpfs v2, built on `durability`:
@@ -297,7 +307,7 @@ export class AccountDO extends DurableObject<Env> {
           const selfOrigin = meta.self_origin;
           const dueRows = this.ctx.storage.sql
             .exec<ServerRow>(
-              `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
+              `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
                       oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
                       oauth_generation, oauth_expires_at_ms
                FROM servers
@@ -682,30 +692,82 @@ export class AccountDO extends DurableObject<Env> {
       const name = parseValidName(input.name, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
 
-      const hasHeaders = Boolean(input.headers && Object.keys(input.headers).length > 0);
+      const requestedKind = parseServerKind(input.kind);
+      let effectiveUrl = input.url;
+      let connectorConfig: StoredConnectorConfig | null = null;
+      let effectiveHeaders: Record<string, string> | undefined = input.headers;
+
+      if (requestedKind !== "mcp") {
+        if (!input.connector) {
+          throw new HttpError(400, "Missing connector configuration payload");
+        }
+        connectorConfig = buildValidatedConnectorConfig(input.connector);
+        effectiveUrl = connectorConfig.apiOrigin;
+
+        if (requestedKind === "apikey_api") {
+          const apiKey = input.connector.apiKey?.trim();
+          const headerName = connectorConfig.authHeaderName ?? "Authorization";
+          const prefix = connectorConfig.authHeaderPrefix ?? "";
+          if (apiKey) {
+            effectiveHeaders = {
+              ...(input.headers ?? {}),
+              [headerName]: `${prefix}${apiKey}`,
+            };
+          } else if (!input.headers || Object.keys(input.headers).length === 0) {
+            throw new HttpError(400, "Field 'apiKey' is required for API-key connectors");
+          }
+        }
+      }
+
+      const hasHeaders = Boolean(effectiveHeaders && Object.keys(effectiveHeaders).length > 0);
       let headersEnc: string | null = null;
-      if (hasHeaders && input.headers) {
+      if (hasHeaders && effectiveHeaders) {
         headersEnc = await encryptHeaders({
-          headers: input.headers,
+          headers: effectiveHeaders,
           accountId: userId,
           serverName: name,
           masterKeyMaterial: resolveMasterKeyForEnv(this.env, selfOrigin),
         });
       }
 
+      if (requestedKind === "oauth_api" && connectorConfig) {
+        const tpl = findConnectorTemplate(connectorConfig.templateId);
+        const userClient = input.connector?.clientId
+          ? {
+              clientId: input.connector.clientId,
+              clientSecret: input.connector.clientSecret ?? null,
+            }
+          : null;
+        const envClient = tpl?.oauth ? resolveEnvOAuthClient(this.env, tpl.oauth) : null;
+        return stagePendingConnectorOAuthServer({
+          storage: this.ctx.storage,
+          env: this.env,
+          armPruneAlarm: (atMs) => this.alarms.prunePendingOAuth(atMs),
+          userId,
+          serverName: name,
+          connectorConfig,
+          client: userClient ?? envClient,
+          headersEnc,
+          hasHeaders,
+          selfOrigin,
+          returnTo: input.returnTo ?? null,
+        });
+      }
+
       const existing = readServerRow(this.ctx.storage.sql, name);
-      const urlChanged = existing !== null && existing.url !== input.url;
+      const urlChanged =
+        existing !== null && (existing.url !== effectiveUrl || parseServerKind(existing.kind) !== requestedKind);
       const updatedAt = new Date().toISOString();
 
-      // When adding a brand-new server (or switching to a new URL) with sync enabled,
+      // When adding a brand-new MCP server (or switching to a new URL) with sync enabled,
       // probe upstream BEFORE committing to the active servers table so an unauthorized
       // OAuth server never pollutes GET /api/servers or /Volumes/mcpfs/servers/.
-      if (input.sync && (existing === null || urlChanged)) {
+      if (requestedKind === "mcp" && input.sync && (existing === null || urlChanged)) {
         const probeConfig: UpstreamServerConfig =
-          hasHeaders && input.headers
-            ? { name, url: input.url, headers: input.headers }
-            : { name, url: input.url };
-        const probePatterns = collectRedactionPatterns([input.headers]);
+          hasHeaders && effectiveHeaders
+            ? { name, url: effectiveUrl, headers: effectiveHeaders }
+            : { name, url: effectiveUrl };
+        const probePatterns = collectRedactionPatterns([effectiveHeaders]);
         try {
           await discoverAllServers([probeConfig], selfOrigin, extractAuthEnv(this.env));
         } catch (err) {
@@ -719,7 +781,7 @@ export class AccountDO extends DurableObject<Env> {
               armPruneAlarm: (atMs) => this.alarms.prunePendingOAuth(atMs),
               userId,
               serverName: name,
-              url: input.url,
+              url: effectiveUrl,
               headersEnc,
               hasHeaders,
               selfOrigin,
@@ -740,7 +802,9 @@ export class AccountDO extends DurableObject<Env> {
       // oauth_generation when URL changes) and bump config_version.
       upsertServerRowAtomic(this.ctx.storage, {
         name,
-        url: input.url,
+        url: effectiveUrl,
+        kind: requestedKind,
+        connectorConfigJson: connectorConfig ? serializeConnectorConfig(connectorConfig) : null,
         headersEnc,
         hasHeaders,
         updatedAt,
@@ -909,7 +973,10 @@ export class AccountDO extends DurableObject<Env> {
       return {
         status: "pending_auth" as const,
         server: name,
-        signInUrl: buildOAuthStartUrl(selfOrigin, flowToken),
+        signInUrl:
+          parseServerKind(pending.kind) === "oauth_api"
+            ? buildConnectorOAuthStartUrl(selfOrigin, flowToken)
+            : buildOAuthStartUrl(selfOrigin, flowToken),
         flowId: pending.flow_id,
       };
     });
@@ -987,8 +1054,12 @@ export class AccountDO extends DurableObject<Env> {
       const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
       const oauthConfig =
         pending && pending.expires_at_ms > now ? pending : existingRow;
-      const discovery = parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
-      if (!oauthConfig || !discovery || !oauthConfig.oauth_client_enc) {
+      const isConnector = parseServerKind(oauthConfig?.kind) === "oauth_api";
+      const connectorConfig = isConnector
+        ? parseConnectorConfigJson(oauthConfig?.connector_config_json ?? null)
+        : null;
+      const discovery = isConnector ? null : parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
+      if (!oauthConfig || (!isConnector && !discovery) || (isConnector && !connectorConfig) || !oauthConfig.oauth_client_enc) {
         throw new HttpError(400, "Server OAuth client configuration is missing");
       }
 
@@ -1032,13 +1103,26 @@ export class AccountDO extends DurableObject<Env> {
         },
         masterKey,
       );
-      const authorizeUrl = buildOAuthAuthorizationUrl({
-        discovery,
-        client,
-        callbackUrl: buildOAuthCallbackUrl(selfOrigin),
-        codeChallenge,
-        state,
-      });
+      let authorizeUrl: string;
+      if (isConnector && connectorConfig) {
+        authorizeUrl = buildConnectorAuthorizationUrl({
+          config: connectorConfig,
+          client,
+          callbackUrl: buildConnectorOAuthCallbackUrl(selfOrigin),
+          codeChallenge,
+          state,
+        });
+      } else if (discovery) {
+        authorizeUrl = buildOAuthAuthorizationUrl({
+          discovery,
+          client,
+          callbackUrl: buildOAuthCallbackUrl(selfOrigin),
+          codeChallenge,
+          state,
+        });
+      } else {
+        throw new HttpError(400, "Server OAuth discovery configuration is missing");
+      }
       return { authorizeUrl, cookieNonce, serverName: flow.server_name };
     });
   }
@@ -1106,8 +1190,12 @@ export class AccountDO extends DurableObject<Env> {
         );
       }
       const oauthConfig = existingRow ?? pending;
-      const discovery = parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
-      if (!oauthConfig || !discovery || !oauthConfig.oauth_client_enc) {
+      const isConnector = parseServerKind(oauthConfig?.kind) === "oauth_api";
+      const connectorConfig = isConnector
+        ? parseConnectorConfigJson(oauthConfig?.connector_config_json ?? null)
+        : null;
+      const discovery = isConnector ? null : parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
+      if (!oauthConfig || (!isConnector && !discovery) || (isConnector && !connectorConfig) || !oauthConfig.oauth_client_enc) {
         throw new HttpError(404, `Unknown or unconfigured MCP server "${flow.server_name}"`);
       }
 
@@ -1124,15 +1212,32 @@ export class AccountDO extends DurableObject<Env> {
 
       let grant: OAuthGrant;
       try {
-        grant = await exchangeOAuthCode({
-          discovery,
-          client,
-          code: params.code,
-          codeVerifier: flow.code_verifier,
-          callbackUrl: buildOAuthCallbackUrl(params.selfOrigin),
-          fetchImpl: createOAuthFetch(params.selfOrigin, extractAuthEnv(this.env)),
-          nowMs: now,
-        });
+        const fetchImpl = createOAuthFetch(params.selfOrigin, extractAuthEnv(this.env));
+        if (isConnector && connectorConfig) {
+          const tpl = findConnectorTemplate(connectorConfig.templateId);
+          grant = await exchangeConnectorOAuthCode({
+            config: connectorConfig,
+            client,
+            code: params.code,
+            codeVerifier: flow.code_verifier,
+            callbackUrl: buildConnectorOAuthCallbackUrl(params.selfOrigin),
+            ...(tpl?.oauth?.adaptTokenResponse ? { adaptTokenResponse: tpl.oauth.adaptTokenResponse } : {}),
+            fetchImpl,
+            nowMs: now,
+          });
+        } else if (discovery) {
+          grant = await exchangeOAuthCode({
+            discovery,
+            client,
+            code: params.code,
+            codeVerifier: flow.code_verifier,
+            callbackUrl: buildOAuthCallbackUrl(params.selfOrigin),
+            fetchImpl,
+            nowMs: now,
+          });
+        } else {
+          throw new HttpError(400, "Server OAuth discovery configuration is missing");
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (flowId) {
@@ -1569,22 +1674,27 @@ export class AccountDO extends DurableObject<Env> {
     }
 
     const status = parseServerStatus(targetRow.status);
+    const serverKind = parseServerKind(targetRow.kind);
     if (status === "needs_sign_in" || status === "needs_client") {
-      const signInUrl =
-        status === "needs_sign_in" && targetRow.oauth_client_enc && targetRow.oauth_discovery_json
-          ? await createOAuthFlowLinkRow(
-              this.ctx.storage.sql,
-              (atMs) => this.alarms.prunePendingOAuth(atMs),
-              userId,
-              targetRow.name,
-              selfOrigin,
-            )
-          : null;
+      const canBuildLink =
+        status === "needs_sign_in" &&
+        targetRow.oauth_client_enc &&
+        (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
+      const signInUrl = canBuildLink
+        ? await createOAuthFlowLinkRow(
+            this.ctx.storage.sql,
+            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            userId,
+            targetRow.name,
+            selfOrigin,
+            serverKind,
+          )
+        : null;
       throw new HttpError(
         401,
         status === "needs_client"
-          ? `MCP server "${targetRow.name}" requires an OAuth client ID before signing in`
-          : `MCP server "${targetRow.name}" requires sign-in`,
+          ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
+          : `Server "${targetRow.name}" requires sign-in`,
         undefined,
         status,
         { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
@@ -1609,6 +1719,22 @@ export class AccountDO extends DurableObject<Env> {
       decryptedServers.map((s) => s.headers),
       extraSecrets,
     );
+
+    if (serverKind === "oauth_api" || serverKind === "apikey_api") {
+      return executeConnectorRpc({
+        storage: this.ctx.storage,
+        env: this.env,
+        armPrunePendingOAuth: (atMs) => this.alarms.prunePendingOAuth(atMs),
+        userId,
+        targetRow,
+        targetServer,
+        input,
+        selfOrigin,
+        redactionPatterns,
+        renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
+      });
+    }
+
     const client = createUpstreamClient(targetServer, selfOrigin, extractAuthEnv(this.env));
 
     try {
@@ -1658,12 +1784,20 @@ export class AccountDO extends DurableObject<Env> {
         currentGrant.expiresAtMs - Date.now() <= OAUTH_REFRESH_LEAD_MS);
     if (!due) return currentGrant;
 
-    const discovery = parseStoredDiscovery(row.oauth_discovery_json);
-    const client = row.oauth_client_enc
+    const isConnector = parseServerKind(row.kind) === "oauth_api";
+    const connectorConfig = isConnector
+      ? parseConnectorConfigJson(row.connector_config_json)
+      : null;
+    const discovery = isConnector ? null : parseStoredDiscovery(row.oauth_discovery_json);
+    const tpl = isConnector ? findConnectorTemplate(connectorConfig?.templateId) : null;
+    let client = row.oauth_client_enc
       ? await decryptStoredOAuthClient(userId, row.name, row.oauth_client_enc, masterKey)
       : null;
+    if (!client && tpl?.oauth) {
+      client = resolveEnvOAuthClient(this.env, tpl.oauth);
+    }
 
-    if (!currentGrant.refreshToken || !discovery || !client) {
+    if (!currentGrant.refreshToken || (!isConnector && !discovery) || (isConnector && !connectorConfig) || !client) {
       markServerNeedsSignInRow(
         this.ctx.storage.sql,
         row.name,
@@ -1687,6 +1821,8 @@ export class AccountDO extends DurableObject<Env> {
       serverName: row.name,
       generation,
       discovery,
+      ...(connectorConfig ? { connectorConfig } : {}),
+      ...(tpl?.oauth?.adaptTokenResponse ? { adaptTokenResponse: tpl.oauth.adaptTokenResponse } : {}),
       client,
       refreshToken: currentGrant.refreshToken,
       masterKey,
@@ -1797,215 +1933,6 @@ export class AccountDO extends DurableObject<Env> {
 
 }
 
-async function handleUpstreamRpcAuthRequired(params: {
-  readonly storage: DurableObjectStorage;
-  readonly env: Env;
-  readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
-  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
-  readonly userId: string;
-  readonly targetRow: ServerRow;
-  readonly input: RpcCallInput;
-  readonly selfOrigin: string;
-  readonly authErr: McpAuthRequiredError;
-  readonly redactionPatterns: readonly string[];
-}): Promise<McpToolCallResult> {
-  const { storage, env, armPrunePendingOAuth, renewGrant, userId, targetRow, input, selfOrigin, authErr, redactionPatterns } = params;
-  const latestRow = readServerRow(storage.sql, targetRow.name);
-  if (!latestRow) throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
-  if (latestRow.oauth_generation > targetRow.oauth_generation) {
-    throw new HttpError(401, `MCP server "${targetRow.name}" credentials rotated during request; retry`, undefined, "credentials_rotated", { server: targetRow.name });
-  }
-  if (latestRow.oauth_grant_enc) {
-    const renewed = await renewGrant(latestRow, true);
-    if (renewed) {
-      const retryServer: UpstreamServerConfig = { name: latestRow.name, url: latestRow.url, headers: { Authorization: `Bearer ${renewed.accessToken}` } };
-      const retryPatterns = collectRedactionPatterns([retryServer.headers], [...redactionPatterns, renewed.accessToken, renewed.refreshToken]);
-      const retryClient = createUpstreamClient(retryServer, selfOrigin, extractAuthEnv(env));
-      try {
-        return redactToolCallResult(await retryClient.callTool(input.tool, input.arguments), retryPatterns);
-      } catch (retryErr) {
-        if (!(retryErr instanceof McpAuthRequiredError)) throw redactError(retryErr, retryPatterns);
-      }
-    }
-  }
-  markServerNeedsSignInRow(storage.sql, latestRow.name, latestRow.oauth_generation, "Upstream MCP server returned HTTP 401 Unauthorized");
-  let prep: { status: ServerConnectionStatus; signInUrl: string | null } = { status: "needs_sign_in", signInUrl: null };
-  try {
-    prep = await prepareOAuthForServerRow(storage, env, armPrunePendingOAuth, userId, latestRow.name, selfOrigin, authErr.wwwAuthenticate, latestRow.oauth_generation);
-  } catch (err) {
-    if (!(err instanceof OAuthError)) prep = { status: "needs_sign_in", signInUrl: null };
-  }
-  const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
-  throw new HttpError(401, `MCP server "${latestRow.name}" requires sign-in`, undefined, code, {
-    server: latestRow.name,
-    ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
-  });
-}
 
-async function backfillMissingToolCatalog(params: {
-  readonly storage: DurableObjectStorage;
-  readonly env: Env;
-  readonly userId: string;
-  readonly rows: readonly ServerRow[];
-  readonly selfOrigin: string;
-  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
-}): Promise<void> {
-  const { servers } = await decryptServerRowsWithOAuth({
-    sql: params.storage.sql,
-    env: params.env,
-    userId: params.userId,
-    rows: params.rows,
-    selfOrigin: params.selfOrigin,
-    renewGrant: params.renewGrant,
-  });
-  const results = await Promise.allSettled(
-    servers.map((srv) => discoverAllServers([srv], params.selfOrigin, extractAuthEnv(params.env))),
-  );
-  const discovered: DiscoveredServer[] = [];
-  for (const res of results) {
-    if (res.status === "fulfilled") {
-      discovered.push(...res.value);
-    }
-  }
-  upsertServerToolCatalogAtomic(params.storage, discovered, new Date().toISOString());
-}
-
-async function healFailedMaintenanceAlarms(
-  sql: SqlStorage,
-  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
-): Promise<void> {
-  const failed = readFailedMaintenanceAlarmNames(sql);
-  if (failed.length === 0) return;
-  const scopeByName: Record<string, "sessions" | "oauth" | "audit" | "pendingOAuth"> = {
-    pruneExpiredSessions: "sessions",
-    refreshOAuthGrants: "oauth",
-    pruneCallLog: "audit",
-    prunePendingOAuth: "pendingOAuth",
-  };
-  const scopes = new Set<"sessions" | "oauth" | "audit" | "pendingOAuth">();
-  for (const name of failed) {
-    const scope = scopeByName[name];
-    if (scope) scopes.add(scope);
-  }
-  await Promise.all([...scopes].map((scope) => rescheduleAccountAlarms(sql, alarms, scope)));
-}
-
-async function reconcileAccountDurability(
-  storage: DurableObjectStorage,
-  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
-  ops: InstanceType<
-    typeof Durability<{
-      syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
-    }>
-  >,
-): Promise<void> {
-  const now = Date.now();
-  const alarmAt = await storage.getAlarm();
-  // Avoid calling setAlarm() during an active alarm wakeup (when alarmAt is imminent),
-  // as that cancels the in-flight alarm handler in workerd. Reconcile if the alarm is
-  // absent or wedged >60s in the past (e.g. after an output-gate break).
-  const isImminentWakeup = alarmAt !== null && alarmAt >= now - 60_000 && alarmAt <= now + 5_000;
-  if (alarmAt === null || alarmAt < now - 60_000) {
-    // Immediately purge already-expired rows that missed their alarm during an outage/eviction,
-    // preserving human device names in historical call_log rows before deleting sessions,
-    // and clear any wedged past physical alarm so DurabilityScheduler re-arms a fresh future alarm.
-    backfillCallLogForExpiredSessions(storage.sql, now);
-    storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", now);
-    storage.sql.exec("DELETE FROM call_log WHERE at_ms <= ?", now - CALL_LOG_RETENTION_MS);
-    pruneExpiredPendingOAuthRows(storage.sql, now);
-    if (alarmAt !== null && alarmAt < now - 60_000) {
-      await storage.deleteAlarm();
-    }
-    await rescheduleAccountAlarms(storage.sql, alarms, "all");
-  } else if (!isImminentWakeup) {
-    await healFailedMaintenanceAlarms(storage.sql, alarms);
-  }
-
-  if (!isImminentWakeup) {
-    const meta = readAccountMetaRow(storage.sql);
-    const syncState = readSyncStateRow(storage.sql);
-    if (meta && meta.self_origin && meta.config_version > (syncState?.configVersion ?? 0)) {
-      await scheduleFollowupSyncOp(
-        ops,
-        meta.user_id,
-        meta.user_slug,
-        meta.config_version,
-        meta.self_origin,
-      );
-    }
-  }
-}
-
-async function rescheduleAccountAlarms(
-  sql: SqlStorage,
-  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
-  scope: "all" | "sessions" | "oauth" | "audit" | "pendingOAuth",
-): Promise<void> {
-  const now = Date.now();
-  if (scope === "all" || scope === "sessions") {
-    const nextAt = computeNextPruneAlarmTime(queryEarliestSessionExpiry(sql), now);
-    if (nextAt !== null) {
-      await alarms.pruneExpiredSessions(nextAt);
-    } else if (scope === "sessions") {
-      await alarms.pruneExpiredSessions.cancel();
-    }
-  }
-  if (scope === "all" || scope === "oauth") {
-    const nextAt = computeNextOAuthRefreshAlarmTime(queryEarliestOAuthExpiry(sql), now);
-    if (nextAt !== null) {
-      await alarms.refreshOAuthGrants(nextAt);
-    } else if (scope === "oauth") {
-      await alarms.refreshOAuthGrants.cancel();
-    }
-  }
-  if (scope === "all" || scope === "audit") {
-    const earliestLog = queryEarliestCallLogAt(sql);
-    const nextAt =
-      earliestLog !== null
-        ? computeNextPruneAlarmTime(earliestLog + CALL_LOG_RETENTION_MS, now)
-        : null;
-    if (nextAt !== null) {
-      await alarms.pruneCallLog(nextAt);
-    } else if (scope === "audit") {
-      await alarms.pruneCallLog.cancel();
-    }
-  }
-  if (scope === "all" || scope === "pendingOAuth") {
-    const nextAt = computeNextPruneAlarmTime(queryEarliestPendingOAuthExpiry(sql), now);
-    if (nextAt !== null) {
-      await alarms.prunePendingOAuth(nextAt);
-    } else if (scope === "pendingOAuth") {
-      await alarms.prunePendingOAuth.cancel();
-    }
-  }
-}
 
 function ignoreError(): void {}
-
-async function scheduleFollowupSyncOp(
-  ops: InstanceType<
-    typeof Durability<{ syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord> }>
-  >,
-  userId: string,
-  userSlug: string,
-  configVersion: number,
-  selfOrigin: string,
-): Promise<void> {
-  try {
-    await ops.syncServers({
-      id: `followup:${userSlug}:v${configVersion}`,
-      payload: { userId, selfOrigin, configVersion },
-    });
-  } catch (err) {
-    if (
-      !(err instanceof DuplicateDurableCallError) &&
-      !(err instanceof DuplicateDurablePayloadError)
-    ) {
-      throw err;
-    }
-  }
-}
-
-
-
-

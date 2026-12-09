@@ -1,0 +1,6 @@
+% Every invokeConnectorTool call in src/ must apply Varlock runtime redaction.
+%
+% Connector tool responses must pass through redactToolCallResult so credentials never leak back to callers.
+ts:expr(_, Scope, "call", "invokeConnectorTool", File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/"),
+!ts:expr(_, Scope, "call", "redactToolCallResult", File, _)

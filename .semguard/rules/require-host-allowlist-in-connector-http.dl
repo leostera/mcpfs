@@ -1,0 +1,5 @@
+% Every upstream connector fetch in connectors/http.ts must enforce host allowlisting and safe redirect validation.
+%
+% Connector credentials (OAuth bearer tokens and API keys) must never be sent to non-allowlisted or private hosts.
+ts:expr(_, Scope, "call", "fetchImpl", "packages/mcpfs-server/src/connectors/http.ts", Line),
+!ts:expr(_, Scope, "call", "assertAllowedConnectorUrl", "packages/mcpfs-server/src/connectors/http.ts", _)

@@ -1,4 +1,8 @@
 import {
+  parseConnectorConfigJson,
+  parseServerKind,
+} from "../connectors/types";
+import {
   parseDecryptedOAuthClient,
   parseDecryptedOAuthGrant,
   type OAuthClient,
@@ -42,6 +46,8 @@ export interface ServerRow {
   [key: string]: SqlStorageValue;
   name: string;
   url: string;
+  kind: string;
+  connector_config_json: string | null;
   headers_enc: string | null;
   has_headers: number;
   updated_at: string;
@@ -81,6 +87,8 @@ export interface PendingOAuthServerRow {
   flow_hash: string | null;
   server_name: string;
   url: string;
+  kind: string;
+  connector_config_json: string | null;
   headers_enc: string | null;
   has_headers: number;
   oauth_discovery_json: string | null;
@@ -195,6 +203,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     CREATE TABLE IF NOT EXISTS servers (
       name TEXT PRIMARY KEY,
       url TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'mcp',
+      connector_config_json TEXT,
       headers_enc TEXT,
       has_headers INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
@@ -259,6 +269,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       flow_hash TEXT,
       server_name TEXT NOT NULL,
       url TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'mcp',
+      connector_config_json TEXT,
       headers_enc TEXT,
       has_headers INTEGER NOT NULL DEFAULT 0,
       oauth_discovery_json TEXT,
@@ -378,6 +390,10 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     "ALTER TABLE call_log ADD COLUMN ip TEXT",
     "ALTER TABLE call_log ADD COLUMN user_agent TEXT",
     "ALTER TABLE call_log ADD COLUMN error_summary TEXT",
+    "ALTER TABLE servers ADD COLUMN kind TEXT NOT NULL DEFAULT 'mcp'",
+    "ALTER TABLE servers ADD COLUMN connector_config_json TEXT",
+    "ALTER TABLE pending_oauth_servers ADD COLUMN kind TEXT NOT NULL DEFAULT 'mcp'",
+    "ALTER TABLE pending_oauth_servers ADD COLUMN connector_config_json TEXT",
   ];
   for (const stmt of migrations) {
     try {
@@ -430,7 +446,7 @@ export function allocateNextOAuthGeneration(sql: SqlStorage): number {
 export function readServerRows(sql: SqlExecLike): ServerRow[] {
   return sql
     .exec<ServerRow>(
-      `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
+      `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
               oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
               oauth_generation, oauth_expires_at_ms
        FROM servers ORDER BY name ASC`,
@@ -443,6 +459,8 @@ export function upsertServerRowAtomic(
   params: {
     readonly name: string;
     readonly url: string;
+    readonly kind?: string;
+    readonly connectorConfigJson?: string | null;
     readonly headersEnc: string | null;
     readonly hasHeaders: boolean;
     readonly updatedAt: string;
@@ -451,18 +469,22 @@ export function upsertServerRowAtomic(
   },
 ): void {
   const sql = storage.sql;
+  const kind = params.kind ?? "mcp";
+  const connectorConfigJson = params.connectorConfigJson ?? null;
   storage.transactionSync(() => {
     if (params.urlChanged) {
       const nextGen = allocateNextOAuthGeneration(sql);
       sql.exec(
         `INSERT INTO servers (
-           name, url, headers_enc, has_headers, updated_at, status, last_error,
+           name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
            oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
            oauth_generation, oauth_expires_at_ms
          )
-         VALUES (?, ?, ?, ?, ?, 'ready', NULL, NULL, NULL, NULL, ?, NULL)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, NULL, NULL, NULL, ?, NULL)
          ON CONFLICT(name) DO UPDATE SET
            url = excluded.url,
+           kind = excluded.kind,
+           connector_config_json = excluded.connector_config_json,
            headers_enc = excluded.headers_enc,
            has_headers = excluded.has_headers,
            updated_at = excluded.updated_at,
@@ -475,6 +497,8 @@ export function upsertServerRowAtomic(
            oauth_expires_at_ms = NULL`,
         params.name,
         params.url,
+        kind,
+        connectorConfigJson,
         params.headersEnc,
         params.hasHeaders ? 1 : 0,
         params.updatedAt,
@@ -484,10 +508,12 @@ export function upsertServerRowAtomic(
       sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ? AND status = 'pending'", params.name);
     } else {
       sql.exec(
-        `INSERT INTO servers (name, url, headers_enc, has_headers, updated_at, status, last_error)
-         VALUES (?, ?, ?, ?, ?, ?, NULL)
+        `INSERT INTO servers (name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
          ON CONFLICT(name) DO UPDATE SET
            url = excluded.url,
+           kind = excluded.kind,
+           connector_config_json = excluded.connector_config_json,
            headers_enc = excluded.headers_enc,
            has_headers = excluded.has_headers,
            updated_at = excluded.updated_at,
@@ -495,6 +521,8 @@ export function upsertServerRowAtomic(
            last_error = NULL`,
         params.name,
         params.url,
+        kind,
+        connectorConfigJson,
         params.headersEnc,
         params.hasHeaders ? 1 : 0,
         params.updatedAt,
@@ -528,7 +556,7 @@ export function deleteServerRowAtomic(storage: DurableObjectStorage, name: strin
 export function readServerRow(sql: SqlStorage, name: string): ServerRow | null {
   const rows = sql
     .exec<ServerRow>(
-      `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
+      `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
               oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
               oauth_generation, oauth_expires_at_ms
        FROM servers WHERE name = ?`,
@@ -1054,6 +1082,8 @@ export function insertPendingOAuthServerRow(
     readonly flowHash: string | null;
     readonly serverName: string;
     readonly url: string;
+    readonly kind?: string;
+    readonly connectorConfigJson?: string | null;
     readonly headersEnc: string | null;
     readonly hasHeaders: boolean;
     readonly discoveryJson: string | null;
@@ -1065,15 +1095,17 @@ export function insertPendingOAuthServerRow(
 ): void {
   sql.exec(
     `INSERT INTO pending_oauth_servers (
-       flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+       flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
        oauth_discovery_json, oauth_client_enc, status, tools_count, error,
        created_at_ms, expires_at_ms, return_to
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)`,
     row.flowId,
     row.flowHash,
     row.serverName,
     row.url,
+    row.kind ?? "mcp",
+    row.connectorConfigJson ?? null,
     row.headersEnc,
     row.hasHeaders ? 1 : 0,
     row.discoveryJson,
@@ -1090,7 +1122,7 @@ export function readPendingOAuthServerByFlowId(
 ): PendingOAuthServerRow | null {
   const rows = sql
     .exec<PendingOAuthServerRow>(
-      `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+      `SELECT flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
               oauth_discovery_json, oauth_client_enc, status, tools_count, error,
               created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers WHERE flow_id = ?`,
@@ -1106,7 +1138,7 @@ export function readPendingOAuthServerByFlowHash(
 ): PendingOAuthServerRow | null {
   const rows = sql
     .exec<PendingOAuthServerRow>(
-      `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+      `SELECT flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
               oauth_discovery_json, oauth_client_enc, status, tools_count, error,
               created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers WHERE flow_hash = ?`,
@@ -1123,7 +1155,7 @@ export function readLatestPendingOAuthServerByName(
 ): PendingOAuthServerRow | null {
   const rows = sql
     .exec<PendingOAuthServerRow>(
-      `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+      `SELECT flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
               oauth_discovery_json, oauth_client_enc, status, tools_count, error,
               created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers
@@ -1193,13 +1225,15 @@ export function promotePendingOAuthServerAtomic(
     const nextGen = allocateNextOAuthGeneration(sql);
     sql.exec(
       `INSERT INTO servers (
-         name, url, headers_enc, has_headers, updated_at, status, last_error,
+         name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
          oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
          oauth_generation, oauth_expires_at_ms
        )
-       VALUES (?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?)
        ON CONFLICT(name) DO UPDATE SET
          url = excluded.url,
+         kind = excluded.kind,
+         connector_config_json = excluded.connector_config_json,
          headers_enc = excluded.headers_enc,
          has_headers = excluded.has_headers,
          updated_at = excluded.updated_at,
@@ -1212,6 +1246,8 @@ export function promotePendingOAuthServerAtomic(
          oauth_expires_at_ms = excluded.oauth_expires_at_ms`,
       params.pending.server_name,
       params.pending.url,
+      params.pending.kind ?? "mcp",
+      params.pending.connector_config_json ?? null,
       params.pending.headers_enc,
       params.pending.has_headers,
       params.updatedAt,
@@ -1734,9 +1770,15 @@ export function parseServerStatus(raw: string): ServerConnectionStatus {
 }
 
 export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicServerInfo {
+  const kind = parseServerKind(row.kind);
+  const connectorCfg = kind !== "mcp" ? parseConnectorConfigJson(row.connector_config_json) : null;
   return {
     name: row.name,
     url: row.url,
+    kind,
+    ...(connectorCfg?.templateId ? { templateId: connectorCfg.templateId } : {}),
+    ...(connectorCfg?.hosts ? { hosts: connectorCfg.hosts } : {}),
+    ...(connectorCfg?.authHeaderName ? { authHeaderName: connectorCfg.authHeaderName } : {}),
     hasHeaders: row.has_headers === 1,
     updatedAt: row.updated_at,
     status: parseServerStatus(row.status),

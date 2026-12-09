@@ -5,6 +5,8 @@ import {
   resolveAccountWebOrigin,
 } from "../account/web-auth";
 import { authenticateControlPlane } from "../auth";
+import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth";
+import { serializeConnectorTemplatesForClient } from "../connectors/registry";
 import { resolveAccountUrl } from "../email-auth";
 import {
   HttpError,
@@ -199,6 +201,18 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       }),
     );
     return Response.json(result);
+  });
+
+  app.get("/api/connectors/templates", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    await authenticateDeviceOrControlPlane(c.req.raw, authEnv, url, resolveAccountStub);
+    const runtimeOptions = c.get("runtimeOptions");
+    return Response.json({
+      templates: serializeConnectorTemplatesForClient(runtimeOptions?.connectorEnv),
+      callbackUrl: buildConnectorOAuthCallbackUrl(url.origin),
+    });
   });
 
   app.get("/api/servers", async (c) => {

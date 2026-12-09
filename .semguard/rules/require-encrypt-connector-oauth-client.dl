@@ -1,0 +1,6 @@
+% Connector OAuth staging in oauth-flow.ts must encrypt OAuth client credentials via encryptJsonEnvelope.
+%
+% Plaintext OAuth client secrets must never be persisted to SQLite.
+ts:expr(_, Scope, "call", "serializeConnectorConfig", "packages/mcpfs-server/src/account/oauth-flow.ts", Line),
+matchesRegex(Scope, "stagePendingConnectorOAuthServer"),
+!ts:expr(_, Scope, "call", "encryptJsonEnvelope", "packages/mcpfs-server/src/account/oauth-flow.ts", _)

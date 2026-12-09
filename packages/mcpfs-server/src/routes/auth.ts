@@ -28,6 +28,11 @@ import {
   type EmailSender,
 } from "../email-auth";
 import {
+  buildConnectorOAuthFlowCookie,
+  clearConnectorOAuthFlowCookie,
+  CONNECTOR_OAUTH_COOKIE_NAME,
+} from "../connectors/oauth";
+import {
   buildOAuthFlowCookie,
   clearOAuthFlowCookie,
   OAUTH_FLOW_COOKIE_NAME,
@@ -502,9 +507,11 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     });
   });
 
-  app.get("/auth/mcp/start", async (c) => {
-    const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
+  async function handleOAuthStartRequest(
+    url: URL,
+    resolveAccountStub: AccountStubResolver,
+    buildCookie: (nonce: string, isHttps: boolean) => string,
+  ): Promise<Response> {
     const rawFlow = url.searchParams.get("flow") ?? "";
     const parsedFlow = parseOAuthFlowToken(rawFlow);
     if (!parsedFlow) {
@@ -521,19 +528,24 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       status: 302,
       headers: {
         Location: opened.authorizeUrl,
-        "Set-Cookie": buildOAuthFlowCookie(opened.cookieNonce, isHttps),
+        "Set-Cookie": buildCookie(opened.cookieNonce, isHttps),
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
       },
     });
-  });
+  }
 
-  app.get("/auth/mcp/callback", async (c) => {
-    const url = c.get("reqUrl");
-    const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const isHttps = url.protocol === "https:";
-    const clearCookie = clearOAuthFlowCookie(isHttps);
+  async function handleOAuthCallbackRequest(params: {
+    readonly request: Request;
+    readonly url: URL;
+    readonly masterKeyMaterial: string | undefined;
+    readonly resolveAccountStub: AccountStubResolver;
+    readonly cookieName: string;
+    readonly clearCookie: string;
+    readonly providerLabel: string;
+  }): Promise<Response> {
+    const { request, url, masterKeyMaterial, resolveAccountStub, cookieName, clearCookie, providerLabel } =
+      params;
     const oauthError = url.searchParams.get("error");
     const code = url.searchParams.get("code");
     const rawState = url.searchParams.get("state") ?? "";
@@ -543,12 +555,12 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         ok: false,
         title: "Sign-in cancelled",
         message: oauthError
-          ? `The MCP provider declined sign-in (${oauthError}).`
+          ? `The ${providerLabel} declined sign-in (${oauthError}).`
           : "Missing OAuth authorization code or state.",
       });
     }
 
-    const masterKey = resolveMasterKeyMaterial(authEnv.MCPFS_MASTER_KEY, url.hostname);
+    const masterKey = resolveMasterKeyMaterial(masterKeyMaterial, url.hostname);
     const state = await unsealFlowState(rawState, masterKey);
     if (!state) {
       return oauthHtmlResponse(400, clearCookie, {
@@ -560,7 +572,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
 
     assertSubdomainMatchesUser(url.hostname, state.accountId);
 
-    const cookieNonce = readCookieValue(c.req.raw.headers.get("Cookie"), OAUTH_FLOW_COOKIE_NAME);
+    const cookieNonce = readCookieValue(request.headers.get("Cookie"), cookieName);
     const cookieValid = await verifyFlowCookieMatchesState(cookieNonce, state.nonceHash);
     if (!cookieValid || !cookieNonce) {
       return oauthHtmlResponse(403, clearCookie, {
@@ -618,6 +630,44 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       ok: true,
       title: "Connected",
       message: `Server "${result.value.serverName}" is now signed in (grant generation ${result.value.generation}${toolsSummary}). You can close this tab.`,
+    });
+  }
+
+  app.get("/auth/mcp/start", (c) =>
+    handleOAuthStartRequest(c.get("reqUrl"), c.get("resolveAccountStub"), buildOAuthFlowCookie),
+  );
+
+  app.get("/auth/mcp/callback", (c) => {
+    const url = c.get("reqUrl");
+    return handleOAuthCallbackRequest({
+      request: c.req.raw,
+      url,
+      masterKeyMaterial: c.get("authEnv").MCPFS_MASTER_KEY,
+      resolveAccountStub: c.get("resolveAccountStub"),
+      cookieName: OAUTH_FLOW_COOKIE_NAME,
+      clearCookie: clearOAuthFlowCookie(url.protocol === "https:"),
+      providerLabel: "MCP provider",
+    });
+  });
+
+  app.get("/api/auth/connector/start", (c) =>
+    handleOAuthStartRequest(
+      c.get("reqUrl"),
+      c.get("resolveAccountStub"),
+      buildConnectorOAuthFlowCookie,
+    ),
+  );
+
+  app.get("/api/auth/connector/callback", (c) => {
+    const url = c.get("reqUrl");
+    return handleOAuthCallbackRequest({
+      request: c.req.raw,
+      url,
+      masterKeyMaterial: c.get("authEnv").MCPFS_MASTER_KEY,
+      resolveAccountStub: c.get("resolveAccountStub"),
+      cookieName: CONNECTOR_OAUTH_COOKIE_NAME,
+      clearCookie: clearConnectorOAuthFlowCookie(url.protocol === "https:"),
+      providerLabel: "OAuth provider",
     });
   });
 

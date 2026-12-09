@@ -1,5 +1,17 @@
 import type { ControlPlaneAuthEnv } from "../auth";
 import {
+  buildConnectorOAuthStartUrl,
+  refreshConnectorOAuthToken,
+  resolveEnvOAuthClient,
+} from "../connectors/oauth";
+import { findConnectorTemplate } from "../connectors/templates";
+import {
+  parseConnectorConfigJson,
+  parseServerKind,
+  serializeConnectorConfig,
+  type StoredConnectorConfig,
+} from "../connectors/types";
+import {
   buildOAuthCallbackUrl,
   buildOAuthStartUrl,
   discoverOAuthMetadata,
@@ -30,7 +42,7 @@ import {
   type ServerConnectionStatus,
   type UpstreamServerConfig,
 } from "../types";
-import { createOAuthFetch } from "./discover";
+import { createOAuthFetch, discoverAllServers } from "./discover";
 import {
   decryptStoredOAuthGrant,
   insertPendingOAuthServerRow,
@@ -40,6 +52,7 @@ import {
   queryEarliestPendingOAuthExpiry,
   readServerRow,
   readServerRows,
+  upsertServerToolCatalogAtomic,
   type ServerRow,
   type SqlExecLike,
 } from "./store";
@@ -251,6 +264,7 @@ export async function createOAuthFlowLinkRow(
   userId: string,
   serverName: string,
   selfOrigin: string,
+  kind?: string,
 ): Promise<string> {
   const now = Date.now();
   const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
@@ -268,7 +282,101 @@ export async function createOAuthFlowLinkRow(
     now,
     expiresAtMs,
   );
-  return buildOAuthStartUrl(selfOrigin, flowToken);
+  return kind === "oauth_api"
+    ? buildConnectorOAuthStartUrl(selfOrigin, flowToken)
+    : buildOAuthStartUrl(selfOrigin, flowToken);
+}
+
+export async function stagePendingConnectorOAuthServer(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly armPruneAlarm: (atMs: number) => Promise<unknown>;
+  readonly userId: string;
+  readonly serverName: string;
+  readonly connectorConfig: StoredConnectorConfig;
+  readonly client: OAuthClient | null;
+  readonly headersEnc: string | null;
+  readonly hasHeaders: boolean;
+  readonly selfOrigin: string;
+  readonly returnTo?: string | null;
+}): Promise<{
+  readonly status: "pending_auth" | "needs_client";
+  readonly server: string;
+  readonly signInUrl: string | null;
+  readonly flowId: string;
+}> {
+  const masterKey = resolveMasterKeyForEnv(params.env, params.selfOrigin);
+  let clientEnc: string | null = null;
+  if (params.client) {
+    clientEnc = await encryptJsonEnvelope({
+      payload: params.client,
+      purpose: "oauth-client",
+      accountId: params.userId,
+      serverName: params.serverName,
+      masterKeyMaterial: masterKey,
+    });
+  }
+
+  const now = Date.now();
+  const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
+  const flowId = crypto.randomUUID();
+  let flowHash: string | null = null;
+  let codeVerifier: string | null = null;
+  let signInUrl: string | null = null;
+
+  if (clientEnc) {
+    const flowToken = generateOAuthFlowToken(params.userId);
+    flowHash = await sha256Hex(flowToken);
+    codeVerifier = generatePkceVerifier();
+    signInUrl = buildConnectorOAuthStartUrl(params.selfOrigin, flowToken);
+  }
+
+  await armPendingOAuthPruneAlarm(params.storage.sql, params.armPruneAlarm, expiresAtMs, now);
+  const configJson = serializeConnectorConfig(params.connectorConfig);
+
+  params.storage.transactionSync(() => {
+    pruneExpiredPendingOAuthRows(params.storage.sql, now);
+    params.storage.sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.serverName);
+    params.storage.sql.exec(
+      "DELETE FROM pending_oauth_servers WHERE server_name = ? AND status = 'pending'",
+      params.serverName,
+    );
+    insertPendingOAuthServerRow(params.storage.sql, {
+      flowId,
+      flowHash,
+      serverName: params.serverName,
+      url: params.connectorConfig.apiOrigin,
+      kind: "oauth_api",
+      connectorConfigJson: configJson,
+      headersEnc: params.headersEnc,
+      hasHeaders: params.hasHeaders,
+      discoveryJson: null,
+      clientEnc,
+      createdAtMs: now,
+      expiresAtMs,
+      returnTo: params.returnTo ?? null,
+    });
+    if (flowHash && codeVerifier) {
+      params.storage.sql.exec(
+        `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms, return_to)
+         VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
+        flowHash,
+        flowId,
+        params.serverName,
+        codeVerifier,
+        now,
+        expiresAtMs,
+        params.returnTo ?? null,
+      );
+    }
+  });
+
+  return {
+    status: signInUrl ? "pending_auth" : "needs_client",
+    server: params.serverName,
+    signInUrl,
+    flowId,
+  };
 }
 
 export async function stagePendingOAuthServer(params: {
@@ -389,10 +497,12 @@ export async function prepareOAuthForServerRow(
     throw new HttpError(404, `Unknown MCP server "${serverName}"`);
   }
   const guardGen = expectedGeneration ?? row.oauth_generation;
+  const isConnector = parseServerKind(row.kind) === "oauth_api";
+  const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
 
   const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(env));
-  let discovery = parseStoredDiscovery(row.oauth_discovery_json);
-  if (!discovery) {
+  let discovery = isConnector ? null : parseStoredDiscovery(row.oauth_discovery_json);
+  if (!isConnector && !discovery) {
     discovery = await discoverOAuthMetadata(row.url, wwwAuthenticate, oauthFetch);
     sql.exec(
       "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
@@ -403,9 +513,28 @@ export async function prepareOAuthForServerRow(
     );
   }
 
-  const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
   let clientEnc = row.oauth_client_enc;
-  if (!clientEnc && discovery.registrationEndpoint) {
+  if (isConnector && !clientEnc) {
+    const connectorCfg = parseConnectorConfigJson(row.connector_config_json);
+    const tpl = findConnectorTemplate(connectorCfg?.templateId);
+    const envClient = tpl?.oauth ? resolveEnvOAuthClient(env, tpl.oauth) : null;
+    if (envClient) {
+      clientEnc = await encryptJsonEnvelope({
+        payload: envClient,
+        purpose: "oauth-client",
+        accountId: userId,
+        serverName,
+        masterKeyMaterial: masterKey,
+      });
+      sql.exec(
+        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        clientEnc,
+        new Date().toISOString(),
+        serverName,
+        guardGen,
+      );
+    }
+  } else if (!isConnector && !clientEnc && discovery?.registrationEndpoint) {
     const registered = await registerOAuthClient(
       discovery,
       buildOAuthCallbackUrl(selfOrigin),
@@ -437,7 +566,9 @@ export async function prepareOAuthForServerRow(
     sql.exec(
       `UPDATE servers SET status = 'needs_client', last_error = ?, updated_at = ?
        WHERE name = ? AND oauth_generation = ?`,
-      "Server does not support Dynamic Client Registration; register an OAuth client ID",
+      isConnector
+        ? "Connector requires an OAuth client ID before signing in"
+        : "Server does not support Dynamic Client Registration; register an OAuth client ID",
       new Date().toISOString(),
       serverName,
       guardGen,
@@ -464,9 +595,11 @@ export async function prepareOAuthForServerRow(
       flowHash,
       serverName,
       url: row.url,
+      kind: row.kind,
+      connectorConfigJson: row.connector_config_json,
       headersEnc: row.headers_enc,
       hasHeaders: row.has_headers === 1,
-      discoveryJson: JSON.stringify(discovery),
+      discoveryJson: discovery ? JSON.stringify(discovery) : null,
       clientEnc,
       createdAtMs: now,
       expiresAtMs,
@@ -484,7 +617,13 @@ export async function prepareOAuthForServerRow(
       returnTo ?? null,
     );
   });
-  return { status: "needs_sign_in", signInUrl: buildOAuthStartUrl(selfOrigin, flowToken), flowId };
+  return {
+    status: "needs_sign_in",
+    signInUrl: isConnector
+      ? buildConnectorOAuthStartUrl(selfOrigin, flowToken)
+      : buildOAuthStartUrl(selfOrigin, flowToken),
+    flowId,
+  };
 }
 
 export async function decryptServerRowsWithOAuth(params: {
@@ -526,9 +665,14 @@ export async function decryptServerRowsWithOAuth(params: {
           }
         }
       }
-      return Object.keys(mergedHeaders).length > 0
-        ? { name: row.name, url: row.url, headers: mergedHeaders }
-        : { name: row.name, url: row.url };
+      const kind = parseServerKind(row.kind);
+      return {
+        name: row.name,
+        url: row.url,
+        kind,
+        ...(row.connector_config_json ? { connectorConfigJson: row.connector_config_json } : {}),
+        ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+      };
     }),
   );
 
@@ -542,7 +686,9 @@ export async function executeSingleOAuthRefresh(params: {
   readonly userId: string;
   readonly serverName: string;
   readonly generation: number;
-  readonly discovery: OAuthDiscovery;
+  readonly discovery: OAuthDiscovery | null;
+  readonly connectorConfig?: StoredConnectorConfig | null;
+  readonly adaptTokenResponse?: (response: Response) => Promise<Response>;
   readonly client: OAuthClient;
   readonly refreshToken: string;
   readonly masterKey: string;
@@ -551,12 +697,25 @@ export async function executeSingleOAuthRefresh(params: {
 }): Promise<OAuthGrant | null> {
   let renewed: OAuthGrant;
   try {
-    renewed = await refreshOAuthToken({
-      discovery: params.discovery,
-      client: params.client,
-      refreshToken: params.refreshToken,
-      fetchImpl: params.fetchImpl ?? createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env)),
-    });
+    const fetchImpl = params.fetchImpl ?? createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env));
+    if (params.connectorConfig) {
+      renewed = await refreshConnectorOAuthToken({
+        config: params.connectorConfig,
+        client: params.client,
+        refreshToken: params.refreshToken,
+        ...(params.adaptTokenResponse ? { adaptTokenResponse: params.adaptTokenResponse } : {}),
+        fetchImpl,
+      });
+    } else if (params.discovery) {
+      renewed = await refreshOAuthToken({
+        discovery: params.discovery,
+        client: params.client,
+        refreshToken: params.refreshToken,
+        fetchImpl,
+      });
+    } else {
+      throw new OAuthGrantRefusedError("Missing OAuth discovery or connector config for refresh");
+    }
   } catch (err) {
     // Only permanently downgrade to `needs_sign_in` when the upstream OAuth AS
     // explicitly refuses the refresh token (HTTP 4xx -> OAuthGrantRefusedError).
@@ -598,4 +757,32 @@ export async function executeSingleOAuthRefresh(params: {
     .toArray();
   await params.rescheduleOAuthAlarm();
   return landed.length > 0 ? renewed : null;
+}
+
+export async function backfillMissingToolCatalog(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly userId: string;
+  readonly rows: readonly ServerRow[];
+  readonly selfOrigin: string;
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+}): Promise<void> {
+  const { servers } = await decryptServerRowsWithOAuth({
+    sql: params.storage.sql,
+    env: params.env,
+    userId: params.userId,
+    rows: params.rows,
+    selfOrigin: params.selfOrigin,
+    renewGrant: params.renewGrant,
+  });
+  const results = await Promise.allSettled(
+    servers.map((srv) => discoverAllServers([srv], params.selfOrigin, extractAuthEnv(params.env))),
+  );
+  const discovered: DiscoveredServer[] = [];
+  for (const res of results) {
+    if (res.status === "fulfilled") {
+      discovered.push(...res.value);
+    }
+  }
+  upsertServerToolCatalogAtomic(params.storage, discovered, new Date().toISOString());
 }

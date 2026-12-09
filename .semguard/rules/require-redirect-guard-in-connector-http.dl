@@ -1,0 +1,5 @@
+% Every upstream connector fetch in connectors/http.ts must guard redirects via validateSafeRedirectTarget.
+%
+% Cross-host or private-IP redirects must never receive forwarded connector credentials.
+ts:expr(_, Scope, "call", "fetchImpl", "packages/mcpfs-server/src/connectors/http.ts", Line),
+!ts:expr(_, Scope, "call", "validateSafeRedirectTarget", "packages/mcpfs-server/src/connectors/http.ts", _)

@@ -37,5 +37,10 @@ deny = [
   "require-generation-guard-on-oauth-prepare",
   "require-unscoped-device-on-admin-routes",
   "require-unscoped-device-on-self-mcp-mutations",
+  "require-host-allowlist-in-connector-http",
+  "require-redirect-guard-in-connector-http",
+  "require-redaction-on-connector-tool-call",
+  "require-encrypt-connector-oauth-client",
+  "no-plaintext-secrets-in-connector-config",
 ]
 off = []

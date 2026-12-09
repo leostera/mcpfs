@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { executeSingleOAuthRefresh } from "../src/account/oauth-flow";
-import type { FetchLike } from "../src/mcp-client";
+import { executeSingleOAuthRefresh } from "../../src/account/oauth-flow";
+import type { FetchLike } from "../../src/mcp-client";
 import {
   buildOAuthAuthorizationUrl,
   computePkceChallenge,
@@ -17,14 +17,14 @@ import {
   sealFlowState,
   unsealFlowState,
   verifyFlowCookieMatchesState,
-} from "../src/mcp-oauth";
-import { sha256Hex } from "../src/secrets";
+} from "../../src/mcp-oauth";
+import { sha256Hex } from "../../src/secrets";
 import {
   computeNextOAuthRefreshAlarmTime,
   DeviceConcurrencyLimiter,
   OAUTH_REFRESH_LEAD_MS,
-} from "../src/sync-lock";
-import { HttpError } from "../src/types";
+} from "../../src/sync-lock";
+import { HttpError } from "../../src/types";
 
 describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
   it("discovers RFC 9728 protected resource & RFC 8414 authorization server metadata", async () => {

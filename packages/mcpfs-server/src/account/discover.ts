@@ -1,5 +1,7 @@
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth";
-import { handleFixtureMcp, handleFixtureOAuth } from "../fixture-mcp";
+import { listConnectorMcpTools } from "../connectors/registry";
+import { parseConnectorConfigJson } from "../connectors/types";
+import { handleFixtureMcp, handleFixtureOAuth } from "./fixture-mcp";
 import { McpHttpClient, type FetchLike } from "../mcp-client";
 import type { DiscoveredServer, UpstreamServerConfig } from "../types";
 
@@ -48,6 +50,14 @@ export async function discoverAllServers(
 ): Promise<DiscoveredServer[]> {
   return Promise.all(
     servers.map(async (srv) => {
+      if (srv.kind === "oauth_api" || srv.kind === "apikey_api") {
+        const config = parseConnectorConfigJson(srv.connectorConfigJson ?? null);
+        return {
+          name: srv.name,
+          url: srv.url,
+          tools: config ? listConnectorMcpTools(config) : [],
+        };
+      }
       const client = createUpstreamClient(srv, selfOrigin, authEnv);
       const tools = await client.listTools();
       return {

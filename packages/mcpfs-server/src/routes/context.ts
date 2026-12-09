@@ -79,6 +79,7 @@ export interface WorkerRuntimeOptions {
   readonly resolveDirectoryStub?: DirectoryStubResolver;
   readonly emailSender?: EmailSender;
   readonly assets?: AssetsFetcher;
+  readonly connectorEnv?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface AuthenticatedContext {

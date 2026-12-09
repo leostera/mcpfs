@@ -4,7 +4,7 @@ import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth";
 import { DirectoryDO } from "./account/directory-do";
 import { extractTenantSubdomain, type AuthEmailMessage, type EmailSender } from "./email-auth";
 import { FAVICON_SVG } from "./routes/favicon";
-import { handleFixtureMcp, handleFixtureOAuth } from "./fixture-mcp";
+import { handleFixtureMcp, handleFixtureOAuth } from "./account/fixture-mcp";
 import { McpRpcError } from "./mcp-client";
 import { createAgentsRoutes } from "./routes/agents";
 import { createApiRoutes } from "./routes/api";
@@ -84,6 +84,9 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/auth/mcp/start": ["GET"],
   "/auth/mcp/callback": ["GET"],
   "/api/auth/mcp/status": ["GET"],
+  "/api/auth/connector/start": ["GET"],
+  "/api/auth/connector/callback": ["GET"],
+  "/api/connectors/templates": ["GET"],
   "/api/login": ["POST"],
   "/api/whoami": ["GET"],
   "/api/bootstrap": ["GET"],
@@ -387,6 +390,7 @@ export function createMcpfsWorker(
         {
           resolveDirectoryStub: () => ctx.exports.DirectoryDO.getByName("global"),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
+          connectorEnv: extractConnectorEnv(env),
           ...(assets ? { assets } : {}),
         },
       );
@@ -422,6 +426,18 @@ function extractEmailSender(env: Env): EmailSender | undefined {
   return {
     send: (msg: AuthEmailMessage) => emailBinding.send(msg),
   };
+}
+
+function extractConnectorEnv(env: Env): Readonly<Record<string, string | undefined>> {
+  const raw: unknown = env;
+  if (!isRecord(raw)) return {};
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k.startsWith("OAUTH_") && typeof v === "string" && v.trim().length > 0) {
+      out[k] = v.trim();
+    }
+  }
+  return out;
 }
 
 function extractAuthEnv(env: Env): ControlPlaneAuthEnv {

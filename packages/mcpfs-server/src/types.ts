@@ -2,9 +2,43 @@ import { z } from "zod";
 
 z.config({ jitless: true });
 
+export type ServerKind = "mcp" | "oauth_api" | "apikey_api";
+
+export interface ConnectorCustomToolInput {
+  readonly name: string;
+  readonly description: string;
+  readonly method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  readonly path: string;
+  readonly queryParams?: readonly string[];
+  readonly hasBody?: boolean;
+}
+
+export interface ConnectorUpsertPayload {
+  readonly kind: "oauth_api" | "apikey_api";
+  readonly templateId?: string;
+  readonly title?: string;
+  readonly apiOrigin?: string;
+  readonly hosts?: readonly string[];
+  readonly authorizeUrl?: string;
+  readonly tokenUrl?: string;
+  readonly scopes?: readonly string[];
+  readonly scopeSeparator?: " " | ",";
+  readonly tokenAuth?: "body" | "basic";
+  readonly pkce?: boolean;
+  readonly clientId?: string;
+  readonly clientSecret?: string;
+  readonly apiKey?: string;
+  readonly authHeaderName?: string;
+  readonly authHeaderPrefix?: string;
+  readonly defaultHeaders?: Record<string, string>;
+  readonly customTools?: readonly ConnectorCustomToolInput[];
+}
+
 export interface ServerUpsertInput {
   readonly name: string;
   readonly url: string;
+  readonly kind?: ServerKind;
+  readonly connector?: ConnectorUpsertPayload;
   readonly headers?: Record<string, string>;
   readonly sync: boolean;
   readonly returnTo?: string;
@@ -15,6 +49,10 @@ export type ServerConnectionStatus = "ready" | "needs_sign_in" | "needs_client" 
 export interface PublicServerInfo {
   readonly name: string;
   readonly url: string;
+  readonly kind?: ServerKind;
+  readonly templateId?: string | null;
+  readonly hosts?: readonly string[];
+  readonly authHeaderName?: string | null;
   readonly hasHeaders: boolean;
   readonly updatedAt: string;
   readonly status?: ServerConnectionStatus;
@@ -135,6 +173,8 @@ export interface AuditQueryOptions {
 export interface UpstreamServerConfig {
   readonly name: string;
   readonly url: string;
+  readonly kind?: ServerKind;
+  readonly connectorConfigJson?: string | null;
   readonly headers?: Record<string, string>;
 }
 
@@ -273,8 +313,35 @@ export const AllowedServersSchema = z
   .array(z.string())
   .max(128, "Field 'allowedServers' may list at most 128 servers");
 
+export const ConnectorCustomToolInputSchema = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9_]{0,62}$/),
+  description: z.string().min(1).max(512),
+  method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+  path: z.string().min(1).max(1024),
+  queryParams: z.array(z.string().min(1).max(64)).max(32).optional(),
+  hasBody: z.boolean().optional(),
+});
+
 export const ServerUpsertBodySchema = z.object({
-  url: z.string(),
+  kind: z.enum(["mcp", "oauth_api", "apikey_api"]).optional(),
+  url: z.string().optional(),
+  apiOrigin: z.string().optional(),
+  templateId: z.string().max(64).optional(),
+  title: z.string().max(128).optional(),
+  hosts: z.array(z.string().max(255)).max(16).optional(),
+  authorizeUrl: z.string().optional(),
+  tokenUrl: z.string().optional(),
+  scopes: z.union([z.array(z.string().max(256)).max(64), z.string().max(2048)]).optional(),
+  scopeSeparator: z.enum([" ", ","]).optional(),
+  tokenAuth: z.enum(["body", "basic"]).optional(),
+  pkce: z.boolean().optional(),
+  clientId: z.string().max(512).optional(),
+  clientSecret: z.string().max(2048).nullable().optional(),
+  apiKey: z.string().max(4096).optional(),
+  authHeaderName: z.string().max(128).optional(),
+  authHeaderPrefix: z.string().max(128).optional(),
+  defaultHeaders: z.record(z.string(), z.string()).optional(),
+  customTools: z.array(ConnectorCustomToolInputSchema).max(32).optional(),
   headers: z.record(z.string(), z.string()).optional(),
   sync: z.boolean().optional(),
   returnTo: z.string().optional(),
@@ -374,7 +441,23 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
     if (field === "url") throw new HttpError(400, "Field 'url' must be a string");
     if (field === "headers") throw new HttpError(400, "Field 'headers' must be a string map");
     if (field === "sync") throw new HttpError(400, "Field 'sync' must be a boolean");
+    if (field === "customTools") throw new HttpError(400, "Field 'customTools' contains an invalid tool definition");
     throw new HttpError(400, "Invalid server configuration payload");
+  }
+
+  const kind: ServerKind = checked.data.kind ?? "mcp";
+  const sync = checked.data.sync ?? true;
+  const returnTo =
+    checked.data.returnTo === "/mcp_servers" || checked.data.returnTo === "/apps"
+      ? "/mcp_servers"
+      : undefined;
+
+  if (kind === "oauth_api" || kind === "apikey_api") {
+    return parseConnectorServerUpsertInput(name, kind, checked.data, sync, returnTo);
+  }
+
+  if (typeof checked.data.url !== "string" || checked.data.url.trim().length === 0) {
+    throw new HttpError(400, "Field 'url' must be a string");
   }
   let parsedUrl: URL;
   try {
@@ -386,29 +469,97 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
     throw new HttpError(400, "Field 'url' must use http:// or https://");
   }
 
-  let headers: Record<string, string> | undefined;
-  if (checked.data.headers !== undefined) {
-    headers = {};
-    for (const [k, v] of Object.entries(checked.data.headers)) {
-      if (!HeaderNameSchema.safeParse(k).success) {
-        throw new HttpError(400, `Invalid HTTP header name "${k}"`);
-      }
-      if (/[\r\n\0]/.test(v)) {
-        throw new HttpError(400, `Header "${k}" value contains invalid control characters`);
-      }
-      headers[k] = v;
-    }
-  }
-
-  const sync = checked.data.sync ?? true;
-  const returnTo =
-    checked.data.returnTo === "/mcp_servers" || checked.data.returnTo === "/apps"
-      ? "/mcp_servers"
-      : undefined;
+  const headers = validateHeaderMap(checked.data.headers);
 
   return {
     name,
+    kind: "mcp",
     url: parsedUrl.toString(),
+    ...(headers ? { headers } : {}),
+    sync,
+    ...(returnTo ? { returnTo } : {}),
+  };
+}
+
+function validateHeaderMap(
+  raw: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!HeaderNameSchema.safeParse(k).success) {
+      throw new HttpError(400, `Invalid HTTP header name "${k}"`);
+    }
+    if (/[\r\n\0]/.test(v)) {
+      throw new HttpError(400, `Header "${k}" value contains invalid control characters`);
+    }
+    headers[k] = v;
+  }
+  return headers;
+}
+
+function parseConnectorServerUpsertInput(
+  name: string,
+  kind: "oauth_api" | "apikey_api",
+  data: z.infer<typeof ServerUpsertBodySchema>,
+  sync: boolean,
+  returnTo: string | undefined,
+): ServerUpsertInput {
+  const apiOrigin = (data.apiOrigin ?? data.url ?? "").trim();
+  const scopes =
+    typeof data.scopes === "string"
+      ? data.scopes
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : data.scopes?.map((s) => s.trim()).filter(Boolean);
+
+  const clientId = data.clientId?.trim() || undefined;
+  const clientSecret =
+    typeof data.clientSecret === "string" && data.clientSecret.trim().length > 0
+      ? data.clientSecret.trim()
+      : undefined;
+  const apiKey = data.apiKey?.trim() || undefined;
+
+  if (clientId && /[\r\n\0]/.test(clientId)) {
+    throw new HttpError(400, "Field 'clientId' contains invalid control characters");
+  }
+  if (clientSecret && /[\r\n\0]/.test(clientSecret)) {
+    throw new HttpError(400, "Field 'clientSecret' contains invalid control characters");
+  }
+  if (apiKey && /[\r\n\0]/.test(apiKey)) {
+    throw new HttpError(400, "Field 'apiKey' contains invalid control characters");
+  }
+
+  const defaultHeaders = validateHeaderMap(data.defaultHeaders);
+  const headers = validateHeaderMap(data.headers);
+
+  const connector: ConnectorUpsertPayload = {
+    kind,
+    ...(data.templateId?.trim() ? { templateId: data.templateId.trim() } : {}),
+    ...(data.title?.trim() ? { title: data.title.trim() } : {}),
+    ...(apiOrigin ? { apiOrigin } : {}),
+    ...(data.hosts && data.hosts.length > 0 ? { hosts: data.hosts } : {}),
+    ...(data.authorizeUrl?.trim() ? { authorizeUrl: data.authorizeUrl.trim() } : {}),
+    ...(data.tokenUrl?.trim() ? { tokenUrl: data.tokenUrl.trim() } : {}),
+    ...(scopes && scopes.length > 0 ? { scopes } : {}),
+    ...(data.scopeSeparator ? { scopeSeparator: data.scopeSeparator } : {}),
+    ...(data.tokenAuth ? { tokenAuth: data.tokenAuth } : {}),
+    ...(data.pkce !== undefined ? { pkce: data.pkce } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(data.authHeaderName?.trim() ? { authHeaderName: data.authHeaderName.trim() } : {}),
+    ...(data.authHeaderPrefix !== undefined ? { authHeaderPrefix: data.authHeaderPrefix } : {}),
+    ...(defaultHeaders ? { defaultHeaders } : {}),
+    ...(data.customTools && data.customTools.length > 0 ? { customTools: data.customTools } : {}),
+  };
+
+  return {
+    name,
+    kind,
+    url: apiOrigin,
+    connector,
     ...(headers ? { headers } : {}),
     sync,
     ...(returnTo ? { returnTo } : {}),

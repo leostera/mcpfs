@@ -1,0 +1,380 @@
+// Formal specification of mcpfs REST API Connector OAuth 2.0 + PKCE lifecycle,
+// strict HTTPS host-allowlist & SSRF isolation, caller Authorization stripping,
+// encrypted credential storage, and bounded 401 refresh-once retry safety.
+
+const MAX_GEN: Int;
+const VERIFY_FLOW_COOKIE: Bool;
+const COMMIT_ONLY_AFTER_OAUTH: Bool;
+const ENFORCE_HOST_ALLOWLIST: Bool;
+const BLOCK_CROSS_HOST_REDIRECT: Bool;
+const STRIP_CALLER_AUTH_HEADER: Bool;
+const BOUND_401_RETRY: Bool;
+const GUARD_REFRESH_GENERATION: Bool;
+const ENCRYPT_SECRETS: Bool;
+
+type Gen = 0..=MAX_GEN;
+type ConnStatus = | NeedsClient | NeedsSignIn | Ready
+type FlowState = | NoFlow | Opened | Redeemed
+type CallPhase = | CallIdle | CallFirst401 | CallRefreshedOnce
+type SecretStorage = | NoSecret | Encrypted | Plaintext
+
+struct State {
+    active: Bool,
+    status: ConnStatus,
+    oauth_generation: Gen,
+    grant_generation: Gen,
+    flow: FlowState,
+    call_phase: CallPhase,
+    retry_count: 0..=3,
+    secret_storage: SecretStorage,
+    csrf_bypass: Bool,
+    host_leak: Bool,
+    redirect_leak: Bool,
+    auth_header_spoofed: Bool,
+    stale_refresh_overwrite: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: false,
+            status: NeedsClient,
+            oauth_generation: 0,
+            grant_generation: 0,
+            flow: NoFlow,
+            call_phase: CallIdle,
+            retry_count: 0,
+            secret_storage: NoSecret,
+            csrf_bypass: false,
+            host_leak: false,
+            redirect_leak: false,
+            auth_header_spoofed: false,
+            stale_refresh_overwrite: false,
+        }
+    }
+
+    // Configure OAuth client credentials (encrypted at rest) for connector.
+    action configure_client(self) -> State {
+        require self.status == NeedsClient;
+        let storage = if ENCRYPT_SECRETS { Encrypted } else { Plaintext };
+        Self {
+            ..self,
+            active: self.active || !COMMIT_ONLY_AFTER_OAUTH,
+            status: NeedsSignIn,
+            secret_storage: storage,
+        }
+    }
+
+    // Browser opens GET /api/auth/connector/start -> sets HttpOnly flow cookie.
+    action open_connector_flow(self) -> State {
+        require self.status != NeedsClient;
+        require self.flow != Opened;
+        require self.oauth_generation < MAX_GEN;
+        Self {
+            ..self,
+            flow: Opened,
+        }
+    }
+
+    // Attacker replays callback URL without matching browser flow cookie.
+    action callback_bad_cookie(self) -> State {
+        require self.flow == Opened;
+        if VERIFY_FLOW_COOKIE {
+            Self { ..self }
+        } else {
+            let next_gen = self.oauth_generation + 1;
+            Self {
+                ..self,
+                active: true,
+                status: Ready,
+                oauth_generation: next_gen,
+                grant_generation: next_gen,
+                flow: Redeemed,
+                csrf_bypass: true,
+            }
+        }
+    }
+
+    // Legitimate browser completes GET /api/auth/connector/callback with valid cookie + PKCE.
+    action complete_connector_flow(self) -> State {
+        require self.flow == Opened;
+        require self.oauth_generation < MAX_GEN;
+        let next_gen = self.oauth_generation + 1;
+        let storage = if ENCRYPT_SECRETS { Encrypted } else { Plaintext };
+        Self {
+            ..self,
+            active: true,
+            status: Ready,
+            oauth_generation: next_gen,
+            grant_generation: next_gen,
+            flow: Redeemed,
+            call_phase: CallIdle,
+            retry_count: 0,
+            secret_storage: storage,
+        }
+    }
+
+    // Tool attempts to call a non-allowlisted host or private/metadata IP (SSRF).
+    action call_disallowed_or_private_host(self) -> State {
+        require self.status == Ready;
+        require self.active;
+        if ENFORCE_HOST_ALLOWLIST {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                host_leak: true,
+            }
+        }
+    }
+
+    // Allowlisted API host responds with 302 redirect to a non-allowlisted foreign host.
+    action upstream_cross_host_redirect(self) -> State {
+        require self.status == Ready;
+        require self.active;
+        if BLOCK_CROSS_HOST_REDIRECT {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                redirect_leak: true,
+            }
+        }
+    }
+
+    // Caller passes a custom Authorization header via the `request` tool.
+    action call_with_caller_auth_header(self) -> State {
+        require self.status == Ready;
+        require self.active;
+        if STRIP_CALLER_AUTH_HEADER {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                auth_header_spoofed: true,
+            }
+        }
+    }
+
+    // Allowlisted API returns HTTP 401 on the initial call -> enter 401 handling.
+    action call_receives_401(self) -> State {
+        require self.status == Ready;
+        require self.active;
+        require self.call_phase == CallIdle;
+        Self {
+            ..self,
+            call_phase: CallFirst401,
+            retry_count: 0,
+        }
+    }
+
+    // Refresh grant once and retry the call once.
+    action refresh_and_retry_once(self) -> State {
+        require self.status == Ready;
+        require self.call_phase == CallFirst401;
+        Self {
+            ..self,
+            call_phase: CallRefreshedOnce,
+            retry_count: 1,
+        }
+    }
+
+    // Retried call succeeds -> return to idle.
+    action retry_succeeds(self) -> State {
+        require self.call_phase == CallRefreshedOnce;
+        Self {
+            ..self,
+            call_phase: CallIdle,
+            retry_count: 0,
+        }
+    }
+
+    // Retried call ALSO returns HTTP 401: must downgrade to NeedsSignIn instead of looping.
+    action retry_still_401(self) -> State {
+        require self.call_phase == CallRefreshedOnce;
+        if BOUND_401_RETRY {
+            Self {
+                ..self,
+                status: NeedsSignIn,
+                call_phase: CallIdle,
+                retry_count: 0,
+            }
+        } else {
+            Self {
+                ..self,
+                retry_count: 2,
+            }
+        }
+    }
+
+    // Stale refresh from older generation finishes after a newer OAuth sign-in landed.
+    action stale_refresh_writeback(self) -> State {
+        require self.oauth_generation >= 2;
+        if GUARD_REFRESH_GENERATION {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                grant_generation: self.oauth_generation - 1,
+                stale_refresh_overwrite: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.configure_client(),
+            self.open_connector_flow(),
+            self.callback_bad_cookie(),
+            self.complete_connector_flow(),
+            self.call_disallowed_or_private_host(),
+            self.upstream_cross_host_redirect(),
+            self.call_with_caller_auth_header(),
+            self.call_receives_401(),
+            self.refresh_and_retry_once(),
+            self.retry_succeeds(),
+            self.retry_still_401(),
+            self.stale_refresh_writeback(),
+        }
+    }
+
+    fn no_csrf_grant(self) -> Bool {
+        !self.csrf_bypass
+    }
+
+    fn no_host_allowlist_leak(self) -> Bool {
+        !self.host_leak
+    }
+
+    fn no_redirect_credential_leak(self) -> Bool {
+        !self.redirect_leak
+    }
+
+    fn no_auth_header_spoof(self) -> Bool {
+        !self.auth_header_spoofed
+    }
+
+    fn bounded_401_retry(self) -> Bool {
+        self.retry_count <= 1
+    }
+
+    fn no_stale_refresh_clobber(self) -> Bool {
+        !self.stale_refresh_overwrite && self.grant_generation == self.oauth_generation
+    }
+
+    fn secrets_encrypted_at_rest(self) -> Bool {
+        self.secret_storage != Plaintext
+    }
+
+    fn no_pending_connector_in_active_list(self) -> Bool {
+        !self.active || self.oauth_generation > 0
+    }
+
+    fn generation_monotonic(self, next: State) -> Bool {
+        next.oauth_generation >= self.oauth_generation
+    }
+}
+
+model safe {
+    const MAX_GEN = 3;
+    const VERIFY_FLOW_COOKIE = true;
+    const COMMIT_ONLY_AFTER_OAUTH = true;
+    const ENFORCE_HOST_ALLOWLIST = true;
+    const BLOCK_CROSS_HOST_REDIRECT = true;
+    const STRIP_CALLER_AUTH_HEADER = true;
+    const BOUND_401_RETRY = true;
+    const GUARD_REFRESH_GENERATION = true;
+    const ENCRYPT_SECRETS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_csrf_grant,
+        State::no_host_allowlist_leak,
+        State::no_redirect_credential_leak,
+        State::no_auth_header_spoof,
+        State::bounded_401_retry,
+        State::no_stale_refresh_clobber,
+        State::secrets_encrypted_at_rest,
+        State::no_pending_connector_in_active_list,
+    ];
+    step_properties = [State::generation_monotonic];
+    deadlock = false;
+}
+
+model bug_csrf_cookie_bypass {
+    ..safe;
+    const VERIFY_FLOW_COOKIE = false;
+    expect = invariant(State::no_csrf_grant);
+}
+
+model bug_host_allowlist_bypass {
+    ..safe;
+    const ENFORCE_HOST_ALLOWLIST = false;
+    expect = invariant(State::no_host_allowlist_leak);
+}
+
+model bug_cross_host_redirect_leak {
+    ..safe;
+    const BLOCK_CROSS_HOST_REDIRECT = false;
+    expect = invariant(State::no_redirect_credential_leak);
+}
+
+model bug_caller_auth_spoof {
+    ..safe;
+    const STRIP_CALLER_AUTH_HEADER = false;
+    expect = invariant(State::no_auth_header_spoof);
+}
+
+model bug_unbounded_401_retry_loop {
+    ..safe;
+    const BOUND_401_RETRY = false;
+    expect = invariant(State::bounded_401_retry);
+}
+
+model bug_stale_refresh_clobber {
+    ..safe;
+    const GUARD_REFRESH_GENERATION = false;
+    expect = invariant(State::no_stale_refresh_clobber);
+}
+
+model bug_plaintext_connector_secret {
+    ..safe;
+    const ENCRYPT_SECRETS = false;
+    expect = invariant(State::secrets_encrypted_at_rest);
+}
+
+model bug_premature_commit_before_oauth {
+    ..safe;
+    const COMMIT_ONLY_AFTER_OAUTH = false;
+    expect = invariant(State::no_pending_connector_in_active_list);
+}
+
+fn valid_max_gen() -> Bool {
+    MAX_GEN >= 2
+}
+
+model safe_unbounded {
+    const VERIFY_FLOW_COOKIE = true;
+    const COMMIT_ONLY_AFTER_OAUTH = true;
+    const ENFORCE_HOST_ALLOWLIST = true;
+    const BLOCK_CROSS_HOST_REDIRECT = true;
+    const STRIP_CALLER_AUTH_HEADER = true;
+    const BOUND_401_RETRY = true;
+    const GUARD_REFRESH_GENERATION = true;
+    const ENCRYPT_SECRETS = true;
+    assumptions = [valid_max_gen];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_csrf_grant,
+        State::no_host_allowlist_leak,
+        State::no_redirect_credential_leak,
+        State::no_auth_header_spoof,
+        State::bounded_401_retry,
+        State::no_stale_refresh_clobber,
+        State::secrets_encrypted_at_rest,
+        State::no_pending_connector_in_active_list,
+    ];
+    step_properties = [State::generation_monotonic];
+    deadlock = false;
+}

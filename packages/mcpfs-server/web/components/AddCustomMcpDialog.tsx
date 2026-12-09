@@ -6,9 +6,11 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@ui-sdk/react/dialog";
-import { PlusIcon, Trash2Icon, XIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { apiRequest, type UpsertServerResponse } from "../api";
+
+type AddMode = "mcp" | "oauth_api" | "apikey_api";
 
 interface HeaderPair {
   readonly id: string;
@@ -27,6 +29,13 @@ function updateHeaderPair(
 
 function removeHeaderPair(list: readonly HeaderPair[], id: string): HeaderPair[] {
   return list.filter((h) => h.id !== id);
+}
+
+function parseExtraHosts(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((h) => h.trim())
+    .filter(Boolean);
 }
 
 function HeaderPairRow({
@@ -68,6 +77,37 @@ function HeaderPairRow({
   );
 }
 
+function CallbackUriField({ callbackUrl }: { readonly callbackUrl: string }) {
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(callbackUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable.
+    }
+  }
+
+  return (
+    <div className="field-group">
+      <span className="field-label">Redirect URI</span>
+      <div className="callback-copy-row">
+        <code className="callback-uri mono">{callbackUrl}</code>
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <CheckIcon size={12} aria-hidden="true" /> : <CopyIcon size={12} aria-hidden="true" />}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 interface AddCustomMcpDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -75,14 +115,33 @@ interface AddCustomMcpDialogProps {
 }
 
 export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcpDialogProps) {
+  const [mode, setMode] = useState<AddMode>("mcp");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [headers, setHeaders] = useState<HeaderPair[]>([]);
+
+  // OAuth API fields
+  const [authorizeUrl, setAuthorizeUrl] = useState("");
+  const [tokenUrl, setTokenUrl] = useState("");
+  const [scopes, setScopes] = useState("");
+  const [extraHosts, setExtraHosts] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+
+  // API Key fields
+  const [authHeaderName, setAuthHeaderName] = useState("Authorization");
+  const [authHeaderPrefix, setAuthHeaderPrefix] = useState("Bearer ");
+  const [apiKey, setApiKey] = useState("");
+
+  // Shared dialog state
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsClientServer, setNeedsClientServer] = useState<string | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+
+  const callbackUrl =
+    typeof window !== "undefined" ? `${window.location.origin}/api/auth/connector/callback` : "/api/auth/connector/callback";
 
   useEffect(() => {
     if (!open) {
@@ -101,21 +160,73 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
     setHeaders((prev) => removeHeaderPair(prev, id));
   }
 
+  function resetFields() {
+    setName("");
+    setUrl("");
+    setHeaders([]);
+    setAuthorizeUrl("");
+    setTokenUrl("");
+    setScopes("");
+    setExtraHosts("");
+    setOauthClientId("");
+    setOauthClientSecret("");
+    setAuthHeaderName("Authorization");
+    setAuthHeaderPrefix("Bearer ");
+    setApiKey("");
+  }
+
+  function buildPayload(): Record<string, unknown> {
+    if (mode === "mcp") {
+      const headerMap: Record<string, string> = {};
+      for (const pair of headers) {
+        const k = pair.key.trim();
+        const v = pair.value.trim();
+        if (k && v) headerMap[k] = v;
+      }
+      return {
+        kind: "mcp",
+        url: url.trim(),
+        ...(Object.keys(headerMap).length > 0 ? { headers: headerMap } : {}),
+        sync: true,
+        returnTo: "/mcp_servers",
+      };
+    }
+
+    const hosts = parseExtraHosts(extraHosts);
+    if (mode === "oauth_api") {
+      return {
+        kind: "oauth_api",
+        apiOrigin: url.trim(),
+        authorizeUrl: authorizeUrl.trim(),
+        tokenUrl: tokenUrl.trim(),
+        ...(oauthClientId.trim() ? { clientId: oauthClientId.trim() } : {}),
+        ...(oauthClientSecret.trim() ? { clientSecret: oauthClientSecret.trim() } : {}),
+        ...(scopes.trim() ? { scopes: scopes.trim() } : {}),
+        ...(hosts.length > 0 ? { hosts } : {}),
+        sync: true,
+        returnTo: "/mcp_servers",
+      };
+    }
+
+    return {
+      kind: "apikey_api",
+      apiOrigin: url.trim(),
+      authHeaderName: authHeaderName.trim() || "Authorization",
+      authHeaderPrefix,
+      apiKey: apiKey.trim(),
+      ...(hosts.length > 0 ? { hosts } : {}),
+      sync: true,
+      returnTo: "/mcp_servers",
+    };
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     const cleanName = name.trim();
-    const cleanUrl = url.trim();
-    if (!cleanName || !cleanUrl) {
-      setError("Server name and URL are required.");
+    if (!cleanName || !url.trim()) {
+      setError("Alias and URL are required.");
       return;
-    }
-
-    const headerMap: Record<string, string> = {};
-    for (const pair of headers) {
-      const k = pair.key.trim();
-      const v = pair.value.trim();
-      if (k && v) headerMap[k] = v;
     }
 
     setBusy(true);
@@ -123,12 +234,7 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
       const res = await apiRequest<UpsertServerResponse>(
         "POST",
         `/api/servers/${encodeURIComponent(cleanName)}`,
-        {
-          url: cleanUrl,
-          ...(Object.keys(headerMap).length > 0 ? { headers: headerMap } : {}),
-          sync: true,
-          returnTo: "/mcp_servers",
-        },
+        buildPayload(),
       );
       if (res.status === "pending_auth" && res.signInUrl) {
         window.location.assign(res.signInUrl);
@@ -139,13 +245,11 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
         setBusy(false);
         return;
       }
-      setName("");
-      setUrl("");
-      setHeaders([]);
+      resetFields();
       onOpenChange(false);
       await onAdded(`Connected ${cleanName}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add MCP server");
+      setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {
       setBusy(false);
     }
@@ -179,6 +283,12 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
     }
   }
 
+  const modeTabs: ReadonlyArray<{ readonly id: AddMode; readonly label: string }> = [
+    { id: "mcp", label: "Remote MCP" },
+    { id: "oauth_api", label: "OAuth API" },
+    { id: "apikey_api", label: "API Key" },
+  ];
+
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
       <DialogBackdrop className="dialog-backdrop" />
@@ -186,10 +296,12 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
         <div className="dialog-header">
           <div>
             <DialogTitle className="dialog-title">
-              {needsClientServer ? `OAuth credentials for ${needsClientServer}` : "Add custom MCP"}
+              {needsClientServer ? `OAuth client · ${needsClientServer}` : "Add connection"}
             </DialogTitle>
             <DialogDescription className="sr-only">
-              {needsClientServer ? "Enter OAuth client credentials" : "Add a custom MCP server"}
+              {needsClientServer
+                ? "Enter OAuth client credentials"
+                : "Connect a remote MCP server, OAuth REST API, or API-key service"}
             </DialogDescription>
           </div>
           <DialogClose className="icon-btn" aria-label="Close">
@@ -208,23 +320,23 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
             <label className="field-group">
               <span className="field-label">Client ID</span>
               <input
-                className="field-input"
+                className="field-input mono"
                 type="text"
                 required
                 value={clientId}
                 onChange={(e) => setClientId(e.target.value)}
-                placeholder="your-oauth-client-id"
+                placeholder="oauth-client-id"
                 autoFocus
               />
             </label>
             <label className="field-group">
               <span className="field-label">Client secret</span>
               <input
-                className="field-input"
+                className="field-input mono"
                 type="password"
                 value={clientSecret}
                 onChange={(e) => setClientSecret(e.target.value)}
-                placeholder="Optional"
+                placeholder="Public PKCE client if blank"
               />
             </label>
             <div className="dialog-actions">
@@ -242,6 +354,25 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
           </form>
         ) : (
           <form className="form-stack" onSubmit={handleSubmit}>
+            <div className="segmented dialog-mode-tabs" role="tablist" aria-label="Connection type">
+              {modeTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === tab.id}
+                  data-active={mode === tab.id ? "true" : undefined}
+                  className="segmented-btn"
+                  onClick={() => {
+                    setMode(tab.id);
+                    setError(null);
+                  }}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
             <label className="field-group">
               <span className="field-label">Alias</span>
               <input
@@ -251,58 +382,195 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
                 pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="my-server"
+                placeholder={mode === "mcp" ? "my-server" : "my-api"}
                 autoFocus
               />
             </label>
 
             <label className="field-group">
-              <span className="field-label">MCP endpoint URL</span>
-              <input
-                className="field-input mono"
-                type="url"
-                required
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://mcp.example.com/mcp"
-              />
+              <span className="field-label">
+                {mode === "mcp" ? "MCP endpoint URL" : "API origin"}
+              </span>
+              {mode === "mcp" ? (
+                <input
+                  className="field-input mono"
+                  type="url"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://mcp.example.com/mcp"
+                />
+              ) : (
+                <input
+                  className="field-input mono"
+                  type="url"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://api.example.com"
+                />
+              )}
             </label>
 
-            <div className="headers-section">
-              <div className="headers-section-head">
-                <span className="field-label">Headers</span>
-                <button
-                  type="button"
-                  className="btn-ghost-sm"
-                  onClick={() =>
-                    setHeaders((prev) => [
-                      ...prev,
-                      { id: crypto.randomUUID(), key: "", value: "" },
-                    ])
-                  }
-                >
-                  <PlusIcon size={13} aria-hidden="true" />
-                  <span>Add header</span>
-                </button>
-              </div>
-              {headers.length > 0 ? (
-                <div className="headers-list">
-                  {headers.map((pair) => (
-                    <HeaderPairRow
-                      key={pair.id}
-                      pair={pair}
-                      onChangeField={handleChangeHeaderField}
-                      onRemove={handleRemoveHeader}
-                    />
-                  ))}
+            {mode === "mcp" ? (
+              <div className="headers-section">
+                <div className="headers-section-head">
+                  <span className="field-label">Headers</span>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={() =>
+                      setHeaders((prev) => [
+                        ...prev,
+                        { id: crypto.randomUUID(), key: "", value: "" },
+                      ])
+                    }
+                  >
+                    <PlusIcon size={13} aria-hidden="true" />
+                    <span>Add header</span>
+                  </button>
                 </div>
-              ) : null}
-            </div>
+                {headers.length > 0 ? (
+                  <div className="headers-list">
+                    {headers.map((pair) => (
+                      <HeaderPairRow
+                        key={pair.id}
+                        pair={pair}
+                        onChangeField={handleChangeHeaderField}
+                        onRemove={handleRemoveHeader}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {mode === "oauth_api" ? (
+              <>
+                <label className="field-group">
+                  <span className="field-label">Authorize URL</span>
+                  <input
+                    className="field-input mono"
+                    type="url"
+                    required
+                    value={authorizeUrl}
+                    onChange={(e) => setAuthorizeUrl(e.target.value)}
+                    placeholder="https://auth.example.com/oauth/authorize"
+                  />
+                </label>
+                <label className="field-group">
+                  <span className="field-label">Token URL</span>
+                  <input
+                    className="field-input mono"
+                    type="url"
+                    required
+                    value={tokenUrl}
+                    onChange={(e) => setTokenUrl(e.target.value)}
+                    placeholder="https://auth.example.com/oauth/token"
+                  />
+                </label>
+                <label className="field-group">
+                  <span className="field-label">Client ID</span>
+                  <input
+                    className="field-input mono"
+                    type="text"
+                    required
+                    value={oauthClientId}
+                    onChange={(e) => setOauthClientId(e.target.value)}
+                    placeholder="oauth-client-id"
+                  />
+                </label>
+                <label className="field-group">
+                  <span className="field-label">Client secret (optional)</span>
+                  <input
+                    className="field-input mono"
+                    type="password"
+                    value={oauthClientSecret}
+                    onChange={(e) => setOauthClientSecret(e.target.value)}
+                    placeholder="Blank for public PKCE"
+                  />
+                </label>
+                <label className="field-group">
+                  <span className="field-label">Scopes</span>
+                  <input
+                    className="field-input mono"
+                    type="text"
+                    value={scopes}
+                    onChange={(e) => setScopes(e.target.value)}
+                    placeholder="read write"
+                  />
+                </label>
+                <label className="field-group">
+                  <span className="field-label">Extra allowlisted hosts (optional)</span>
+                  <input
+                    className="field-input mono"
+                    type="text"
+                    value={extraHosts}
+                    onChange={(e) => setExtraHosts(e.target.value)}
+                    placeholder="uploads.example.com"
+                  />
+                </label>
+                <CallbackUriField callbackUrl={callbackUrl} />
+              </>
+            ) : null}
+
+            {mode === "apikey_api" ? (
+              <>
+                <div className="field-row-2">
+                  <label className="field-group">
+                    <span className="field-label">Auth header</span>
+                    <input
+                      className="field-input mono"
+                      type="text"
+                      required
+                      value={authHeaderName}
+                      onChange={(e) => setAuthHeaderName(e.target.value)}
+                      placeholder="Authorization"
+                    />
+                  </label>
+                  <label className="field-group">
+                    <span className="field-label">Prefix</span>
+                    <input
+                      className="field-input mono"
+                      type="text"
+                      value={authHeaderPrefix}
+                      onChange={(e) => setAuthHeaderPrefix(e.target.value)}
+                      placeholder="Bearer "
+                    />
+                  </label>
+                </div>
+                <label className="field-group">
+                  <span className="field-label">API key</span>
+                  <input
+                    className="field-input mono"
+                    type="password"
+                    required
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="sk_…"
+                  />
+                </label>
+                <label className="field-group">
+                  <span className="field-label">Extra allowlisted hosts (optional)</span>
+                  <input
+                    className="field-input mono"
+                    type="text"
+                    value={extraHosts}
+                    onChange={(e) => setExtraHosts(e.target.value)}
+                    placeholder="uploads.example.com"
+                  />
+                </label>
+              </>
+            ) : null}
 
             <div className="dialog-actions">
               <DialogClose className="btn-secondary">Cancel</DialogClose>
               <button type="submit" className="btn-primary" disabled={busy}>
-                {busy ? "Connecting…" : "Connect server"}
+                {busy
+                  ? "Connecting…"
+                  : mode === "oauth_api"
+                    ? "Sign in"
+                    : "Connect"}
               </button>
             </div>
           </form>
