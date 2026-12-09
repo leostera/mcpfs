@@ -4,12 +4,27 @@
 
 // 1. DirtyFlushCoordinator: debounced + forced flush + close durability
 
-type Completion = | Init | UpToDate | NewerWritesPending | UnflushedFailure
+const MAX_GEN: Int;
+const MAX_EPOCH: Int;
+
+fn flush_bounds_non_negative() -> Bool {
+    MAX_GEN >= 0
+}
+
+fn workspace_bounds_non_negative() -> Bool {
+    MAX_EPOCH >= 0
+}
+
+type Completion =
+    | Init
+    | UpToDate
+    | NewerWritesPending
+    | UnflushedFailure
 
 struct FlushState {
-    dirty_gen: 0..=4,
-    flushed_gen: 0..=4,
-    active_target: 0..=4,
+    dirty_gen: 0..=MAX_GEN,
+    flushed_gen: 0..=MAX_GEN,
+    active_target: 0..=MAX_GEN,
     flushing: Bool,
     closed: Bool,
     active_flushers: 0..=2,
@@ -31,7 +46,7 @@ impl FlushState {
 
     action mark_dirty(self) -> FlushState {
         require !self.closed;
-        require self.dirty_gen < 4;
+        require self.dirty_gen < MAX_GEN;
         Self {
             ..self,
             dirty_gen: self.dirty_gen + 1,
@@ -130,9 +145,16 @@ impl FlushState {
     fn newer_writes_implies_unflushed(self) -> Bool {
         self.last_completion != NewerWritesPending || self.dirty_gen > self.flushed_gen
     }
+
+    fn active_target_bounds(self) -> Bool {
+        !self.flushing
+        || (self.flushed_gen <= self.active_target && self.active_target <= self.dirty_gen)
+    }
 }
 
 model flush_safe {
+    const MAX_GEN = 4;
+    const MAX_EPOCH = 4;
     const GUARD_REMOVE_VS_INFLIGHT = true;
     init = FlushState::init;
     next = FlushState::next;
@@ -141,6 +163,32 @@ model flush_safe {
         FlushState::flushed_never_exceeds_dirty,
         FlushState::newer_writes_implies_unflushed,
     ];
+    inductive = [
+        FlushState::mutual_exclusion,
+        FlushState::flushed_never_exceeds_dirty,
+        FlushState::newer_writes_implies_unflushed,
+        FlushState::active_target_bounds,
+    ];
+    deadlock = false;
+}
+
+model flush_safe_unbounded {
+    const MAX_EPOCH = 4;
+    const GUARD_REMOVE_VS_INFLIGHT = true;
+    assumptions = [flush_bounds_non_negative];
+    init = FlushState::init;
+    next = FlushState::next;
+    invariants = [
+        FlushState::mutual_exclusion,
+        FlushState::flushed_never_exceeds_dirty,
+        FlushState::newer_writes_implies_unflushed,
+    ];
+    inductive = [
+        FlushState::mutual_exclusion,
+        FlushState::flushed_never_exceeds_dirty,
+        FlushState::newer_writes_implies_unflushed,
+        FlushState::active_target_bounds,
+    ];
     deadlock = false;
 }
 
@@ -148,28 +196,27 @@ model flush_safe {
 
 const GUARD_REMOVE_VS_INFLIGHT: Bool;
 
-type SlotPhase = | Absent | Provisioning | Ready | Removing
+type SlotPhase =
+    | Absent
+    | Provisioning
+    | Ready
+    | Removing
 
 struct WorkspaceSlotState {
     phase: SlotPhase,
     active_ops: 0..=2,
-    epoch: 0..=4,
+    epoch: 0..=MAX_EPOCH,
     zombie_resurrected: Bool,
 }
 
 impl WorkspaceSlotState {
     action init() -> WorkspaceSlotState {
-        WorkspaceSlotState {
-            phase: Absent,
-            active_ops: 0,
-            epoch: 0,
-            zombie_resurrected: false,
-        }
+        WorkspaceSlotState { phase: Absent, active_ops: 0, epoch: 0, zombie_resurrected: false, }
     }
 
     action begin_provision(self) -> WorkspaceSlotState {
         require self.phase == Absent;
-        require self.epoch < 4;
+        require self.epoch < MAX_EPOCH;
         Self {
             ..self,
             phase: Provisioning,
@@ -252,9 +299,19 @@ impl WorkspaceSlotState {
     fn no_zombie_resurrection(self) -> Bool {
         !self.zombie_resurrected
     }
+
+    fn active_ops_matches_phase(self) -> Bool {
+        if self.phase == Provisioning || self.phase == Removing {
+            self.active_ops == 1
+        } else {
+            self.active_ops == 0
+        }
+    }
 }
 
 model workspace_safe {
+    const MAX_GEN = 4;
+    const MAX_EPOCH = 4;
     const GUARD_REMOVE_VS_INFLIGHT = true;
     init = WorkspaceSlotState::init;
     next = WorkspaceSlotState::next;
@@ -262,11 +319,35 @@ model workspace_safe {
         WorkspaceSlotState::single_flight_ops,
         WorkspaceSlotState::no_zombie_resurrection,
     ];
+    inductive = [
+        WorkspaceSlotState::single_flight_ops,
+        WorkspaceSlotState::no_zombie_resurrection,
+        WorkspaceSlotState::active_ops_matches_phase,
+    ];
+    deadlock = false;
+}
+
+model workspace_safe_unbounded {
+    const MAX_GEN = 4;
+    const GUARD_REMOVE_VS_INFLIGHT = true;
+    assumptions = [workspace_bounds_non_negative];
+    init = WorkspaceSlotState::init;
+    next = WorkspaceSlotState::next;
+    invariants = [
+        WorkspaceSlotState::single_flight_ops,
+        WorkspaceSlotState::no_zombie_resurrection,
+    ];
+    inductive = [
+        WorkspaceSlotState::single_flight_ops,
+        WorkspaceSlotState::no_zombie_resurrection,
+        WorkspaceSlotState::active_ops_matches_phase,
+    ];
     deadlock = false;
 }
 
 model bug_remove_breaks_single_flight {
     ..workspace_safe;
     const GUARD_REMOVE_VS_INFLIGHT = false;
+    inductive = [];
     expect = invariant(WorkspaceSlotState::single_flight_ops);
 }

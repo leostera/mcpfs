@@ -10,9 +10,18 @@ const ENFORCE_READ_ONLY: Bool;
 const SCAN_BEFORE_COMMIT: Bool;
 const SINGLE_FLIGHT_PROVISION: Bool;
 
+fn bounds_non_negative() -> Bool {
+    MAX_VER >= 0 && MAX_GEN >= 0
+}
+
 type Version = 0..=MAX_VER;
+
 type Gen = 0..=MAX_GEN;
-type WsState = | Absent | Provisioning | Ready
+
+type WsState =
+    | Absent
+    | Provisioning
+    | Ready
 
 struct State {
     servers_ver: Version,
@@ -197,6 +206,11 @@ impl State {
     fn workspace_single_flight(self) -> Bool {
         self.ws_provision_count <= 1
     }
+
+    fn ws_provision_count_matches_state(self) -> Bool {
+        (self.ws_state == Absent && self.ws_provision_count == 0)
+        || (self.ws_state != Absent && self.ws_provision_count == 1)
+    }
 }
 
 model safe {
@@ -212,6 +226,36 @@ model safe {
         State::no_secret_committed,
         State::flushed_never_exceeds_dirty,
         State::workspace_single_flight,
+    ];
+    inductive = [
+        State::ro_servers_never_mutated,
+        State::no_secret_committed,
+        State::flushed_never_exceeds_dirty,
+        State::workspace_single_flight,
+        State::ws_provision_count_matches_state,
+    ];
+    deadlock = false;
+}
+
+model safe_unbounded {
+    const ENFORCE_READ_ONLY = true;
+    const SCAN_BEFORE_COMMIT = true;
+    const SINGLE_FLIGHT_PROVISION = true;
+    assumptions = [bounds_non_negative];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::ro_servers_never_mutated,
+        State::no_secret_committed,
+        State::flushed_never_exceeds_dirty,
+        State::workspace_single_flight,
+    ];
+    inductive = [
+        State::ro_servers_never_mutated,
+        State::no_secret_committed,
+        State::flushed_never_exceeds_dirty,
+        State::workspace_single_flight,
+        State::ws_provision_count_matches_state,
     ];
     deadlock = false;
 }
@@ -231,5 +275,6 @@ model bug_no_secret_scan {
 model bug_double_provision_workspace {
     ..safe;
     const SINGLE_FLIGHT_PROVISION = false;
+    inductive = [];
     expect = invariant(State::workspace_single_flight);
 }

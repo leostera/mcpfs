@@ -69,7 +69,8 @@ RUSTFLAGS='--cfg loom' cargo gc test -p mcpfs-sync-core --lib
 cargo gc clippy --workspace --all-targets
 
 # 3. Formal specs & static invariants (must be 0 violations)
-~/.local/bin/spock test specs
+~/.local/bin/spock check specs
+~/.local/bin/spock prove specs --filter safe
 ~/.local/bin/semguard check
 
 # 4. End-to-end live Worker + volume smoke tests
