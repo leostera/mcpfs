@@ -51,6 +51,29 @@ export type SetOAuthClientResult =
       readonly flowId: string;
     };
 
+export interface ToolSearchHit {
+  readonly server: string;
+  readonly tool: string;
+  readonly description: string;
+}
+
+export interface ToolDescriptionResult {
+  readonly server: string;
+  readonly tool: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly outputSchema?: Record<string, unknown>;
+  readonly typescriptSignature: string;
+}
+
+export type ToolCatalogQuery =
+  | { readonly mode: "search"; readonly query: string; readonly limit: number }
+  | { readonly mode: "describe"; readonly server: string; readonly tool: string };
+
+export type ToolCatalogResult =
+  | { readonly tools: readonly ToolSearchHit[]; readonly totalMatches: number }
+  | ToolDescriptionResult;
+
 export interface AuditCallEntry {
   readonly id: string;
   readonly deviceId: string;

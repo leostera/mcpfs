@@ -69,6 +69,19 @@ export interface CodeModeProjection {
 }
 
 /**
+ * Format a compact TypeScript call signature for one MCP tool using the
+ * same schema-to-TS mapper as the Artifacts code-mode projector.
+ */
+export function formatToolSignature(tool: McpTool): string {
+  const fnName = toCamelCaseIdentifier(tool.name);
+  const schema = isRecord(tool.inputSchema) ? tool.inputSchema : { type: "object", properties: {} };
+  const inputType = schemaToTsType(schema, 0);
+  const param = hasRequiredFields(schema) ? `input: ${inputType}` : `input?: ${inputType}`;
+  const returnType = tool.outputSchema ? schemaToTsType(tool.outputSchema, 0) : "unknown";
+  return `async function ${fnName}(${param}): Promise<${returnType}>`;
+}
+
+/**
  * Pure Anthropic Code-Mode TypeScript projector.
  *
  * Emits a clean, minimal-token ESM TypeScript tree for `u-<userSlug>-servers`:

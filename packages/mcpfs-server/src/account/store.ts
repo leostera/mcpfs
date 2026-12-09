@@ -7,13 +7,17 @@ import {
 import { decryptJsonEnvelope } from "../secrets";
 import {
   HttpError,
+  isRecord,
   parseValidName,
   type AuditCallEntry,
   type AuditQueryOptions,
+  type DiscoveredServer,
+  type McpTool,
   type PendingOAuthFlowStatus,
   type PublicServerInfo,
   type ServerConnectionStatus,
   type SyncRecord,
+  type ToolSearchHit,
 } from "../types";
 
 export interface AccountMetaRow {
@@ -101,6 +105,16 @@ export interface WorkspaceRow {
   repo: string;
   remote: string;
   created_at: string;
+}
+
+export interface ToolCatalogRow {
+  [key: string]: SqlStorageValue;
+  server_name: string;
+  tool_name: string;
+  description: string;
+  input_schema_json: string;
+  output_schema_json: string | null;
+  updated_at: string;
 }
 
 interface SyncStateRow {
@@ -218,6 +232,17 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       synced_at TEXT NOT NULL,
       summary_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS tool_catalog (
+      server_name TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      input_schema_json TEXT NOT NULL,
+      output_schema_json TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (server_name, tool_name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_tool_catalog_server
+      ON tool_catalog (server_name);
   `);
 
   const migrations = [
@@ -365,6 +390,7 @@ export function deleteServerRowAtomic(storage: DurableObjectStorage, name: strin
     }
     sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", name);
     sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ?", name);
+    sql.exec("DELETE FROM tool_catalog WHERE server_name = ?", name);
     bumpAccountConfigVersion(sql);
     return true;
   });
@@ -594,6 +620,207 @@ export function queryEarliestPendingOAuthExpiry(sql: SqlStorage): number | null 
 export function pruneExpiredPendingOAuthRows(sql: SqlStorage, nowMs: number): void {
   sql.exec("DELETE FROM pending_oauth_servers WHERE expires_at_ms <= ?", nowMs);
   sql.exec("DELETE FROM oauth_flows WHERE expires_at_ms <= ?", nowMs);
+}
+
+export function replaceToolCatalogAtomic(
+  storage: DurableObjectStorage,
+  discovered: readonly DiscoveredServer[],
+  updatedAt: string,
+): void {
+  const sql = storage.sql;
+  storage.transactionSync(() => {
+    sql.exec("DELETE FROM tool_catalog");
+    for (const srv of discovered) {
+      for (const tool of srv.tools) {
+        sql.exec(
+          `INSERT INTO tool_catalog (
+             server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          srv.name,
+          tool.name,
+          tool.description ?? "",
+          JSON.stringify(tool.inputSchema),
+          tool.outputSchema ? JSON.stringify(tool.outputSchema) : null,
+          updatedAt,
+        );
+      }
+    }
+  });
+}
+
+export function upsertServerToolCatalogAtomic(
+  storage: DurableObjectStorage,
+  discovered: readonly DiscoveredServer[],
+  updatedAt: string,
+): void {
+  if (discovered.length === 0) return;
+  const sql = storage.sql;
+  storage.transactionSync(() => {
+    for (const srv of discovered) {
+      sql.exec("DELETE FROM tool_catalog WHERE server_name = ?", srv.name);
+      for (const tool of srv.tools) {
+        sql.exec(
+          `INSERT INTO tool_catalog (
+             server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          srv.name,
+          tool.name,
+          tool.description ?? "",
+          JSON.stringify(tool.inputSchema),
+          tool.outputSchema ? JSON.stringify(tool.outputSchema) : null,
+          updatedAt,
+        );
+      }
+    }
+  });
+}
+
+export function queryCatalogedServerNames(sql: SqlStorage): Set<string> {
+  const rows = sql
+    .exec<{ [key: string]: SqlStorageValue; server_name: string }>(
+      "SELECT DISTINCT server_name FROM tool_catalog",
+    )
+    .toArray();
+  return new Set(rows.map((r) => r.server_name));
+}
+
+export function queryToolCatalogRows(
+  sql: SqlStorage,
+  allowedServers?: readonly string[],
+): ToolCatalogRow[] {
+  if (allowedServers !== undefined) {
+    if (allowedServers.length === 0) return [];
+    const placeholders = allowedServers.map(() => "?").join(", ");
+    return sql
+      .exec<ToolCatalogRow>(
+        `SELECT server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
+         FROM tool_catalog
+         WHERE server_name IN (${placeholders})
+         ORDER BY server_name ASC, tool_name ASC`,
+        ...allowedServers,
+      )
+      .toArray();
+  }
+  return sql
+    .exec<ToolCatalogRow>(
+      `SELECT server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
+       FROM tool_catalog
+       ORDER BY server_name ASC, tool_name ASC`,
+    )
+    .toArray();
+}
+
+export function readSingleToolCatalogRow(
+  sql: SqlStorage,
+  serverName: string,
+  toolName: string,
+): ToolCatalogRow | null {
+  const rows = sql
+    .exec<ToolCatalogRow>(
+      `SELECT server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
+       FROM tool_catalog
+       WHERE server_name = ? AND tool_name = ?`,
+      serverName,
+      toolName,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function parseCatalogRowToTool(row: ToolCatalogRow): McpTool {
+  let inputSchema: Record<string, unknown> = { type: "object", properties: {} };
+  try {
+    const parsed: unknown = JSON.parse(row.input_schema_json);
+    if (isRecord(parsed)) inputSchema = parsed;
+  } catch {
+    // Keep default object schema.
+  }
+  let outputSchema: Record<string, unknown> | undefined;
+  if (row.output_schema_json) {
+    try {
+      const parsedOut: unknown = JSON.parse(row.output_schema_json);
+      if (isRecord(parsedOut)) outputSchema = parsedOut;
+    } catch {
+      // Ignore malformed output schema.
+    }
+  }
+  return {
+    name: row.tool_name,
+    ...(row.description ? { description: row.description } : {}),
+    inputSchema,
+    ...(outputSchema ? { outputSchema } : {}),
+  };
+}
+
+export function searchToolCatalogRows(
+  rows: readonly ToolCatalogRow[],
+  rawQuery: string,
+  rawLimit: number,
+): { readonly tools: ToolSearchHit[]; readonly totalMatches: number } {
+  const limit = Math.min(Math.max(Math.trunc(rawLimit) || 15, 1), 50);
+  const terms = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+
+  const scored: Array<{ readonly score: number; readonly row: ToolCatalogRow }> = [];
+  for (const row of rows) {
+    const score = scoreToolCatalogMatch(row, terms);
+    if (score !== null) {
+      scored.push({ score, row });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.row.server_name !== b.row.server_name) {
+      return a.row.server_name < b.row.server_name ? -1 : 1;
+    }
+    if (a.row.tool_name !== b.row.tool_name) {
+      return a.row.tool_name < b.row.tool_name ? -1 : 1;
+    }
+    return 0;
+  });
+
+  return {
+    totalMatches: scored.length,
+    tools: scored.slice(0, limit).map(({ row }) => ({
+      server: row.server_name,
+      tool: row.tool_name,
+      description: row.description,
+    })),
+  };
+}
+
+function scoreToolCatalogMatch(row: ToolCatalogRow, terms: readonly string[]): number | null {
+  if (terms.length === 0) return 1;
+  const serverLower = row.server_name.toLowerCase();
+  const toolLower = row.tool_name.toLowerCase();
+  const descLower = row.description.toLowerCase();
+  const fullName = `${serverLower}.${toolLower}`;
+
+  let score = 0;
+  for (const term of terms) {
+    if (toolLower === term || fullName === term) {
+      score += 100;
+    } else if (toolLower.startsWith(term)) {
+      score += 60;
+    } else if (serverLower === term) {
+      score += 50;
+    } else if (toolLower.includes(term)) {
+      score += 40;
+    } else if (serverLower.includes(term)) {
+      score += 25;
+    } else if (descLower.includes(term)) {
+      score += 10;
+    } else {
+      return null;
+    }
+  }
+  return score;
 }
 
 export function readWorkspaceRows(sql: SqlStorage): WorkspaceRow[] {

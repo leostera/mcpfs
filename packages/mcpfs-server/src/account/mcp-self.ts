@@ -1,0 +1,534 @@
+import { McpRpcError } from "../mcp-client";
+import {
+  HttpError,
+  isRecord,
+  parseServerUpsertInput,
+  parseValidName,
+  parseWorkspaceName,
+  type AuditCallEntry,
+  type AuditQueryOptions,
+  type McpToolCallResult,
+  type PublicServerInfo,
+  type RpcCallInput,
+  type ServerUpsertInput,
+  type ServerUpsertResult,
+  type SyncRecord,
+  type ToolCatalogQuery,
+  type ToolCatalogResult,
+  type WorkspaceRepoInfo,
+} from "../types";
+
+export type McpDoResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly details?: unknown;
+      readonly code?: number;
+      readonly errorCode?: string;
+      readonly extra?: Record<string, unknown>;
+    };
+
+export interface McpSelfAccountStub {
+  listServers(): Promise<{ servers: PublicServerInfo[]; lastSync: SyncRecord | null }>;
+  upsertServer(
+    userId: string,
+    input: ServerUpsertInput,
+    selfOrigin: string,
+  ): Promise<McpDoResult<ServerUpsertResult>>;
+  deleteServer(
+    userId: string,
+    rawName: string,
+    selfOrigin: string,
+  ): Promise<McpDoResult<{ deleted: true; sync: SyncRecord }>>;
+  syncNow(userId: string, selfOrigin: string): Promise<McpDoResult<SyncRecord>>;
+  listWorkspaces(userId: string): Promise<McpDoResult<WorkspaceRepoInfo[]>>;
+  ensureWorkspace(
+    userId: string,
+    rawName: string,
+  ): Promise<McpDoResult<WorkspaceRepoInfo & { created: boolean }>>;
+  listAuditCalls(
+    query: AuditQueryOptions,
+    allowedServers?: readonly string[],
+  ): Promise<{ calls: AuditCallEntry[] }>;
+  queryToolCatalog(
+    userId: string,
+    query: ToolCatalogQuery,
+    selfOrigin: string,
+    allowedServers?: readonly string[],
+  ): Promise<McpDoResult<ToolCatalogResult>>;
+  invokeTool(
+    userId: string,
+    input: RpcCallInput,
+    selfOrigin: string,
+    caller?: { readonly deviceId?: string; readonly allowedServers?: readonly string[] },
+  ): Promise<McpDoResult<McpToolCallResult>>;
+}
+
+export interface McpSelfAuthContext {
+  readonly userId: string;
+  readonly deviceId?: string;
+  readonly allowedServers?: readonly string[];
+  readonly stub: McpSelfAccountStub;
+}
+
+const MCP_PROTOCOL_VERSION = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2025-06-18", "2024-11-05"]);
+
+interface McpSelfToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+}
+
+const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
+  {
+    name: "list_servers",
+    description:
+      "List connected upstream MCP servers for this account and their statuses (ready, needs_sign_in, needs_client, error).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "add_server",
+    description:
+      "Register an upstream MCP server by name and URL. Returns signInUrl + flowId when OAuth sign-in is required, or syncs immediately.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Short server identifier (e.g. linear, github, cf)." },
+        url: { type: "string", description: "HTTPS URL of the upstream MCP Streamable HTTP endpoint." },
+      },
+      required: ["name", "url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "remove_server",
+    description: "Remove a connected MCP server and delete its encrypted credentials.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Name of the MCP server to remove." },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "sync_servers",
+    description: "Re-discover tools across all ready MCP servers and recompile servers/ in Artifacts.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "list_workspaces",
+    description: "List cloud-synced Git workspaces for this account.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "create_workspace",
+    description: "Create (or return existing) cloud-synced Git workspace by name.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Workspace name (letters, digits, hyphens, underscores)." },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "audit_log",
+    description: "Inspect recent metadata-only tool invocation audit entries (zero arguments or results).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "Maximum entries to return (default 50)." },
+        server: { type: "string", description: "Optional server name filter." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "search_tools",
+    description:
+      "Search tools across all connected MCP servers by keyword without dumping full schemas. Call describe_tool before call_tool.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Keywords to match against server name, tool name, and description." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Max matching tools to return (default 15)." },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "describe_tool",
+    description: "Return the full JSON Schema and TypeScript signature for one tool on demand.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "Connected MCP server name." },
+        tool: { type: "string", description: "Tool name on that server." },
+      },
+      required: ["server", "tool"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "call_tool",
+    description:
+      "Execute a tool on any connected MCP server through AccountDO (enforces device allowlist, Varlock secret redaction, 30s timeout, concurrency cap, and audit log).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "Connected MCP server name." },
+        tool: { type: "string", description: "Tool name to invoke." },
+        arguments: { type: "object", description: "JSON object of arguments for the tool." },
+      },
+      required: ["server", "tool"],
+      additionalProperties: false,
+    },
+  },
+];
+
+interface JsonRpcRequest {
+  readonly id: string | number | null | undefined;
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+}
+
+export async function handleSelfMcpRequest(
+  request: Request,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<Response> {
+  const parsed = await parseJsonRpcRequest(request);
+  if (!parsed.ok) {
+    return parsed.response;
+  }
+
+  const rpc = parsed.value;
+  if (rpc.method.startsWith("notifications/") && rpc.id === undefined) {
+    return new Response(null, { status: 202 });
+  }
+
+  const id = rpc.id ?? null;
+  if (rpc.method === "initialize") {
+    const requestedVersion =
+      typeof rpc.params.protocolVersion === "string" ? rpc.params.protocolVersion : "";
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
+      ? requestedVersion
+      : MCP_PROTOCOL_VERSION;
+    return jsonRpcResult(id, {
+      protocolVersion,
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: "mcpfs", version: "0.2.0" },
+      instructions:
+        "Use search_tools to find tools across connected MCP servers, describe_tool to inspect a tool's schema, and call_tool to execute it.",
+    });
+  }
+
+  if (rpc.method === "ping") {
+    return jsonRpcResult(id, {});
+  }
+
+  if (rpc.method === "tools/list") {
+    return jsonRpcResult(id, { tools: MCPFS_SELF_TOOLS });
+  }
+
+  if (rpc.method === "tools/call") {
+    const toolName = typeof rpc.params.name === "string" ? rpc.params.name.trim() : "";
+    if (!toolName) {
+      return jsonRpcError(id, -32602, "tools/call requires a non-empty string 'name'");
+    }
+    const rawArgs = rpc.params.arguments;
+    if (rawArgs !== undefined && !isRecord(rawArgs)) {
+      return jsonRpcError(id, -32602, "tools/call 'arguments' must be a JSON object");
+    }
+    const result = await executeSelfTool(toolName, rawArgs ?? {}, url, auth);
+    return jsonRpcResult(id, result);
+  }
+
+  return jsonRpcError(id, -32601, `Unsupported MCP method: ${rpc.method}`);
+}
+
+async function parseJsonRpcRequest(
+  request: Request,
+): Promise<{ readonly ok: true; readonly value: JsonRpcRequest } | { readonly ok: false; readonly response: Response }> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return {
+      ok: false,
+      response: jsonRpcError(null, -32700, "Parse error: request body must be valid JSON", 400),
+    };
+  }
+  if (!isRecord(body) || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
+    return {
+      ok: false,
+      response: jsonRpcError(null, -32600, "Invalid Request: expected JSON-RPC 2.0 object with method", 400),
+    };
+  }
+  const rawId = body.id;
+  if (rawId !== undefined && rawId !== null && typeof rawId !== "string" && typeof rawId !== "number") {
+    return {
+      ok: false,
+      response: jsonRpcError(null, -32600, "Invalid Request: 'id' must be string, number, or null", 400),
+    };
+  }
+  const params = isRecord(body.params) ? body.params : {};
+  return {
+    ok: true,
+    value: { id: rawId, method: body.method, params },
+  };
+}
+
+async function executeSelfTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<McpToolCallResult> {
+  try {
+    if (toolName === "call_tool") {
+      return await runProxyCallTool(args, url, auth);
+    }
+    const payload = await dispatchManagementOrSearchTool(toolName, args, url, auth);
+    return toJsonToolResult(payload, false);
+  } catch (err) {
+    return formatToolExecutionError(err);
+  }
+}
+
+async function runProxyCallTool(
+  args: Record<string, unknown>,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<McpToolCallResult> {
+  const server = parseValidName(requireStringArg(args, "server"), "server name");
+  const tool = requireStringArg(args, "tool");
+  const rawToolArgs = args.arguments;
+  if (rawToolArgs !== undefined && !isRecord(rawToolArgs)) {
+    throw new HttpError(400, "Field 'arguments' must be a JSON object");
+  }
+  return unwrapResult(
+    await auth.stub.invokeTool(
+      auth.userId,
+      { server, tool, arguments: rawToolArgs ?? {} },
+      url.origin,
+      {
+        deviceId: auth.deviceId ?? "unknown",
+        ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+      },
+    ),
+  );
+}
+
+async function dispatchManagementOrSearchTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<unknown> {
+  switch (toolName) {
+    case "list_servers": {
+      const res = await auth.stub.listServers();
+      if (auth.allowedServers !== undefined) {
+        const allowed = new Set(auth.allowedServers);
+        return {
+          ...res,
+          servers: res.servers.filter((srv) => allowed.has(srv.name)),
+        };
+      }
+      return res;
+    }
+    case "add_server": {
+      assertUnscopedForSelfTool(auth);
+      const name = parseValidName(requireStringArg(args, "name"), "server name");
+      const input = parseServerUpsertInput(name, { url: args.url, sync: true });
+      return unwrapResult(await auth.stub.upsertServer(auth.userId, input, url.origin));
+    }
+    case "remove_server": {
+      assertUnscopedForSelfTool(auth);
+      const name = parseValidName(requireStringArg(args, "name"), "server name");
+      return unwrapResult(await auth.stub.deleteServer(auth.userId, name, url.origin));
+    }
+    case "sync_servers": {
+      assertUnscopedForSelfTool(auth);
+      return unwrapResult(await auth.stub.syncNow(auth.userId, url.origin));
+    }
+    case "list_workspaces": {
+      const list = unwrapResult(await auth.stub.listWorkspaces(auth.userId));
+      return {
+        workspaces: list.map(({ name, repo, remote, createdAt }) => ({
+          name,
+          repo,
+          remote,
+          ...(createdAt ? { createdAt } : {}),
+        })),
+      };
+    }
+    case "create_workspace": {
+      const name = parseWorkspaceName(requireStringArg(args, "name"));
+      const ws = unwrapResult(await auth.stub.ensureWorkspace(auth.userId, name));
+      return {
+        name: ws.name,
+        repo: ws.repo,
+        remote: ws.remote,
+        created: ws.created,
+        ...(ws.createdAt ? { createdAt: ws.createdAt } : {}),
+      };
+    }
+    case "audit_log":
+      return runAuditLogTool(args, auth);
+    case "search_tools":
+      return runSearchTools(args, url, auth);
+    case "describe_tool":
+      return runDescribeTool(args, url, auth);
+    default:
+      throw new HttpError(404, `Unknown mcpfs tool "${toolName}"`);
+  }
+}
+
+async function runAuditLogTool(
+  args: Record<string, unknown>,
+  auth: McpSelfAuthContext,
+): Promise<{ calls: AuditCallEntry[] }> {
+  const limit = parseOptionalBoundedInt(args.limit, "limit", 50, 1, 200);
+  const rawServer = args.server;
+  let server: string | undefined;
+  if (rawServer !== undefined) {
+    if (typeof rawServer !== "string" || !rawServer.trim()) {
+      throw new HttpError(400, "Field 'server' must be a non-empty string");
+    }
+    server = parseValidName(rawServer.trim(), "server name");
+  }
+  if (auth.allowedServers !== undefined && server !== undefined && !auth.allowedServers.includes(server)) {
+    throw new HttpError(403, `Device session is not allowed to view audit logs for server "${server}"`);
+  }
+  const query: AuditQueryOptions = {
+    limit,
+    ...(server !== undefined ? { server } : {}),
+  };
+  return auth.stub.listAuditCalls(query, auth.allowedServers);
+}
+
+async function runSearchTools(
+  args: Record<string, unknown>,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<unknown> {
+  if (typeof args.query !== "string") {
+    throw new HttpError(400, "Field 'query' must be a string");
+  }
+  const limit = parseOptionalBoundedInt(args.limit, "limit", 15, 1, 50);
+  return unwrapResult(
+    await auth.stub.queryToolCatalog(
+      auth.userId,
+      { mode: "search", query: args.query, limit },
+      url.origin,
+      auth.allowedServers,
+    ),
+  );
+}
+
+async function runDescribeTool(
+  args: Record<string, unknown>,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<unknown> {
+  const server = parseValidName(requireStringArg(args, "server"), "server name");
+  const tool = requireStringArg(args, "tool");
+  return unwrapResult(
+    await auth.stub.queryToolCatalog(
+      auth.userId,
+      { mode: "describe", server, tool },
+      url.origin,
+      auth.allowedServers,
+    ),
+  );
+}
+
+function assertUnscopedForSelfTool(auth: McpSelfAuthContext): void {
+  if (auth.allowedServers !== undefined) {
+    throw new HttpError(
+      403,
+      "Scoped device session is not permitted to perform administrative account mutations",
+      undefined,
+      "scoped_device_forbidden",
+    );
+  }
+}
+
+function requireStringArg(args: Record<string, unknown>, field: string): string {
+  const value = args[field];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, `Field '${field}' must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function parseOptionalBoundedInt(
+  raw: unknown,
+  field: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < min || raw > max) {
+    throw new HttpError(400, `Field '${field}' must be an integer between ${min} and ${max}`);
+  }
+  return raw;
+}
+
+function unwrapResult<T>(res: McpDoResult<T>): T {
+  if (res.ok) return res.value;
+  if (res.code !== undefined) {
+    throw new McpRpcError(res.code, res.error);
+  }
+  throw new HttpError(res.status, res.error, res.details, res.errorCode, res.extra);
+}
+
+function formatToolExecutionError(err: unknown): McpToolCallResult {
+  if (err instanceof HttpError) {
+    return toJsonToolResult(
+      {
+        error: err.message,
+        status: err.status,
+        ...(err.errorCode !== undefined ? { code: err.errorCode } : {}),
+        ...(err.extra ?? {}),
+      },
+      true,
+    );
+  }
+  if (err instanceof McpRpcError) {
+    return toJsonToolResult({ error: err.message, code: err.code }, true);
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return toJsonToolResult({ error: message }, true);
+}
+
+function toJsonToolResult(payload: unknown, isError: boolean): McpToolCallResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    ...(isRecord(payload) ? { structuredContent: payload } : {}),
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+function jsonRpcResult(id: string | number | null, result: unknown): Response {
+  return Response.json({ jsonrpc: "2.0", id, result });
+}
+
+function jsonRpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+  status = 200,
+): Response {
+  return Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
+}

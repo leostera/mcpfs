@@ -50,6 +50,7 @@ function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
     deleteWorkspace: unimplemented,
     invokeTool: unimplemented,
     listAuditCalls: unimplemented,
+    queryToolCatalog: unimplemented,
     ...overrides,
   };
 }

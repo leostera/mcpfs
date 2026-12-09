@@ -35,5 +35,6 @@ deny = [
   "require-subdomain-guard-on-device-auth",
   "require-generation-guard-on-oauth-prepare",
   "require-unscoped-device-on-admin-routes",
+  "require-unscoped-device-on-self-mcp-mutations",
 ]
 off = []

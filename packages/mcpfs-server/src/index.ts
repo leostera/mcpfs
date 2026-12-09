@@ -1,3 +1,4 @@
+import { handleSelfMcpRequest } from "./account/mcp-self";
 import { AccountDO, type DoResult } from "./account-do";
 import {
   authenticateControlPlane,
@@ -77,6 +78,7 @@ export type AccountStub = Pick<
   | "deleteWorkspace"
   | "invokeTool"
   | "listAuditCalls"
+  | "queryToolCatalog"
 >;
 
 export type DirectoryStub = Pick<
@@ -131,6 +133,10 @@ export async function handleWorkerRequest(
 
     if (url.pathname === "/health" && request.method === "GET") {
       return Response.json({ ok: true, service: "mcpfs" });
+    }
+
+    if (url.pathname === "/mcp" && request.method === "POST") {
+      return await handleMcpEndpoint(request, url, resolveAccountStub);
     }
 
     const authResp = await tryHandleAuthRoutes(request, url, authEnv, resolveAccountStub, options);
@@ -792,6 +798,7 @@ function parseServerPathParam(rawName: string | undefined): string {
 const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/": ["GET"],
   "/health": ["GET"],
+  "/mcp": ["POST"],
   "/api/auth/start": ["POST"],
   "/auth/click": ["GET"],
   "/api/auth/complete": ["POST"],
@@ -829,6 +836,28 @@ function resolveAllowedMethodsForPath(pathname: string): readonly string[] | nul
 
 const DEFAULT_DOCS_DOMAIN = "mcpfs.leostera.dev";
 const EXAMPLE_MCP_DOMAIN = "mcp.linear.app";
+
+async function handleMcpEndpoint(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  try {
+    const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
+    return handleSelfMcpRequest(request, url, auth);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 401) {
+      return Response.json(
+        { error: err.message },
+        {
+          status: 401,
+          headers: { "WWW-Authenticate": 'Bearer realm="mcpfs"' },
+        },
+      );
+    }
+    throw err;
+  }
+}
 
 function buildRootWelcome(url: URL): Response {
   const account = extractTenantSubdomain(url.hostname);

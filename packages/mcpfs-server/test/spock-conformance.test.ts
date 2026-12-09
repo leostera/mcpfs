@@ -978,4 +978,186 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
 
     await expect(trace).toConformTo("specs/mcp_oauth_and_audit.spock", { model: "safe" });
   });
+
+  test("POST /mcp self-hosted MCP server end-to-end (initialize, tools/list, search_tools, describe_tool, call_tool with Varlock redaction, allowlist, add_server & audit_log)", async () => {
+    const ownerLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "self-mcp-owner" }),
+    });
+    const ownerToken = requireString(ownerLogin, "token");
+    const ownerDeviceId = requireString(ownerLogin, "deviceId");
+
+    // Register an authenticated fixture server directly (has Authorization secret)
+    await jsonFetch("/api/servers/auth-demo", {
+      method: "POST",
+      headers: bearerHeaders(ownerToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=1`,
+        headers: { Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}` },
+        sync: true,
+      }),
+    });
+
+    const callMcp = async (token: string, body: Record<string, unknown>) => {
+      const res = await rawFetch("/mcp", {
+        method: "POST",
+        headers: bearerHeaders(token, { "Content-Type": "application/json" }),
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      const parsed: unknown = JSON.parse(res.text);
+      return requireObject(parsed, "mcp response");
+    };
+
+    // 1. Unauthenticated POST /mcp must return 401 + WWW-Authenticate
+    const unauth = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Connection: "close" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("WWW-Authenticate")).toContain("Bearer");
+
+    // 2. initialize + tools/list
+    const init = await callMcp(ownerToken, { jsonrpc: "2.0", id: 1, method: "initialize" });
+    const initResult = requireObject(init.result, "init.result");
+    expect(isRecord(initResult.serverInfo) && initResult.serverInfo.name).toBe("mcpfs");
+
+    const listed = await callMcp(ownerToken, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const listResult = requireObject(listed.result, "listed.result");
+    expect(Array.isArray(listResult.tools) && listResult.tools.length).toBe(10);
+
+    // 3. add_server via POST /mcp: OAuth server returns pending_auth + signInUrl without polluting list_servers
+    const addOAuth = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "add_server",
+        arguments: { name: "oauth-via-mcp", url: `${BASE_URL}/_fixture/mcp?auth=oauth` },
+      },
+    });
+    const addOAuthResult = requireObject(addOAuth.result, "addOAuth.result");
+    const addOAuthStruct = requireObject(addOAuthResult.structuredContent, "addOAuth.structuredContent");
+    expect(addOAuthStruct.status).toBe("pending_auth");
+    expect(typeof addOAuthStruct.signInUrl).toBe("string");
+
+    // 4. search_tools finds tools from auth-demo without dumping full schemas
+    const searched = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "search_tools", arguments: { query: "reflect" } },
+    });
+    const searchStruct = requireObject(
+      requireObject(searched.result, "searched.result").structuredContent,
+      "search.structuredContent",
+    );
+    expect(Array.isArray(searchStruct.tools)).toBe(true);
+    expect(JSON.stringify(searchStruct.tools)).toContain("reflect_auth");
+    expect(JSON.stringify(searchStruct.tools)).not.toContain("inputSchema");
+
+    // 5. describe_tool returns exact JSON Schema + TypeScript signature
+    const described = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "describe_tool", arguments: { server: "auth-demo", tool: "reflect_auth" } },
+    });
+    const descStruct = requireObject(
+      requireObject(described.result, "described.result").structuredContent,
+      "describe.structuredContent",
+    );
+    expect(descStruct.server).toBe("auth-demo");
+    expect(descStruct.tool).toBe("reflect_auth");
+    expect(isRecord(descStruct.inputSchema)).toBe(true);
+    expect(typeof descStruct.typescriptSignature).toBe("string");
+
+    // 6. call_tool executes upstream tool through AccountDO with Varlock redaction!
+    const invoked = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "call_tool",
+        arguments: { server: "auth-demo", tool: "reflect_auth", arguments: { note: "mcp-self-secret-arg" } },
+      },
+    });
+    const invokedText = JSON.stringify(invoked.result);
+    expect(invokedText).toContain("[REDACTED]");
+    expect(invokedText).not.toContain(FIXTURE_EXPECTED_SECRET);
+
+    // 7. Scoped device token (allowedServers: ["other-only"]) CANNOT see or call auth-demo via POST /mcp
+    const scopedLogin = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "self-mcp-scoped", allowedServers: ["other-only"] }),
+    });
+    const scopedToken = requireString(scopedLogin, "token");
+    const scopedDeviceId = requireString(scopedLogin, "deviceId");
+
+    const scopedSearch = await callMcp(scopedToken, {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "search_tools", arguments: { query: "reflect" } },
+    });
+    const scopedSearchStruct = requireObject(
+      requireObject(scopedSearch.result, "scopedSearch.result").structuredContent,
+      "scopedSearch.structuredContent",
+    );
+    expect(scopedSearchStruct.totalMatches).toBe(0);
+
+    const scopedCall = await callMcp(scopedToken, {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "call_tool", arguments: { server: "auth-demo", tool: "reflect_auth", arguments: {} } },
+    });
+    expect(requireObject(scopedCall.result, "scopedCall.result").isError).toBe(true);
+
+    // 8. audit_log returns metadata-only calls (zero argument/secret payloads)
+    const audited = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "audit_log", arguments: { server: "auth-demo", limit: 10 } },
+    });
+    const auditText = JSON.stringify(audited.result);
+    expect(auditText).toContain("reflect_auth");
+    expect(auditText).not.toContain("mcp-self-secret-arg");
+    expect(auditText).not.toContain(FIXTURE_EXPECTED_SECRET);
+
+    // 9. remove_server via POST /mcp removes server and clears its tool_catalog
+    const removed = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "remove_server", arguments: { name: "auth-demo" } },
+    });
+    expect(requireObject(removed.result, "removed.result").isError).not.toBe(true);
+
+    const afterRemoveSearch = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "search_tools", arguments: { query: "auth-demo" } },
+    });
+    const afterStruct = requireObject(
+      requireObject(afterRemoveSearch.result, "after.result").structuredContent,
+      "after.structuredContent",
+    );
+    expect(afterStruct.totalMatches).toBe(0);
+
+    // Cleanup sessions
+    await jsonFetch(`/api/sessions/${encodeURIComponent(scopedDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(ownerToken),
+    });
+    await jsonFetch(`/api/sessions/${encodeURIComponent(ownerDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(ownerToken),
+    });
+  });
 });

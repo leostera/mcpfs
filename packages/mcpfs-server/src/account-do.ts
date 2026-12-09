@@ -29,16 +29,19 @@ import {
   ensureAccountSchema,
   markServerNeedsSignInRow,
   normalizeAllowedServers,
+  parseCatalogRowToTool,
   parsePendingOAuthStatus,
   parseServerStatus,
   parseStoredAllowedServers,
   promotePendingOAuthServerAtomic,
   pruneExpiredPendingOAuthRows,
   queryAuditCalls,
+  queryCatalogedServerNames,
   queryEarliestCallLogAt,
   queryEarliestOAuthExpiry,
   queryEarliestPendingOAuthExpiry,
   queryEarliestSessionExpiry,
+  queryToolCatalogRows,
   readAccountMetaRow,
   readLatestPendingOAuthServerByName,
   readOAuthFlowRow,
@@ -47,11 +50,15 @@ import {
   readPublicServers,
   readServerRow,
   readServerRows,
+  readSingleToolCatalogRow,
   readSyncStateRow,
   readWorkspaceRows,
+  replaceToolCatalogAtomic,
   requirePublicServerInfo,
+  searchToolCatalogRows,
   updatePendingOAuthServerClient,
   upsertServerRowAtomic,
+  upsertServerToolCatalogAtomic,
   writeSyncStateRow,
   type AccountMetaRow,
   type ServerRow,
@@ -84,7 +91,7 @@ import {
   type OAuthDiscovery,
   type OAuthGrant,
 } from "./mcp-oauth";
-import { projectCodeMode } from "./projector";
+import { formatToolSignature, projectCodeMode } from "./projector";
 import {
   assertNoSecretsInProjectedFiles,
   collectRedactionPatterns,
@@ -127,6 +134,8 @@ import {
   type ServerUpsertResult,
   type SetOAuthClientResult,
   type SyncRecord,
+  type ToolCatalogQuery,
+  type ToolCatalogResult,
   type UpstreamServerConfig,
   type VerifiedDeviceSession,
   type WorkspaceRepoInfo,
@@ -234,13 +243,13 @@ export class AccountDO extends DurableObject<Env> {
         pruneExpiredSessions: async () => {
           await this.sessionLock.runExclusive(async () => {
             this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", Date.now());
-            await this.rescheduleMaintenanceAlarms("sessions");
+            await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
           });
         },
         refreshOAuthGrants: async () => {
           const meta = readAccountMetaRow(this.ctx.storage.sql);
           if (!meta || !meta.self_origin) {
-            await this.rescheduleMaintenanceAlarms("oauth");
+            await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
             return;
           }
           const selfOrigin = meta.self_origin;
@@ -260,18 +269,18 @@ export class AccountDO extends DurableObject<Env> {
           await Promise.all(
             dueRows.map((row) => this.renewOAuthGrant(meta.user_id, row, selfOrigin, false)),
           );
-          await this.rescheduleMaintenanceAlarms("oauth");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
         },
         pruneCallLog: async () => {
           this.ctx.storage.sql.exec(
             "DELETE FROM call_log WHERE at_ms <= ?",
             Date.now() - CALL_LOG_RETENTION_MS,
           );
-          await this.rescheduleMaintenanceAlarms("audit");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "audit");
         },
         prunePendingOAuth: async () => {
           pruneExpiredPendingOAuthRows(this.ctx.storage.sql, Date.now());
-          await this.rescheduleMaintenanceAlarms("pendingOAuth");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "pendingOAuth");
         },
       },
     });
@@ -282,7 +291,7 @@ export class AccountDO extends DurableObject<Env> {
       // Calling setAlarm() during an alarm wakeup when an alarm is already active
       // cancels the in-flight alarm handler in workerd.
       if ((await this.ctx.storage.getAlarm()) === null) {
-        await this.rescheduleMaintenanceAlarms("all");
+        await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "all");
       }
     });
   }
@@ -381,7 +390,7 @@ export class AccountDO extends DurableObject<Env> {
           throw new HttpError(404, `Unknown device session "${deviceId}"`);
         }
         try {
-          await this.rescheduleMaintenanceAlarms("sessions");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
         } catch {
           // Previously armed earlier alarm still fires and self-cleans safely.
         }
@@ -531,7 +540,7 @@ export class AccountDO extends DurableObject<Env> {
       });
       if (urlChanged) {
         try {
-          await this.rescheduleMaintenanceAlarms("oauth");
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
         } catch {
           // Existing alarm will self-clean safely.
         }
@@ -584,7 +593,7 @@ export class AccountDO extends DurableObject<Env> {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
       try {
-        await this.rescheduleMaintenanceAlarms("oauth");
+        await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
       } catch {
         // Previously armed earlier alarm still fires and self-cleans safely.
       }
@@ -1165,6 +1174,77 @@ export class AccountDO extends DurableObject<Env> {
     return { calls: queryAuditCalls(this.ctx.storage.sql, query, allowedServers) };
   }
 
+  async queryToolCatalog(
+    userId: string,
+    query: ToolCatalogQuery,
+    selfOrigin: string,
+    allowedServers?: readonly string[],
+  ): Promise<DoResult<ToolCatalogResult>> {
+    return captureDoResult(async () => {
+      await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
+
+      if (query.mode === "describe") {
+        if (allowedServers !== undefined && !allowedServers.includes(query.server)) {
+          throw new HttpError(
+            403,
+            `Device session is not allowed to inspect server "${query.server}"`,
+            undefined,
+            "server_not_allowed",
+            { server: query.server },
+          );
+        }
+        const serverRow = readServerRow(this.ctx.storage.sql, query.server);
+        if (!serverRow) {
+          throw new HttpError(404, `Unknown MCP server "${query.server}"`);
+        }
+        let row = readSingleToolCatalogRow(this.ctx.storage.sql, query.server, query.tool);
+        if (!row && parseServerStatus(serverRow.status) === "ready") {
+          await backfillMissingToolCatalog({
+            storage: this.ctx.storage,
+            env: this.env,
+            userId,
+            rows: [serverRow],
+            selfOrigin,
+            renewGrant: (r, force) => this.renewOAuthGrant(userId, r, selfOrigin, force),
+          });
+          row = readSingleToolCatalogRow(this.ctx.storage.sql, query.server, query.tool);
+        }
+        if (!row) {
+          throw new HttpError(404, `Unknown tool "${query.tool}" on server "${query.server}"`);
+        }
+        const tool = parseCatalogRowToTool(row);
+        return {
+          server: row.server_name,
+          tool: row.tool_name,
+          description: row.description,
+          inputSchema: tool.inputSchema,
+          ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+          typescriptSignature: formatToolSignature(tool),
+        };
+      }
+
+      const readyRows = readServerRows(this.ctx.storage.sql).filter((r) => {
+        if (parseServerStatus(r.status) !== "ready") return false;
+        return allowedServers === undefined || allowedServers.includes(r.name);
+      });
+      const cataloged = queryCatalogedServerNames(this.ctx.storage.sql);
+      const missing = readyRows.filter((r) => !cataloged.has(r.name));
+      if (missing.length > 0) {
+        await backfillMissingToolCatalog({
+          storage: this.ctx.storage,
+          env: this.env,
+          userId,
+          rows: missing,
+          selfOrigin,
+          renewGrant: (r, force) => this.renewOAuthGrant(userId, r, selfOrigin, force),
+        });
+      }
+
+      const catalogRows = queryToolCatalogRows(this.ctx.storage.sql, allowedServers);
+      return searchToolCatalogRows(catalogRows, query.query, query.limit);
+    });
+  }
+
   private async executeAuditedRpc(
     userId: string,
     input: RpcCallInput,
@@ -1401,7 +1481,7 @@ export class AccountDO extends DurableObject<Env> {
         row.oauth_generation,
         "OAuth grant expired without refresh token",
       );
-      await this.rescheduleMaintenanceAlarms("oauth");
+      await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
       return null;
     }
 
@@ -1466,7 +1546,7 @@ export class AccountDO extends DurableObject<Env> {
           params.generation,
         )
         .toArray();
-      await this.rescheduleMaintenanceAlarms("oauth");
+      await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
       return landed.length > 0 ? renewed : null;
     } catch (err) {
       const reason = err instanceof Error ? err.message : "OAuth grant refresh failed";
@@ -1476,7 +1556,7 @@ export class AccountDO extends DurableObject<Env> {
         params.generation,
         reason.slice(0, 256),
       );
-      await this.rescheduleMaintenanceAlarms("oauth");
+      await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "oauth");
       return null;
     }
   }
@@ -1521,6 +1601,7 @@ export class AccountDO extends DurableObject<Env> {
       throw redactError(err, redactionPatterns);
     }
 
+    replaceToolCatalogAtomic(this.ctx.storage, discovered, new Date().toISOString());
     onDiscovered?.(discovered);
 
     const prePushMeta = readAccountMetaRow(this.ctx.storage.sql);
@@ -1670,51 +1751,76 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
-  private async rescheduleMaintenanceAlarms(
-    scope: "all" | "sessions" | "oauth" | "audit" | "pendingOAuth",
-  ): Promise<void> {
-    const now = Date.now();
-    if (scope === "all" || scope === "sessions") {
-      const nextAt = computeNextPruneAlarmTime(queryEarliestSessionExpiry(this.ctx.storage.sql), now);
-      if (nextAt !== null) {
-        await this.alarms.pruneExpiredSessions(nextAt);
-      } else if (scope === "sessions") {
-        await this.alarms.pruneExpiredSessions.cancel();
-      }
+}
+
+async function backfillMissingToolCatalog(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly userId: string;
+  readonly rows: readonly ServerRow[];
+  readonly selfOrigin: string;
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+}): Promise<void> {
+  const { servers } = await decryptServerRowsWithOAuth({
+    sql: params.storage.sql,
+    env: params.env,
+    userId: params.userId,
+    rows: params.rows,
+    selfOrigin: params.selfOrigin,
+    renewGrant: params.renewGrant,
+  });
+  const results = await Promise.allSettled(
+    servers.map((srv) => discoverAllServers([srv], params.selfOrigin, extractAuthEnv(params.env))),
+  );
+  const discovered: DiscoveredServer[] = [];
+  for (const res of results) {
+    if (res.status === "fulfilled") {
+      discovered.push(...res.value);
     }
-    if (scope === "all" || scope === "oauth") {
-      const nextAt = computeNextOAuthRefreshAlarmTime(
-        queryEarliestOAuthExpiry(this.ctx.storage.sql),
-        now,
-      );
-      if (nextAt !== null) {
-        await this.alarms.refreshOAuthGrants(nextAt);
-      } else if (scope === "oauth") {
-        await this.alarms.refreshOAuthGrants.cancel();
-      }
+  }
+  upsertServerToolCatalogAtomic(params.storage, discovered, new Date().toISOString());
+}
+
+async function rescheduleAccountAlarms(
+  sql: SqlStorage,
+  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
+  scope: "all" | "sessions" | "oauth" | "audit" | "pendingOAuth",
+): Promise<void> {
+  const now = Date.now();
+  if (scope === "all" || scope === "sessions") {
+    const nextAt = computeNextPruneAlarmTime(queryEarliestSessionExpiry(sql), now);
+    if (nextAt !== null) {
+      await alarms.pruneExpiredSessions(nextAt);
+    } else if (scope === "sessions") {
+      await alarms.pruneExpiredSessions.cancel();
     }
-    if (scope === "all" || scope === "audit") {
-      const earliestLog = queryEarliestCallLogAt(this.ctx.storage.sql);
-      const nextAt =
-        earliestLog !== null
-          ? computeNextPruneAlarmTime(earliestLog + CALL_LOG_RETENTION_MS, now)
-          : null;
-      if (nextAt !== null) {
-        await this.alarms.pruneCallLog(nextAt);
-      } else if (scope === "audit") {
-        await this.alarms.pruneCallLog.cancel();
-      }
+  }
+  if (scope === "all" || scope === "oauth") {
+    const nextAt = computeNextOAuthRefreshAlarmTime(queryEarliestOAuthExpiry(sql), now);
+    if (nextAt !== null) {
+      await alarms.refreshOAuthGrants(nextAt);
+    } else if (scope === "oauth") {
+      await alarms.refreshOAuthGrants.cancel();
     }
-    if (scope === "all" || scope === "pendingOAuth") {
-      const nextAt = computeNextPruneAlarmTime(
-        queryEarliestPendingOAuthExpiry(this.ctx.storage.sql),
-        now,
-      );
-      if (nextAt !== null) {
-        await this.alarms.prunePendingOAuth(nextAt);
-      } else if (scope === "pendingOAuth") {
-        await this.alarms.prunePendingOAuth.cancel();
-      }
+  }
+  if (scope === "all" || scope === "audit") {
+    const earliestLog = queryEarliestCallLogAt(sql);
+    const nextAt =
+      earliestLog !== null
+        ? computeNextPruneAlarmTime(earliestLog + CALL_LOG_RETENTION_MS, now)
+        : null;
+    if (nextAt !== null) {
+      await alarms.pruneCallLog(nextAt);
+    } else if (scope === "audit") {
+      await alarms.pruneCallLog.cancel();
+    }
+  }
+  if (scope === "all" || scope === "pendingOAuth") {
+    const nextAt = computeNextPruneAlarmTime(queryEarliestPendingOAuthExpiry(sql), now);
+    if (nextAt !== null) {
+      await alarms.prunePendingOAuth(nextAt);
+    } else if (scope === "pendingOAuth") {
+      await alarms.prunePendingOAuth.cancel();
     }
   }
 }

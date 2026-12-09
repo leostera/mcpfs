@@ -1,0 +1,7 @@
+% Administrative MCP self-server tool handlers must reject scoped device sessions.
+%
+% dispatchManagementOrSearchTool in mcp-self.ts must call assertUnscopedForSelfTool
+% whenever invoking upsertServer, deleteServer, or syncNow.
+ts:expr(_, Scope, "call", Method, "packages/mcpfs-server/src/account/mcp-self.ts", Line),
+matchesRegex(Method, "^(upsertServer|deleteServer|syncNow)$"),
+!ts:expr(_, Scope, "call", "assertUnscopedForSelfTool", "packages/mcpfs-server/src/account/mcp-self.ts", _)
