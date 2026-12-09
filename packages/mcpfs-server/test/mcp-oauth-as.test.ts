@@ -121,10 +121,13 @@ describe("MCP OAuth 2.1 Protected Resource & Authorization Server", () => {
     );
     expect(getRes.status).toBe(401);
     expect(getRes.headers.get("WWW-Authenticate")).toContain("oauth-protected-resource/mcp");
-    expect(await getRes.json()).toMatchObject({
+    expect(await getRes.json()).toEqual({
+      error: "authentication_required",
+      error_description:
+        "Authenticate via MCP OAuth 2.1 using resource_metadata, or sign in at https://alice.mcpfs.xyz/apps.",
       resource_metadata: "https://alice.mcpfs.xyz/.well-known/oauth-protected-resource/mcp",
       authorization_server: "https://alice.mcpfs.xyz/.well-known/oauth-authorization-server",
-      apps: "https://alice.mcpfs.xyz/apps",
+      login_url: "https://alice.mcpfs.xyz/apps",
     });
 
     // Browser GET /mcp (Accept: text/html) -> crisp HTML page with Copy URL + Open Apps

@@ -1679,10 +1679,11 @@ async function handleMcpEndpoint(
     if (err instanceof HttpError && err.status === 401) {
       return Response.json(
         {
-          error: err.message,
+          error: "authentication_required",
+          error_description: `Authenticate via MCP OAuth 2.1 using resource_metadata, or sign in at ${url.origin}/apps.`,
           resource_metadata: `${url.origin}/.well-known/oauth-protected-resource/mcp`,
           authorization_server: `${url.origin}/.well-known/oauth-authorization-server`,
-          apps: `${url.origin}/apps`,
+          login_url: `${url.origin}/apps`,
         },
         {
           status: 401,
