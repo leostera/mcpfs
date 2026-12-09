@@ -19,6 +19,7 @@ import {
   type PublicSessionInfo,
   type ServerConnectionStatus,
   type SessionKind,
+  type SessionRequestMeta,
   type SyncRecord,
   type ToolSearchHit,
 } from "../types";
@@ -98,8 +99,12 @@ interface SessionListRow {
   device_name: string;
   kind: string;
   created_at: string;
+  last_active_at: string | null;
   expires_at_ms: number;
   allowed_servers_json: string | null;
+  client_ip: string | null;
+  location: string | null;
+  user_agent: string | null;
 }
 
 interface ServerToolCountRow {
@@ -189,8 +194,12 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       kind TEXT NOT NULL DEFAULT 'device',
       token_hash TEXT NOT NULL UNIQUE,
       created_at TEXT NOT NULL,
+      last_active_at TEXT,
       expires_at_ms INTEGER NOT NULL,
-      allowed_servers_json TEXT
+      allowed_servers_json TEXT,
+      client_ip TEXT,
+      location TEXT,
+      user_agent TEXT
     );
     CREATE TABLE IF NOT EXISTS web_handoffs (
       token_hash TEXT PRIMARY KEY,
@@ -300,6 +309,10 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     "ALTER TABLE servers ADD COLUMN oauth_expires_at_ms INTEGER",
     "ALTER TABLE device_sessions ADD COLUMN allowed_servers_json TEXT",
     "ALTER TABLE device_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'device'",
+    "ALTER TABLE device_sessions ADD COLUMN last_active_at TEXT",
+    "ALTER TABLE device_sessions ADD COLUMN client_ip TEXT",
+    "ALTER TABLE device_sessions ADD COLUMN location TEXT",
+    "ALTER TABLE device_sessions ADD COLUMN user_agent TEXT",
     "ALTER TABLE oauth_flows ADD COLUMN flow_id TEXT",
     "ALTER TABLE oauth_flows ADD COLUMN return_to TEXT",
     "ALTER TABLE pending_oauth_servers ADD COLUMN return_to TEXT",
@@ -471,7 +484,8 @@ export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRo
 export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessionInfo[] {
   const rows = sql
     .exec<SessionListRow>(
-      `SELECT device_id, device_name, kind, created_at, expires_at_ms, allowed_servers_json
+      `SELECT device_id, device_name, kind, created_at, last_active_at, expires_at_ms,
+              allowed_servers_json, client_ip, location, user_agent
        FROM device_sessions
        WHERE expires_at_ms > ?
        ORDER BY created_at DESC`,
@@ -480,16 +494,51 @@ export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessio
     .toArray();
   return rows.map((row) => {
     const allowed = parseStoredAllowedServers(row.allowed_servers_json);
-    const kind: SessionKind = row.kind === "web" ? "web" : "device";
+    const kind: SessionKind =
+      row.kind === "web" ? "web" : row.kind === "oauth" ? "oauth" : "cli";
     return {
       deviceId: row.device_id,
       deviceName: row.device_name,
       kind,
       createdAt: row.created_at,
+      ...(row.last_active_at ? { lastSeenAt: row.last_active_at } : {}),
       expiresAt: new Date(row.expires_at_ms).toISOString(),
       ...(allowed !== undefined ? { allowedServers: allowed } : {}),
+      ...(row.client_ip ? { ip: row.client_ip } : {}),
+      ...(row.location ? { location: row.location } : {}),
+      ...(row.user_agent ? { userAgent: row.user_agent } : {}),
     };
   });
+}
+
+const LAST_SEEN_THROTTLE_MS = 5 * 60_000;
+
+export function touchDeviceSessionLastSeen(
+  sql: SqlStorage,
+  deviceId: string,
+  prevLastSeenAt: string | null,
+  nowMs: number,
+  meta?: SessionRequestMeta,
+): void {
+  if (prevLastSeenAt) {
+    const prevMs = Date.parse(prevLastSeenAt);
+    if (Number.isFinite(prevMs) && nowMs - prevMs < LAST_SEEN_THROTTLE_MS) {
+      return;
+    }
+  }
+  sql.exec(
+    `UPDATE device_sessions
+     SET last_active_at = ?,
+         client_ip = COALESCE(?, client_ip),
+         location = COALESCE(?, location),
+         user_agent = COALESCE(?, user_agent)
+     WHERE device_id = ?`,
+    new Date(nowMs).toISOString(),
+    meta?.ip ?? null,
+    meta?.location ?? null,
+    meta?.userAgent ?? null,
+    deviceId,
+  );
 }
 
 export function insertDeviceSessionAtomic(
@@ -502,6 +551,7 @@ export function insertDeviceSessionAtomic(
     readonly createdAt: string;
     readonly expiresAtMs: number;
     readonly allowedServersJson: string | null;
+    readonly meta?: SessionRequestMeta;
   },
 ): void {
   storage.transactionSync(() => {
@@ -516,15 +566,22 @@ export function insertDeviceSessionAtomic(
       );
     }
     storage.sql.exec(
-      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO device_sessions (
+         device_id, device_name, kind, token_hash, created_at, last_active_at,
+         expires_at_ms, allowed_servers_json, client_ip, location, user_agent
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.deviceId,
       row.deviceName,
       row.kind,
       row.tokenHash,
       row.createdAt,
+      row.createdAt,
       row.expiresAtMs,
       row.allowedServersJson,
+      row.meta?.ip ?? null,
+      row.meta?.location ?? null,
+      row.meta?.userAgent ?? null,
     );
   });
 }
@@ -629,6 +686,7 @@ export function consumeAndExchangeOAuthCodeAtomic(
     readonly newTokenHash: string;
     readonly newCreatedAt: string;
     readonly newExpiresAtMs: number;
+    readonly meta?: SessionRequestMeta;
   },
 ):
   | { readonly ok: true; readonly clientName: string; readonly allowedServers?: readonly string[] }
@@ -664,14 +722,21 @@ export function consumeAndExchangeOAuthCodeAtomic(
       row.client_name,
     );
     storage.sql.exec(
-      `INSERT INTO device_sessions (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
-       VALUES (?, ?, 'device', ?, ?, ?, ?)`,
+      `INSERT INTO device_sessions (
+         device_id, device_name, kind, token_hash, created_at, last_active_at,
+         expires_at_ms, allowed_servers_json, client_ip, location, user_agent
+       )
+       VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.newDeviceId,
       row.client_name,
       input.newTokenHash,
       input.newCreatedAt,
+      input.newCreatedAt,
       input.newExpiresAtMs,
       row.allowed_servers_json,
+      input.meta?.ip ?? null,
+      input.meta?.location ?? null,
+      input.meta?.userAgent ?? null,
     );
     const allowedServers = parseStoredAllowedServers(row.allowed_servers_json);
     return {

@@ -69,6 +69,7 @@ import {
   replaceToolCatalogAtomic,
   requirePublicServerInfo,
   searchToolCatalogRows,
+  touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
   upsertServerRowAtomic,
   upsertServerToolCatalogAtomic,
@@ -164,6 +165,7 @@ import {
   type ServerUpsertInput,
   type ServerUpsertResult,
   type SessionKind,
+  type SessionRequestMeta,
   type SetOAuthClientResult,
   type SyncRecord,
   type ToolCatalogQuery,
@@ -324,7 +326,8 @@ export class AccountDO extends DurableObject<Env> {
     deviceName: string,
     ttlSeconds = DEFAULT_SESSION_TTL_SECONDS,
     allowedServers?: readonly string[],
-    kind: SessionKind = "device",
+    kind: SessionKind = "cli",
+    meta?: SessionRequestMeta,
   ): Promise<DoResult<DeviceSessionLogin>> {
     return captureDoResult(async () => {
       const validTtl = validateSessionTtlSeconds(ttlSeconds);
@@ -357,6 +360,7 @@ export class AccountDO extends DurableObject<Env> {
           createdAt: new Date(now).toISOString(),
           expiresAtMs,
           allowedServersJson: normalizedAllowed !== undefined ? JSON.stringify(normalizedAllowed) : null,
+          ...(meta ? { meta } : {}),
         });
 
         return {
@@ -392,6 +396,7 @@ export class AccountDO extends DurableObject<Env> {
           readonly clientId: string;
           readonly redirectUri: string;
           readonly computedChallenge: string;
+          readonly meta?: SessionRequestMeta;
         },
   ): Promise<
     DoResult<
@@ -446,6 +451,7 @@ export class AccountDO extends DurableObject<Env> {
           newTokenHash,
           newCreatedAt: new Date(now).toISOString(),
           newExpiresAtMs,
+          ...(action.meta ? { meta: action.meta } : {}),
         });
         if (!exchanged.ok) {
           throw new HttpError(400, exchanged.reason, undefined, "invalid_grant");
@@ -459,7 +465,12 @@ export class AccountDO extends DurableObject<Env> {
     userId: string,
     action:
       | { readonly mode: "create"; readonly selfOrigin: string; readonly hostname: string }
-      | { readonly mode: "redeem"; readonly handoffToken: string; readonly deviceName?: string },
+      | {
+          readonly mode: "redeem";
+          readonly handoffToken: string;
+          readonly deviceName?: string;
+          readonly meta?: SessionRequestMeta;
+        },
   ): Promise<DoResult<WebHandoffResult | DeviceSessionLogin>> {
     if (action.mode === "create") {
       return captureDoResult(async () => {
@@ -496,25 +507,37 @@ export class AccountDO extends DurableObject<Env> {
       WEB_SESSION_TTL_SECONDS,
       undefined,
       "web",
+      action.meta,
     );
   }
 
-  async verifyDeviceToken(fullToken: string): Promise<VerifiedDeviceSession | null> {
+  async verifyDeviceToken(
+    fullToken: string,
+    requestMeta?: SessionRequestMeta,
+  ): Promise<VerifiedDeviceSession | null> {
     if (!fullToken) return null;
     const meta = readAccountMetaRow(this.ctx.storage.sql);
     if (!meta) return null;
 
     const hash = await sha256Hex(fullToken);
+    const nowMs = Date.now();
     const rows = this.ctx.storage.sql
-      .exec<SessionLookupRow>(
-        `SELECT device_id, device_name, allowed_servers_json FROM device_sessions
+      .exec<SessionLookupRow & { last_active_at: string | null }>(
+        `SELECT device_id, device_name, allowed_servers_json, last_active_at FROM device_sessions
          WHERE token_hash = ? AND expires_at_ms > ?`,
         hash,
-        Date.now(),
+        nowMs,
       )
       .toArray();
     const row = rows[0];
     if (!row) return null;
+    touchDeviceSessionLastSeen(
+      this.ctx.storage.sql,
+      row.device_id,
+      row.last_active_at,
+      nowMs,
+      requestMeta,
+    );
     const allowedServers = parseStoredAllowedServers(row.allowed_servers_json);
     return {
       deviceId: row.device_id,

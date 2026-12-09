@@ -1,5 +1,12 @@
 import { base64UrlEncode, sha256Hex } from "./secrets";
-import { HttpError, isRecord, parseOptionalAllowedServers } from "./types";
+import {
+  AuthCodeSchema,
+  AuthCompleteBodySchema,
+  AuthStartBodySchema,
+  HttpError,
+  isRecord,
+  parseOptionalAllowedServers,
+} from "./types";
 
 export const AUTH_CODE_TTL_SECONDS = 600;
 export const AUTH_CODE_TTL_MS = AUTH_CODE_TTL_SECONDS * 1000;
@@ -198,14 +205,11 @@ export function extractTenantSubdomain(
  * Parse a 6-digit numeric sign-in code.
  */
 export function parseAuthCode(raw: unknown): string {
-  if (typeof raw !== "string") {
+  const checked = AuthCodeSchema.safeParse(raw);
+  if (!checked.success) {
     throw new HttpError(400, "Field 'code' must be a 6-digit numeric string");
   }
-  const trimmed = raw.trim();
-  if (!VALID_CODE_RE.test(trimmed)) {
-    throw new HttpError(400, "Field 'code' must be a 6-digit numeric string");
-  }
-  return trimmed;
+  return checked.data;
 }
 
 /**
@@ -315,14 +319,22 @@ export function parseAuthStartInput(rawBody: unknown): AuthStartInput {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
-  const email = parseNormalizedEmail(rawBody.email);
+  const checked = AuthStartBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "email") throw new HttpError(400, "Field 'email' must be a string");
+    if (field === "callbackUrl") throw new HttpError(400, "Callback URL must be a string");
+    if (field === "state") throw new HttpError(400, "Field 'state' must be a string");
+    throw new HttpError(400, "Invalid auth start payload");
+  }
+  const email = parseNormalizedEmail(checked.data.email);
   const callbackUrl =
-    rawBody.callbackUrl !== undefined
-      ? parseLoopbackCallbackUrl(rawBody.callbackUrl, { requireCallbackPath: true })
+    checked.data.callbackUrl !== undefined
+      ? parseLoopbackCallbackUrl(checked.data.callbackUrl, { requireCallbackPath: true })
       : undefined;
-  const state = parseAuthState(rawBody.state);
-  const web = rawBody.web === true;
-  const returnTo = typeof rawBody.returnTo === "string" ? rawBody.returnTo.trim() : undefined;
+  const state = parseAuthState(checked.data.state);
+  const web = checked.data.web === true;
+  const returnTo = checked.data.returnTo?.trim() || undefined;
 
   return {
     email,
@@ -337,13 +349,27 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
+  const checked = AuthCompleteBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "deviceName") throw new HttpError(400, "Field 'deviceName' must be a string");
+    if (field === "allowedServers") {
+      throw new HttpError(400, "Field 'allowedServers' must be an array of server names");
+    }
+    if (field === "claimToken") throw new HttpError(400, "Field 'claimToken' must be a non-empty string");
+    if (field === "username") throw new HttpError(400, "Field 'username' must be a string");
+    if (field === "email") throw new HttpError(400, "Field 'email' must be a string");
+    if (field === "code") throw new HttpError(400, "Field 'code' must be a 6-digit numeric string");
+    throw new HttpError(400, "Invalid auth complete payload");
+  }
+  const data = checked.data;
 
-  const deviceName = parseOptionalDeviceName(rawBody.deviceName);
-  const allowedServers = parseOptionalAllowedServers(rawBody.allowedServers);
-  const web = rawBody.web === true;
-  const returnTo = typeof rawBody.returnTo === "string" ? rawBody.returnTo.trim() : undefined;
-  const hasClaimFields = rawBody.claimToken !== undefined || rawBody.username !== undefined;
-  const hasCodeFields = rawBody.email !== undefined || rawBody.code !== undefined;
+  const deviceName = parseOptionalDeviceName(data.deviceName);
+  const allowedServers = parseOptionalAllowedServers(data.allowedServers);
+  const web = data.web === true;
+  const returnTo = data.returnTo?.trim() || undefined;
+  const hasClaimFields = data.claimToken !== undefined || data.username !== undefined;
+  const hasCodeFields = data.email !== undefined || data.code !== undefined;
 
   if (hasClaimFields && hasCodeFields) {
     throw new HttpError(
@@ -353,14 +379,14 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
   }
 
   if (hasClaimFields) {
-    if (typeof rawBody.claimToken !== "string" || rawBody.claimToken.trim().length === 0) {
+    if (typeof data.claimToken !== "string" || data.claimToken.trim().length === 0) {
       throw new HttpError(400, "Field 'claimToken' must be a non-empty string");
     }
-    const claimToken = rawBody.claimToken.trim();
+    const claimToken = data.claimToken.trim();
     if (claimToken.length > 256 || /[\s\r\n\0]/.test(claimToken)) {
       throw new HttpError(400, "Field 'claimToken' is malformed");
     }
-    const username = parseUsername(rawBody.username);
+    const username = parseUsername(data.username);
     return {
       step: "claim_username",
       claimToken,
@@ -372,8 +398,8 @@ export function parseAuthCompleteInput(rawBody: unknown): AuthCompleteInput {
     };
   }
 
-  const email = parseNormalizedEmail(rawBody.email);
-  const code = parseAuthCode(rawBody.code);
+  const email = parseNormalizedEmail(data.email);
+  const code = parseAuthCode(data.code);
   return {
     step: "verify_code",
     email,

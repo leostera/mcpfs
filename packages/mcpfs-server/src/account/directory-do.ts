@@ -1,12 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { DurabilityAlarms, DurabilityScheduler } from "durability";
-import type { DoResult } from "./account-do";
+import type { DoResult } from "./repos";
 import {
   generateOAuthClientId,
   OAUTH_CLIENT_TTL_MS,
   parseOAuthRegisterInput,
   type RegisteredOAuthClient,
-} from "./account/mcp-oauth-as";
+} from "./mcp-oauth-as";
 import {
   AUTH_CODE_TTL_MS,
   AUTH_CODE_TTL_SECONDS,
@@ -23,13 +23,13 @@ import {
   parseUsername,
   SEND_COOLDOWN_MS,
   timingSafeEqualHex,
-} from "./email-auth";
+} from "../email-auth";
 import {
   AsyncMutex,
   computeEarliestPruneTarget,
   computeNextPruneAlarmTime,
-} from "./sync-lock";
-import { HttpError } from "./types";
+} from "../sync-lock";
+import { HttpError } from "../types";
 
 const ZERO_HASH_HEX = "0".repeat(64);
 

@@ -11,6 +11,7 @@ import {
   suggestNextConnectionAlias,
 } from "../src/account/apps-catalog";
 import {
+  extractSessionRequestMeta,
   generateWebHandoffToken,
   parseWebHandoffToken,
   SESSION_COOKIE_NAME,
@@ -139,10 +140,10 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     );
     expect(wrongSubRes.status).toBe(403);
 
-    // 3. First redemption sets HttpOnly Secure SameSite=Lax cookie and redirects 302 -> /apps
+    // 3. First redemption sets HttpOnly Secure SameSite=Lax cookie and redirects 302 -> /mcp_servers
     const redeemRes = await handleWorkerRequest(new Request(webLoginUrl), {}, () => stub);
     expect(redeemRes.status).toBe(302);
-    expect(redeemRes.headers.get("Location")).toBe("/apps");
+    expect(redeemRes.headers.get("Location")).toBe("/mcp_servers");
     const setCookie = redeemRes.headers.get("Set-Cookie") ?? "";
     expect(setCookie).toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
     expect(setCookie).toContain("HttpOnly");
@@ -211,6 +212,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
           kind: "web",
           createdAt: "2026-06-01T00:00:00.000Z",
           expiresAt: "2026-07-01T00:00:00.000Z",
+          isCurrent: true,
         },
       ],
     });
@@ -331,7 +333,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(sessionsRes.status).toBe(403);
   });
 
-  it("renders /apps sign-in view unauthenticated and dashboard view authenticated with curated catalog", async () => {
+  it("serves SPA routes (/mcp_servers, /devices, /activity, /auth/login), /favicon.svg, /api/me, and redirects legacy /apps", async () => {
     const webToken = generateDeviceToken("alice");
     const stub = makeStub({
       verifyDeviceToken: vi.fn(async (tok) =>
@@ -339,122 +341,82 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       ),
     });
 
-    // Unauthenticated /apps redirects 302 to /auth/login?next=/apps (preserving query string)
-    const anonAppsRes = await handleWorkerRequest(
+    // Legacy /apps redirects 302 -> /mcp_servers (and ?tab=devices -> /devices)
+    const legacyApps = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/apps"),
+      {},
+      () => stub,
+    );
+    expect(legacyApps.status).toBe(302);
+    expect(legacyApps.headers.get("Location")).toBe("/mcp_servers");
+
+    const legacyDevicesTab = await handleWorkerRequest(
       new Request("https://mcpfs.xyz/apps?tab=devices"),
       {},
       () => stub,
     );
-    expect(anonAppsRes.status).toBe(302);
-    expect(anonAppsRes.headers.get("Location")).toBe("/auth/login?next=%2Fapps%3Ftab%3Ddevices");
-    expect(anonAppsRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(legacyDevicesTab.status).toBe(302);
+    expect(legacyDevicesTab.headers.get("Location")).toBe("/devices");
 
-    // Unauthenticated /auth/login renders sign-in HTML and preserves safe ?next= (rejecting open redirects)
-    const loginRes = await handleWorkerRequest(
-      new Request("https://alice.mcpfs.xyz/auth/login?next=%2Foauth%2Fauthorize%3Fclient_id%3Dc1"),
+    // GET /api/me returns 401 when unauthenticated, and profile JSON when authenticated
+    const anonMe = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/me"),
       {},
       () => stub,
     );
-    expect(loginRes.status).toBe(200);
-    expect(loginRes.headers.get("Content-Type")).toContain("text/html");
-    expect(loginRes.headers.get("Cache-Control")).toBe("no-store");
-    const loginHtml = await loginRes.text();
-    expect(loginHtml).toContain("Sign in / Get started");
-    expect(loginHtml).toContain("/oauth/authorize?client_id=c1");
+    expect(anonMe.status).toBe(401);
 
-    // Brand-new user magic link /auth/login?claim=...&suggested=... opens inline username chooser
-    const claimLoginRes = await handleWorkerRequest(
-      new Request(
-        "https://mcpfs.xyz/auth/login?claim=claim-tok-1&suggested=alice&next=%2Fapps%3Ftab%3Ddevices",
+    const authedMe = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/me", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(authedMe.status).toBe(200);
+    expect(await authedMe.json()).toEqual({
+      authenticated: true,
+      username: "alice",
+      deviceId: "web-1",
+      accountUrl: "https://alice.mcpfs.xyz",
+      mcpUrl: "https://alice.mcpfs.xyz/mcp",
+    });
+
+    // GET /favicon.svg serves the exact SVG logo
+    const favRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/favicon.svg"),
+      {},
+      () => stub,
+    );
+    expect(favRes.status).toBe(200);
+    expect(favRes.headers.get("Content-Type")).toContain("image/svg+xml");
+    const favSvg = await favRes.text();
+    expect(favSvg).toContain("#4ecbb9");
+    expect(favSvg).toContain("#131615");
+
+    // SPA routes serve 200 HTML shell via ASSETS binding
+    const mockAssets = {
+      fetch: vi.fn(
+        async () =>
+          new Response('<!doctype html><html><body><div id="root"></div></body></html>', {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          }),
       ),
-      {},
-      () => stub,
-    );
-    expect(claimLoginRes.status).toBe(200);
-    const claimHtml = await claimLoginRes.text();
-    expect(claimHtml).toContain('"claimToken":"claim-tok-1"');
-    expect(claimHtml).toContain('"suggestedUsername":"alice"');
-    expect(claimHtml).toContain('"returnTo":"/apps?tab=devices"');
-    expect(claimHtml).toContain("Choose your username");
-    expect(claimHtml).toContain(".mcpfs.xyz");
-
-    // Open redirect attempt on /auth/login?next=https://evil.com falls back to /apps
-    const evilNextRes = await handleWorkerRequest(
-      new Request("https://alice.mcpfs.xyz/auth/login?next=https://evil.com"),
-      {},
-      () => stub,
-    );
-    expect(evilNextRes.status).toBe(200);
-    const evilHtml = await evilNextRes.text();
-    expect(evilHtml).toContain('"returnTo":"/apps"');
-    expect(evilHtml).not.toContain("evil.com");
-
-    // Already signed in on /auth/login redirects 302 to next (default /apps)
-    const authedLoginRes = await handleWorkerRequest(
-      new Request("https://alice.mcpfs.xyz/auth/login?next=%2Foauth%2Fauthorize%3Fclient_id%3Dc1", {
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
-      }),
-      {},
-      () => stub,
-    );
-    expect(authedLoginRes.status).toBe(302);
-    expect(authedLoginRes.headers.get("Location")).toBe("/oauth/authorize?client_id=c1");
-    expect(authedLoginRes.headers.get("Cache-Control")).toBe("no-store");
-
-    const authedLoginDefault = await handleWorkerRequest(
-      new Request("https://alice.mcpfs.xyz/auth/login", {
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
-      }),
-      {},
-      () => stub,
-    );
-    expect(authedLoginDefault.status).toBe(302);
-    expect(authedLoginDefault.headers.get("Location")).toBe("/apps");
-
-    // Authenticated on <username>.mcpfs.xyz/apps renders dashboard + personal MCP URL + all curated apps
-    const authedRes = await handleWorkerRequest(
-      new Request("https://alice.mcpfs.xyz/apps", {
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
-      }),
-      {},
-      () => stub,
-    );
-    expect(authedRes.status).toBe(200);
-    const csp = authedRes.headers.get("Content-Security-Policy") ?? "";
-    expect(csp).toContain("https://ui-sdk.dev");
-    const authedHtml = await authedRes.text();
-    expect(authedHtml).toContain('"authenticated":true');
-    expect(authedHtml).toContain('"username":"alice"');
-    expect(authedHtml).toContain('src="https://ui-sdk.dev/web@0.js"');
-    expect(authedHtml).toContain("@layer ui-sdk;");
-    expect(authedHtml).toContain("<ui-tabs");
-    expect(authedHtml).toContain("<ui-tabs-indicator>");
-    expect(authedHtml).toContain("<ui-drawer");
-    expect(authedHtml).toContain("<ui-dialog");
-    expect(authedHtml).toContain("<ui-collapsible");
-    expect(authedHtml).toContain("<ui-menu");
-    expect(authedHtml).toContain("<ui-menu-separator>");
-    expect(authedHtml).toContain("Onboard your agent");
-    expect(authedHtml).toContain("npx mcpfs-cli setup");
-    expect(authedHtml).toContain("Add custom MCP");
-    expect(authedHtml).toContain("Sync tools");
-    expect(authedHtml).not.toContain('id="sync-all-btn"');
-    expect(authedHtml).not.toContain('id="open-custom-btn"');
-    expect(authedHtml).not.toContain('id="sign-out-btn"');
-    expect(authedHtml).toContain("--ease-smooth-out");
-    expect(authedHtml).toContain("prefers-reduced-motion");
-    expect(authedHtml).toContain("https://alice.mcpfs.xyz/mcp");
-    expect(authedHtml).toContain("apps-layout");
-    expect(authedHtml).toContain("apps-sidebar");
-    expect(authedHtml).toContain("apps-grid");
-    expect(authedHtml).toContain("Add another account / profile");
-    expect(authedHtml).toContain('"label":"Developer"');
-    expect(authedHtml).toContain('"label":"Productivity"');
-    expect(authedHtml).toContain('"label":"Design"');
-    expect(authedHtml).toContain('"label":"AI \\u0026 Data"');
-    for (const app of CURATED_MCP_APPS) {
-      expect(authedHtml).toContain(`"name":"${app.name}"`);
+    };
+    for (const path of ["/mcp_servers", "/devices", "/activity", "/auth/login"]) {
+      const spaRes = await handleWorkerRequest(
+        new Request(`https://alice.mcpfs.xyz${path}`),
+        {},
+        () => stub,
+        { assets: mockAssets },
+      );
+      expect(spaRes.status, `SPA route ${path} must return 200`).toBe(200);
+      expect(spaRes.headers.get("Content-Type")).toContain("text/html");
+      expect(spaRes.headers.get("Cache-Control")).toBe("no-store");
     }
+
+    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(8);
   });
 
   it("normalizes upstream MCP URLs for multi-connection grouping, suggests aliases, and serves /api/servers/:name/tools", async () => {
@@ -581,7 +543,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       { resolveDirectoryStub: () => dirStub },
     );
     expect(clickRes.status).toBe(302);
-    expect(clickRes.headers.get("Location")).toBe("/apps");
+    expect(clickRes.headers.get("Location")).toBe("/mcp_servers");
     expect(clickRes.headers.get("Set-Cookie") ?? "").toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
   });
 
@@ -664,14 +626,14 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       redirectUrl: `https://newuser.mcpfs.xyz/auth/session?t=${encodeURIComponent(handoffToken)}`,
     });
 
-    // 3. Redeeming handoff on newuser.mcpfs.xyz sets HttpOnly cookie and lands on /apps
+    // 3. Redeeming handoff on newuser.mcpfs.xyz sets HttpOnly cookie and lands on /mcp_servers
     const redeemRes = await handleWorkerRequest(
       new Request(`https://newuser.mcpfs.xyz/auth/session?t=${encodeURIComponent(handoffToken)}`),
       {},
       () => acctStub,
     );
     expect(redeemRes.status).toBe(302);
-    expect(redeemRes.headers.get("Location")).toBe("/apps");
+    expect(redeemRes.headers.get("Location")).toBe("/mcp_servers");
     expect(redeemRes.headers.get("Set-Cookie") ?? "").toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
   });
 
@@ -714,7 +676,105 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       () => stub,
     );
     expect(cbRes.status).toBe(302);
-    expect(cbRes.headers.get("Location")).toBe("/apps?connected=linear");
+    expect(cbRes.headers.get("Location")).toBe("/mcp_servers?connected=linear");
     expect(cbRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+  });
+
+  it("extracts enriched Devices metadata (ip, location, userAgent) and marks isCurrent in /api/sessions", async () => {
+    const req = new Request("https://alice.mcpfs.xyz/api/sessions", {
+      headers: {
+        "CF-Connecting-IP": "203.0.113.42",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+      },
+    });
+    Object.defineProperty(req, "cf", {
+      value: { city: "London", regionCode: "ENG", country: "GB" },
+    });
+    expect(extractSessionRequestMeta(req)).toEqual({
+      ip: "203.0.113.42",
+      location: "London, ENG, GB",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+    });
+
+    const webToken = generateDeviceToken("alice");
+    const stub = makeStub({
+      verifyDeviceToken: vi.fn(async (tok) =>
+        tok === webToken ? { deviceId: "web-1", deviceName: "Web browser", userId: "alice" } : null,
+      ),
+      listSessions: vi.fn(async () => ({
+        sessions: [
+          {
+            deviceId: "web-1",
+            deviceName: "Web browser",
+            kind: "web" as const,
+            createdAt: "2026-06-01T00:00:00.000Z",
+            lastSeenAt: "2026-06-01T00:10:00.000Z",
+            expiresAt: "2026-07-01T00:00:00.000Z",
+            ip: "203.0.113.42",
+            location: "London, ENG, GB",
+            userAgent: "Chrome",
+          },
+          {
+            deviceId: "cli-1",
+            deviceName: "macbook",
+            kind: "cli" as const,
+            createdAt: "2026-06-01T00:00:00.000Z",
+            lastSeenAt: "2026-06-01T00:05:00.000Z",
+            expiresAt: "2026-07-01T00:00:00.000Z",
+          },
+          {
+            deviceId: "oauth-1",
+            deviceName: "ChatGPT",
+            kind: "oauth" as const,
+            createdAt: "2026-06-01T00:00:00.000Z",
+            expiresAt: "2026-07-01T00:00:00.000Z",
+            allowedServers: ["linear"],
+          },
+        ],
+      })),
+    });
+
+    const res = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      sessions: [
+        {
+          deviceId: "web-1",
+          deviceName: "Web browser",
+          kind: "web",
+          createdAt: "2026-06-01T00:00:00.000Z",
+          lastSeenAt: "2026-06-01T00:10:00.000Z",
+          expiresAt: "2026-07-01T00:00:00.000Z",
+          ip: "203.0.113.42",
+          location: "London, ENG, GB",
+          userAgent: "Chrome",
+          isCurrent: true,
+        },
+        {
+          deviceId: "cli-1",
+          deviceName: "macbook",
+          kind: "cli",
+          createdAt: "2026-06-01T00:00:00.000Z",
+          lastSeenAt: "2026-06-01T00:05:00.000Z",
+          expiresAt: "2026-07-01T00:00:00.000Z",
+          isCurrent: false,
+        },
+        {
+          deviceId: "oauth-1",
+          deviceName: "ChatGPT",
+          kind: "oauth",
+          createdAt: "2026-06-01T00:00:00.000Z",
+          expiresAt: "2026-07-01T00:00:00.000Z",
+          allowedServers: ["linear"],
+          isCurrent: false,
+        },
+      ],
+    });
   });
 });

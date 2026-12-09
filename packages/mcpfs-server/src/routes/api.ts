@@ -1,0 +1,415 @@
+import { Hono } from "hono";
+import {
+  extractSessionRequestMeta,
+  resolveAccountWebOrigin,
+} from "../account/web-auth";
+import { authenticateControlPlane } from "../auth";
+import { resolveAccountUrl } from "../email-auth";
+import {
+  HttpError,
+  isRecord,
+  parseAuditQuery,
+  parseLoginInput,
+  parseOAuthClientInput,
+  parseRpcCallInput,
+  parseServerUpsertInput,
+  parseWorkspaceName,
+} from "../types";
+import {
+  assertSubdomainMatchesUser,
+  assertUnscopedDeviceSession,
+  authenticateDeviceOrControlPlane,
+  authenticateDeviceToken,
+  decodePathParam,
+  DEFAULT_APP_PATH,
+  normalizeAppReturnTo,
+  parseServerPathParam,
+  readJsonBody,
+  readOptionalJsonBody,
+  resolveWebSessionForPage,
+  unwrapDoResult,
+  type McpfsAppEnv,
+} from "./context";
+
+export function createApiRoutes(): Hono<McpfsAppEnv> {
+  const app = new Hono<McpfsAppEnv>();
+
+  app.get("/api/me", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const nextPath = normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
+    const session = await resolveWebSessionForPage(
+      c.req.raw,
+      url,
+      resolveAccountStub,
+      nextPath,
+    );
+    if (!session.authenticated) {
+      return Response.json(
+        { authenticated: false, error: "Not authenticated" },
+        { status: 401, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username);
+    return Response.json(
+      {
+        authenticated: true,
+        username: session.username,
+        deviceId: session.deviceId,
+        accountUrl: resolveAccountUrl(url, session.username),
+        mcpUrl: `${webOrigin}/mcp`,
+        ...(session.handoffRedirectUrl ? { handoffUrl: session.handoffRedirectUrl } : {}),
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  });
+
+  app.post("/api/login", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const identity = await authenticateControlPlane(c.req.raw, authEnv, url);
+    assertSubdomainMatchesUser(url.hostname, identity.user);
+    const body = await readOptionalJsonBody(c.req.raw);
+    const loginInput = parseLoginInput(body);
+    const stub = resolveAccountStub(identity.user);
+    const meta = extractSessionRequestMeta(c.req.raw);
+    const session = unwrapDoResult(
+      await stub.login(
+        identity.user,
+        loginInput.deviceName,
+        loginInput.ttlSeconds,
+        loginInput.allowedServers,
+        "cli",
+        meta,
+      ),
+    );
+    return Response.json({
+      userId: session.userId,
+      deviceId: session.deviceId,
+      deviceName: session.deviceName,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      apiUrl: url.origin,
+      ...(session.allowedServers !== undefined ? { allowedServers: session.allowedServers } : {}),
+    });
+  });
+
+  app.get("/api/whoami", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    return Response.json({
+      ok: true,
+      userId: auth.userId,
+      authMode: auth.authMode,
+      ...(auth.deviceId ? { deviceId: auth.deviceId } : {}),
+      ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+    });
+  });
+
+  app.get("/api/bootstrap", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const payload = unwrapDoResult(await auth.stub.bootstrap(auth.userId));
+    if (auth.allowedServers !== undefined) {
+      const allowed = new Set(auth.allowedServers);
+      return Response.json({
+        ...payload,
+        servers: payload.servers.filter((srv) => allowed.has(srv.name)),
+      });
+    }
+    return Response.json(payload);
+  });
+
+  app.get("/api/audit", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    const query = parseAuditQuery(url.searchParams);
+    if (
+      auth.allowedServers !== undefined &&
+      query.server !== undefined &&
+      !auth.allowedServers.includes(query.server)
+    ) {
+      throw new HttpError(
+        403,
+        `Device session is not allowed to view audit logs for server "${query.server}"`,
+      );
+    }
+    return Response.json(await auth.stub.listAuditCalls(query, auth.allowedServers));
+  });
+
+  app.post("/api/rpc", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const rpcInput = parseRpcCallInput(await readJsonBody(c.req.raw));
+    const result = unwrapDoResult(
+      await auth.stub.invokeTool(auth.userId, rpcInput, url.origin, {
+        deviceId: auth.deviceId ?? "unknown",
+        ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+      }),
+    );
+    return Response.json(result);
+  });
+
+  app.get("/api/servers", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    const res = await auth.stub.listServers();
+    if (auth.allowedServers !== undefined) {
+      const allowed = new Set(auth.allowedServers);
+      return Response.json({
+        ...res,
+        servers: res.servers.filter((srv) => allowed.has(srv.name)),
+      });
+    }
+    return Response.json(res);
+  });
+
+  app.get("/api/servers/:name/tools", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    if (auth.allowedServers !== undefined && !auth.allowedServers.includes(serverName)) {
+      throw new HttpError(
+        403,
+        `Device session is not allowed to view tools for server "${serverName}"`,
+      );
+    }
+    const catalog = unwrapDoResult(
+      await auth.stub.queryToolCatalog(
+        auth.userId,
+        { mode: "search", query: "", limit: 200 },
+        url.origin,
+        [serverName],
+      ),
+    );
+    const hits = "tools" in catalog ? catalog.tools : [];
+    const total = "totalMatches" in catalog ? catalog.totalMatches : hits.length;
+    return Response.json({
+      server: serverName,
+      total,
+      tools: hits.map((t) => ({
+        name: t.tool,
+        description: t.description,
+      })),
+    });
+  });
+
+  app.post("/api/servers/:name/oauth-client", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    const rawBody = await readJsonBody(c.req.raw);
+    const input = parseOAuthClientInput(rawBody);
+    const returnTo = isRecord(rawBody) ? normalizeAppReturnTo(rawBody.returnTo) : null;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.setServerOAuthClient(auth.userId, serverName, input, url.origin, returnTo),
+      ),
+    );
+  });
+
+  app.post("/api/servers/:name/sign-in", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    const rawBody = await readOptionalJsonBody(c.req.raw);
+    const returnTo = isRecord(rawBody) ? normalizeAppReturnTo(rawBody.returnTo) : null;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.prepareServerSignIn(auth.userId, serverName, url.origin, returnTo),
+      ),
+    );
+  });
+
+  app.post("/api/servers/:name", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    const input = parseServerUpsertInput(serverName, await readJsonBody(c.req.raw));
+    return Response.json(
+      unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin)),
+    );
+  });
+
+  app.delete("/api/servers/:name", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    return Response.json(
+      unwrapDoResult(await auth.stub.deleteServer(auth.userId, serverName, url.origin)),
+    );
+  });
+
+  app.post("/api/sync", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    if (url.searchParams.get("async") === "1") {
+      const idempotencyKey = c.req.raw.headers.get("Idempotency-Key") ?? undefined;
+      const enqueued = unwrapDoResult(
+        await auth.stub.enqueueSync(auth.userId, url.origin, idempotencyKey),
+      );
+      return Response.json(enqueued, { status: 202 });
+    }
+    return Response.json(unwrapDoResult(await auth.stub.syncNow(auth.userId, url.origin)));
+  });
+
+  app.get("/api/sync/:opId", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const opId = decodePathParam(c.req.param("opId"), "operation id");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    return Response.json(await auth.stub.getSyncOperation(opId));
+  });
+
+  app.get("/api/workspaces", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
+    return Response.json({ workspaces });
+  });
+
+  app.post("/api/workspaces/:name", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    return Response.json(unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName)));
+  });
+
+  app.delete("/api/workspaces/:name", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    return Response.json(unwrapDoResult(await auth.stub.deleteWorkspace(wsName)));
+  });
+
+  app.get("/api/sessions", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    const res = await auth.stub.listSessions();
+    return Response.json({
+      sessions: res.sessions.map((session) => ({
+        ...session,
+        isCurrent: Boolean(auth.deviceId && session.deviceId === auth.deviceId),
+      })),
+    });
+  });
+
+  app.delete("/api/sessions", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    return Response.json(await auth.stub.revokeAllSessions());
+  });
+
+  app.delete("/api/sessions/:deviceId", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const deviceId = decodePathParam(c.req.param("deviceId"), "device id");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    return Response.json(unwrapDoResult(await auth.stub.revokeSession(deviceId)));
+  });
+
+  return app;
+}

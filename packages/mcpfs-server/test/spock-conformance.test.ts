@@ -1178,10 +1178,10 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     });
     const webLoginUrl = requireString(handoffRes, "webLoginUrl");
 
-    // 2. Redeem once -> 302 /apps + Set-Cookie: mcpfs_session=... (HttpOnly; SameSite=Lax)
+    // 2. Redeem once -> 302 /mcp_servers + Set-Cookie: mcpfs_session=... (HttpOnly; SameSite=Lax)
     const redeemRes = await fetch(webLoginUrl, { redirect: "manual" });
     expect(redeemRes.status).toBe(302);
-    expect(redeemRes.headers.get("location")).toBe("/apps");
+    expect(redeemRes.headers.get("location")).toBe("/mcp_servers");
     const setCookie = redeemRes.headers.get("set-cookie") ?? "";
     expect(setCookie).toContain("mcpfs_session=");
     expect(setCookie).toContain("HttpOnly");
@@ -1192,19 +1192,23 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     const replayRes = await fetch(webLoginUrl, { redirect: "manual" });
     expect(replayRes.status).toBe(401);
 
-    // 4. GET /apps with session cookie renders authenticated dashboard HTML
-    const appsRes = await rawFetch("/apps", { headers: { Cookie: sessionCookiePair } });
-    expect(appsRes.status).toBe(200);
-    expect(appsRes.text).toContain('"authenticated":true');
-    expect(appsRes.text).toContain('"name":"cloudflare"');
+    // 4. GET /api/me with session cookie returns authenticated profile; /mcp_servers serves SPA HTML; /apps redirects -> /mcp_servers
+    const meRes = await jsonFetch("/api/me", { headers: { Cookie: sessionCookiePair } });
+    expect(meRes.authenticated).toBe(true);
+    const spaRes = await rawFetch("/mcp_servers", { headers: { Cookie: sessionCookiePair } });
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.text).toContain("<div id=\"root\"></div>");
+    const legacyApps = await fetch(`${BASE_URL}/apps`, { redirect: "manual" });
+    expect(legacyApps.status).toBe(302);
+    expect(legacyApps.headers.get("location")).toBe("/mcp_servers");
 
     // 5. GET /api/sessions with session cookie lists both CLI device and web browser sessions (no token hashes)
     const sessionsRes = await jsonFetch("/api/sessions", {
       headers: { Cookie: sessionCookiePair },
     });
     const sessions = Array.isArray(sessionsRes.sessions) ? sessionsRes.sessions : [];
-    expect(sessions.some((s) => isRecord(s) && s.deviceId === cliDeviceId && s.kind === "device")).toBe(true);
-    expect(sessions.some((s) => isRecord(s) && s.kind === "web")).toBe(true);
+    expect(sessions.some((s) => isRecord(s) && s.deviceId === cliDeviceId && s.kind === "cli")).toBe(true);
+    expect(sessions.some((s) => isRecord(s) && s.kind === "web" && s.isCurrent === true)).toBe(true);
     expect(JSON.stringify(sessions)).not.toContain("tokenHash");
     expect(JSON.stringify(sessions)).not.toContain("token_hash");
 
@@ -1311,7 +1315,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     );
     expect(mbpEntries).toHaveLength(1);
     expect(isRecord(mbpEntries[0]) ? mbpEntries[0].deviceId : null).toBe(secondMbpId);
-    expect(sessions.some((s) => isRecord(s) && s.deviceId === studioId && s.kind === "device")).toBe(true);
+    expect(sessions.some((s) => isRecord(s) && s.deviceId === studioId && s.kind === "cli")).toBe(true);
     expect(sessions.some((s) => isRecord(s) && s.kind === "web")).toBe(true);
 
     // Cleanup

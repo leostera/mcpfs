@@ -1,5 +1,6 @@
-% Device-token authentication in index.ts must enforce the subdomain tenant guard.
+% Device-token authentication in src/ must enforce the subdomain tenant guard.
 %
 % Requests on <sub>.mcpfs.xyz must verify authenticated userId === sub (403 on mismatch).
-ts:expr(_, Scope, "call", "verifyDeviceToken", "packages/mcpfs-server/src/index.ts", Line),
-!ts:expr(_, Scope, "call", "assertSubdomainMatchesUser", "packages/mcpfs-server/src/index.ts", _)
+ts:expr(_, Scope, "call", "verifyDeviceToken", File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/"),
+!ts:expr(_, Scope, "call", "assertSubdomainMatchesUser", File, _)

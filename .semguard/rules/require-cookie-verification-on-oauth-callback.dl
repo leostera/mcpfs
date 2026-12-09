@@ -1,5 +1,6 @@
-% OAuth callback handling in index.ts must verify the sealed browser flow cookie.
+% OAuth callback handling in src/ must verify the sealed browser flow cookie.
 %
 % Prevents login CSRF by ensuring the callback lands in the browser that started the flow.
-ts:expr(_, Scope, "call", "completeOAuthFlow", "packages/mcpfs-server/src/index.ts", Line),
-!ts:expr(_, Scope, "call", "verifyFlowCookieMatchesState", "packages/mcpfs-server/src/index.ts", _)
+ts:expr(_, Scope, "call", "completeOAuthFlow", File, Line),
+matchesRegex(File, "^packages/mcpfs-server/src/"),
+!ts:expr(_, Scope, "call", "verifyFlowCookieMatchesState", File, _)

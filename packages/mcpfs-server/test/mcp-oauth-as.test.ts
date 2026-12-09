@@ -145,7 +145,7 @@ describe("MCP OAuth 2.1 Protected Resource & Authorization Server", () => {
     const browserHtml = await browserGet.text();
     expect(browserHtml).toContain("https://alice.mcpfs.xyz/mcp");
     expect(browserHtml).toContain("ChatGPT, Claude, Cursor, or Managed Agents");
-    expect(browserHtml).toContain('href="/apps"');
+    expect(browserHtml).toContain('href="/mcp_servers"');
 
     // OPTIONS CORS preflight
     const optRes = await handleWorkerRequest(

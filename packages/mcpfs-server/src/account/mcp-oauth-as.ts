@@ -3,7 +3,14 @@ import {
   parseNormalizedEmail,
 } from "../email-auth";
 import { base64UrlDecode, base64UrlEncode, sha256Hex } from "../secrets";
-import { HttpError, isRecord, type PublicServerInfo } from "../types";
+import {
+  HttpError,
+  isRecord,
+  OAuthAuthorizeQuerySchema,
+  OAuthRegisterBodySchema,
+  OAuthTokenBodySchema,
+  type PublicServerInfo,
+} from "../types";
 import { sanitizeWebReturnTo } from "./web-auth";
 
 export const OAUTH_CODE_TTL_MS = 5 * 60_000;
@@ -172,28 +179,27 @@ export function parseOAuthRegisterInput(rawBody: unknown): {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Registration payload must be a JSON object", undefined, "invalid_client_metadata");
   }
-  const rawUris = rawBody.redirect_uris;
-  if (!Array.isArray(rawUris) || rawUris.length === 0 || rawUris.length > 20) {
+  const parsed = OAuthRegisterBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
     throw new HttpError(
       400,
-      "Field 'redirect_uris' must be a non-empty array of up to 20 URIs",
+      "Field 'redirect_uris' must be a non-empty array of up to 16 URIs",
       undefined,
       "invalid_redirect_uri",
     );
   }
   const seen = new Set<string>();
   const redirectUris: string[] = [];
-  for (const item of rawUris) {
+  for (const item of parsed.data.redirect_uris) {
     const uri = validateOAuthRedirectUri(item);
     if (!seen.has(uri)) {
       seen.add(uri);
       redirectUris.push(uri);
     }
   }
-  const rawName = rawBody.client_name;
   let clientName = "";
-  if (typeof rawName === "string") {
-    clientName = rawName.trim().replace(/[\r\n\0]/g, "").slice(0, 80);
+  if (typeof parsed.data.client_name === "string") {
+    clientName = parsed.data.client_name.trim().replace(/[\r\n\0]/g, "").slice(0, 80);
   }
   if (!clientName) {
     try {
@@ -260,34 +266,46 @@ export function parseAuthorizeParams(params: URLSearchParams): OAuthAuthorizePar
   if (responseType !== "code") {
     throw new HttpError(400, "Unsupported response_type (expected 'code')", undefined, "unsupported_response_type");
   }
-  const clientId = params.get("client_id")?.trim() ?? "";
-  if (!clientId || clientId.length > 128) {
-    throw new HttpError(400, "Missing or invalid client_id", undefined, "invalid_request");
-  }
-  const redirectUri = params.get("redirect_uri")?.trim() ?? "";
-  if (!redirectUri) {
-    throw new HttpError(400, "Missing redirect_uri", undefined, "invalid_request");
-  }
-  const codeChallenge = params.get("code_challenge")?.trim() ?? "";
-  if (!BASE64URL_RE.test(codeChallenge) || codeChallenge.length < 43 || codeChallenge.length > 128) {
-    throw new HttpError(400, "Missing or invalid code_challenge", undefined, "invalid_request");
-  }
-  const codeChallengeMethod = params.get("code_challenge_method")?.trim() ?? "";
-  if (codeChallengeMethod !== "S256") {
+  const rawInput = {
+    response_type: responseType,
+    client_id: params.get("client_id")?.trim() ?? "",
+    redirect_uri: params.get("redirect_uri")?.trim() ?? "",
+    code_challenge: params.get("code_challenge")?.trim() ?? "",
+    code_challenge_method: params.get("code_challenge_method")?.trim() ?? "",
+    ...(params.get("state") ? { state: params.get("state") ?? undefined } : {}),
+    ...(params.get("scope") ? { scope: params.get("scope") ?? undefined } : {}),
+  };
+  const checked = OAuthAuthorizeQuerySchema.safeParse(rawInput);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "code_challenge_method") {
+      throw new HttpError(
+        400,
+        "PKCE code_challenge_method must be 'S256'",
+        undefined,
+        "invalid_request",
+      );
+    }
     throw new HttpError(
       400,
-      "PKCE code_challenge_method must be 'S256'",
+      `Missing or invalid ${typeof field === "string" ? field : "authorization parameter"}`,
       undefined,
       "invalid_request",
     );
   }
+  if (checked.data.client_id.length > 128) {
+    throw new HttpError(400, "Missing or invalid client_id", undefined, "invalid_request");
+  }
+  if (!BASE64URL_RE.test(checked.data.code_challenge)) {
+    throw new HttpError(400, "Missing or invalid code_challenge", undefined, "invalid_request");
+  }
   const rawState = params.get("state");
   const state = rawState !== null && rawState.length > 0 && rawState.length <= 512 ? rawState : null;
-  const scope = params.get("scope")?.trim() || "mcp";
+  const scope = checked.data.scope?.trim() || "mcp";
   return {
-    clientId,
-    redirectUri,
-    codeChallenge,
+    clientId: checked.data.client_id,
+    redirectUri: checked.data.redirect_uri,
+    codeChallenge: checked.data.code_challenge,
     codeChallengeMethod: "S256",
     state,
     scope,
@@ -296,11 +314,7 @@ export function parseAuthorizeParams(params: URLSearchParams): OAuthAuthorizePar
 
 export async function parseTokenRequestBody(request: Request): Promise<OAuthTokenInput> {
   const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
-  let grantType = "";
-  let code = "";
-  let clientId = "";
-  let redirectUri = "";
-  let codeVerifier = "";
+  let rawFields: Record<string, unknown>;
 
   if (contentType.includes("application/json")) {
     let raw: unknown;
@@ -312,21 +326,20 @@ export async function parseTokenRequestBody(request: Request): Promise<OAuthToke
     if (!isRecord(raw)) {
       throw new HttpError(400, "Token request body must be an object", undefined, "invalid_request");
     }
-    grantType = typeof raw.grant_type === "string" ? raw.grant_type.trim() : "";
-    code = typeof raw.code === "string" ? raw.code.trim() : "";
-    clientId = typeof raw.client_id === "string" ? raw.client_id.trim() : "";
-    redirectUri = typeof raw.redirect_uri === "string" ? raw.redirect_uri.trim() : "";
-    codeVerifier = typeof raw.code_verifier === "string" ? raw.code_verifier.trim() : "";
+    rawFields = raw;
   } else {
     const text = await request.text();
     const form = new URLSearchParams(text);
-    grantType = form.get("grant_type")?.trim() ?? "";
-    code = form.get("code")?.trim() ?? "";
-    clientId = form.get("client_id")?.trim() ?? "";
-    redirectUri = form.get("redirect_uri")?.trim() ?? "";
-    codeVerifier = form.get("code_verifier")?.trim() ?? "";
+    rawFields = {
+      grant_type: form.get("grant_type") ?? "",
+      code: form.get("code") ?? "",
+      client_id: form.get("client_id") ?? "",
+      redirect_uri: form.get("redirect_uri") ?? "",
+      code_verifier: form.get("code_verifier") ?? "",
+    };
   }
 
+  const grantType = typeof rawFields.grant_type === "string" ? rawFields.grant_type.trim() : "";
   if (grantType !== "authorization_code") {
     throw new HttpError(
       400,
@@ -335,7 +348,17 @@ export async function parseTokenRequestBody(request: Request): Promise<OAuthToke
       "unsupported_grant_type",
     );
   }
-  if (!code || !clientId || !redirectUri) {
+  const parsed = OAuthTokenBodySchema.safeParse(rawFields);
+  if (!parsed.success) {
+    const field = parsed.error.issues[0]?.path[0];
+    if (field === "code_verifier") {
+      throw new HttpError(
+        400,
+        "Field 'code_verifier' is required and must be 43..128 unreserved characters",
+        undefined,
+        "invalid_grant",
+      );
+    }
     throw new HttpError(
       400,
       "Fields 'code', 'client_id', and 'redirect_uri' are required",
@@ -343,7 +366,7 @@ export async function parseTokenRequestBody(request: Request): Promise<OAuthToke
       "invalid_request",
     );
   }
-  if (!PKCE_RE.test(codeVerifier)) {
+  if (!PKCE_RE.test(parsed.data.code_verifier)) {
     throw new HttpError(
       400,
       "Field 'code_verifier' is required and must be 43..128 unreserved characters",
@@ -351,7 +374,13 @@ export async function parseTokenRequestBody(request: Request): Promise<OAuthToke
       "invalid_grant",
     );
   }
-  return { grantType, code, clientId, redirectUri, codeVerifier };
+  return {
+    grantType: parsed.data.grant_type.trim(),
+    code: parsed.data.code,
+    clientId: parsed.data.client_id,
+    redirectUri: parsed.data.redirect_uri,
+    codeVerifier: parsed.data.code_verifier,
+  };
 }
 
 export function buildOAuthCsrfCookie(token: string, isHttps: boolean): string {
@@ -511,7 +540,7 @@ export function renderMcpEndpointHtml(opts: {
         <span id="copy-lbl">Copy</span>
       </button>
     </div>
-    <a class="cta-link" href="/apps">Sign in / Open Apps</a>
+    <a class="cta-link" href="/mcp_servers">Sign in / Open MCP Servers</a>
   </section>
 </main>
 <script>
@@ -614,7 +643,7 @@ export function renderOAuthConsentHtml(opts: {
       <strong>${escapeHtml(opts.client.clientName)}</strong> (<span class="mono">${escapeHtml(redirectHost)}</span>)
       wants to access MCP tools for <strong>@${escapeHtml(opts.username)}</strong>.
     </p>
-    <p class="hint">This client will appear under <strong>Devices</strong> in <span class="mono">/apps</span> and can be revoked in one click at any time.</p>
+    <p class="hint">This client will appear under <strong>Devices</strong> in <span class="mono">/devices</span> and can be revoked in one click at any time.</p>
     <form method="POST" action="/oauth/authorize" id="consent-form">
       <input type="hidden" name="csrf" value="${escapeHtml(opts.csrfToken)}" />
       <input type="hidden" name="response_type" value="code" />
@@ -648,21 +677,6 @@ export function renderOAuthConsentHtml(opts: {
 </html>`;
 }
 
-export function renderWebSignInHtml(opts: {
-  readonly returnTo: string;
-  readonly tenantSubdomain: string | null;
-  readonly initialClaimToken?: string | null;
-  readonly initialSuggestedUsername?: string | null;
-}): string {
-  return renderOAuthSignInHtml({
-    client: null,
-    returnTo: opts.returnTo,
-    tenantSubdomain: opts.tenantSubdomain,
-    initialClaimToken: opts.initialClaimToken ?? null,
-    initialSuggestedUsername: opts.initialSuggestedUsername ?? null,
-  });
-}
-
 export function renderOAuthSignInHtml(opts: {
   readonly client: RegisteredOAuthClient | null;
   readonly returnTo: string;
@@ -670,7 +684,7 @@ export function renderOAuthSignInHtml(opts: {
   readonly initialClaimToken?: string | null;
   readonly initialSuggestedUsername?: string | null;
 }): string {
-  const safeReturn = sanitizeWebReturnTo(opts.returnTo) ?? "/apps";
+  const safeReturn = sanitizeWebReturnTo(opts.returnTo) ?? "/mcp_servers";
   const clientName = opts.client?.clientName ?? null;
   const pageTitle = clientName
     ? `Sign in to authorize ${escapeHtml(clientName)} · mcpfs`
@@ -780,7 +794,7 @@ export function renderOAuthSignInHtml(opts: {
           if (r.status === "needs_username") {
             st.claimToken = r.claimToken; st.username = r.suggestedUsername || ""; st.step = "claim";
           } else {
-            window.location.assign(r.redirectUrl || boot.returnTo || "/apps");
+            window.location.assign(r.redirectUrl || boot.returnTo || "/mcp_servers");
             return;
           }
         } catch (e) { st.err = e.message; }
@@ -811,7 +825,7 @@ export function renderOAuthSignInHtml(opts: {
         st.busy = true; st.err = null; render();
         try {
           var r = await post("/api/auth/complete", { claimToken: st.claimToken, username: st.username, web: true, returnTo: boot.returnTo });
-          window.location.assign(r.redirectUrl || boot.returnTo || "/apps");
+          window.location.assign(r.redirectUrl || boot.returnTo || "/mcp_servers");
           return;
         } catch (e) { st.err = e.message; }
         st.busy = false; render();

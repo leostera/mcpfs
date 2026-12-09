@@ -1,0 +1,217 @@
+export interface MeResponse {
+  readonly authenticated: true;
+  readonly username: string;
+  readonly deviceId: string;
+  readonly accountUrl: string;
+  readonly mcpUrl: string;
+  readonly handoffUrl?: string;
+}
+
+export type ServerStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
+
+export interface ServerInfo {
+  readonly name: string;
+  readonly url: string;
+  readonly hasHeaders: boolean;
+  readonly updatedAt: string;
+  readonly status?: ServerStatus;
+  readonly oauthGeneration?: number;
+  readonly hasOAuth?: boolean;
+  readonly toolsCount?: number;
+  readonly lastError?: string | null;
+  readonly signInUrl?: string | null;
+}
+
+export interface ServersListResponse {
+  readonly servers: readonly ServerInfo[];
+  readonly lastSync?: { readonly syncedAt?: string } | null;
+}
+
+export interface ToolSummary {
+  readonly name: string;
+  readonly description: string;
+}
+
+export interface ServerToolsResponse {
+  readonly server: string;
+  readonly total: number;
+  readonly tools: readonly ToolSummary[];
+}
+
+export type SessionKind = "cli" | "oauth" | "web";
+
+export interface SessionInfo {
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly kind: SessionKind;
+  readonly createdAt: string;
+  readonly lastSeenAt?: string;
+  readonly expiresAt: string;
+  readonly allowedServers?: readonly string[];
+  readonly ip?: string;
+  readonly location?: string;
+  readonly userAgent?: string;
+  readonly isCurrent?: boolean;
+}
+
+export interface SessionsResponse {
+  readonly sessions: readonly SessionInfo[];
+}
+
+export interface AuditEntry {
+  readonly id: string;
+  readonly deviceId: string;
+  readonly server: string;
+  readonly tool: string;
+  readonly at: string;
+  readonly durationMs: number;
+  readonly isError: boolean;
+}
+
+export interface AuditResponse {
+  readonly calls: readonly AuditEntry[];
+}
+
+export interface UpsertServerResponse {
+  readonly server?: ServerInfo | string;
+  readonly status?: "pending_auth" | "needs_client";
+  readonly signInUrl?: string | null;
+  readonly flowId?: string;
+}
+
+export interface AuthStartResponse {
+  readonly ok: boolean;
+  readonly expiresInSeconds: number;
+  readonly devCode?: string;
+}
+
+export interface AuthCompleteResponse {
+  readonly status: "authenticated" | "needs_username";
+  readonly username?: string;
+  readonly redirectUrl?: string;
+  readonly claimToken?: string;
+  readonly suggestedUsername?: string;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly code?: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export async function apiRequest<T>(
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (method !== "GET") {
+    headers["X-Requested-With"] = "mcpfs-web";
+  }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+
+  const parsed: T = await res.json().catch(() => null);
+
+  if (!res.ok) {
+    const message =
+      isObjectRecord(parsed) && typeof parsed.error === "string"
+        ? parsed.error
+        : `Request failed (HTTP ${res.status})`;
+    const code =
+      isObjectRecord(parsed) && typeof parsed.code === "string" ? parsed.code : undefined;
+    throw new ApiError(res.status, message, code);
+  }
+
+  return parsed;
+}
+
+export function formatRelativeTime(iso: string | undefined): string {
+  if (!iso) return "—";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const diffSec = Math.round((Date.now() - ms) / 1000);
+  if (diffSec < 15) return "just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+export function summarizeUserAgent(ua: string | undefined): string | null {
+  if (!ua) return null;
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /Chrome\//.test(ua)
+      ? "Chrome"
+      : /Firefox\//.test(ua)
+        ? "Firefox"
+        : /Safari\//.test(ua) && !/Chrome\//.test(ua)
+          ? "Safari"
+          : /curl\//i.test(ua)
+            ? "curl"
+            : null;
+  const os = /Mac OS X|Macintosh/.test(ua)
+    ? "macOS"
+    : /iPhone|iPad/.test(ua)
+      ? "iOS"
+      : /Android/.test(ua)
+        ? "Android"
+        : /Windows/.test(ua)
+          ? "Windows"
+          : /Linux/.test(ua)
+            ? "Linux"
+            : null;
+  if (browser && os) return `${browser} · ${os}`;
+  if (browser) return browser;
+  if (os) return os;
+  return ua.length > 48 ? `${ua.slice(0, 48)}…` : ua;
+}
+
+export function sanitizeNextPath(raw: string | null): string {
+  if (!raw) return "/mcp_servers";
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 4096 ||
+    trimmed.startsWith("//") ||
+    /[\r\n\0\\]/.test(trimmed)
+  ) {
+    return "/mcp_servers";
+  }
+  if (
+    trimmed === "/mcp_servers" ||
+    trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/devices" ||
+    trimmed.startsWith("/devices?") ||
+    trimmed === "/activity" ||
+    trimmed.startsWith("/activity?") ||
+    trimmed.startsWith("/oauth/authorize?")
+  ) {
+    return trimmed;
+  }
+  return "/mcp_servers";
+}

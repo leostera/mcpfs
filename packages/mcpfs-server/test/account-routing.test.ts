@@ -464,7 +464,7 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       account: "leo",
     });
 
-    // Unauthenticated browser Accept: text/html on GET / -> 302 /auth/login?next=%2Fapps
+    // Unauthenticated browser Accept: text/html on GET / -> 302 /auth/login?next=%2Fmcp_servers
     const browserApex = await handleWorkerRequest(
       new Request("https://mcpfs.xyz/", {
         headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
@@ -473,7 +473,7 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       resolve,
     );
     expect(browserApex.status).toBe(302);
-    expect(browserApex.headers.get("Location")).toBe("/auth/login?next=%2Fapps");
+    expect(browserApex.headers.get("Location")).toBe("/auth/login?next=%2Fmcp_servers");
     expect(browserApex.headers.get("Vary")).toBe("Accept");
 
     const browserTenant = await handleWorkerRequest(
@@ -484,9 +484,9 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       resolve,
     );
     expect(browserTenant.status).toBe(302);
-    expect(browserTenant.headers.get("Location")).toBe("/auth/login?next=%2Fapps");
+    expect(browserTenant.headers.get("Location")).toBe("/auth/login?next=%2Fmcp_servers");
 
-    // Authenticated browser Accept: text/html on GET / -> 302 /apps
+    // Authenticated browser Accept: text/html on GET / -> 302 /mcp_servers
     const webToken = generateDeviceToken("leo");
     const authedStub = makeStub({
       verifyDeviceToken: vi.fn(async (tok: string) =>
@@ -504,7 +504,7 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       () => authedStub,
     );
     expect(browserAuthed.status).toBe(302);
-    expect(browserAuthed.headers.get("Location")).toBe("/apps");
+    expect(browserAuthed.headers.get("Location")).toBe("/mcp_servers");
     expect(browserAuthed.headers.get("Vary")).toBe("Accept");
 
     // Nested invalid subdomain on GET /: rejected with 403 even with Accept: text/html

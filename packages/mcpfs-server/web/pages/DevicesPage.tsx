@@ -1,0 +1,183 @@
+import { GlobeIcon, LaptopIcon, RefreshCwIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  apiRequest,
+  formatRelativeTime,
+  summarizeUserAgent,
+  type SessionInfo,
+  type SessionKind,
+  type SessionsResponse,
+} from "../api";
+
+interface DevicesPageProps {
+  readonly onSignedOut: () => void;
+  readonly onNotify: (msg: string) => void;
+}
+
+function removeSessionById(
+  list: readonly SessionInfo[],
+  deviceId: string,
+): readonly SessionInfo[] {
+  return list.filter((s) => s.deviceId !== deviceId);
+}
+
+function kindMeta(kind: SessionKind): { label: string; icon: typeof LaptopIcon } {
+  if (kind === "web") return { label: "Web", icon: GlobeIcon };
+  if (kind === "oauth") return { label: "OAuth", icon: ShieldCheckIcon };
+  return { label: "CLI", icon: LaptopIcon };
+}
+
+export function DevicesPage({ onSignedOut, onNotify }: DevicesPageProps) {
+  const [sessions, setSessions] = useState<readonly SessionInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [confirmCurrentId, setConfirmCurrentId] = useState<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<SessionsResponse>("GET", "/api/sessions");
+      setSessions(res.sessions);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load devices");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  async function handleRevoke(session: SessionInfo) {
+    if (session.isCurrent && confirmCurrentId !== session.deviceId) {
+      setConfirmCurrentId(session.deviceId);
+      return;
+    }
+    setRevokingId(session.deviceId);
+    setError(null);
+    try {
+      await apiRequest("DELETE", `/api/sessions/${encodeURIComponent(session.deviceId)}`);
+      if (session.isCurrent) {
+        onSignedOut();
+        return;
+      }
+      setSessions((prev) => removeSessionById(prev, session.deviceId));
+      onNotify(`Revoked ${session.deviceName}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to revoke session");
+    } finally {
+      setRevokingId(null);
+      setConfirmCurrentId(null);
+    }
+  }
+
+  return (
+    <section className="page-container" aria-label="Devices">
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">Devices</h1>
+          <p className="page-sub">
+            Active CLI mounts, OAuth MCP clients, and browser sessions with access to your account.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={loading}
+          onClick={() => void loadSessions()}
+        >
+          <RefreshCwIcon size={13} aria-hidden="true" className={loading ? "spin" : undefined} />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      {error ? (
+        <div className="alert-banner alert-error" role="alert">
+          {error}
+        </div>
+      ) : null}
+
+      {loading && sessions.length === 0 ? (
+        <div className="list-surface" aria-busy="true">
+          {Array.from({ length: 3 }, (_, i) => (
+            <div key={i} className="list-row skeleton-row" />
+          ))}
+        </div>
+      ) : sessions.length === 0 ? (
+        <div className="empty-state">
+          <h2 className="empty-title">No active sessions</h2>
+          <p className="muted-sm">Signed-in devices and OAuth clients will appear here.</p>
+        </div>
+      ) : (
+        <div className="list-surface">
+          {sessions.map((session) => {
+            const meta = kindMeta(session.kind);
+            const Icon = meta.icon;
+            const uaSummary = summarizeUserAgent(session.userAgent);
+            const isConfirming = confirmCurrentId === session.deviceId;
+            return (
+              <div key={session.deviceId} className="device-row">
+                <div className="device-main">
+                  <div className="device-title-row">
+                    <span className="device-icon" aria-hidden="true">
+                      <Icon size={15} />
+                    </span>
+                    <span className="device-name">{session.deviceName}</span>
+                    <span className={`kind-badge kind-${session.kind}`}>{meta.label}</span>
+                    {session.isCurrent ? (
+                      <span className="status-pill status-ok">This session</span>
+                    ) : null}
+                  </div>
+
+                  <div className="device-meta">
+                    {session.location ? <span>{session.location}</span> : null}
+                    {session.ip ? <span className="mono">{session.ip}</span> : null}
+                    {uaSummary ? <span title={session.userAgent}>{uaSummary}</span> : null}
+                    <span title={session.lastSeenAt ?? session.createdAt}>
+                      Last seen {formatRelativeTime(session.lastSeenAt ?? session.createdAt)}
+                    </span>
+                    <span title={session.createdAt}>
+                      Signed in {formatRelativeTime(session.createdAt)}
+                    </span>
+                  </div>
+
+                  {session.allowedServers && session.allowedServers.length > 0 ? (
+                    <div className="scope-pills">
+                      <span className="scope-label">Scoped to:</span>
+                      {session.allowedServers.map((srv) => (
+                        <code key={srv} className="mono scope-pill">
+                          {srv}
+                        </code>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="device-actions">
+                  <button
+                    type="button"
+                    className={isConfirming ? "btn-danger-sm" : "btn-ghost-danger-sm"}
+                    disabled={revokingId !== null}
+                    onClick={() => void handleRevoke(session)}
+                  >
+                    <Trash2Icon size={13} aria-hidden="true" />
+                    <span>
+                      {revokingId === session.deviceId
+                        ? "Revoking…"
+                        : isConfirming
+                          ? "Sign out this browser?"
+                          : "Revoke"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

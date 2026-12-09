@@ -1,3 +1,7 @@
+import { z } from "zod";
+
+z.config({ jitless: true });
+
 export interface ServerUpsertInput {
   readonly name: string;
   readonly url: string;
@@ -21,15 +25,26 @@ export interface PublicServerInfo {
   readonly signInUrl?: string | null;
 }
 
-export type SessionKind = "device" | "web";
+export type SessionKind = "cli" | "oauth" | "web";
+
+export interface SessionRequestMeta {
+  readonly ip?: string;
+  readonly location?: string;
+  readonly userAgent?: string;
+}
 
 export interface PublicSessionInfo {
   readonly deviceId: string;
   readonly deviceName: string;
   readonly kind: SessionKind;
   readonly createdAt: string;
+  readonly lastSeenAt?: string;
   readonly expiresAt: string;
   readonly allowedServers?: readonly string[];
+  readonly ip?: string;
+  readonly location?: string;
+  readonly userAgent?: string;
+  readonly isCurrent?: boolean;
 }
 
 export interface WebHandoffResult {
@@ -239,13 +254,89 @@ export interface RpcCallInput {
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VALID_WORKSPACE_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const VALID_CODE_RE = /^\d{6}$/;
+
+export const ValidNameSchema = z.string().regex(VALID_NAME_RE);
+export const WorkspaceNameSchema = z.string().regex(VALID_WORKSPACE_RE);
+export const HeaderNameSchema = z.string().regex(VALID_HEADER_NAME_RE);
+export const AuthCodeSchema = z.string().trim().regex(VALID_CODE_RE);
+
+export const AllowedServersSchema = z
+  .array(z.string())
+  .max(128, "Field 'allowedServers' may list at most 128 servers");
+
+export const ServerUpsertBodySchema = z.object({
+  url: z.string(),
+  headers: z.record(z.string(), z.string()).optional(),
+  sync: z.boolean().optional(),
+  returnTo: z.string().optional(),
+});
+
+export const RpcCallBodySchema = z.object({
+  server: z.string().trim().min(1, "Missing required 'server' field"),
+  tool: z.string().trim().min(1, "Missing required 'tool' field"),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const LoginBodySchema = z.object({
+  deviceName: z.string().optional(),
+  ttlSeconds: z.number().optional(),
+  allowedServers: z.array(z.string()).nullable().optional(),
+});
+
+export const OAuthClientBodySchema = z.object({
+  clientId: z.string(),
+  clientSecret: z.string().nullable().optional(),
+});
+
+export const AuthStartBodySchema = z.object({
+  email: z.string(),
+  callbackUrl: z.string().optional(),
+  state: z.string().nullable().optional(),
+  web: z.boolean().optional(),
+  returnTo: z.string().optional(),
+});
+
+export const AuthCompleteBodySchema = z.object({
+  email: z.string().optional(),
+  code: z.string().optional(),
+  claimToken: z.string().optional(),
+  username: z.string().optional(),
+  deviceName: z.string().nullable().optional(),
+  allowedServers: z.array(z.string()).nullable().optional(),
+  web: z.boolean().optional(),
+  returnTo: z.string().optional(),
+});
+
+export const OAuthRegisterBodySchema = z.object({
+  client_name: z.string().optional(),
+  redirect_uris: z.array(z.string()).min(1).max(16),
+});
+
+export const OAuthTokenBodySchema = z.object({
+  grant_type: z.string(),
+  code: z.string().trim().min(1),
+  client_id: z.string().trim().min(1),
+  redirect_uri: z.string().trim().min(1),
+  code_verifier: z.string().trim().min(43).max(128),
+});
+
+export const OAuthAuthorizeQuerySchema = z.object({
+  response_type: z.literal("code"),
+  client_id: z.string().trim().min(1),
+  redirect_uri: z.string().trim().min(1),
+  code_challenge: z.string().trim().min(43).max(128),
+  code_challenge_method: z.literal("S256"),
+  state: z.string().max(1024).optional(),
+  scope: z.string().max(512).optional(),
+});
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function parseValidName(raw: string, label: string): string {
-  if (!VALID_NAME_RE.test(raw)) {
+  if (!ValidNameSchema.safeParse(raw).success) {
     throw new HttpError(
       400,
       `Invalid ${label} "${raw}": must start with a letter or digit and use only [A-Za-z0-9._-] (max 63 chars)`,
@@ -255,7 +346,7 @@ export function parseValidName(raw: string, label: string): string {
 }
 
 export function parseWorkspaceName(raw: string): string {
-  if (!VALID_WORKSPACE_RE.test(raw)) {
+  if (!WorkspaceNameSchema.safeParse(raw).success) {
     throw new HttpError(
       400,
       `Invalid workspace name "${raw}": must start with [a-z0-9] and use only [a-z0-9._-] (max 32 chars)`,
@@ -269,12 +360,17 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
-  if (typeof rawBody.url !== "string") {
-    throw new HttpError(400, "Field 'url' must be a string");
+  const checked = ServerUpsertBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "url") throw new HttpError(400, "Field 'url' must be a string");
+    if (field === "headers") throw new HttpError(400, "Field 'headers' must be a string map");
+    if (field === "sync") throw new HttpError(400, "Field 'sync' must be a boolean");
+    throw new HttpError(400, "Invalid server configuration payload");
   }
   let parsedUrl: URL;
   try {
-    parsedUrl = new URL(rawBody.url);
+    parsedUrl = new URL(checked.data.url);
   } catch {
     throw new HttpError(400, "Field 'url' is not a valid URL");
   }
@@ -283,17 +379,11 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
   }
 
   let headers: Record<string, string> | undefined;
-  if (rawBody.headers !== undefined) {
-    if (!isRecord(rawBody.headers)) {
-      throw new HttpError(400, "Field 'headers' must be a string map");
-    }
+  if (checked.data.headers !== undefined) {
     headers = {};
-    for (const [k, v] of Object.entries(rawBody.headers)) {
-      if (!VALID_HEADER_NAME_RE.test(k)) {
+    for (const [k, v] of Object.entries(checked.data.headers)) {
+      if (!HeaderNameSchema.safeParse(k).success) {
         throw new HttpError(400, `Invalid HTTP header name "${k}"`);
-      }
-      if (typeof v !== "string") {
-        throw new HttpError(400, `Header "${k}" value must be a string`);
       }
       if (/[\r\n\0]/.test(v)) {
         throw new HttpError(400, `Header "${k}" value contains invalid control characters`);
@@ -302,15 +392,11 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
     }
   }
 
-  let sync = true;
-  if (rawBody.sync !== undefined) {
-    if (typeof rawBody.sync !== "boolean") {
-      throw new HttpError(400, "Field 'sync' must be a boolean");
-    }
-    sync = rawBody.sync;
-  }
-
-  const returnTo = rawBody.returnTo === "/apps" ? "/apps" : undefined;
+  const sync = checked.data.sync ?? true;
+  const returnTo =
+    checked.data.returnTo === "/mcp_servers" || checked.data.returnTo === "/apps"
+      ? "/mcp_servers"
+      : undefined;
 
   return {
     name,
@@ -325,21 +411,19 @@ export function parseRpcCallInput(rawBody: unknown): RpcCallInput {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
-  const server = typeof rawBody.server === "string" ? rawBody.server.trim() : "";
-  if (!server) {
-    throw new HttpError(400, "Missing required 'server' field");
-  }
-  const tool = typeof rawBody.tool === "string" ? rawBody.tool.trim() : "";
-  if (!tool) {
-    throw new HttpError(400, "Missing required 'tool' field");
-  }
-  if (rawBody.arguments !== undefined && !isRecord(rawBody.arguments)) {
-    throw new HttpError(400, "Field 'arguments' must be an object");
+  const checked = RpcCallBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const issue = checked.error.issues[0];
+    const field = issue?.path[0];
+    if (field === "server") throw new HttpError(400, "Missing required 'server' field");
+    if (field === "tool") throw new HttpError(400, "Missing required 'tool' field");
+    if (field === "arguments") throw new HttpError(400, "Field 'arguments' must be an object");
+    throw new HttpError(400, issue?.message ?? "Invalid RPC call payload");
   }
   return {
-    server,
-    tool,
-    arguments: isRecord(rawBody.arguments) ? rawBody.arguments : {},
+    server: checked.data.server,
+    tool: checked.data.tool,
+    arguments: checked.data.arguments ?? {},
   };
 }
 
@@ -347,17 +431,18 @@ export function parseOptionalAllowedServers(raw: unknown): readonly string[] | u
   if (raw === undefined || raw === null) {
     return undefined;
   }
-  if (!Array.isArray(raw)) {
-    throw new HttpError(400, "Field 'allowedServers' must be an array of server names");
-  }
-  if (raw.length > 128) {
-    throw new HttpError(400, "Field 'allowedServers' may list at most 128 servers");
+  const checked = AllowedServersSchema.safeParse(raw);
+  if (!checked.success) {
+    if (!Array.isArray(raw)) {
+      throw new HttpError(400, "Field 'allowedServers' must be an array of server names");
+    }
+    if (raw.length > 128) {
+      throw new HttpError(400, "Field 'allowedServers' may list at most 128 servers");
+    }
+    throw new HttpError(400, "Each entry in 'allowedServers' must be a server name string");
   }
   const unique = new Set<string>();
-  for (const item of raw) {
-    if (typeof item !== "string") {
-      throw new HttpError(400, "Each entry in 'allowedServers' must be a server name string");
-    }
+  for (const item of checked.data) {
     unique.add(parseValidName(item.trim(), "allowed server name"));
   }
   return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -374,28 +459,28 @@ export function parseLoginInput(rawBody: unknown): {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
-  let deviceName = "default";
-  if (rawBody.deviceName !== undefined) {
-    if (typeof rawBody.deviceName !== "string") {
-      throw new HttpError(400, "Field 'deviceName' must be a string");
+  const checked = LoginBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "deviceName") throw new HttpError(400, "Field 'deviceName' must be a string");
+    if (field === "ttlSeconds") throw new HttpError(400, "Field 'ttlSeconds' must be a number");
+    if (field === "allowedServers") {
+      throw new HttpError(400, "Field 'allowedServers' must be an array of server names");
     }
-    const trimmed = rawBody.deviceName.trim();
+    throw new HttpError(400, "Invalid login payload");
+  }
+  let deviceName = "default";
+  if (checked.data.deviceName !== undefined) {
+    const trimmed = checked.data.deviceName.trim();
     if (!trimmed || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
       throw new HttpError(400, "Field 'deviceName' must be 1..128 printable characters");
     }
     deviceName = trimmed;
   }
-  let ttlSeconds: number | undefined;
-  if (rawBody.ttlSeconds !== undefined) {
-    if (typeof rawBody.ttlSeconds !== "number") {
-      throw new HttpError(400, "Field 'ttlSeconds' must be a number");
-    }
-    ttlSeconds = rawBody.ttlSeconds;
-  }
-  const allowedServers = parseOptionalAllowedServers(rawBody.allowedServers);
+  const allowedServers = parseOptionalAllowedServers(checked.data.allowedServers);
   return {
     deviceName,
-    ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+    ...(checked.data.ttlSeconds !== undefined ? { ttlSeconds: checked.data.ttlSeconds } : {}),
     ...(allowedServers !== undefined ? { allowedServers } : {}),
   };
 }
@@ -404,19 +489,19 @@ export function parseOAuthClientInput(rawBody: unknown): OAuthClientInput {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
-  if (typeof rawBody.clientId !== "string") {
+  const checked = OAuthClientBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "clientSecret") throw new HttpError(400, "Field 'clientSecret' must be a string");
     throw new HttpError(400, "Field 'clientId' must be a non-empty string");
   }
-  const clientId = rawBody.clientId.trim();
+  const clientId = checked.data.clientId.trim();
   if (clientId.length === 0 || clientId.length > 512 || /[\r\n\0]/.test(clientId)) {
     throw new HttpError(400, "Field 'clientId' must be 1..512 printable characters");
   }
   let clientSecret: string | undefined;
-  if (rawBody.clientSecret !== undefined && rawBody.clientSecret !== null) {
-    if (typeof rawBody.clientSecret !== "string") {
-      throw new HttpError(400, "Field 'clientSecret' must be a string");
-    }
-    const trimmed = rawBody.clientSecret.trim();
+  if (checked.data.clientSecret !== undefined && checked.data.clientSecret !== null) {
+    const trimmed = checked.data.clientSecret.trim();
     if (trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) {
       throw new HttpError(400, "Field 'clientSecret' is malformed");
     }

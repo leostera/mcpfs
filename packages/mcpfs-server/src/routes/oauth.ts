@@ -1,0 +1,328 @@
+import { Hono } from "hono";
+import {
+  buildAuthorizeRedirectUrl,
+  buildMcpCorsHeaders,
+  buildOAuthCsrfCookie,
+  clearOAuthCsrfCookie,
+  computePkceS256,
+  constantTimeEqualStrings,
+  generateOAuthCsrfToken,
+  handleAuthorizationServerMetadata,
+  handleMcpCorsPreflight,
+  handleProtectedResourceMetadata,
+  hashOAuthAuthCode,
+  OAUTH_CSRF_COOKIE_NAME,
+  oauthJsonError,
+  parseAuthorizeParams,
+  parseOAuthAuthCode,
+  parseTokenRequestBody,
+  renderOAuthConsentHtml,
+  renderOAuthErrorHtml,
+  renderOAuthSignInHtml,
+} from "../account/mcp-oauth-as";
+import { extractSessionRequestMeta } from "../account/web-auth";
+import { extractTenantSubdomain } from "../email-auth";
+import { readCookieValue } from "../mcp-oauth";
+import { HttpError } from "../types";
+import {
+  readAuthenticatedWebCookie,
+  readJsonBody,
+  renderOAuthPage,
+  requireDirectoryStub,
+  unwrapDoResult,
+  type McpfsAppEnv,
+} from "./context";
+
+export function createOAuthRoutes(): Hono<McpfsAppEnv> {
+  const app = new Hono<McpfsAppEnv>();
+
+  app.options("/mcp", () => handleMcpCorsPreflight());
+  app.options("/.well-known/*", () => handleMcpCorsPreflight());
+  app.options("/oauth/*", () => handleMcpCorsPreflight());
+
+  app.get("/.well-known/oauth-protected-resource", (c) =>
+    handleProtectedResourceMetadata(c.get("reqUrl")),
+  );
+  app.get("/.well-known/oauth-protected-resource/mcp", (c) =>
+    handleProtectedResourceMetadata(c.get("reqUrl")),
+  );
+  app.get("/.well-known/oauth-authorization-server", (c) =>
+    handleAuthorizationServerMetadata(c.get("reqUrl")),
+  );
+  app.get("/.well-known/oauth-authorization-server/mcp", (c) =>
+    handleAuthorizationServerMetadata(c.get("reqUrl")),
+  );
+  app.get("/.well-known/openid-configuration", (c) =>
+    handleAuthorizationServerMetadata(c.get("reqUrl")),
+  );
+
+  app.post("/oauth/register", async (c) => {
+    try {
+      const body = await readJsonBody(c.req.raw);
+      const directory = requireDirectoryStub(c.get("runtimeOptions"));
+      const registered = unwrapDoResult(await directory.registerOAuthClient(body));
+      return Response.json(
+        {
+          client_id: registered.clientId,
+          client_name: registered.clientName,
+          redirect_uris: registered.redirectUris,
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code"],
+          response_types: ["code"],
+        },
+        {
+          status: 201,
+          headers: {
+            "Cache-Control": "no-store",
+            ...buildMcpCorsHeaders(),
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return oauthJsonError(err.status, err.errorCode ?? "invalid_client_metadata", err.message);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/oauth/authorize", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
+
+    let params;
+    try {
+      params = parseAuthorizeParams(url.searchParams);
+    } catch (err) {
+      const msg = err instanceof HttpError ? err.message : "Invalid authorization request";
+      return renderOAuthPage(400, renderOAuthErrorHtml("Invalid authorization request", msg));
+    }
+
+    const directory = requireDirectoryStub(options);
+    const client = await directory.getOAuthClient(params.clientId);
+    if (!client || !client.redirectUris.includes(params.redirectUri)) {
+      return renderOAuthPage(
+        400,
+        renderOAuthErrorHtml(
+          "Unregistered MCP client",
+          "The client_id or redirect_uri is not registered. Please retry from your MCP client.",
+        ),
+      );
+    }
+
+    const auth = await readAuthenticatedWebCookie(c.req.raw, url, resolveAccountStub);
+    if (!auth) {
+      const html = renderOAuthSignInHtml({
+        client,
+        returnTo: `${url.pathname}${url.search}`,
+        tenantSubdomain: extractTenantSubdomain(url.hostname),
+      });
+      return renderOAuthPage(200, html);
+    }
+
+    const { servers } = await auth.stub.listServers();
+    const csrfToken = generateOAuthCsrfToken();
+    const isHttps = url.protocol === "https:";
+    const html = renderOAuthConsentHtml({
+      username: auth.userId,
+      client,
+      params,
+      servers,
+      csrfToken,
+    });
+    return renderOAuthPage(200, html, {
+      "Set-Cookie": buildOAuthCsrfCookie(csrfToken, isHttps),
+    });
+  });
+
+  app.post("/oauth/authorize", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
+
+    const origin = c.req.raw.headers.get("Origin")?.trim();
+    if (origin && origin !== url.origin) {
+      return renderOAuthPage(
+        403,
+        renderOAuthErrorHtml("Forbidden", "Cross-origin consent submission blocked."),
+      );
+    }
+
+    const form = new URLSearchParams(await c.req.raw.text());
+    const formCsrf = form.get("csrf")?.trim() ?? "";
+    const cookieCsrf =
+      readCookieValue(c.req.raw.headers.get("Cookie"), OAUTH_CSRF_COOKIE_NAME) ?? "";
+    if (!formCsrf || !cookieCsrf || !constantTimeEqualStrings(formCsrf, cookieCsrf)) {
+      return renderOAuthPage(
+        403,
+        renderOAuthErrorHtml("Session expired", "Consent CSRF check failed. Go back and retry."),
+      );
+    }
+
+    let params;
+    try {
+      params = parseAuthorizeParams(form);
+    } catch (err) {
+      const msg = err instanceof HttpError ? err.message : "Invalid authorization parameters";
+      return renderOAuthPage(400, renderOAuthErrorHtml("Invalid request", msg));
+    }
+
+    const directory = requireDirectoryStub(options);
+    const client = await directory.getOAuthClient(params.clientId);
+    if (!client || !client.redirectUris.includes(params.redirectUri)) {
+      return renderOAuthPage(
+        400,
+        renderOAuthErrorHtml(
+          "Unregistered client",
+          "The client_id or redirect_uri is not registered.",
+        ),
+      );
+    }
+
+    const auth = await readAuthenticatedWebCookie(c.req.raw, url, resolveAccountStub);
+    if (!auth) {
+      return renderOAuthPage(
+        401,
+        renderOAuthErrorHtml(
+          "Sign in required",
+          "Your browser session expired. Please sign in again.",
+        ),
+      );
+    }
+
+    const isHttps = url.protocol === "https:";
+    const clearCsrf = clearOAuthCsrfCookie(isHttps);
+    const decision = form.get("decision")?.trim() ?? "deny";
+
+    if (decision !== "approve") {
+      const target = buildAuthorizeRedirectUrl(params.redirectUri, {
+        error: "access_denied",
+        error_description: "User denied access",
+        state: params.state,
+      });
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: target,
+          "Set-Cookie": clearCsrf,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+
+    const scopeMode = form.get("scope_mode")?.trim() ?? "all";
+    let allowedServers: readonly string[] | undefined;
+    if (scopeMode === "selected") {
+      const chosen = form
+        .getAll("server")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (chosen.length === 0) {
+        return renderOAuthPage(
+          400,
+          renderOAuthErrorHtml(
+            "Select at least one server",
+            "Pick at least one server or choose All servers.",
+          ),
+        );
+      }
+      allowedServers = chosen;
+    }
+
+    const minted = unwrapDoResult(
+      await auth.stub.mcpOAuthCode(auth.userId, {
+        mode: "create",
+        clientId: client.clientId,
+        clientName: client.clientName,
+        redirectUri: params.redirectUri,
+        codeChallenge: params.codeChallenge,
+        ...(allowedServers !== undefined ? { allowedServers } : {}),
+      }),
+    );
+    if (!("code" in minted)) {
+      throw new HttpError(500, "Unexpected OAuth authorization code result");
+    }
+
+    const target = buildAuthorizeRedirectUrl(params.redirectUri, {
+      code: minted.code,
+      state: params.state,
+    });
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: target,
+        "Set-Cookie": clearCsrf,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  });
+
+  app.post("/oauth/token", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    try {
+      const input = await parseTokenRequestBody(c.req.raw);
+      const parsedCode = parseOAuthAuthCode(input.code);
+      if (!parsedCode) {
+        return oauthJsonError(
+          400,
+          "invalid_grant",
+          "Authorization code is invalid, expired, or already used",
+        );
+      }
+      const tenant = extractTenantSubdomain(url.hostname);
+      if (tenant !== null && tenant !== parsedCode.userId) {
+        return oauthJsonError(
+          400,
+          "invalid_grant",
+          "Authorization code does not belong to this account",
+        );
+      }
+      const [codeHash, computedChallenge] = await Promise.all([
+        hashOAuthAuthCode(parsedCode.fullCode),
+        computePkceS256(input.codeVerifier),
+      ]);
+      const stub = resolveAccountStub(parsedCode.userId);
+      const meta = extractSessionRequestMeta(c.req.raw);
+      const exchanged = unwrapDoResult(
+        await stub.mcpOAuthCode(parsedCode.userId, {
+          mode: "exchange",
+          codeHash,
+          clientId: input.clientId,
+          redirectUri: input.redirectUri,
+          computedChallenge,
+          meta,
+        }),
+      );
+      if (!("accessToken" in exchanged)) {
+        return oauthJsonError(500, "server_error", "Unexpected OAuth token exchange result");
+      }
+      return Response.json(
+        {
+          access_token: exchanged.accessToken,
+          token_type: "Bearer",
+          expires_in: exchanged.expiresIn,
+          scope: "mcp",
+        },
+        {
+          status: 200,
+          headers: {
+            "Cache-Control": "no-store",
+            Pragma: "no-cache",
+            ...buildMcpCorsHeaders(),
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return oauthJsonError(err.status, err.errorCode ?? "invalid_grant", err.message);
+      }
+      throw err;
+    }
+  });
+
+  return app;
+}

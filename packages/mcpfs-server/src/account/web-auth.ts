@@ -1,6 +1,6 @@
 import { DEFAULT_PUBLIC_DOMAIN } from "../email-auth";
 import { base64UrlDecode, base64UrlEncode } from "../secrets";
-import { HttpError } from "../types";
+import { HttpError, isRecord, type SessionRequestMeta } from "../types";
 
 export const SESSION_COOKIE_NAME = "mcpfs_session";
 export const WEB_HANDOFF_TTL_MS = 60_000;
@@ -116,6 +116,29 @@ export function buildWebHandoffUrl(
   return `${base}/auth/session?t=${encodeURIComponent(handoffToken)}`;
 }
 
+export function extractSessionRequestMeta(request: Request): SessionRequestMeta {
+  const ip =
+    request.headers.get("CF-Connecting-IP")?.trim() ||
+    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+    undefined;
+  const rawUa = request.headers.get("User-Agent")?.trim();
+  const userAgent = rawUa ? rawUa.slice(0, 180) : undefined;
+  let location: string | undefined;
+  const cf: unknown = "cf" in request ? request.cf : undefined;
+  if (isRecord(cf)) {
+    const parts: string[] = [];
+    if (typeof cf.city === "string" && cf.city.trim()) parts.push(cf.city.trim());
+    if (typeof cf.regionCode === "string" && cf.regionCode.trim()) parts.push(cf.regionCode.trim());
+    if (typeof cf.country === "string" && cf.country.trim()) parts.push(cf.country.trim());
+    if (parts.length > 0) location = parts.join(", ");
+  }
+  return {
+    ...(ip ? { ip } : {}),
+    ...(location ? { location } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
+}
+
 export function sanitizeWebReturnTo(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -127,7 +150,16 @@ export function sanitizeWebReturnTo(raw: unknown): string | null {
   ) {
     return null;
   }
-  if (trimmed === "/apps" || trimmed.startsWith("/apps?")) {
+  if (
+    trimmed === "/mcp_servers" ||
+    trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/devices" ||
+    trimmed.startsWith("/devices?") ||
+    trimmed === "/activity" ||
+    trimmed.startsWith("/activity?") ||
+    trimmed === "/apps" ||
+    trimmed.startsWith("/apps?")
+  ) {
     return trimmed;
   }
   if (trimmed.startsWith("/oauth/authorize?")) {
