@@ -375,7 +375,7 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
     const afterRevoke = await rawFetch("/api/whoami", { headers: authHeaders(deviceToken) });
     assert.equal(afterRevoke.status, 401, "Revoked device token must be rejected with 401");
 
-    console.log("10) Testing email magic-link signup, /auth/click, username claim, /u/:username/api/* & open-redirect guard...");
+    console.log("10) Testing email magic-link signup, /auth/click, username claim, /api/* O(1) routing & open-redirect guard...");
     const evilCallback = ["https:", "", "evil.example.com", "steal"].join("/");
     const badRedirect = await fetch(
       `${BASE_URL}/auth/click?code=123456&callback=${encodeURIComponent(evilCallback)}`,
@@ -425,18 +425,19 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
     });
     assert.equal(stepB.status, "authenticated");
     assert.equal(stepB.username, "smoke-alice");
-    assert.equal(stepB.apiBase, `${BASE_URL}/u/smoke-alice/api`);
+    assert.equal(stepB.accountUrl, `${BASE_URL}/u/smoke-alice`);
+    assert.equal(stepB.apiBase, `${BASE_URL}/api`);
     const aliceToken = requireStr(stepB, "token");
 
-    const tenantBoot = await jsonFetch("/u/smoke-alice/api/bootstrap", {
+    const aliceBoot = await jsonFetch("/api/bootstrap", {
       headers: authHeaders(aliceToken),
     });
-    assert.equal(tenantBoot.userId, "smoke-alice");
+    assert.equal(aliceBoot.userId, "smoke-alice");
 
-    const crossTenant = await rawFetch("/u/other-user/api/bootstrap", {
+    const removedPrefix = await rawFetch("/u/smoke-alice/api/bootstrap", {
       headers: authHeaders(aliceToken),
     });
-    assert.equal(crossTenant.status, 403, "Cross-tenant request must be rejected with 403");
+    assert.equal(removedPrefix.status, 404, "Removed /u/:username/api/* prefix must return 404");
 
     console.log("\nALL V2 E2E CHECKS PASSED!");
   } catch (err) {

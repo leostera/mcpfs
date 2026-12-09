@@ -231,7 +231,7 @@ describe("email auth parsing, validation, and open-redirect defense", () => {
   });
 });
 
-describe("Worker email auth endpoints and /u/:username/api/* tenant isolation", () => {
+describe("Worker email auth endpoints and /api/* O(1) device-token routing", () => {
   it("POST /api/auth/start returns devCode ONLY on loopback and omits it on remote hosts", async () => {
     const sent: AuthEmailMessage[] = [];
     const dir = makeDirectoryStub({
@@ -338,11 +338,21 @@ describe("Worker email auth endpoints and /u/:username/api/* tenant isolation", 
     expect(evilRes.headers.get("Location")).toBeNull();
   });
 
-  it("enforces strict tenant isolation on /u/:username/api/* (403 cross-tenant, 401 unauthenticated, 200 same-tenant)", async () => {
+  it("routes /api/* strictly by device token, returns apiBase=/api on auth complete, and rejects /u/:username/api/* with 404", async () => {
     const aliceToken = generateDeviceToken("alice");
     const bobToken = generateDeviceToken("bob");
 
     const aliceStub = makeAccountStub({
+      login: vi.fn(async (uid: string, deviceName: string) => ({
+        ok: true as const,
+        value: {
+          userId: uid,
+          deviceId: "d-alice",
+          deviceName,
+          token: aliceToken,
+          expiresAt: "2030-01-01T00:00:00Z",
+        },
+      })),
       verifyDeviceToken: vi.fn(async (tok: string) =>
         tok === aliceToken ? { deviceId: "d-alice", deviceName: "mac", userId: "alice" } : null,
       ),
@@ -374,21 +384,72 @@ describe("Worker email auth endpoints and /u/:username/api/* tenant isolation", 
       verifyDeviceToken: vi.fn(async (tok: string) =>
         tok === bobToken ? { deviceId: "d-bob", deviceName: "linux", userId: "bob" } : null,
       ),
+      listServers: vi.fn(async () => ({ servers: [], lastSync: null })),
     });
 
+    const dir = makeDirectoryStub({
+      verifyChallenge: vi.fn(async () => ({
+        ok: true as const,
+        value: { status: "existing_user" as const, email: "alice@example.com", username: "alice" },
+      })),
+      claimUsername: vi.fn(async () => ({
+        ok: true as const,
+        value: { email: "alice@example.com", username: "alice" },
+      })),
+    });
+
+    const routed: string[] = [];
     const stubs = new Map<string, AccountStub>([
       ["alice", aliceStub],
       ["bob", bobStub],
     ]);
     const resolve = (uid: string) => {
+      routed.push(uid);
       const s = stubs.get(uid);
       if (!s) throw new Error(`Unexpected AccountDO: ${uid}`);
       return s;
     };
 
-    // Same-tenant Alice -> 200
+    // Auth complete returns accountUrl=/u/:username and apiBase=/api
+    const completeExisting = await handleWorkerRequest(
+      new Request("https://mcpfs.example.com/api/auth/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "alice@example.com", code: "123456" }),
+      }),
+      {},
+      resolve,
+      { resolveDirectoryStub: () => dir },
+    );
+    expect(completeExisting.status).toBe(200);
+    expect(await completeExisting.json()).toMatchObject({
+      status: "authenticated",
+      username: "alice",
+      accountUrl: "https://mcpfs.example.com/u/alice",
+      apiBase: "https://mcpfs.example.com/api",
+    });
+
+    const completeClaim = await handleWorkerRequest(
+      new Request("https://mcpfs.example.com/api/auth/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ claimToken: "claim-tok-1234567890", username: "alice" }),
+      }),
+      {},
+      resolve,
+      { resolveDirectoryStub: () => dir },
+    );
+    expect(completeClaim.status).toBe(200);
+    expect(await completeClaim.json()).toMatchObject({
+      status: "authenticated",
+      username: "alice",
+      accountUrl: "https://mcpfs.example.com/u/alice",
+      apiBase: "https://mcpfs.example.com/api",
+    });
+
+    // Device token routes O(1) to the owning AccountDO on /api/*
     const okWhoami = await handleWorkerRequest(
-      new Request("https://mcpfs.example.com/u/alice/api/whoami", {
+      new Request("https://mcpfs.example.com/api/whoami", {
         headers: { Authorization: `Bearer ${aliceToken}` },
       }),
       {},
@@ -402,16 +463,22 @@ describe("Worker email auth endpoints and /u/:username/api/* tenant isolation", 
       deviceId: "d-alice",
     });
 
-    const okBoot = await handleWorkerRequest(
-      new Request("https://mcpfs.example.com/u/alice/api/bootstrap", {
-        headers: { Authorization: `Bearer ${aliceToken}` },
+    const bobWhoami = await handleWorkerRequest(
+      new Request("https://mcpfs.example.com/api/whoami", {
+        headers: { Authorization: `Bearer ${bobToken}` },
       }),
       {},
       resolve,
     );
-    expect(okBoot.status).toBe(200);
+    expect(bobWhoami.status).toBe(200);
+    expect(await bobWhoami.json()).toEqual({
+      ok: true,
+      userId: "bob",
+      authMode: "device-token",
+      deviceId: "d-bob",
+    });
 
-    // Cross-tenant Bob hitting Alice's endpoints -> 403 Forbidden
+    // Removed /u/:username/api/* prefix returns 404
     for (const [method, path] of [
       ["GET", "/u/alice/api/whoami"],
       ["GET", "/u/alice/api/bootstrap"],
@@ -424,20 +491,14 @@ describe("Worker email auth endpoints and /u/:username/api/* tenant isolation", 
       const res = await handleWorkerRequest(
         new Request(`https://mcpfs.example.com${path}`, {
           method,
-          headers: { Authorization: `Bearer ${bobToken}` },
+          headers: { Authorization: `Bearer ${aliceToken}` },
         }),
         {},
         resolve,
       );
-      expect(res.status, `${method} ${path} with Bob token must be 403`).toBe(403);
+      expect(res.status, `${method} ${path} must be 404`).toBe(404);
     }
 
-    // Unauthenticated on loopback -> 401 (never falls back to local-dev on /u/:username/api/*)
-    const unauthRes = await handleWorkerRequest(
-      new Request("http://127.0.0.1:8787/u/alice/api/servers"),
-      {},
-      resolve,
-    );
-    expect(unauthRes.status).toBe(401);
+    expect(routed).toEqual(["alice", "alice", "alice", "bob"]);
   });
 });

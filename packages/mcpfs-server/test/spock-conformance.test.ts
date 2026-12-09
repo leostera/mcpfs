@@ -582,7 +582,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(stepB.status).toBe("authenticated");
     expect(stepB.username).toBe("alice");
     expect(stepB.accountUrl).toBe(`${BASE_URL}/u/alice`);
-    expect(stepB.apiBase).toBe(`${BASE_URL}/u/alice/api`);
+    expect(stepB.apiBase).toBe(`${BASE_URL}/api`);
     expect(stepB.servers).toEqual([]);
     const aliceToken = requireString(stepB, "token");
     expect(requireString(stepB, "expiresAt").length).toBeGreaterThan(0);
@@ -591,18 +591,18 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       alice_claim: "Claimed",
     });
 
-    // Alice uses /u/alice/api/bootstrap and /u/alice/api/whoami
-    const aliceWhoami = await jsonFetch("/u/alice/api/whoami", {
+    // Alice uses /api/whoami and /api/bootstrap (O(1) routed via device token)
+    const aliceWhoami = await jsonFetch("/api/whoami", {
       headers: bearerHeaders(aliceToken),
     });
     expect(aliceWhoami.userId).toBe("alice");
-    const aliceBoot = await jsonFetch("/u/alice/api/bootstrap", {
+    const aliceBoot = await jsonFetch("/api/bootstrap", {
       headers: bearerHeaders(aliceToken),
     });
     expect(aliceBoot.userId).toBe("alice");
 
-    // Add a server under /u/alice/api/servers/demo so returning login verifies servers list
-    await jsonFetch("/u/alice/api/servers/demo", {
+    // Add a server under /api/servers/demo so returning login verifies servers list
+    await jsonFetch("/api/servers/demo", {
       method: "POST",
       headers: bearerHeaders(aliceToken, { "Content-Type": "application/json" }),
       body: JSON.stringify({
@@ -625,7 +625,8 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     });
     expect(returnComplete.status).toBe("authenticated");
     expect(returnComplete.username).toBe("alice");
-    expect(returnComplete.apiBase).toBe(`${BASE_URL}/u/alice/api`);
+    expect(returnComplete.accountUrl).toBe(`${BASE_URL}/u/alice`);
+    expect(returnComplete.apiBase).toBe(`${BASE_URL}/api`);
     expect(Array.isArray(returnComplete.servers) && returnComplete.servers.length === 1).toBe(true);
 
     // 7. Second user Bob starts signup, tries to take "alice" -> 409, then claims "bob"
@@ -660,22 +661,23 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(bobStepB.status).toBe("authenticated");
     const bobToken = requireString(bobStepB, "token");
 
-    // 8. Cross-tenant isolation: Bob's token hitting /u/alice/api/* MUST return 403
-    for (const [method, path] of [
-      ["GET", "/u/alice/api/bootstrap"],
-      ["GET", "/u/alice/api/whoami"],
-      ["GET", "/u/alice/api/servers"],
-      ["POST", "/u/alice/api/rpc"],
-    ] as const) {
-      const res = await rawFetch(path, {
-        method,
-        headers: bearerHeaders(bobToken, { "Content-Type": "application/json" }),
-        ...(method === "POST"
-          ? { body: JSON.stringify({ server: "demo", tool: "echo", arguments: { message: "hi" } }) }
-          : {}),
-      });
-      expect(res.status, `Bob accessing ${method} ${path} must be 403`).toBe(403);
-    }
+    // 8. Account isolation via /api/*: Bob only sees his own AccountDO (zero servers)
+    const bobServers = await jsonFetch("/api/servers", {
+      headers: bearerHeaders(bobToken),
+    });
+    expect(bobServers.servers).toEqual([]);
+    const bobRpcAliceServer = await rawFetch("/api/rpc", {
+      method: "POST",
+      headers: bearerHeaders(bobToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ server: "demo", tool: "echo", arguments: { message: "hi" } }),
+    });
+    expect(bobRpcAliceServer.status).toBe(404);
+
+    // Removed /u/:username/api/* paths return 404
+    const removedRoute = await rawFetch("/u/alice/api/bootstrap", {
+      headers: bearerHeaders(aliceToken),
+    });
+    expect(removedRoute.status).toBe(404);
 
     await expect(trace).toConformTo("specs/email_auth_claim.spock", { model: "safe" });
   });

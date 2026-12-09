@@ -108,7 +108,7 @@ export async function handleWorkerRequest(
       return Response.json({ ok: true, service: "mcpfs" });
     }
 
-    // Email magic-link + loopback auth endpoints (global, non-tenant)
+    // Email magic-link + loopback auth endpoints
     if (url.pathname === "/api/auth/start" && request.method === "POST") {
       return await handleAuthStart(request, url, authEnv, options);
     }
@@ -121,7 +121,7 @@ export async function handleWorkerRequest(
       return await handleAuthComplete(request, url, resolveAccountStub, options);
     }
 
-    // Legacy control-plane login (global, non-tenant)
+    // 1. POST /api/login (control-plane auth only)
     if (url.pathname === "/api/login" && request.method === "POST") {
       const identity = await authenticateControlPlane(request, authEnv, url);
       const body = await readOptionalJsonBody(request);
@@ -140,15 +140,9 @@ export async function handleWorkerRequest(
       });
     }
 
-    // Resolve either legacy `/api/*` or tenant-scoped `/u/:username/api/*`
-    const { apiPath, tenantUsername } = resolveApiRoute(url.pathname);
-
-    // 2. GET (/u/:username)?/api/whoami
-    if (apiPath === "/api/whoami" && request.method === "GET") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: true,
-      });
+    // 2. GET /api/whoami (device token OR control-plane)
+    if (url.pathname === "/api/whoami" && request.method === "GET") {
+      const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
       return Response.json({
         ok: true,
         userId: auth.userId,
@@ -157,38 +151,29 @@ export async function handleWorkerRequest(
       });
     }
 
-    // 3. GET (/u/:username)?/api/bootstrap (device token only)
-    if (apiPath === "/api/bootstrap" && request.method === "GET") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: false,
-      });
+    // 3. GET /api/bootstrap (device token only)
+    if (url.pathname === "/api/bootstrap" && request.method === "GET") {
+      const auth = await authenticateDeviceToken(request, resolveAccountStub);
       const payload = unwrapDoResult(await auth.stub.bootstrap(auth.userId));
       return Response.json(payload);
     }
 
-    // 4. GET (/u/:username)?/api/servers
-    if (apiPath === "/api/servers" && request.method === "GET") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: true,
-      });
+    // 4. GET /api/servers (device token OR control-plane)
+    if (url.pathname === "/api/servers" && request.method === "GET") {
+      const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
       const result = await auth.stub.listServers();
       return Response.json(result);
     }
 
-    // 5 & 6. POST / DELETE (/u/:username)?/api/servers/:name
-    const serverMatch = /^\/api\/servers\/([^/]+)$/.exec(apiPath);
+    // 5 & 6. POST / DELETE /api/servers/:name (device token OR control-plane)
+    const serverMatch = /^\/api\/servers\/([^/]+)$/.exec(url.pathname);
     if (serverMatch) {
       const rawName = serverMatch[1];
       if (!rawName) throw new HttpError(400, "Missing server name");
       const serverName = parseValidName(decodePathParam(rawName, "server name"), "server name");
 
       if (request.method === "POST") {
-        const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-          tenantUsername,
-          allowControlPlane: true,
-        });
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
         const body = await readJsonBody(request);
         const input = parseServerUpsertInput(serverName, body);
         const res = unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin));
@@ -196,10 +181,7 @@ export async function handleWorkerRequest(
       }
 
       if (request.method === "DELETE") {
-        const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-          tenantUsername,
-          allowControlPlane: true,
-        });
+        const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
         const res = unwrapDoResult(
           await auth.stub.deleteServer(auth.userId, serverName, url.origin),
         );
@@ -209,12 +191,9 @@ export async function handleWorkerRequest(
       throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
     }
 
-    // 7. POST (/u/:username)?/api/sync (?async=1 optional)
-    if (apiPath === "/api/sync" && request.method === "POST") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: true,
-      });
+    // 7. POST /api/sync (device token OR control-plane; ?async=1 optional)
+    if (url.pathname === "/api/sync" && request.method === "POST") {
+      const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
       if (url.searchParams.get("async") === "1") {
         const idempotencyKey = request.headers.get("Idempotency-Key") ?? undefined;
         const enqueued = unwrapDoResult(
@@ -226,51 +205,39 @@ export async function handleWorkerRequest(
       return Response.json(record);
     }
 
-    // 8. GET (/u/:username)?/api/sync/:opId
-    const syncOpMatch = /^\/api\/sync\/([^/]+)$/.exec(apiPath);
+    // 8. GET /api/sync/:opId (device token OR control-plane)
+    const syncOpMatch = /^\/api\/sync\/([^/]+)$/.exec(url.pathname);
     if (syncOpMatch && request.method === "GET") {
       const rawOpId = syncOpMatch[1];
       if (!rawOpId) throw new HttpError(400, "Missing operation id");
       const opId = decodePathParam(rawOpId, "operation id");
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: true,
-      });
+      const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
       const result = await auth.stub.getSyncOperation(opId);
       return Response.json(result);
     }
 
-    // 9. GET (/u/:username)?/api/workspaces (device token only)
-    if (apiPath === "/api/workspaces" && request.method === "GET") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: false,
-      });
+    // 9. GET /api/workspaces (device token only)
+    if (url.pathname === "/api/workspaces" && request.method === "GET") {
+      const auth = await authenticateDeviceToken(request, resolveAccountStub);
       const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
       return Response.json({ workspaces });
     }
 
-    // 10 & 11. POST / DELETE (/u/:username)?/api/workspaces/:name (device token only)
-    const wsMatch = /^\/api\/workspaces\/([^/]+)$/.exec(apiPath);
+    // 10 & 11. POST / DELETE /api/workspaces/:name (device token only)
+    const wsMatch = /^\/api\/workspaces\/([^/]+)$/.exec(url.pathname);
     if (wsMatch) {
       const rawName = wsMatch[1];
       if (!rawName) throw new HttpError(400, "Missing workspace name");
       const wsName = parseWorkspaceName(decodePathParam(rawName, "workspace name"));
 
       if (request.method === "POST") {
-        const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-          tenantUsername,
-          allowControlPlane: false,
-        });
+        const auth = await authenticateDeviceToken(request, resolveAccountStub);
         const ws = unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName));
         return Response.json(ws);
       }
 
       if (request.method === "DELETE") {
-        const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-          tenantUsername,
-          allowControlPlane: false,
-        });
+        const auth = await authenticateDeviceToken(request, resolveAccountStub);
         const res = unwrapDoResult(await auth.stub.deleteWorkspace(wsName));
         return Response.json(res);
       }
@@ -278,38 +245,29 @@ export async function handleWorkerRequest(
       throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
     }
 
-    // 12. POST (/u/:username)?/api/rpc (device token only)
-    if (apiPath === "/api/rpc" && request.method === "POST") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: false,
-      });
+    // 12. POST /api/rpc (device token only)
+    if (url.pathname === "/api/rpc" && request.method === "POST") {
+      const auth = await authenticateDeviceToken(request, resolveAccountStub);
       const body = await readJsonBody(request);
       const rpcInput = parseRpcCallInput(body);
       const result = unwrapDoResult(await auth.stub.invokeTool(auth.userId, rpcInput, url.origin));
       return Response.json(result);
     }
 
-    // 13a. DELETE (/u/:username)?/api/sessions (revoke all device tokens)
-    if (apiPath === "/api/sessions" && request.method === "DELETE") {
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: true,
-      });
+    // 13a. DELETE /api/sessions (revoke all device tokens)
+    if (url.pathname === "/api/sessions" && request.method === "DELETE") {
+      const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
       const res = await auth.stub.revokeAllSessions();
       return Response.json(res);
     }
 
-    // 13b. DELETE (/u/:username)?/api/sessions/:deviceId (revoke one device token)
-    const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(apiPath);
+    // 13b. DELETE /api/sessions/:deviceId (revoke one device token)
+    const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
     if (sessionMatch && request.method === "DELETE") {
       const rawDeviceId = sessionMatch[1];
       if (!rawDeviceId) throw new HttpError(400, "Missing device id");
       const deviceId = decodePathParam(rawDeviceId, "device id");
-      const auth = await authenticateRoute(request, authEnv, url, resolveAccountStub, {
-        tenantUsername,
-        allowControlPlane: true,
-      });
+      const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
       const res = unwrapDoResult(await auth.stub.revokeSession(deviceId));
       return Response.json(res);
     }
@@ -324,19 +282,19 @@ export async function handleWorkerRequest(
           authClick: "GET /auth/click",
           authComplete: "POST /api/auth/complete",
           login: "POST /api/login",
-          whoami: "GET /api/whoami | GET /u/:username/api/whoami",
-          bootstrap: "GET /api/bootstrap | GET /u/:username/api/bootstrap",
-          listServers: "GET /api/servers | GET /u/:username/api/servers",
-          upsertServer: "POST /api/servers/:name | POST /u/:username/api/servers/:name",
-          deleteServer: "DELETE /api/servers/:name | DELETE /u/:username/api/servers/:name",
-          sync: "POST /api/sync[?async=1] | POST /u/:username/api/sync[?async=1]",
-          syncStatus: "GET /api/sync/:opId | GET /u/:username/api/sync/:opId",
-          listWorkspaces: "GET /api/workspaces | GET /u/:username/api/workspaces",
-          createWorkspace: "POST /api/workspaces/:name | POST /u/:username/api/workspaces/:name",
-          deleteWorkspace: "DELETE /api/workspaces/:name | DELETE /u/:username/api/workspaces/:name",
-          rpc: "POST /api/rpc | POST /u/:username/api/rpc",
-          revokeSession: "DELETE /api/sessions/:deviceId | DELETE /u/:username/api/sessions/:deviceId",
-          revokeAllSessions: "DELETE /api/sessions | DELETE /u/:username/api/sessions",
+          whoami: "GET /api/whoami",
+          bootstrap: "GET /api/bootstrap",
+          listServers: "GET /api/servers",
+          upsertServer: "POST /api/servers/:name",
+          deleteServer: "DELETE /api/servers/:name",
+          sync: "POST /api/sync[?async=1]",
+          syncStatus: "GET /api/sync/:opId",
+          listWorkspaces: "GET /api/workspaces",
+          createWorkspace: "POST /api/workspaces/:name",
+          deleteWorkspace: "DELETE /api/workspaces/:name",
+          rpc: "POST /api/rpc",
+          revokeSession: "DELETE /api/sessions/:deviceId",
+          revokeAllSessions: "DELETE /api/sessions",
           ...(isFixtureEnabled(url, authEnv) ? { fixtureMcp: "POST /_fixture/mcp" } : {}),
         },
       },
@@ -459,7 +417,7 @@ async function handleAuthComplete(
       status: "authenticated",
       username: verified.username,
       accountUrl: `${url.origin}/u/${verified.username}`,
-      apiBase: `${url.origin}/u/${verified.username}/api`,
+      apiBase: `${url.origin}/api`,
       token: session.token,
       expiresAt: session.expiresAt,
       servers,
@@ -473,7 +431,7 @@ async function handleAuthComplete(
     status: "authenticated",
     username: claimed.username,
     accountUrl: `${url.origin}/u/${claimed.username}`,
-    apiBase: `${url.origin}/u/${claimed.username}/api`,
+    apiBase: `${url.origin}/api`,
     token: session.token,
     expiresAt: session.expiresAt,
     servers: [],
@@ -501,46 +459,6 @@ async function deliverAuthEmail(
     const detail = err instanceof Error ? err.message : String(err);
     console.warn(`[mcpfs auth] local email send failed; using loopback devCode (${detail})`);
   }
-}
-
-function resolveApiRoute(pathname: string): {
-  readonly apiPath: string;
-  readonly tenantUsername?: string;
-} {
-  const tenantMatch = /^\/u\/([^/]+)(\/api(?:\/.*)?)$/.exec(pathname);
-  if (!tenantMatch) {
-    return { apiPath: pathname };
-  }
-  const rawUsername = tenantMatch[1];
-  const restPath = tenantMatch[2];
-  if (!rawUsername || !restPath) {
-    throw new HttpError(400, "Invalid account path");
-  }
-  return {
-    tenantUsername: decodePathParam(rawUsername, "username"),
-    apiPath: restPath,
-  };
-}
-
-async function authenticateRoute(
-  request: Request,
-  authEnv: ControlPlaneAuthEnv,
-  url: URL,
-  resolveAccountStub: AccountStubResolver,
-  opts: { readonly tenantUsername?: string; readonly allowControlPlane: boolean },
-): Promise<AuthenticatedContext> {
-  if (opts.tenantUsername !== undefined) {
-    const auth = await authenticateDeviceToken(request, resolveAccountStub);
-    if (auth.userId !== opts.tenantUsername) {
-      throw new HttpError(403, "Forbidden: authenticated user does not match requested account");
-    }
-    return auth;
-  }
-
-  if (opts.allowControlPlane) {
-    return authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
-  }
-  return authenticateDeviceToken(request, resolveAccountStub);
 }
 
 async function authenticateDeviceToken(

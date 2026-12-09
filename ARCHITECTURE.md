@@ -106,7 +106,7 @@
 | Path | Role |
 | --- | --- |
 | `packages/mcpfs-server/cloudflare.config.ts` | Cloudflare `cf` CLI Worker, Artifacts, Email, `AccountDO` & `DirectoryDO` config |
-| `packages/mcpfs-server/src/index.ts` | Worker router, device-token O(1) routing, `/u/:username/api/*` & email auth API |
+| `packages/mcpfs-server/src/index.ts` | Worker router, O(1) device-token routing on `/api/*` & email auth API |
 | `packages/mcpfs-server/src/account-do.ts` | Per-user `durability` Durable Object (creds, sessions, sync, RPC) |
 | `packages/mcpfs-server/src/directory-do.ts` | Global `durability` Durable Object (email ↔ username registry & login challenges) |
 | `packages/mcpfs-server/src/secrets.ts` | AES-GCM envelope encryption + Varlock-style runtime secret redaction |
