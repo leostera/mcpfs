@@ -17,6 +17,7 @@ import {
   parseAuthorizeParams,
   parseOAuthAuthCode,
   parseTokenRequestBody,
+  renderMcpEndpointHtml,
   renderOAuthConsentHtml,
   renderOAuthErrorHtml,
   renderOAuthSignInHtml,
@@ -1650,6 +1651,18 @@ async function handleMcpEndpoint(
   url: URL,
   resolveAccountStub: AccountStubResolver,
 ): Promise<Response> {
+  if (request.method === "GET") {
+    const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
+    const hasAuth = Boolean(request.headers.get("Authorization")?.trim());
+    if (!hasAuth && accept.includes("text/html")) {
+      const account = extractTenantSubdomain(url.hostname);
+      const html = renderMcpEndpointHtml({
+        endpointUrl: `${url.origin}/mcp`,
+        account,
+      });
+      return renderOAuthPage(200, html, { Vary: "Accept" });
+    }
+  }
   try {
     const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
     if (request.method !== "POST") {
@@ -1665,11 +1678,17 @@ async function handleMcpEndpoint(
   } catch (err) {
     if (err instanceof HttpError && err.status === 401) {
       return Response.json(
-        { error: err.message },
+        {
+          error: err.message,
+          resource_metadata: `${url.origin}/.well-known/oauth-protected-resource/mcp`,
+          authorization_server: `${url.origin}/.well-known/oauth-authorization-server`,
+          apps: `${url.origin}/apps`,
+        },
         {
           status: 401,
           headers: {
             "WWW-Authenticate": buildMcpWwwAuthenticateHeader(url.origin),
+            Vary: "Accept",
             ...buildMcpCorsHeaders(),
           },
         },

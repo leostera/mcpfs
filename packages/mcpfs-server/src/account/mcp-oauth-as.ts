@@ -415,6 +415,126 @@ export function buildAuthorizeRedirectUrl(
   return target.toString();
 }
 
+export function renderMcpEndpointHtml(opts: {
+  readonly endpointUrl: string;
+  readonly account: string | null;
+}): string {
+  const heading = opts.account ? `@${opts.account}'s MCP endpoint` : "mcpfs MCP endpoint";
+  const safeEndpoint = escapeHtml(opts.endpointUrl);
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeHtml(heading)} · mcpfs</title>
+<style>${OAUTH_UI_CSS}
+.ep-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  background: var(--bg);
+  margin: 0 0 16px;
+}
+.ep-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 80ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.copy-btn:active { transform: scale(0.98); }
+.copy-btn[data-copied="true"] { color: var(--ok); }
+.icon-slot { position: relative; width: 13px; height: 13px; display: inline-block; }
+.icon-slot svg {
+  position: absolute;
+  inset: 0;
+  width: 13px;
+  height: 13px;
+  transition: opacity 250ms ease-in-out, transform 250ms ease-in-out, filter 250ms ease-in-out;
+}
+.copy-btn .ic-check { opacity: 0; transform: scale(0.6); filter: blur(2px); }
+.copy-btn[data-copied="true"] .ic-copy { opacity: 0; transform: scale(0.6); filter: blur(2px); }
+.copy-btn[data-copied="true"] .ic-check { opacity: 1; transform: scale(1); filter: blur(0); }
+.cta-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 36px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: var(--primary-ink);
+  text-decoration: none;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; }
+}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <section class="card">
+    <div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>
+    <h1>${escapeHtml(heading)}</h1>
+    <p class="desc">Paste this URL into ChatGPT, Claude, Cursor, or Managed Agents — you'll be prompted to sign in automatically.</p>
+    <div class="ep-row">
+      <code class="ep-url mono" id="mcp-ep">${safeEndpoint}</code>
+      <button type="button" class="copy-btn" id="copy-ep" aria-label="Copy MCP endpoint URL">
+        <span class="icon-slot">
+          <svg class="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          <svg class="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+        </span>
+        <span id="copy-lbl">Copy</span>
+      </button>
+    </div>
+    <a class="cta-link" href="/apps">Sign in / Open Apps</a>
+  </section>
+</main>
+<script>
+(function(){
+  var btn = document.getElementById("copy-ep");
+  var lbl = document.getElementById("copy-lbl");
+  var url = document.getElementById("mcp-ep").textContent || "";
+  var t = null;
+  btn.addEventListener("click", async function(){
+    try {
+      await navigator.clipboard.writeText(url);
+      btn.setAttribute("data-copied", "true");
+      lbl.textContent = "Copied";
+      if (t) clearTimeout(t);
+      t = setTimeout(function(){ btn.removeAttribute("data-copied"); lbl.textContent = "Copy"; }, 1800);
+    } catch {}
+  });
+})();
+</script>
+</body>
+</html>`;
+}
+
 export function renderOAuthErrorHtml(title: string, message: string): string {
   return `<!doctype html>
 <html lang="en">

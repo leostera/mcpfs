@@ -113,7 +113,7 @@ describe("MCP OAuth 2.1 Protected Resource & Authorization Server", () => {
     expect(postRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(postRes.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
 
-    // Unauthenticated GET /mcp
+    // Unauthenticated GET /mcp (non-browser MCP client) -> strict 401 + WWW-Authenticate + helpful JSON
     const getRes = await handleWorkerRequest(
       new Request("https://alice.mcpfs.xyz/mcp", { method: "GET" }),
       {},
@@ -121,6 +121,28 @@ describe("MCP OAuth 2.1 Protected Resource & Authorization Server", () => {
     );
     expect(getRes.status).toBe(401);
     expect(getRes.headers.get("WWW-Authenticate")).toContain("oauth-protected-resource/mcp");
+    expect(await getRes.json()).toMatchObject({
+      resource_metadata: "https://alice.mcpfs.xyz/.well-known/oauth-protected-resource/mcp",
+      authorization_server: "https://alice.mcpfs.xyz/.well-known/oauth-authorization-server",
+      apps: "https://alice.mcpfs.xyz/apps",
+    });
+
+    // Browser GET /mcp (Accept: text/html) -> crisp HTML page with Copy URL + Open Apps
+    const browserGet = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/mcp", {
+        method: "GET",
+        headers: { Accept: "text/html,application/xhtml+xml" },
+      }),
+      {},
+      noop,
+    );
+    expect(browserGet.status).toBe(200);
+    expect(browserGet.headers.get("Content-Type")).toContain("text/html");
+    expect(browserGet.headers.get("Vary")).toBe("Accept");
+    const browserHtml = await browserGet.text();
+    expect(browserHtml).toContain("https://alice.mcpfs.xyz/mcp");
+    expect(browserHtml).toContain("ChatGPT, Claude, Cursor, or Managed Agents");
+    expect(browserHtml).toContain('href="/apps"');
 
     // OPTIONS CORS preflight
     const optRes = await handleWorkerRequest(
