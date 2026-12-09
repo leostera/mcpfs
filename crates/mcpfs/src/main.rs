@@ -30,6 +30,7 @@ use mcpfs::config::{
     default_account_url, default_mount_point, default_socket_path, is_daemon_alive, load_config,
     load_daemon_record, remove_config, resolve_server_url, save_config, validate_name,
 };
+use mcpfs::create_worker::{CreateWorkerInput, run_create_worker};
 use mcpfs::keychain::{
     MemoryTokenStore, SecretToken, TokenStore, default_token_store, token_account_for_config,
 };
@@ -103,10 +104,36 @@ struct AddCmdArgs {
     no_sync: bool,
 }
 
+#[derive(Args)]
+struct CreateWorkerCmdArgs {
+    /// Target directory to scaffold into (defaults to mcpfs-worker)
+    dir: Option<PathBuf>,
+    /// Cloudflare Worker name (defaults to directory name)
+    #[arg(long)]
+    name: Option<String>,
+    /// Custom domain for your Worker (e.g. mcpfs.example.com)
+    #[arg(long)]
+    domain: Option<String>,
+    /// Sender email address for passwordless sign-in emails
+    #[arg(long)]
+    from_email: Option<String>,
+    /// Skip interactive prompts and use flags/defaults
+    #[arg(long)]
+    non_interactive: bool,
+    /// Allow writing into a non-empty directory
+    #[arg(long)]
+    force: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Sign in with your email and mount /Volumes/mcpfs
     Setup(SetupArgs),
+    /// Scaffold a self-hosted mcpfs server
+    #[command(
+        long_about = "Scaffold a ready-to-deploy self-hosted Cloudflare Worker project for mcpfs"
+    )]
+    CreateWorker(CreateWorkerCmdArgs),
     /// Sign in to a self-hosted mcpfs server
     Login {
         server_url: String,
@@ -207,6 +234,18 @@ async fn main() {
 async fn dispatch(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Setup(args) => cmd_setup(args).await,
+        Commands::CreateWorker(args) => {
+            run_create_worker(CreateWorkerInput {
+                dir: args.dir,
+                name: args.name,
+                domain: args.domain,
+                from_email: args.from_email,
+                non_interactive: args.non_interactive,
+                force: args.force,
+            })
+            .await?;
+            Ok(())
+        }
         Commands::Login {
             server_url,
             access,

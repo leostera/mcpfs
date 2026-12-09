@@ -1,6 +1,7 @@
 pub mod auth_flow;
 pub mod client;
 pub mod config;
+pub mod create_worker;
 pub mod daemon;
 pub mod fs;
 pub mod gitrepo;

@@ -916,7 +916,8 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
     let xdg = TempDir::new().unwrap();
     let bin = env!("CARGO_BIN_EXE_mcpfs");
 
-    // 1. Verify `mcpfs --help` has zero infrastructure jargon
+    // 1. Verify `mcpfs --help` has zero infrastructure jargon (except the explicit
+    //    `create-worker` self-hosting subcommand name itself).
     let help = Command::new(bin).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout).to_ascii_lowercase();
@@ -928,7 +929,6 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
         "keychain",
         "launchagent",
         "mcpfsd",
-        "worker",
     ] {
         assert!(
             !help_text.contains(forbidden),
@@ -936,6 +936,12 @@ async fn cli_setup_end_to_end_existing_user_via_loopback_click_and_clean_help() 
             String::from_utf8_lossy(&help.stdout)
         );
     }
+    let help_without_create_worker = help_text.replace("create-worker", "");
+    assert!(
+        !help_without_create_worker.contains("worker"),
+        "help output must not mention \"worker\" outside create-worker:\n{}",
+        String::from_utf8_lossy(&help.stdout)
+    );
 
     // 2. Run `mcpfs setup` with /dev/null stdin and complete via 1-click loopback callback
     let callbacks = srv.seen_callbacks.clone();
