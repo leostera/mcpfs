@@ -22,8 +22,9 @@ as ordinary local files under `/Volumes/mcpfs/`.
     └── <task>/
 ```
 
-If `/Volumes/mcpfs` is not present, check `mcpfs status` or ask the user to run
-`mcpfs setup`.
+If `/Volumes/mcpfs` is not present, check `mcpfs status` or ask the user to
+install the CLI globally (`npm install -g mcpfs-cli` or `cargo install mcpfs`)
+and run `mcpfs setup`.
 
 ## Workflow
 
@@ -84,15 +85,18 @@ and hyphens for workspace names.
 
 ## CLI reference
 
+Install globally with `npm install -g mcpfs-cli` or `cargo install mcpfs`.
+
 ```text
-mcpfs setup [--no-mount] [--no-skill]       Sign in and mount /Volumes/mcpfs
-mcpfs add <name> <url> [--auth] [--header]  Connect an MCP server
-mcpfs ls                                    List connected MCP servers
-mcpfs rm <name>                             Disconnect an MCP server
-mcpfs sync                                  Sync servers and update /Volumes/mcpfs
-mcpfs status                                Show mount, account, and workspaces
-mcpfs workspace ls | create | rm            Manage workspaces
-mcpfs skill [--install]                     Print or install this agent skill
+mcpfs setup [--no-mount] [--no-skill] [--no-migrate]  Sign in and mount /Volumes/mcpfs
+mcpfs migrate [--dry-run] [--yes] [--from <path>]     Import MCP servers from editor configs
+mcpfs add <name> <url> [--auth] [--header]            Connect an MCP server
+mcpfs ls                                              List connected MCP servers
+mcpfs rm <name>                                       Disconnect an MCP server
+mcpfs sync                                            Sync servers and update /Volumes/mcpfs
+mcpfs status                                          Show mount, account, and workspaces
+mcpfs workspace ls | create | rm                      Manage workspaces
+mcpfs skill [--install]                               Print or install this agent skill
 ```
 
 If a newly added server is missing or a tool signature changed, run `mcpfs sync`.

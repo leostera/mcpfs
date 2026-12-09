@@ -1,4 +1,5 @@
 mod cli_daemon;
+mod cli_migrate;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +18,7 @@ use cli_daemon::{
     cmd_daemon_stop, cmd_logs, cmd_status, ensure_daemon_running, ensure_mountpoint_dir,
     install_launch_agent, notify_daemon_refresh, stop_running_daemon_quiet,
 };
+use cli_migrate::{MigrateArgs, cmd_migrate, maybe_offer_setup_migration};
 use mcpfs::auth_flow::{
     CallbackHandoff, LoopbackAuthListener, McpAuthPollConfig, McpAuthPollOutcome, StdinLineReader,
     poll_mcp_auth_status, wait_for_auth_code,
@@ -80,6 +82,9 @@ struct SetupArgs {
     /// Skip installing the agent skill
     #[arg(long)]
     no_skill: bool,
+    /// Skip scanning local MCP configs for servers to import
+    #[arg(long)]
+    no_migrate: bool,
     /// Force email sign-in even if a valid saved session already exists
     #[arg(long)]
     reauth: bool,
@@ -152,6 +157,8 @@ enum Commands {
     },
     /// Connect an MCP server
     Add(AddCmdArgs),
+    /// Discover and migrate existing MCP servers from local editor configs
+    Migrate(MigrateArgs),
     /// Disconnect an MCP server
     #[command(alias = "remove")]
     Rm { name: String },
@@ -267,6 +274,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             .await
         }
         Commands::Add(args) => cmd_add(args).await,
+        Commands::Migrate(args) => cmd_migrate(args).await,
         Commands::Rm { name } => cmd_remove(&name).await,
         Commands::Ls => cmd_list().await,
         Commands::Sync { async_mode } => cmd_sync(async_mode).await,
@@ -586,6 +594,7 @@ async fn finalize_setup_mount(
     cfg: &CliConfig,
     target_mount: &Path,
     no_launchagent: bool,
+    no_migrate: bool,
     servers: &[AuthServerEntry],
 ) -> Result<()> {
     ensure_mountpoint_dir(target_mount)?;
@@ -613,27 +622,31 @@ async fn finalize_setup_mount(
             "Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
             target_mount.display()
         ));
-        ui.remark(&format!("Dashboard: {dashboard_url}"));
-        ui.outro("You're all set! Run `mcpfs add <name> <url>` to connect your first server.");
-        return Ok(());
-    }
-    let noun = if server_names.len() == 1 {
-        "server"
     } else {
-        "servers"
-    };
-    spinner.stop_success(&format!(
-        "Mounted {} ({} {} ready: {})",
-        target_mount.display(),
-        server_names.len(),
-        noun,
-        server_names.join(", ")
-    ));
+        let noun = if server_names.len() == 1 {
+            "server"
+        } else {
+            "servers"
+        };
+        spinner.stop_success(&format!(
+            "Mounted {} ({} {} ready: {})",
+            target_mount.display(),
+            server_names.len(),
+            noun,
+            server_names.join(", ")
+        ));
+    }
     ui.remark(&format!("Dashboard: {dashboard_url}"));
-    ui.outro(&format!(
-        "You're all set — explore {}/servers",
-        target_mount.display()
-    ));
+
+    let migrated = maybe_offer_setup_migration(ui, cfg, no_migrate).await;
+    if server_names.is_empty() && migrated.is_empty() {
+        ui.outro("You're all set! Run `mcpfs add <name> <url>` to connect your first server.");
+    } else {
+        ui.outro(&format!(
+            "You're all set — explore {}/servers",
+            target_mount.display()
+        ));
+    }
     Ok(())
 }
 
@@ -808,7 +821,15 @@ async fn try_reuse_existing_session(
         .await
         .map(|r| r.servers.into_iter().map(AuthServerEntry::Named).collect())
         .unwrap_or_default();
-    finalize_setup_mount(ui, &cfg, &target_mount, args.no_launchagent, &servers).await?;
+    finalize_setup_mount(
+        ui,
+        &cfg,
+        &target_mount,
+        args.no_launchagent,
+        args.no_migrate,
+        &servers,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -881,6 +902,7 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         &session.cfg,
         &session.target_mount,
         args.no_launchagent,
+        args.no_migrate,
         &session.servers,
     )
     .await
@@ -1030,7 +1052,7 @@ async fn cmd_login(
     Ok(())
 }
 
-fn open_url_in_browser(url: &str) {
+pub(crate) fn open_url_in_browser(url: &str) {
     if std::env::var_os("MCPFS_NO_BROWSER").is_some()
         || std::env::var_os("SSH_CONNECTION").is_some()
         || std::env::var_os("SSH_TTY").is_some()
@@ -1056,7 +1078,7 @@ fn open_url_in_browser(url: &str) {
     }
 }
 
-fn mcp_auth_poll_interval() -> Duration {
+pub(crate) fn mcp_auth_poll_interval() -> Duration {
     std::env::var("MCPFS_AUTH_POLL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -1212,7 +1234,7 @@ enum CfAccessMethod {
     CloudflaredLogin,
 }
 
-fn collect_cf_access_headers(
+pub(crate) fn collect_cf_access_headers(
     ui: CliUi,
     name: &str,
     mcp_url: &str,
