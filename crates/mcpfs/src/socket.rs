@@ -220,7 +220,7 @@ async fn route_socket_request(
             Ok(rpc_req) if !rpc_req.server.is_empty() && !rpc_req.tool.is_empty() => {
                 match rpc.call_rpc(&rpc_req).await {
                     Ok(resp) => resp,
-                    Err(e) => json_error_response(502, &e.to_string()),
+                    Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
                 }
             }
             Ok(_) => json_error_response(400, "server and tool are required"),

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { CuratedAppEntry } from "../../src/account/catalog/types";
+import { SvgIcon } from "./SvgIcon";
 
 interface AppLogoProps {
   readonly curated?: CuratedAppEntry;
@@ -50,9 +51,8 @@ export function AppLogo({
       className={`app-icon-badge${sizeClass}`}
       style={color ? { backgroundColor: color, color: "#ffffff" } : undefined}
       aria-hidden="true"
-      dangerouslySetInnerHTML={svg ? { __html: svg } : undefined}
     >
-      {svg ? undefined : title.slice(0, 2).toUpperCase()}
+      <SvgIcon svg={svg} fallback={title.slice(0, 2).toUpperCase()} />
     </span>
   );
 }
