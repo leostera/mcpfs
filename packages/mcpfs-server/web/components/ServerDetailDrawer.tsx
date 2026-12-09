@@ -23,6 +23,7 @@ import {
 import { useEffect, useState, type FormEvent } from "react";
 import {
   suggestNextConnectionAlias,
+  type AppCategoryId,
   type CuratedAppEntry,
 } from "../../src/account/apps-catalog";
 import {
@@ -41,7 +42,7 @@ export interface AppCardModel {
   readonly url: string;
   readonly normalizedUrl: string;
   readonly host: string;
-  readonly category: "developer" | "productivity" | "design" | "ai-data" | "custom";
+  readonly category: AppCategoryId | "custom";
   readonly curated?: CuratedAppEntry;
   readonly connections: readonly ServerInfo[];
 }
@@ -143,6 +144,7 @@ export function ServerDetailDrawer({
   const [clientCredServer, setClientCredServer] = useState<string | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+  const [bearerToken, setBearerToken] = useState("");
 
   useEffect(() => {
     setError(null);
@@ -151,20 +153,29 @@ export function ServerDetailDrawer({
     setClientCredServer(null);
     setClientId("");
     setClientSecret("");
+    setBearerToken("");
     if (app) {
       setProfileAlias(suggestNextConnectionAlias(app.baseName, allServerNames));
     }
   }, [app, allServerNames]);
 
-  async function connectAlias(alias: string, targetUrl: string) {
+  async function connectAlias(alias: string, targetUrl: string, apiKey?: string) {
     setError(null);
     setBusyAction(`connect:${alias}`);
+    const trimmedKey = apiKey?.trim() ?? "";
+    const authHeader =
+      trimmedKey.length === 0
+        ? undefined
+        : /^Bearer\s+/i.test(trimmedKey)
+          ? trimmedKey
+          : `Bearer ${trimmedKey}`;
     try {
       const res = await apiRequest<UpsertServerResponse>(
         "POST",
         `/api/servers/${encodeURIComponent(alias)}`,
         {
           url: targetUrl,
+          ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
           sync: true,
           returnTo: "/mcp_servers",
         },
@@ -179,6 +190,7 @@ export function ServerDetailDrawer({
         return;
       }
       setAddingProfile(false);
+      setBearerToken("");
       await onRefresh(`Connected ${alias}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect server");
@@ -311,19 +323,53 @@ export function ServerDetailDrawer({
 
               {app.connections.length === 0 ? (
                 <div className="drawer-empty-connect">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      connectAlias(
-                        suggestNextConnectionAlias(app.baseName, allServerNames),
-                        app.url,
-                      )
-                    }
-                  >
-                    {busyAction?.startsWith("connect:") ? "Connecting…" : `Connect ${app.title}`}
-                  </button>
+                  {app.curated?.auth === "bearer" ? (
+                    <form
+                      className="form-stack"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void connectAlias(
+                          suggestNextConnectionAlias(app.baseName, allServerNames),
+                          app.url,
+                          bearerToken,
+                        );
+                      }}
+                    >
+                      <label className="field-group">
+                        <span className="field-label">API key / Bearer token</span>
+                        <input
+                          className="field-input mono"
+                          type="password"
+                          required
+                          placeholder="Bearer … or API token"
+                          value={bearerToken}
+                          onChange={(e) => setBearerToken(e.target.value)}
+                          autoFocus
+                        />
+                      </label>
+                      <button
+                        type="submit"
+                        className="btn-primary"
+                        disabled={busyAction !== null}
+                      >
+                        {busyAction?.startsWith("connect:") ? "Connecting…" : `Connect ${app.title}`}
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        connectAlias(
+                          suggestNextConnectionAlias(app.baseName, allServerNames),
+                          app.url,
+                        )
+                      }
+                    >
+                      {busyAction?.startsWith("connect:") ? "Connecting…" : `Connect ${app.title}`}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="profiles-section">
@@ -477,7 +523,7 @@ export function ServerDetailDrawer({
                       onSubmit={(e) => {
                         e.preventDefault();
                         const alias = profileAlias.trim();
-                        if (alias) void connectAlias(alias, app.url);
+                        if (alias) void connectAlias(alias, app.url, bearerToken);
                       }}
                     >
                       <label className="field-group">
@@ -492,6 +538,19 @@ export function ServerDetailDrawer({
                           autoFocus
                         />
                       </label>
+                      {app.curated?.auth === "bearer" ? (
+                        <label className="field-group">
+                          <span className="field-label">API key / Bearer token</span>
+                          <input
+                            className="field-input mono"
+                            type="password"
+                            required
+                            placeholder="Bearer … or API token"
+                            value={bearerToken}
+                            onChange={(e) => setBearerToken(e.target.value)}
+                          />
+                        </label>
+                      ) : null}
                       <div className="add-profile-actions">
                         <button
                           type="button"

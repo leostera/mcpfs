@@ -25,11 +25,26 @@ interface McpServersPageProps {
   readonly onClearQueryBanner: () => void;
 }
 
+const CATEGORY_LABEL_BY_ID: Readonly<Record<string, string>> = Object.fromEntries(
+  APP_CATEGORIES.map((c) => [c.id, c.label.toLowerCase()]),
+);
+
+function authModeLabel(auth: "oauth" | "instant" | "bearer" | undefined): string {
+  if (auth === "instant") return "Instant";
+  if (auth === "bearer") return "API Key";
+  return "OAuth";
+}
+
 function matchesModelQuery(model: AppCardModel, q: string): boolean {
+  const categoryLabel = CATEGORY_LABEL_BY_ID[model.category] ?? model.category;
+  const authLabel = authModeLabel(model.curated?.auth).toLowerCase();
   if (
     model.title.toLowerCase().includes(q) ||
+    model.baseName.toLowerCase().includes(q) ||
     model.description.toLowerCase().includes(q) ||
-    model.host.toLowerCase().includes(q)
+    model.host.toLowerCase().includes(q) ||
+    categoryLabel.includes(q) ||
+    authLabel.includes(q)
   ) {
     return true;
   }
@@ -137,10 +152,15 @@ export function McpServersPage({
     const map: Record<CategoryFilter, number> = {
       all: allModels.length,
       connected: 0,
+      cloud: 0,
+      observability: 0,
       developer: 0,
+      "ai-data": 0,
       productivity: 0,
       design: 0,
-      "ai-data": 0,
+      comms: 0,
+      finance: 0,
+      security: 0,
       custom: 0,
     };
     for (const model of allModels) {
@@ -353,9 +373,7 @@ export function McpServersPage({
                         {totalTools} {totalTools === 1 ? "tool" : "tools"}
                       </span>
                     ) : (
-                      <span className="app-card-auth">
-                        {model.curated?.auth === "instant" ? "Instant" : "OAuth"}
-                      </span>
+                      <span className="app-card-auth">{authModeLabel(model.curated?.auth)}</span>
                     )}
                   </div>
                 </button>

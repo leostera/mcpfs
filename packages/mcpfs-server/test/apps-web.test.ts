@@ -6,9 +6,12 @@ vi.mock("cloudflare:workers", () => ({
 }));
 
 import {
+  APP_CATEGORIES,
+  buildCatalogServerUrl,
   CURATED_MCP_APPS,
   findCuratedAppByUrl,
   normalizeMcpUrl,
+  serializeCatalogForClient,
   suggestNextConnectionAlias,
 } from "../src/account/apps-catalog";
 import { runAuditedRpcCall } from "../src/account/repos";
@@ -451,7 +454,51 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(loginSpaRes.headers.get("Content-Type")).toContain("text/html");
     expect(loginSpaRes.headers.get("Cache-Control")).toBe("no-store");
 
-    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(8);
+    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(150);
+  });
+
+  it("maintains a deduplicated, well-formed remote MCP catalog across all categories", () => {
+    const validCategories = new Set(APP_CATEGORIES.map((c) => c.id));
+    const categoryCounts = new Map<string, number>();
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+    const seenUrls = new Set<string>();
+
+    for (const entry of CURATED_MCP_APPS) {
+      expect(seenIds.has(entry.id), `duplicate id ${entry.id}`).toBe(false);
+      seenIds.add(entry.id);
+
+      expect(seenNames.has(entry.name), `duplicate name ${entry.name}`).toBe(false);
+      seenNames.add(entry.name);
+
+      expect(validCategories.has(entry.category), `invalid category ${entry.category}`).toBe(true);
+      categoryCounts.set(entry.category, (categoryCounts.get(entry.category) ?? 0) + 1);
+
+      expect(entry.host, `host for ${entry.id}`).toMatch(/^[a-z0-9.-]+\.[a-z]{2,}$/);
+      expect(entry.path.startsWith("/"), `path for ${entry.id} must start with /`).toBe(true);
+      expect(["oauth", "instant", "bearer"]).toContain(entry.auth);
+      expect(entry.description.trim().length, `description for ${entry.id}`).toBeGreaterThan(10);
+      expect(entry.description.length, `description length for ${entry.id}`).toBeLessThanOrEqual(120);
+      expect(entry.description.includes("\n"), `single-line description for ${entry.id}`).toBe(false);
+      expect(entry.iconSvg.startsWith("<svg "), `iconSvg for ${entry.id}`).toBe(true);
+
+      const url = buildCatalogServerUrl(entry);
+      const parsed = new URL(url);
+      expect(parsed.protocol).toBe("https:");
+
+      const norm = normalizeMcpUrl(url);
+      expect(seenUrls.has(norm), `duplicate normalized URL ${norm} (${entry.id})`).toBe(false);
+      seenUrls.add(norm);
+    }
+
+    for (const cat of APP_CATEGORIES) {
+      expect(categoryCounts.get(cat.id) ?? 0, `category ${cat.id} should be populated`).toBeGreaterThanOrEqual(5);
+    }
+
+    expect(findCuratedAppByUrl("https://mcp.stripe.com")?.id).toBe("stripe");
+    expect(findCuratedAppByUrl("https://mcp.stripe.com/")?.id).toBe("stripe");
+    expect(findCuratedAppByUrl("https://mcp.vercel.com")?.id).toBe("vercel");
+    expect(serializeCatalogForClient().length).toBe(CURATED_MCP_APPS.length);
   });
 
   it("normalizes upstream MCP URLs for multi-connection grouping, suggests aliases, and serves /api/servers/:name/tools", async () => {
