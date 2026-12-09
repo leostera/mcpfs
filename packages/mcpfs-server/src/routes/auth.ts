@@ -86,7 +86,7 @@ function oauthHtmlResponse(
       "Content-Type": "text/html; charset=utf-8",
       "Set-Cookie": setCookie,
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
     },
   });
 }
@@ -313,7 +313,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
       },
     });
   });

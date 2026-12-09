@@ -439,15 +439,19 @@ export function renderOAuthResultHtml(params: {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>${safeTitle} — mcpfs</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <style>
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f9fafb; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
       main { max-width: 440px; margin: 16px; padding: 32px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
+      .brand { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; font-weight: 600; font-size: 14px; }
+      .brand img { width: 22px; height: 22px; border-radius: 5px; display: block; }
       h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; color: ${accent}; }
       p { margin: 0; color: #4b5563; font-size: 14px; line-height: 1.5; }
     </style>
   </head>
   <body>
     <main>
+      <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" /><span>mcpfs</span></div>
       <h1>${safeTitle}</h1>
       <p>${safeMessage}</p>
     </main>

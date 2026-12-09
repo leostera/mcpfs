@@ -456,6 +456,7 @@ export function renderMcpEndpointHtml(opts: {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${escapeHtml(heading)} · mcpfs</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <style>${OAUTH_UI_CSS}
 .ep-row {
   display: flex;
@@ -527,7 +528,7 @@ export function renderMcpEndpointHtml(opts: {
 <body>
 <main class="wrap">
   <section class="card">
-    <div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>
+    <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>
     <h1>${escapeHtml(heading)}</h1>
     <p class="desc">Paste this URL into ChatGPT, Claude, Cursor, or Managed Agents — you'll be prompted to sign in automatically.</p>
     <div class="ep-row">
@@ -571,12 +572,13 @@ export function renderOAuthErrorHtml(title: string, message: string): string {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${escapeHtml(title)} · mcpfs</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <style>${OAUTH_UI_CSS}</style>
 </head>
 <body>
 <main class="wrap">
   <section class="card">
-    <div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>
+    <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>
     <h1>${escapeHtml(title)}</h1>
     <p class="desc">${escapeHtml(message)}</p>
     <p class="hint">Close this tab and retry connecting from your MCP client.</p>
@@ -632,12 +634,13 @@ export function renderOAuthConsentHtml(opts: {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Authorize ${escapeHtml(opts.client.clientName)} · mcpfs</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <style>${OAUTH_UI_CSS}</style>
 </head>
 <body>
 <main class="wrap">
   <section class="card">
-    <div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>
+    <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>
     <h1>Allow ${escapeHtml(opts.client.clientName)} to connect?</h1>
     <p class="desc">
       <strong>${escapeHtml(opts.client.clientName)}</strong> (<span class="mono">${escapeHtml(redirectHost)}</span>)
@@ -706,6 +709,7 @@ export function renderOAuthSignInHtml(opts: {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${pageTitle}</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <style>${OAUTH_UI_CSS}</style>
 </head>
 <body>
@@ -750,7 +754,7 @@ export function renderOAuthSignInHtml(opts: {
   }
   function render(){
     var errHtml = st.err ? '<div class="alert err">' + esc(st.err) + '</div>' : '';
-    var header = '<div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>';
+    var header = '<div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" class="brand-logo" /><span>mcpfs</span></div>';
     if (st.step === "email") {
       var heading = boot.clientName ? ('Sign in to authorize ' + esc(boot.clientName)) : 'Sign in / Get started';
       var subtitle = boot.clientName
@@ -886,7 +890,7 @@ body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink); -
 .wrap { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
 .card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--hair); border-radius: 14px; padding: 26px; }
 .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.02em; }
-.brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--primary); color: var(--primary-ink); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+.brand-logo { width: 22px; height: 22px; display: block; flex-shrink: 0; border-radius: 5px; }
 h1 { margin: 14px 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.025em; }
 .desc { margin: 0 0 12px; font-size: 13.5px; color: var(--ink-2); line-height: 1.5; }
 .hint { margin: 0 0 16px; font-size: 12.5px; color: var(--ink-3); line-height: 1.45; }

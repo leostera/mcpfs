@@ -586,9 +586,12 @@ export function renderAuthClickHtml(code: string): string {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>mcpfs sign-in code</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <style>
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f9fafb; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
       main { max-width: 420px; margin: 16px; padding: 32px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; text-align: center; }
+      .brand { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; font-weight: 600; font-size: 14px; }
+      .brand img { width: 22px; height: 22px; border-radius: 5px; display: block; }
       h1 { margin: 0 0 12px; font-size: 20px; font-weight: 600; }
       p { margin: 0 0 20px; color: #4b5563; font-size: 14px; line-height: 1.5; }
       .code { display: inline-block; padding: 14px 24px; background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; font-weight: 700; letter-spacing: 6px; user-select: all; }
@@ -596,6 +599,7 @@ export function renderAuthClickHtml(code: string): string {
   </head>
   <body>
     <main>
+      <div class="brand"><img src="/favicon.svg" width="22" height="22" alt="" /><span>mcpfs</span></div>
       <h1>Your mcpfs sign-in code</h1>
       <p>Paste this code into your terminal to finish signing in.</p>
       <div class="code">${safeCode}</div>
