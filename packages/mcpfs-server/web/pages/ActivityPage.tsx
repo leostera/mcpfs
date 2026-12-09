@@ -149,6 +149,121 @@ function sessionKindLabel(kind: SessionKind | undefined): {
   return { label: "CLI", icon: LaptopIcon };
 }
 
+function ActivityDesktopTable({
+  calls,
+  onNavigate,
+}: {
+  readonly calls: readonly AuditEntry[];
+  readonly onNavigate: (to: string, opts?: { replace?: boolean }) => void;
+}) {
+  return (
+    <div className="list-surface activity-table-wrap">
+      <table className="activity-table">
+        <thead>
+          <tr>
+            <th scope="col" className="activity-col-status">Status</th>
+            <th scope="col" className="activity-col-tool">Tool</th>
+            <th scope="col" className="activity-col-server">Server</th>
+            <th scope="col" className="activity-col-device">Device</th>
+            <th scope="col" className="activity-col-source">Source</th>
+            <th scope="col" className="activity-col-location">Location</th>
+            <th scope="col" className="activity-col-num">Duration</th>
+            <th scope="col" className="activity-col-time">Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {calls.map((entry) => {
+            const detailHref = `/activity/${encodeURIComponent(entry.id)}`;
+            const kind = sessionKindLabel(entry.sessionKind);
+            const KindIcon = kind?.icon;
+            const deviceLabel = formatAuditDeviceLabel(entry.deviceName);
+            const sourceLabel = entry.agentName ?? entry.agentId ?? kind?.label ?? "—";
+            return (
+              <tr
+                key={entry.id}
+                className="activity-tr"
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                    return;
+                  }
+                  onNavigate(detailHref);
+                }}
+              >
+                <td className="activity-col-status">
+                  <span
+                    className={`activity-status-pill ${entry.isError ? "activity-status-err" : "activity-status-ok"}`}
+                    title={entry.isError ? "Failed" : "Succeeded"}
+                  >
+                    <span
+                      className={`audit-dot ${entry.isError ? "audit-dot-err" : "audit-dot-ok"}`}
+                      aria-hidden="true"
+                    />
+                    <span>{entry.isError ? "ERR" : "OK"}</span>
+                  </span>
+                </td>
+                <td className="activity-col-tool">
+                  <a
+                    href={detailHref}
+                    className="activity-cell-link mono"
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                        return;
+                      }
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onNavigate(detailHref);
+                    }}
+                  >
+                    {entry.tool}
+                  </a>
+                </td>
+                <td className="activity-col-server">
+                  <span className="audit-chip audit-chip-server mono">{entry.server}</span>
+                </td>
+                <td className="activity-col-device" title={deviceLabel}>
+                  <span className="activity-cell-ellipsis">{deviceLabel}</span>
+                </td>
+                <td className="activity-col-source" title={sourceLabel}>
+                  {entry.agentName || entry.agentId ? (
+                    <span className="audit-chip audit-chip-agent">
+                      <BotIcon size={11} aria-hidden="true" />
+                      <span>{entry.agentName ?? entry.agentId}</span>
+                    </span>
+                  ) : kind && KindIcon ? (
+                    <span className={`kind-badge kind-${entry.sessionKind} audit-kind-chip`}>
+                      <KindIcon size={11} aria-hidden="true" />
+                      <span>{kind.label}</span>
+                    </span>
+                  ) : (
+                    <span className="activity-cell-muted">—</span>
+                  )}
+                </td>
+                <td className="activity-col-location" title={entry.location ?? undefined}>
+                  {entry.location ? (
+                    <span className="activity-cell-ellipsis">{entry.location}</span>
+                  ) : (
+                    <span className="activity-cell-muted">—</span>
+                  )}
+                </td>
+                <td className="activity-col-num mono">{entry.durationMs}ms</td>
+                <td className="activity-col-time">
+                  <time
+                    dateTime={entry.at}
+                    title={formatExactTimestamp(entry.at)}
+                    className="audit-rel-time"
+                  >
+                    {formatRelativeTime(entry.at)}
+                  </time>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
   const [calls, setCalls] = useState<readonly AuditEntry[]>(() => activitySwrCache.get() ?? []);
   const [loading, setLoading] = useState(() => activitySwrCache.get() === undefined);
@@ -234,7 +349,7 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
   const hasActiveFilter = query.trim().length > 0 || serverFilter.length > 0;
 
   return (
-    <section className="page-container" aria-label="Activity">
+    <section className="page-container activity-page" aria-label="Activity">
       <div className="page-head">
         <h1 className="page-title">Activity</h1>
       </div>
@@ -325,76 +440,80 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
           ) : null}
         </div>
       ) : (
-        <div className="list-surface activity-list">
-          {filteredCalls.map((entry) => {
-            const detailHref = `/activity/${encodeURIComponent(entry.id)}`;
-            const kind = sessionKindLabel(entry.sessionKind);
-            const KindIcon = kind?.icon;
-            const deviceLabel = formatAuditDeviceLabel(entry.deviceName);
-            return (
-              <a
-                key={entry.id}
-                href={detailHref}
-                className="audit-row audit-row-link"
-                onClick={(e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                  e.preventDefault();
-                  onNavigate(detailHref);
-                }}
-              >
-                <div className="audit-row-top">
-                  <div className="audit-row-title-wrap">
-                    <span
-                      className={`audit-dot ${entry.isError ? "audit-dot-err" : "audit-dot-ok"}`}
-                      title={entry.isError ? "Failed" : "Succeeded"}
-                      aria-label={entry.isError ? "Failed" : "Succeeded"}
-                    />
-                    <span className="audit-tool mono">
-                      {entry.server}.{entry.tool}
-                    </span>
-                  </div>
-                  <div className="audit-row-timing">
-                    <span className="mono">{entry.durationMs}ms</span>
-                    <time
-                      dateTime={entry.at}
-                      title={formatExactTimestamp(entry.at)}
-                      className="audit-rel-time"
-                    >
-                      {formatRelativeTime(entry.at)}
-                    </time>
-                    <ChevronRightIcon size={14} aria-hidden="true" className="audit-chevron" />
-                  </div>
-                </div>
+        <>
+          <ActivityDesktopTable calls={filteredCalls} onNavigate={onNavigate} />
 
-                <div className="audit-row-chips">
-                  <span className="audit-chip audit-chip-server mono">
-                    <ServerIcon size={11} aria-hidden="true" />
-                    <span>{entry.server}</span>
-                  </span>
-                  <span className="audit-chip audit-chip-device" title={deviceLabel}>
-                    <LaptopIcon size={11} aria-hidden="true" />
-                    <span>{deviceLabel}</span>
-                  </span>
-                  {entry.agentName || entry.agentId ? (
-                    <span className="audit-chip audit-chip-agent">
-                      <BotIcon size={11} aria-hidden="true" />
-                      <span>{entry.agentName ?? entry.agentId}</span>
+          <div className="list-surface activity-list activity-mobile-list">
+            {filteredCalls.map((entry) => {
+              const detailHref = `/activity/${encodeURIComponent(entry.id)}`;
+              const kind = sessionKindLabel(entry.sessionKind);
+              const KindIcon = kind?.icon;
+              const deviceLabel = formatAuditDeviceLabel(entry.deviceName);
+              return (
+                <a
+                  key={entry.id}
+                  href={detailHref}
+                  className="audit-row audit-row-link"
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                    e.preventDefault();
+                    onNavigate(detailHref);
+                  }}
+                >
+                  <div className="audit-row-top">
+                    <div className="audit-row-title-wrap">
+                      <span
+                        className={`audit-dot ${entry.isError ? "audit-dot-err" : "audit-dot-ok"}`}
+                        title={entry.isError ? "Failed" : "Succeeded"}
+                        aria-label={entry.isError ? "Failed" : "Succeeded"}
+                      />
+                      <span className="audit-tool mono">
+                        {entry.server}.{entry.tool}
+                      </span>
+                    </div>
+                    <div className="audit-row-timing">
+                      <span className="mono">{entry.durationMs}ms</span>
+                      <time
+                        dateTime={entry.at}
+                        title={formatExactTimestamp(entry.at)}
+                        className="audit-rel-time"
+                      >
+                        {formatRelativeTime(entry.at)}
+                      </time>
+                      <ChevronRightIcon size={14} aria-hidden="true" className="audit-chevron" />
+                    </div>
+                  </div>
+
+                  <div className="audit-row-chips">
+                    <span className="audit-chip audit-chip-server mono">
+                      <ServerIcon size={11} aria-hidden="true" />
+                      <span>{entry.server}</span>
                     </span>
-                  ) : null}
-                  {kind && KindIcon ? (
-                    <span className={`kind-badge kind-${entry.sessionKind} audit-kind-chip`}>
-                      <KindIcon size={11} aria-hidden="true" />
-                      <span>{kind.label}</span>
+                    <span className="audit-chip audit-chip-device" title={deviceLabel}>
+                      <LaptopIcon size={11} aria-hidden="true" />
+                      <span>{deviceLabel}</span>
                     </span>
-                  ) : null}
-                  {entry.isError ? (
-                    <span className="audit-chip audit-chip-err">Failed</span>
-                  ) : null}
-                </div>
-              </a>
-            );
-          })}
-        </div>
+                    {entry.agentName || entry.agentId ? (
+                      <span className="audit-chip audit-chip-agent">
+                        <BotIcon size={11} aria-hidden="true" />
+                        <span>{entry.agentName ?? entry.agentId}</span>
+                      </span>
+                    ) : null}
+                    {kind && KindIcon ? (
+                      <span className={`kind-badge kind-${entry.sessionKind} audit-kind-chip`}>
+                        <KindIcon size={11} aria-hidden="true" />
+                        <span>{kind.label}</span>
+                      </span>
+                    ) : null}
+                    {entry.isError ? (
+                      <span className="audit-chip audit-chip-err">Failed</span>
+                    ) : null}
+                  </div>
+                </a>
+              );
+            })}
+          </div>
+        </>
       )}
     </section>
   );

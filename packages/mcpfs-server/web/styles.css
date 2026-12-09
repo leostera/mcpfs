@@ -1440,6 +1440,161 @@ body,
   flex-shrink: 0;
 }
 
+.activity-page {
+  max-width: 1180px;
+}
+
+.activity-table-wrap {
+  overflow-x: auto;
+}
+
+.activity-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  text-align: left;
+  table-layout: fixed;
+}
+
+.activity-table thead th {
+  padding: 9px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--hair);
+  background: var(--surface-subtle);
+  white-space: nowrap;
+}
+
+.activity-tr {
+  border-bottom: 1px solid var(--hair);
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.activity-tr:last-child {
+  border-bottom: 0;
+}
+
+.activity-tr:hover {
+  background: var(--surface-hover);
+}
+
+.activity-table tbody td {
+  padding: 8px 12px;
+  vertical-align: middle;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.activity-col-status {
+  width: 76px;
+}
+
+.activity-col-tool {
+  width: 24%;
+}
+
+.activity-col-server {
+  width: 13%;
+}
+
+.activity-col-device {
+  width: 16%;
+}
+
+.activity-col-source {
+  width: 13%;
+}
+
+.activity-col-location {
+  width: 14%;
+  color: var(--ink-2);
+}
+
+.activity-col-num {
+  width: 82px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+.activity-col-time {
+  width: 96px;
+  text-align: right;
+  color: var(--ink-3);
+}
+
+.activity-table thead th.activity-col-num,
+.activity-table thead th.activity-col-time {
+  text-align: right;
+}
+
+.activity-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.activity-status-pill .audit-dot {
+  margin-top: 0;
+}
+
+.activity-status-ok {
+  color: var(--ok);
+}
+
+.activity-status-err {
+  color: var(--err);
+}
+
+.activity-cell-link {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 12.5px;
+  text-decoration: none;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.activity-cell-link:hover {
+  text-decoration: underline;
+}
+
+.activity-cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+}
+
+.activity-cell-muted {
+  color: var(--ink-3);
+}
+
+.activity-mobile-list {
+  display: none;
+}
+
+@media (max-width: 799px) {
+  .activity-table-wrap {
+    display: none;
+  }
+
+  .activity-mobile-list {
+    display: block;
+  }
+}
+
 .activity-list {
   overflow: hidden;
 }
