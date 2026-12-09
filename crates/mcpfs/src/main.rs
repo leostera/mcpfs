@@ -1338,6 +1338,17 @@ async fn submit_add_server(
         }
     };
 
+    finish_add_server_response(ui, client, cfg, args, !headers.is_empty(), &res).await
+}
+
+async fn finish_add_server_response(
+    ui: CliUi,
+    client: &ApiClient,
+    cfg: &CliConfig,
+    args: &AddCmdArgs,
+    sent_headers: bool,
+    res: &mcpfs::client::AddServerResponse,
+) -> Result<()> {
     if res.needs_oauth_client() && res.clean_sign_in_url().is_none() {
         let srv_name = res
             .server
@@ -1374,7 +1385,11 @@ async fn submit_add_server(
         return handle_pending_server_sign_in(ui, client, cfg, pending).await;
     }
 
-    let (srv_name, srv_url, has_headers) = match res.server.as_ref().and_then(mcpfs::client::ServerRef::info) {
+    let (srv_name, srv_url, has_headers) = match res
+        .server
+        .as_ref()
+        .and_then(mcpfs::client::ServerRef::info)
+    {
         Some(srv) => (srv.name.as_str(), srv.url.as_str(), srv.has_headers),
         None => (
             res.server
@@ -1382,7 +1397,7 @@ async fn submit_add_server(
                 .map(mcpfs::client::ServerRef::name)
                 .unwrap_or(args.name.as_str()),
             args.mcp_url.as_str(),
-            !headers.is_empty(),
+            sent_headers,
         ),
     };
     print_server_added(ui, srv_name, srv_url, has_headers, args.no_sync).await;
