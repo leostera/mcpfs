@@ -23,7 +23,7 @@ export const llmsTxt = `# mcpfs
 
 > cloudflare-native mcpfs for all your agents
 
-Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across
+Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across
 machines, and all your secrets safe on the cloud.
 
 ## Links

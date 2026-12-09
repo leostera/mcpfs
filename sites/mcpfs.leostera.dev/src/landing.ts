@@ -55,9 +55,9 @@ export function landing(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#faf8f4" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#131615" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
+<meta name="description" content="Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
 <meta property="og:title" content="mcpfs: cloudflare-native mcpfs for all your agents">
-<meta property="og:description" content="Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
+<meta property="og:description" content="Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
 <meta property="og:url" content="${ORIGIN}">
 <link rel="icon" type="image/svg+xml" href="/mcpfs.svg">
 <link rel="stylesheet" href="/site.css">
@@ -71,7 +71,7 @@ export function landing(): string {
   <img class="mark" src="/mcpfs.svg" width="84" height="84" alt="">
   <h1 id="title">mcpfs</h1>
   <p class="tagline">cloudflare-native mcpfs for all your agents</p>
-  <p class="description">Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>
+  <p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>
   <div class="onboard-action">
     <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Setup prompt copied">
       <span>Onboard your agent</span><span class="marks">${marks}</span>

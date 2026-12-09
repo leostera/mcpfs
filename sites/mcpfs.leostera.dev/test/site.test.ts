@@ -42,7 +42,7 @@ test('the landing page highlights /apps, /mcp, codemode, Finder preview, and sta
   expect(page).toContain('<h1 id="title">mcpfs</h1>');
   expect(page).toContain('<p class="tagline">cloudflare-native mcpfs for all your agents</p>');
   expect(page).toContain(
-    '<p class="description">Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>',
+    '<p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>',
   );
   expect(page).toContain('src="/github.svg"');
   expect(page).not.toContain('<svg ');

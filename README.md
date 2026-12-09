@@ -1,6 +1,6 @@
 # mcpfs
 
-Use `mcpfs-cli` to give your agents `mcpfs` tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.
+Use `mcpfs` to give your agents `mcpfs` tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.
 
 Mount all your remote MCP servers as typed TypeScript files under `/Volumes/mcpfs/` for local coding agents — or plug one personal MCP URL (`https://<username>.mcpfs.xyz/mcp`) into hosted and filesystem-less agents.
 
