@@ -1195,6 +1195,8 @@ name = "mcpfs-sync-core"
 version = "0.2.0"
 dependencies = [
  "loom",
+ "serde_json",
+ "spock_trace",
 ]
 
 [[package]]

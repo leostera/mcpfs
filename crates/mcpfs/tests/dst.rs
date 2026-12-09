@@ -523,3 +523,56 @@ async fn dst_interleaved_snapshot_swaps_partial_writes_and_shutdown_drain() {
     let pushed = run_git_sync(&skills_bare, &["show", "refs/heads/main:counter.txt"]);
     assert_eq!(pushed, "hello world 0003");
 }
+
+#[tokio::test(start_paused = true)]
+async fn dst_concurrent_workspace_ensure_and_remove_never_resurrect_or_race() {
+    let tmp = TempDir::new().unwrap();
+    let provisioner = Arc::new(DelayedMockProvisioner {
+        remotes_root: tmp.path().join("remotes"),
+        delay: Duration::from_millis(250),
+        calls_by_name: std::sync::Mutex::new(BTreeMap::new()),
+        total_calls: AtomicUsize::new(0),
+    });
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(1),
+        Some(provisioner.clone()),
+    ));
+
+    // Spawn concurrent ensure + remove on the SAME workspace "demo":
+    // remove MUST wait for the in-flight provision to complete, then delete it cleanly
+    // so "demo" is absent (zero zombie resurrection, zero concurrent directory race).
+    let r1 = ws_reg.clone();
+    let ensure_task = tokio::spawn(async move { r1.ensure_workspace("demo").await.unwrap() });
+    tokio::task::yield_now().await;
+
+    let r2 = ws_reg.clone();
+    let remove_task = tokio::spawn(async move { r2.remove_workspace("demo").await.unwrap() });
+
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+
+    ensure_task.await.unwrap();
+    remove_task.await.unwrap();
+
+    // After remove completes, workspace must be cleanly gone (not resurrected!)
+    assert!(
+        ws_reg.get("demo").is_none(),
+        "removed workspace must not be resurrected by racing in-flight provision"
+    );
+    assert_eq!(provisioner.total_calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent ensure cleanly re-provisions a fresh workspace.
+    let r3 = ws_reg.clone();
+    let reprov = tokio::spawn(async move { r3.ensure_workspace("demo").await.unwrap() });
+    for _ in 0..15 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    let repo = reprov.await.unwrap();
+    assert!(ws_reg.get("demo").is_some());
+    assert!(repo.dir().exists());
+    assert_eq!(provisioner.total_calls.load(Ordering::SeqCst), 2);
+}

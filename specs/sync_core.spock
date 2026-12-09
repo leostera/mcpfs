@@ -1,0 +1,272 @@
+// Formal specification of `mcpfs-sync-core` concurrent state machines.
+// Every distinct linearized schedule produced by exhaustive `loom` model checking
+// is recorded via `spock_trace::Trace` and verified directly against these models.
+
+// 1. DirtyFlushCoordinator: debounced + forced flush + close durability
+
+type Completion = | Init | UpToDate | NewerWritesPending | UnflushedFailure
+
+struct FlushState {
+    dirty_gen: 0..=4,
+    flushed_gen: 0..=4,
+    active_target: 0..=4,
+    flushing: Bool,
+    closed: Bool,
+    active_flushers: 0..=2,
+    last_completion: Completion,
+}
+
+impl FlushState {
+    action init() -> FlushState {
+        FlushState {
+            dirty_gen: 0,
+            flushed_gen: 0,
+            active_target: 0,
+            flushing: false,
+            closed: false,
+            active_flushers: 0,
+            last_completion: Init,
+        }
+    }
+
+    action mark_dirty(self) -> FlushState {
+        require !self.closed;
+        require self.dirty_gen < 4;
+        Self {
+            ..self,
+            dirty_gen: self.dirty_gen + 1,
+        }
+    }
+
+    action mark_dirty_rejected(self) -> FlushState {
+        require self.closed;
+        self
+    }
+
+    action begin_flush(self) -> FlushState {
+        require !self.flushing;
+        require self.dirty_gen > self.flushed_gen;
+        Self {
+            ..self,
+            flushing: true,
+            active_target: self.dirty_gen,
+            active_flushers: self.active_flushers + 1,
+        }
+    }
+
+    action begin_flush_forced(self) -> FlushState {
+        require !self.flushing;
+        Self {
+            ..self,
+            flushing: true,
+            active_target: self.dirty_gen,
+            active_flushers: self.active_flushers + 1,
+        }
+    }
+
+    action finish_flush_ok(self) -> FlushState {
+        require self.flushing;
+        let next_flushed = if self.active_target > self.flushed_gen {
+            self.active_target
+        } else {
+            self.flushed_gen
+        };
+        let next_completion = if self.dirty_gen > next_flushed {
+            NewerWritesPending
+        } else {
+            UpToDate
+        };
+        Self {
+            ..self,
+            flushing: false,
+            flushed_gen: next_flushed,
+            active_flushers: self.active_flushers - 1,
+            last_completion: next_completion,
+        }
+    }
+
+    action finish_flush_fail(self) -> FlushState {
+        require self.flushing;
+        let next_completion = if self.dirty_gen > self.active_target {
+            NewerWritesPending
+        } else {
+            UnflushedFailure
+        };
+        Self {
+            ..self,
+            flushing: false,
+            active_flushers: self.active_flushers - 1,
+            last_completion: next_completion,
+        }
+    }
+
+    action close(self) -> FlushState {
+        Self {
+            ..self,
+            closed: true,
+        }
+    }
+
+    action next(self) -> FlushState {
+        any {
+            self.mark_dirty(),
+            self.mark_dirty_rejected(),
+            self.begin_flush(),
+            self.begin_flush_forced(),
+            self.finish_flush_ok(),
+            self.finish_flush_fail(),
+            self.close(),
+        }
+    }
+
+    fn mutual_exclusion(self) -> Bool {
+        self.active_flushers <= 1 && (self.active_flushers == 1) == self.flushing
+    }
+
+    fn flushed_never_exceeds_dirty(self) -> Bool {
+        self.flushed_gen <= self.dirty_gen
+    }
+
+    fn newer_writes_implies_unflushed(self) -> Bool {
+        self.last_completion != NewerWritesPending || self.dirty_gen > self.flushed_gen
+    }
+}
+
+model flush_safe {
+    const GUARD_REMOVE_VS_INFLIGHT = true;
+    init = FlushState::init;
+    next = FlushState::next;
+    invariants = [
+        FlushState::mutual_exclusion,
+        FlushState::flushed_never_exceeds_dirty,
+        FlushState::newer_writes_implies_unflushed,
+    ];
+    deadlock = false;
+}
+
+// 2. WorkspaceProvisionCoordinator: single-flight ensure + remove + retries
+
+const GUARD_REMOVE_VS_INFLIGHT: Bool;
+
+type SlotPhase = | Absent | Provisioning | Ready | Removing
+
+struct WorkspaceSlotState {
+    phase: SlotPhase,
+    active_ops: 0..=2,
+    epoch: 0..=4,
+    zombie_resurrected: Bool,
+}
+
+impl WorkspaceSlotState {
+    action init() -> WorkspaceSlotState {
+        WorkspaceSlotState {
+            phase: Absent,
+            active_ops: 0,
+            epoch: 0,
+            zombie_resurrected: false,
+        }
+    }
+
+    action begin_provision(self) -> WorkspaceSlotState {
+        require self.phase == Absent;
+        require self.epoch < 4;
+        Self {
+            ..self,
+            phase: Provisioning,
+            active_ops: self.active_ops + 1,
+            epoch: self.epoch + 1,
+        }
+    }
+
+    action finish_provision_ok(self) -> WorkspaceSlotState {
+        require self.phase == Provisioning;
+        require self.active_ops > 0;
+        Self {
+            ..self,
+            phase: Ready,
+            active_ops: self.active_ops - 1,
+        }
+    }
+
+    action finish_provision_fail(self) -> WorkspaceSlotState {
+        require self.phase == Provisioning;
+        require self.active_ops > 0;
+        Self {
+            ..self,
+            phase: Absent,
+            active_ops: self.active_ops - 1,
+        }
+    }
+
+    action begin_remove(self) -> WorkspaceSlotState {
+        if GUARD_REMOVE_VS_INFLIGHT {
+            require self.phase == Ready || self.phase == Absent;
+            Self {
+                ..self,
+                phase: Removing,
+                active_ops: self.active_ops + 1,
+            }
+        } else {
+            // Reproduces the unguarded bug: remove while Provisioning clears in_flight
+            // and allows concurrent provision/remove and zombie resurrection!
+            require self.phase != Removing;
+            Self {
+                ..self,
+                phase: Removing,
+                active_ops: self.active_ops + 1,
+                zombie_resurrected: self.zombie_resurrected || self.phase == Provisioning,
+            }
+        }
+    }
+
+    action finish_remove(self) -> WorkspaceSlotState {
+        require self.phase == Removing;
+        require self.active_ops > 0;
+        Self {
+            ..self,
+            phase: Absent,
+            active_ops: self.active_ops - 1,
+        }
+    }
+
+    action observe_ready(self) -> WorkspaceSlotState {
+        require self.phase == Ready;
+        self
+    }
+
+    action next(self) -> WorkspaceSlotState {
+        any {
+            self.begin_provision(),
+            self.finish_provision_ok(),
+            self.finish_provision_fail(),
+            self.begin_remove(),
+            self.finish_remove(),
+            self.observe_ready(),
+        }
+    }
+
+    fn single_flight_ops(self) -> Bool {
+        self.active_ops <= 1
+    }
+
+    fn no_zombie_resurrection(self) -> Bool {
+        !self.zombie_resurrected
+    }
+}
+
+model workspace_safe {
+    const GUARD_REMOVE_VS_INFLIGHT = true;
+    init = WorkspaceSlotState::init;
+    next = WorkspaceSlotState::next;
+    invariants = [
+        WorkspaceSlotState::single_flight_ops,
+        WorkspaceSlotState::no_zombie_resurrection,
+    ];
+    deadlock = false;
+}
+
+model bug_remove_breaks_single_flight {
+    ..workspace_safe;
+    const GUARD_REMOVE_VS_INFLIGHT = false;
+    expect = invariant(WorkspaceSlotState::single_flight_ops);
+}

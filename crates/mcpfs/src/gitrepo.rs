@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -14,8 +14,8 @@ use crate::client::{WorkspaceBootstrap, WorkspaceProvisioner};
 use crate::config::{ResourceKind, validate_name};
 use crate::secretscan::{SecretFinding, format_findings, scan_staged_index, scan_worktree};
 use crate::sync_core::{
-    DirtyFlushCoordinator, FlushCompletion, FlushOutcome, ProvisionDecision, SnapshotSlot,
-    WorkspaceProvisionCoordinator,
+    DirtyFlushCoordinator, FlushCompletion, FlushOutcome, ProvisionDecision, RemoveDecision,
+    SnapshotSlot, WorkspaceProvisionCoordinator,
 };
 
 pub const DEFAULT_WRITE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -47,6 +47,7 @@ pub struct TreeSnapshot {
     pub loaded_at: SystemTime,
     pub files: HashMap<String, GitFileEntry>,
     pub dirs: HashMap<String, Vec<String>>,
+    pub active_oids: HashSet<String>,
 }
 
 impl TreeSnapshot {
@@ -58,6 +59,7 @@ impl TreeSnapshot {
             loaded_at: SystemTime::now(),
             files: HashMap::new(),
             dirs,
+            active_oids: HashSet::new(),
         }
     }
 }
@@ -320,7 +322,7 @@ impl ReadOnlyGitRepo {
             head: &head,
             output: &String::from_utf8_lossy(&tree_out),
         });
-        let active_oids: BTreeSet<String> = snap.files.values().map(|e| e.oid.clone()).collect();
+        let active_oids = snap.active_oids.clone();
 
         self.snapshot.swap(snap);
         let mut cache = self.blob_cache.write().expect("blob cache lock");
@@ -337,10 +339,12 @@ impl ReadOnlyGitRepo {
             return Ok(cached.clone());
         }
         let data = self.git_output(&["cat-file", "blob", oid]).await?;
-        self.blob_cache
-            .write()
-            .expect("blob cache lock")
-            .insert(oid.to_string(), data.clone());
+        // Only cache the blob if this OID is still referenced by the current snapshot,
+        // preventing a concurrent snapshot swap from having evicted OIDs re-inserted.
+        let mut cache = self.blob_cache.write().expect("blob cache lock");
+        if self.snapshot.load().active_oids.contains(oid) {
+            cache.insert(oid.to_string(), data.clone());
+        }
         Ok(data)
     }
 
@@ -370,6 +374,7 @@ pub struct WritableGitRepo {
     on_auth_error: StdRwLock<Option<TokenRefreshFn>>,
     coordinator: Arc<DirtyFlushCoordinator>,
     notify: Arc<Notify>,
+    flush_done: Arc<Notify>,
     git_lock: AsyncMutex<()>,
     last_commit: StdMutex<String>,
     last_findings: StdMutex<Vec<SecretFinding>>,
@@ -416,6 +421,7 @@ impl WritableGitRepo {
             on_auth_error: StdRwLock::new(None),
             coordinator: Arc::new(DirtyFlushCoordinator::new()),
             notify: Arc::new(Notify::new()),
+            flush_done: Arc::new(Notify::new()),
             git_lock: AsyncMutex::new(()),
             last_commit: StdMutex::new(String::new()),
             last_findings: StdMutex::new(Vec::new()),
@@ -516,8 +522,17 @@ impl WritableGitRepo {
     fn spawn_debouncer(repo: Arc<Self>) {
         tokio::spawn(async move {
             loop {
+                if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
+                    break;
+                }
                 repo.notify.notified().await;
+                if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
+                    break;
+                }
                 loop {
+                    if repo.coordinator.is_closed() {
+                        break;
+                    }
                     let sleep = tokio::time::sleep(repo.debounce);
                     tokio::pin!(sleep);
                     tokio::select! {
@@ -527,8 +542,14 @@ impl WritableGitRepo {
                         }
                     }
                 }
+                if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
+                    break;
+                }
                 if let Err(err) = repo.flush_pending().await {
                     tracing::warn!("auto-sync {} failed: {}", repo.label, err);
+                }
+                if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
+                    break;
                 }
             }
         });
@@ -545,16 +566,17 @@ impl WritableGitRepo {
             FlushOutcome::Failed
         };
         let completion = self.coordinator.finish_flush(ticket, outcome);
-        if res.is_ok() && completion == FlushCompletion::NeedsAnotherFlush {
+        self.flush_done.notify_waiters();
+        if completion == FlushCompletion::NewerWritesPending {
             self.notify.notify_one();
         }
         res
     }
 
     /// Runs the pre-commit Varlock secret scanner, commits changes, and pushes to Artifacts.
-    /// If another flush is already in flight, waits for it to complete and drains any
-    /// remaining dirty writes before returning so callers (including shutdown) have a
-    /// strict durability barrier.
+    /// If another flush is already in flight, waits on `flush_done` (never contending on
+    /// `git_lock`) and drains any remaining dirty writes before returning so callers
+    /// (including shutdown) have a strict durability barrier.
     pub async fn flush_now(&self) -> Result<()> {
         let mut forced_once = false;
         loop {
@@ -573,6 +595,7 @@ impl WritableGitRepo {
                         FlushOutcome::Failed
                     };
                     let completion = self.coordinator.finish_flush(t, outcome);
+                    self.flush_done.notify_waiters();
                     res?;
                     if completion == FlushCompletion::UpToDate {
                         return Ok(());
@@ -582,9 +605,13 @@ impl WritableGitRepo {
                     if forced_once && !self.coordinator.has_pending_work() {
                         return Ok(());
                     }
-                    // Wait for the active flush holding git_lock to complete, then re-check.
-                    let _ = self.git_lock.lock().await;
-                    tokio::task::yield_now().await;
+                    let done = self.flush_done.notified();
+                    tokio::pin!(done);
+                    done.as_mut().enable();
+                    if !self.coordinator.is_flushing() {
+                        continue;
+                    }
+                    done.await;
                 }
             }
         }
@@ -595,6 +622,9 @@ impl WritableGitRepo {
         let status = run_git(Some(&self.dir), &["status", "--porcelain"]).await?;
         if status.iter().all(|b| b.is_ascii_whitespace()) {
             self.last_findings.lock().expect("findings lock").clear();
+            if self.has_unpushed_commits_locked().await {
+                return self.push_committed_locked().await;
+            }
             return Ok(());
         }
 
@@ -685,6 +715,22 @@ impl WritableGitRepo {
         }
     }
 
+    async fn has_unpushed_commits_locked(&self) -> bool {
+        let auth_remote = self.auth_remote.read().expect("remote lock").clone();
+        if auth_remote.is_empty() {
+            return false;
+        }
+        let Ok(local_head) = run_git(Some(&self.dir), &["rev-parse", "--verify", "HEAD"]).await
+        else {
+            return false;
+        };
+        let remote_ref = format!("refs/remotes/origin/{}", self.branch);
+        match run_git(Some(&self.dir), &["rev-parse", "--verify", &remote_ref]).await {
+            Ok(remote_head) => local_head != remote_head,
+            Err(_) => true,
+        }
+    }
+
     async fn push_committed_locked(&self) -> Result<()> {
         let auth_remote = self.auth_remote.read().expect("remote lock").clone();
         if auth_remote.is_empty() {
@@ -699,7 +745,7 @@ impl WritableGitRepo {
             return self.retry_push_with_fresh_token(&push_ref, push_err).await;
         }
         if is_non_fast_forward_error(&push_err) {
-            run_git(
+            if let Err(rebase_err) = run_git(
                 Some(&self.dir),
                 &[
                     "-c",
@@ -713,7 +759,13 @@ impl WritableGitRepo {
                     &self.branch,
                 ],
             )
-            .await?;
+            .await
+            {
+                // Never leave the worktree stuck in detached-HEAD rebase state
+                // with conflict markers written into user files.
+                let _ = run_git(Some(&self.dir), &["rebase", "--abort"]).await;
+                return Err(rebase_err);
+            }
             self.refresh_head_locked().await;
             run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await?;
             return Ok(());
@@ -767,10 +819,22 @@ impl WritableGitRepo {
             return Ok(());
         }
 
-        if run_git(Some(&self.dir), &["merge", "--ff-only", "FETCH_HEAD"])
+        // Re-check dirty state AFTER network fetch completes so a concurrent NFS
+        // write that arrived during `git fetch` is never clobbered by merge/checkout.
+        if self.coordinator.has_pending_work() {
+            return Ok(());
+        }
+        let post_fetch_status = run_git(Some(&self.dir), &["status", "--porcelain"]).await?;
+        if !post_fetch_status.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(());
+        }
+
+        let has_local_head = run_git(Some(&self.dir), &["rev-parse", "--verify", "HEAD"])
             .await
-            .is_err()
-        {
+            .is_ok();
+        if has_local_head {
+            let _ = run_git(Some(&self.dir), &["merge", "--ff-only", "FETCH_HEAD"]).await;
+        } else {
             let _ = run_git(
                 Some(&self.dir),
                 &["checkout", "-B", &self.branch, "FETCH_HEAD"],
@@ -811,7 +875,10 @@ impl WritableGitRepo {
 
     pub async fn close(&self) -> Result<()> {
         self.coordinator.close();
-        self.flush_now().await
+        self.notify.notify_waiters();
+        let res = self.flush_now().await;
+        self.notify.notify_waiters();
+        res
     }
 }
 
@@ -921,8 +988,33 @@ impl WorkspaceRegistry {
         self.coordinator.names()
     }
 
+    async fn wait_until_not_busy(&self, name: &str) {
+        let notify = {
+            let mut waiters = self.waiters.lock().expect("waiters lock");
+            waiters
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(Notify::new()))
+                .clone()
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Register in Notify's wait queue BEFORE re-checking is_busy so a
+        // concurrent finish_success/finish_failure/finish_remove cannot drop our wakeup.
+        notified.as_mut().enable();
+        if !self.coordinator.is_busy(name) {
+            return;
+        }
+        notified.await;
+    }
+
+    fn wake_waiters(&self, name: &str) {
+        if let Some(n) = self.waiters.lock().expect("waiters lock").remove(name) {
+            n.notify_waiters();
+        }
+    }
+
     /// Idempotently provisions `workspace/<name>/` via `POST /api/workspaces/:name`
-    /// with single-flight coalescing across concurrent `mkdir` calls.
+    /// with single-flight coalescing across concurrent `mkdir` and `remove` calls.
     pub async fn ensure_workspace(&self, name: &str) -> Result<Arc<WritableGitRepo>> {
         validate_name(ResourceKind::Workspace, name)?;
 
@@ -930,40 +1022,19 @@ impl WorkspaceRegistry {
             match self.coordinator.begin_ensure(name) {
                 ProvisionDecision::Existing(repo) => return Ok(repo),
                 ProvisionDecision::InFlight => {
-                    let notify = {
-                        let mut waiters = self.waiters.lock().expect("waiters lock");
-                        waiters
-                            .entry(name.to_string())
-                            .or_insert_with(|| Arc::new(Notify::new()))
-                            .clone()
-                    };
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    // Register in Notify's wait queue BEFORE re-checking in_flight so
-                    // a concurrent finish_success/finish_failure cannot drop our wakeup.
-                    notified.as_mut().enable();
-                    if !self.coordinator.is_in_flight(name) {
-                        continue;
-                    }
-                    notified.await;
+                    self.wait_until_not_busy(name).await;
                 }
-                ProvisionDecision::MustProvision => {
+                ProvisionDecision::MustProvision(ticket) => {
                     let result = self.provision_and_mount(name).await;
                     match result {
                         Ok(repo) => {
-                            self.coordinator.finish_success(name, repo.clone());
-                            if let Some(n) = self.waiters.lock().expect("waiters lock").remove(name)
-                            {
-                                n.notify_waiters();
-                            }
+                            self.coordinator.finish_success(name, ticket, repo.clone());
+                            self.wake_waiters(name);
                             return Ok(repo);
                         }
                         Err(err) => {
-                            self.coordinator.finish_failure(name);
-                            if let Some(n) = self.waiters.lock().expect("waiters lock").remove(name)
-                            {
-                                n.notify_waiters();
-                            }
+                            self.coordinator.finish_failure(name, ticket);
+                            self.wake_waiters(name);
                             return Err(err);
                         }
                     }
@@ -1009,16 +1080,32 @@ impl WorkspaceRegistry {
 
     pub async fn remove_workspace(&self, name: &str) -> Result<()> {
         validate_name(ResourceKind::Workspace, name)?;
-        if let Some(repo) = self.coordinator.remove(name) {
-            let _ = repo.close().await;
-            if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
-                tracing::warn!("remove workspace dir {}: {}", repo.dir().display(), e);
+        let existing = loop {
+            match self.coordinator.begin_remove(name) {
+                RemoveDecision::Proceed(repo) => break repo,
+                RemoveDecision::InFlight => {
+                    self.wait_until_not_busy(name).await;
+                }
             }
+        };
+
+        let res = async {
+            if let Some(repo) = existing {
+                let _ = repo.close().await;
+                if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
+                    tracing::warn!("remove workspace dir {}: {}", repo.dir().display(), e);
+                }
+            }
+            if let Some(prov) = &self.provisioner {
+                prov.delete_workspace(name).await?;
+            }
+            Ok(())
         }
-        if let Some(prov) = &self.provisioner {
-            prov.delete_workspace(name).await?;
-        }
-        Ok(())
+        .await;
+
+        self.coordinator.finish_remove(name);
+        self.wake_waiters(name);
+        res
     }
 
     pub async fn pull_all(&self) {
@@ -1114,12 +1201,14 @@ pub fn build_tree_snapshot(listing: TreeListing<'_>) -> TreeSnapshot {
         .into_iter()
         .map(|(k, set)| (k, set.into_iter().collect()))
         .collect();
+    let active_oids = files.values().map(|e| e.oid.clone()).collect();
 
     TreeSnapshot {
         head: listing.head.to_string(),
         loaded_at: SystemTime::now(),
         files,
         dirs,
+        active_oids,
     }
 }
 

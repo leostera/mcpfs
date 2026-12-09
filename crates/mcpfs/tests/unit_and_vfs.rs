@@ -26,7 +26,7 @@ use mcpfs::secretscan::{scan_content, scan_staged_index, scan_worktree};
 use mcpfs::secrets_input::{HeaderCollectionOptions, collect_server_headers};
 use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, SocketClient, WorkspaceStatus};
 
-fn run_git_sync(dir: &Path, args: &[&str]) {
+fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -38,6 +38,7 @@ fn run_git_sync(dir: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).to_string()
 }
 
 fn init_bare_repo(path: &Path) {
@@ -138,12 +139,14 @@ async fn unified_vfs_ro_servers_rw_skills_and_lazy_workspace() {
     dirs.insert("servers".into(), vec!["demo".into()]);
     dirs.insert("servers/demo".into(), vec!["echo.ts".into()]);
 
+    let active_oids = files.values().map(|e| e.oid.clone()).collect();
     let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
         TreeSnapshot {
             head: "abc123def456".into(),
             loaded_at: std::time::SystemTime::now(),
             files,
             dirs,
+            active_oids,
         },
         blobs,
     ));
@@ -611,9 +614,96 @@ async fn read_only_git_repo_evicts_stale_blobs_on_fetch() {
 
     repo.fetch().await.unwrap();
     assert_eq!(repo.blob_cache_len(), 0, "stale v1 blob must be evicted on reload");
+    // Reading stale v1 oid after swap returns bytes if object exists in git odb,
+    // but MUST NOT re-insert the evicted stale oid back into blob_cache!
+    let _ = repo.read_blob(&oid1).await;
+    assert_eq!(
+        repo.blob_cache_len(),
+        0,
+        "evicted stale oid must never be re-inserted into blob_cache"
+    );
     let oid2 = repo.snapshot().files["client.ts"].oid.clone();
     assert_ne!(oid1, oid2);
     assert_eq!(repo.read_blob(&oid2).await.unwrap(), b"v2\n");
+    assert_eq!(repo.blob_cache_len(), 1);
+}
+
+#[tokio::test]
+async fn pull_if_clean_never_clobbers_local_uncommitted_writes_and_close_stops_debouncer() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("skills.git");
+    let other_clone = tmp.path().join("other");
+    init_bare_repo(&bare);
+
+    // Seed remote v1 commit
+    run_git_sync(tmp.path(), &["clone", &bare.to_string_lossy(), &other_clone.to_string_lossy()]);
+    run_git_sync(&other_clone, &["config", "user.email", "test@example.com"]);
+    run_git_sync(&other_clone, &["config", "user.name", "test"]);
+    std::fs::write(other_clone.join("skill.ts"), "export const v = 1;\n").unwrap();
+    run_git_sync(&other_clone, &["add", "-A"]);
+    run_git_sync(&other_clone, &["commit", "-m", "v1"]);
+    run_git_sync(&other_clone, &["push", "origin", "main"]);
+
+    let repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+
+    // Advance remote with a conflicting v2 commit
+    std::fs::write(other_clone.join("skill.ts"), "export const v = 2;\n").unwrap();
+    run_git_sync(&other_clone, &["add", "-A"]);
+    run_git_sync(&other_clone, &["commit", "-m", "v2"]);
+    run_git_sync(&other_clone, &["push", "origin", "main"]);
+
+    // Local agent edits skill.ts without calling mark_dirty yet (simulating mid-write)
+    std::fs::write(repo.dir().join("skill.ts"), "export const v = 999;\n").unwrap();
+    repo.pull_if_clean().await.unwrap();
+
+    // Local edits MUST still be intact!
+    let content = std::fs::read_to_string(repo.dir().join("skill.ts")).unwrap();
+    assert_eq!(content, "export const v = 999;\n");
+
+    // Flushing against a conflicting remote commit returns Err AND aborts rebase cleanly
+    // (no .git/rebase-merge left behind, no conflict markers written into skill.ts).
+    let conflict_err = repo.flush_now().await;
+    assert!(conflict_err.is_err(), "conflicting rebase must surface error");
+    assert!(
+        !repo.dir().join(".git/rebase-merge").exists(),
+        "failed rebase must be aborted cleanly"
+    );
+    let after_abort = std::fs::read_to_string(repo.dir().join("skill.ts")).unwrap();
+    assert_eq!(after_abort, "export const v = 999;\n");
+
+    // Reset remote back to v1 so the already-committed local HEAD can now fast-forward push
+    // even though the worktree has clean `git status --porcelain` (Bug #8 regression!).
+    let v1_sha = run_git_sync(&other_clone, &["rev-parse", "HEAD~1"]);
+    run_git_sync(&bare, &["update-ref", "refs/heads/main", v1_sha.trim()]);
+    repo.flush_now().await.unwrap();
+    let pushed = run_git_sync(&bare, &["show", "refs/heads/main:skill.ts"]);
+    assert_eq!(pushed, "export const v = 999;\n");
+
+    // Closing must allow Arc<WritableGitRepo> to drop cleanly (debouncer exited!)
+    repo.close().await.unwrap();
+    let weak = Arc::downgrade(&repo);
+    drop(repo);
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        if weak.strong_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        weak.strong_count(),
+        0,
+        "debouncer task must exit cleanly on close() without leaking Arc<WritableGitRepo>"
+    );
 }
 
 #[test]
