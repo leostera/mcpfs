@@ -106,7 +106,7 @@ function SkillTreeGroup({
   onAddFile,
   onDeleteSkill,
 }: SkillTreeGroupProps) {
-  const isSkillActive = selectedPath === skill.entryPath;
+  const isSkillActive = !isExpanded && selectedPath === skill.entryPath;
   return (
     <div className="repo-skill-group">
       <div className="repo-skill-row" data-active={isSkillActive ? "true" : undefined}>
