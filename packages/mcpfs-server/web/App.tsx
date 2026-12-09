@@ -17,6 +17,11 @@ export function App() {
   const isLoginRoute = pathname === "/auth/login";
 
   useEffect(() => {
+    // Already verified authenticated on an app route — skip redundant /api/me on in-app navigation.
+    if (authChecked && me && !isLoginRoute) return;
+    // Already verified unauthenticated and now on /auth/login — skip duplicate /api/me after redirect.
+    if (authChecked && !me && isLoginRoute) return;
+
     let active = true;
     const params = new URLSearchParams(search);
     const nextPath = isLoginRoute
@@ -60,11 +65,12 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [isLoginRoute, navigate, pathname, search]);
+  }, [authChecked, isLoginRoute, me, navigate, pathname, search]);
 
   const handleSignedOut = useCallback(
     (nextPath?: string) => {
       setMe(null);
+      setAuthChecked(true);
       if (nextPath) {
         navigate(`/auth/login?next=${encodeURIComponent(nextPath)}`, { replace: true });
       } else {

@@ -1431,6 +1431,7 @@ body,
   align-items: center;
 }
 
+.btn,
 .btn-primary,
 .btn-secondary,
 .btn-primary-sm,
@@ -1445,14 +1446,29 @@ body,
   border-radius: 8px;
   font: inherit;
   font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
   transition: opacity var(--duration-quick) var(--ease-smooth-out),
-    background-color var(--duration-quick) var(--ease-smooth-out);
+    background-color var(--duration-quick) var(--ease-smooth-out),
+    border-color var(--duration-quick) var(--ease-smooth-out);
+}
+
+.btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--hair-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-hover);
 }
 
 .btn-primary {
-  height: 36px;
+  min-height: 36px;
   padding: 0 14px;
   border: 1px solid var(--primary);
   background: var(--primary);
@@ -1460,8 +1476,32 @@ body,
   font-size: 13px;
 }
 
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--primary);
+}
+
+.btn-danger {
+  border: 1px solid var(--err);
+  background: var(--err);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--err);
+}
+
+.btn-sm {
+  min-height: 28px;
+  height: auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
 .btn-secondary {
-  height: 36px;
+  min-height: 36px;
   padding: 0 14px;
   border: 1px solid var(--hair-strong);
   background: var(--surface);
@@ -1470,7 +1510,7 @@ body,
 }
 
 .btn-primary-sm {
-  height: 28px;
+  min-height: 28px;
   padding: 0 10px;
   border: 1px solid var(--primary);
   background: var(--primary);
@@ -1479,7 +1519,7 @@ body,
 }
 
 .btn-secondary-sm {
-  height: 28px;
+  min-height: 28px;
   padding: 0 10px;
   border: 1px solid var(--hair-strong);
   background: var(--surface);
@@ -1488,7 +1528,7 @@ body,
 }
 
 .btn-danger-sm {
-  height: 28px;
+  min-height: 28px;
   padding: 0 10px;
   border: 1px solid var(--err);
   background: var(--err);
@@ -1497,7 +1537,7 @@ body,
 }
 
 .btn-ghost-sm {
-  height: 26px;
+  min-height: 28px;
   padding: 0 8px;
   border: 0;
   background: transparent;
@@ -1511,7 +1551,7 @@ body,
 }
 
 .btn-ghost-danger-sm {
-  height: 28px;
+  min-height: 28px;
   padding: 0 9px;
   border: 1px solid transparent;
   background: transparent;
