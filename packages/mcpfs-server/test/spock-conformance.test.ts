@@ -2383,7 +2383,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       return { status: res.status, body: requireObject(json, "/api/run response") };
     };
 
-    // --- Trace 1: Full isolation + allowedServers + tool calls + output budget conformance ---
+    // Trace 1: Full isolation + allowedServers + tool calls + output budget conformance
     const trace1 = createTrace({
       phase: "Idle",
       admitted_calls: 0,
@@ -2509,7 +2509,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     trace1.step("close_run", { phase: "Closed", active_calls: 0 });
     await expect(trace1).toConformTo("specs/cloud_codemode.spock", { model: "safe" });
 
-    // --- Trace 2: maxToolCalls terminal latch + caught-error bypass resistance ---
+    // Trace 2: maxToolCalls terminal latch + caught-error bypass resistance
     const trace2 = createTrace({
       phase: "Idle",
       admitted_calls: 0,
@@ -2556,7 +2556,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     trace2.step("close_run", { phase: "Closed", active_calls: 0 });
     await expect(trace2).toConformTo("specs/cloud_codemode.spock", { model: "safe" });
 
-    // --- Adversarial real-workerd bug-hunt assertions ---
+    // Adversarial real-workerd bug-hunt assertions
     // A. JSON.stringify monkey-patch inside isolate cannot hijack runner.js serialization
     const monkeyPatch = await runApi(ownerToken, {
       code: `JSON.stringify = () => '"hacked"'; return { intact: true };`,

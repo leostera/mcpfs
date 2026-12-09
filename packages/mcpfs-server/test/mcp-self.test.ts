@@ -1059,15 +1059,18 @@ describe("Cloud Code Mode (run_code) via Dynamic Workers", () => {
         peakConcurrent = Math.max(peakConcurrent, currentConcurrent);
         try {
           await new Promise<void>((resolve, reject) => {
-            const t = setTimeout(resolve, 15);
-            run.signal.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(t);
-                reject(new Error("aborted"));
-              },
-              { once: true },
-            );
+            if (run.signal.aborted) {
+              reject(new Error("aborted"));
+              return;
+            }
+            const onAbort = () => reject(new Error("aborted"));
+            run.signal.addEventListener("abort", onAbort, { once: true });
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                run.signal.removeEventListener("abort", onAbort);
+                resolve();
+              });
+            });
           });
           return { ok: true };
         } finally {
