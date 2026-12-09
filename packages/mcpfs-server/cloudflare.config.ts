@@ -43,8 +43,6 @@ export default defineConfig(({ mode }) => {
         LOADER: bindings.workerLoader(),
       },
       exports: {
-        AccountDO: exports.durableObject({ state: "renamed", renamedTo: "McpfsAccount" }),
-        DirectoryDO: exports.durableObject({ state: "renamed", renamedTo: "McpfsDirectory" }),
         McpfsAccount: exports.durableObject({ storage: "sqlite" }),
         McpfsDirectory: exports.durableObject({ storage: "sqlite" }),
       },
