@@ -275,6 +275,37 @@ describe("GET /api/events WebSocket route security", () => {
     expect(captured[0]?.headers.get(WS_INTERNAL_AUTH_MODE_HEADER)).toBe("device-token");
     expect(captured[0]?.headers.get(WS_INTERNAL_ALLOWED_SERVERS_HEADER)).toBe('["linear"]');
   });
+
+  it("does not attempt to mutate immutable headers on 101 WebSocket responses", async () => {
+    const token = generateDeviceToken("alice");
+    const immutable101 = Object.defineProperties(Object.create(Response.prototype), {
+      status: { value: 101 },
+      headers: {
+        value: {
+          has: () => false,
+          set: () => {
+            throw new TypeError("Can't modify immutable headers.");
+          },
+        },
+      },
+    });
+    const { stub } = makeEventsRouteStub(token, {
+      onFetch: () => immutable101,
+    });
+
+    const res = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/events", {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          Authorization: `Bearer ${token}`,
+        },
+      }),
+      {},
+      () => stub,
+    );
+    expect(res.status).toBe(101);
+  });
 });
 
 describe("Hibernatable WebSocket Hub (ws-hub)", () => {

@@ -288,7 +288,11 @@ function buildHonoApp(
 
     await next();
 
-    if (isPrivateNoStorePath(url.pathname) && !c.res.headers.has("Cache-Control")) {
+    if (
+      c.res.status !== 101 &&
+      isPrivateNoStorePath(url.pathname) &&
+      !c.res.headers.has("Cache-Control")
+    ) {
       c.res.headers.set("Cache-Control", "private, no-store");
     }
   });
