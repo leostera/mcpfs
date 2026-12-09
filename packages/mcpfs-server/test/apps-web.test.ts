@@ -358,9 +358,20 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       () => stub,
     );
     expect(authedRes.status).toBe(200);
+    const csp = authedRes.headers.get("Content-Security-Policy") ?? "";
+    expect(csp).toContain("https://ui-sdk.dev");
     const authedHtml = await authedRes.text();
     expect(authedHtml).toContain('"authenticated":true');
     expect(authedHtml).toContain('"username":"alice"');
+    expect(authedHtml).toContain('src="https://ui-sdk.dev/web@0.js"');
+    expect(authedHtml).toContain("@layer ui-sdk;");
+    expect(authedHtml).toContain("<ui-tabs");
+    expect(authedHtml).toContain("<ui-tabs-indicator>");
+    expect(authedHtml).toContain("<ui-drawer");
+    expect(authedHtml).toContain("<ui-dialog");
+    expect(authedHtml).toContain("<ui-collapsible");
+    expect(authedHtml).toContain("--ease-smooth-out");
+    expect(authedHtml).toContain("prefers-reduced-motion");
     expect(authedHtml).toContain("https://alice.mcpfs.xyz/mcp");
     expect(authedHtml).toContain("apps-layout");
     expect(authedHtml).toContain("apps-sidebar");

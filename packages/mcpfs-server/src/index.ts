@@ -919,7 +919,7 @@ async function handleAppsPage(
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "Content-Security-Policy":
-        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://ui-sdk.dev; style-src 'self' 'unsafe-inline' https://ui-sdk.dev; connect-src 'self'; frame-ancestors 'none'",
     },
   });
 }
