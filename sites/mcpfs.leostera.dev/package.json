@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:client": "bun build src/client.ts --outfile public/site.js --target browser --format esm --minify",
+    "build:client": "rm -rf public/chunks public/site.js && bun build src/client.ts --outdir public --target browser --format esm --splitting --minify --entry-naming 'site.js' --chunk-naming 'chunks/[name]-[hash].js'",
     "dev": "bun run build:client && cf dev",
     "build": "bun run build:client && cf build",
     "types": "cf workers types >/dev/null",

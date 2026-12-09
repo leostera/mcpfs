@@ -1,12 +1,9 @@
-import '@ui-sdk/web/segmented-control';
-import '@ui-sdk/web/tabs';
-import '@ui-sdk/web/tree';
-
 async function copyToClipboard(value: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(value);
     return true;
   } catch {
+    // Fallback when Clipboard API is unavailable or blocked.
     const field = document.createElement('textarea');
     field.value = value;
     field.style.position = 'fixed';
@@ -20,129 +17,120 @@ async function copyToClipboard(value: string): Promise<boolean> {
   }
 }
 
+function attachCopyButton(button: HTMLButtonElement): void {
+  const toast = button.parentElement?.querySelector<HTMLElement>('.copy-toast') ?? null;
+  let toastTimer: number | undefined;
+  let morphTimer: number | undefined;
+
+  button.addEventListener('click', async () => {
+    const text = button.dataset.copy;
+    if (!text) return;
+    const copied = await copyToClipboard(text);
+
+    if (copied) {
+      button.dataset.copied = 'true';
+      window.clearTimeout(morphTimer);
+      morphTimer = window.setTimeout(() => {
+        delete button.dataset.copied;
+      }, 1800);
+    }
+
+    if (!toast) return;
+    toast.textContent = copied ? (button.dataset.toast ?? 'Copied') : 'Couldn’t copy. Please try again.';
+    toast.hidden = false;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toast.hidden = true;
+    }, 2200);
+  });
+}
+
 function bindCopyButtons(): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
-    const toast = button.parentElement?.querySelector<HTMLElement>('.copy-toast') ?? null;
-    let toastTimer: number | undefined;
-    let morphTimer: number | undefined;
-
-    button.addEventListener('click', async () => {
-      const text = button.dataset.copy;
-      if (!text) return;
-      const copied = await copyToClipboard(text);
-
-      if (copied) {
-        button.dataset.copied = 'true';
-        window.clearTimeout(morphTimer);
-        morphTimer = window.setTimeout(() => {
-          delete button.dataset.copied;
-        }, 1800);
-      }
-
-      if (!toast) return;
-      toast.textContent = copied ? (button.dataset.toast ?? 'Copied') : 'Couldn’t copy. Please try again.';
-      toast.hidden = false;
-      window.clearTimeout(toastTimer);
-      toastTimer = window.setTimeout(() => {
-        toast.hidden = true;
-      }, 2200);
-    });
+    attachCopyButton(button);
   }
 }
 
-function bindRuntimeSwitcher(): void {
-  const control = document.querySelector('ui-segmented-control');
-  const panels = [...document.querySelectorAll<HTMLElement>('[data-runtime-panel]')];
-  if (!control || panels.length === 0) return;
-
-  const show = (value: string): void => {
-    for (const panel of panels) {
-      panel.hidden = panel.dataset.runtimePanel !== value;
-    }
-  };
-
-  control.addEventListener('valuechange', (event) => {
-    const next = event.detail.value;
-    if (typeof next === 'string') show(next);
+let segmentedPromise: Promise<typeof import('./client-segmented.ts')> | undefined;
+function loadSegmented(initialValue?: string): void {
+  segmentedPromise ??= import('./client-segmented.ts');
+  void segmentedPromise.then((mod) => mod.mountSegmentedControl(initialValue)).catch(() => {
+    // Ignore transient chunk load failures; next interaction retries via browser cache.
   });
 }
 
-function bindResponsiveTabs(): void {
-  const tabs = document.querySelector('ui-tabs');
+function bindLazySegmented(): void {
+  const control = document.querySelector<HTMLElement>('ui-segmented-control');
+  if (!control) return;
+
+  const warm = (): void => loadSegmented();
+  control.addEventListener('pointerenter', warm, { once: true });
+  control.addEventListener('focusin', warm, { once: true });
+  control.addEventListener('click', (event) => {
+    if (customElements.get('ui-segmented-control')) return;
+    const item = event.target instanceof Element ? event.target.closest('ui-segmented-control-item') : null;
+    loadSegmented(item?.getAttribute('value') ?? undefined);
+  });
+}
+
+let tabsPromise: Promise<typeof import('./client-tabs.ts')> | undefined;
+function loadTabs(initialValue?: string): void {
+  tabsPromise ??= import('./client-tabs.ts');
+  void tabsPromise.then((mod) => mod.mountWalkthroughTabs(initialValue)).catch(() => {
+    // Ignore transient chunk load failures; next interaction retries via browser cache.
+  });
+}
+
+function bindLazyTabs(): void {
+  const tabs = document.querySelector<HTMLElement>('ui-tabs');
   if (!tabs) return;
-  const wide = window.matchMedia('(min-width: 781px)');
-  const sync = (): void => {
-    tabs.setAttribute('orientation', wide.matches ? 'vertical' : 'horizontal');
-  };
-  wide.addEventListener('change', sync);
-  sync();
-}
 
-function renderPathbar(container: HTMLElement, path: string): void {
-  container.replaceChildren();
-  const parts = path.replace(/^\/+/, '').split('/');
-  parts.forEach((part, index) => {
-    if (index > 0) {
-      const sep = document.createElement('span');
-      sep.className = 'sep';
-      sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '›';
-      container.append(sep);
-    }
-    const span = document.createElement('span');
-    span.textContent = part;
-    container.append(span);
+  const warm = (): void => loadTabs();
+  tabs.addEventListener('pointerenter', warm, { once: true });
+  tabs.addEventListener('focusin', warm, { once: true });
+  tabs.addEventListener('click', (event) => {
+    if (customElements.get('ui-tabs')) return;
+    const tab = event.target instanceof Element ? event.target.closest('ui-tabs-tab') : null;
+    loadTabs(tab?.getAttribute('value') ?? undefined);
   });
 }
 
-function bindFinderTree(): void {
-  const tree = document.querySelector('ui-tree');
-  if (!tree) return;
-
-  const finderMode = document.querySelector<HTMLElement>('[data-finder-mode]');
-  const finderName = document.querySelector<HTMLElement>('[data-finder-name]');
-  const finderKind = document.querySelector<HTMLElement>('[data-finder-kind]');
-  const finderPathbar = document.querySelector<HTMLElement>('[data-finder-pathbar]');
-  const panels = [...document.querySelectorAll<HTMLElement>('[data-ql-panel]')];
-  const jumps = [...document.querySelectorAll<HTMLButtonElement>('[data-jump-file]')];
-
-  const activateFile = (fileId: string): void => {
-    const item = tree.querySelector<HTMLElement>(`ui-tree-item[value="${fileId}"]`);
-    if (!item?.dataset.filePath) return;
-
-    for (const panel of panels) {
-      panel.hidden = panel.dataset.qlPanel !== fileId;
-    }
-    if (finderMode && item.dataset.fileMode) finderMode.textContent = item.dataset.fileMode;
-    if (finderName && item.dataset.fileName) finderName.textContent = item.dataset.fileName;
-    if (finderKind && item.dataset.fileKind) finderKind.textContent = item.dataset.fileKind;
-    if (finderPathbar) renderPathbar(finderPathbar, item.dataset.filePath);
-
-    for (const jump of jumps) {
-      jump.dataset.active = String(jump.dataset.jumpFolder === item.dataset.fileFolder);
-    }
-  };
-
-  tree.addEventListener('valuechange', (event) => {
-    const next = event.detail.value;
-    if (typeof next === 'string') activateFile(next);
+let finderPromise: Promise<typeof import('./client-finder.ts')> | undefined;
+function loadFinder(action?: { fileId?: string; expand?: readonly string[]; toggleBranch?: string }): void {
+  finderPromise ??= import('./client-finder.ts');
+  void finderPromise.then((mod) => mod.mountFinderTree(action)).catch(() => {
+    // Ignore transient chunk load failures; next interaction retries via browser cache.
   });
+}
 
-  for (const jump of jumps) {
-    jump.addEventListener('click', () => {
-      const fileId = jump.dataset.jumpFile;
-      const branches = jump.dataset.jumpExpand?.split(',').filter(Boolean) ?? [];
-      if (!fileId) return;
-      for (const branch of branches) {
-        tree.api?.expand(branch);
-      }
-      tree.api?.setValue(fileId);
-      activateFile(fileId);
-    });
-  }
+function bindLazyFinder(): void {
+  const finder = document.querySelector<HTMLElement>('.finder');
+  if (!finder) return;
+
+  const warm = (): void => loadFinder();
+  finder.addEventListener('pointerenter', warm, { once: true });
+  finder.addEventListener('focusin', warm, { once: true });
+  finder.addEventListener('click', (event) => {
+    if (customElements.get('ui-tree')) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const jump = target?.closest<HTMLButtonElement>('[data-jump-file]');
+    if (jump?.dataset.jumpFile) {
+      const expand = jump.dataset.jumpExpand?.split(',').filter(Boolean) ?? [];
+      loadFinder({ fileId: jump.dataset.jumpFile, expand });
+      return;
+    }
+    const item = target?.closest<HTMLElement>('ui-tree-item');
+    if (!item) return;
+    const value = item.getAttribute('value') ?? undefined;
+    if (item.dataset.filePath) {
+      loadFinder({ fileId: value });
+    } else if (value) {
+      loadFinder({ toggleBranch: value });
+    }
+  });
 }
 
 bindCopyButtons();
-bindRuntimeSwitcher();
-bindResponsiveTabs();
-bindFinderTree();
+bindLazySegmented();
+bindLazyTabs();
+bindLazyFinder();

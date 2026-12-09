@@ -54,12 +54,12 @@ export function landing(): string {
 
   const tabs = SESSIONS.map(
     (session, index) =>
-      `<ui-tabs-tab value="${session.id}"><button type="button"><span class="n">${index + 1}</span><span><b>${esc(session.name)}</b> ${esc(session.caption)}</span></button></ui-tabs-tab>`,
+      `<ui-tabs-tab value="${session.id}"><button type="button"${index === 0 ? ' data-selected aria-selected="true"' : ''}><span class="n">${index + 1}</span><span><b>${esc(session.name)}</b> ${esc(session.caption)}</span></button></ui-tabs-tab>`,
   ).join('\n        ');
 
   const panels = SESSIONS.map(
-    (session) =>
-      `<ui-tabs-panel value="${session.id}">
+    (session, index) =>
+      `<ui-tabs-panel value="${session.id}"${index === 0 ? '' : ' hidden'}>
         <figure class="panel ${session.look}">
           <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(session.title)}</span></div>
           <pre>${paint(session.text)}</pre>
@@ -112,7 +112,7 @@ export function landing(): string {
       <h2 id="quickstart">One command, then connect your apps</h2>
       <ui-segmented-control data-runtime-switch aria-label="Agent runtime" default-value="local">
         <ui-segmented-control-indicator></ui-segmented-control-indicator>
-        <ui-segmented-control-item value="local">Local agents</ui-segmented-control-item>
+        <ui-segmented-control-item value="local" data-checked>Local agents</ui-segmented-control-item>
         <ui-segmented-control-item value="hosted">Hosted agents</ui-segmented-control-item>
       </ui-segmented-control>
     </div>

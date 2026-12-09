@@ -25,6 +25,7 @@
     ".cloudflare/types"
   ],
   "exclude": [
-    "src/client.ts"
+    "src/client.ts",
+    "src/client-*.ts"
   ]
 }

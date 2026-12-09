@@ -18,6 +18,7 @@
     "skipLibCheck": true
   },
   "include": [
-    "src/client.ts"
+    "src/client.ts",
+    "src/client-*.ts"
   ]
 }

@@ -83,7 +83,7 @@ test('the landing page uses ui-sdk primitives, transitions tokens, /mcp_servers,
   // Walkthrough tabs, Finder tree items & panels, folders, runtimes, safety, and comparison rows.
   for (const session of SESSIONS) {
     expect(page).toContain(`<ui-tabs-tab value="${session.id}">`);
-    expect(page).toContain(`<ui-tabs-panel value="${session.id}">`);
+    expect(page).toContain(`<ui-tabs-panel value="${session.id}"`);
   }
   for (const file of TREE_FILES) {
     expect(page).toContain(`value="${file.id}"`);
@@ -115,7 +115,7 @@ test('the landing page uses ui-sdk primitives, transitions tokens, /mcp_servers,
   expect(page).not.toContain('class="small"');
 });
 
-test('site.css declares @layer ui-sdk, transitions-polish motion tokens, and prefers-reduced-motion', () => {
+test('site.css declares @layer ui-sdk, transitions-polish motion tokens, prefers-reduced-motion, mobile overflow containment, and WCAG 2.5.8 targets', () => {
   const css = readFileSync(join(import.meta.dir, '../public/site.css'), 'utf8');
   expect(css.startsWith('@layer ui-sdk;')).toBe(true);
   expect(css).toContain('--duration-quick: 150ms');
@@ -123,6 +123,8 @@ test('site.css declares @layer ui-sdk, transitions-polish motion tokens, and pre
   expect(css).toContain('--ease-smooth-out: cubic-bezier(0.22, 1, 0.36, 1)');
   expect(css).toContain('--blur-small: 2px');
   expect(css).toContain('prefers-reduced-motion: reduce');
+  expect(css).toContain('.table-wrap { position: relative; max-width: 100%; overflow-x: auto; }');
+  expect(css).toContain('@media (pointer: coarse)');
 });
 
 test('user-facing CLI walkthrough outputs show setup -> skill -> /mcp_servers -> /mcp with zero infra jargon', () => {
@@ -262,7 +264,7 @@ test('macOS Finder explorer uses ui-tree with expandable folders and Quick Look 
   const explorer = renderFileExplorer();
   expect(explorer).toContain('class="finder"');
   expect(explorer).toContain('<ui-tree data-finder-tree');
-  expect(explorer).toContain('<ui-tree-item-indicator>');
+  expect(explorer).toContain('<ui-tree-item-indicator data-expanded>');
   expect(explorer).toContain('<ui-tree-group>');
   expect(explorer).toContain('class="finder-sidebar"');
   expect(explorer).toContain('class="finder-pathbar"');

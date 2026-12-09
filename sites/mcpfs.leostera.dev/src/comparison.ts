@@ -312,19 +312,25 @@ function isBranch(node: TreeBranch | TreeFile): node is TreeBranch {
   return 'children' in node;
 }
 
-function renderTreeNodes(nodes: readonly (TreeBranch | TreeFile)[], indent: string): string {
+function renderTreeNodes(
+  nodes: readonly (TreeBranch | TreeFile)[],
+  indent: string,
+  level: number,
+  defaultId: string,
+): string {
   return nodes
     .map((node) => {
       if (isBranch(node)) {
         return `${indent}<ui-tree-item value="${esc(node.value)}">
-${indent}  <ui-tree-item-label><ui-tree-item-indicator>${CHEVRON_ICON}</ui-tree-item-indicator><span class="ico-folder" aria-hidden="true"></span><span>${esc(node.name)}</span></ui-tree-item-label>
+${indent}  <ui-tree-item-label data-branch data-level="${level}"><ui-tree-item-indicator data-expanded>${CHEVRON_ICON}</ui-tree-item-indicator><span class="ico-folder" aria-hidden="true"></span><span>${esc(node.name)}</span></ui-tree-item-label>
 ${indent}  <ui-tree-group>
-${renderTreeNodes(node.children, `${indent}    `)}
+${renderTreeNodes(node.children, `${indent}    `, level + 1, defaultId)}
 ${indent}  </ui-tree-group>
 ${indent}</ui-tree-item>`;
       }
+      const selectedAttr = node.id === defaultId ? ' data-selected' : '';
       return `${indent}<ui-tree-item value="${esc(node.id)}" data-file-path="${esc(node.path)}" data-file-name="${esc(node.name)}" data-file-kind="${esc(node.kindLabel)}" data-file-mode="${esc(node.mode)}" data-file-folder="${node.folder}">
-${indent}  <ui-tree-item-label><span class="ico-file" aria-hidden="true"></span><span>${esc(node.name)}</span></ui-tree-item-label>
+${indent}  <ui-tree-item-label data-level="${level}"${selectedAttr}><span class="ico-file" aria-hidden="true"></span><span>${esc(node.name)}</span></ui-tree-item-label>
 ${indent}</ui-tree-item>`;
     })
     .join('\n');
@@ -374,7 +380,7 @@ export function renderFileExplorer(): string {
         </aside>
         <div class="finder-list">
           <ui-tree data-finder-tree aria-label="/Volumes/mcpfs/ files" default-expanded="${DEFAULT_EXPANDED}" default-value="${defaultId}" activation="automatic">
-${renderTreeNodes(TREE_BRANCHES, '            ')}
+${renderTreeNodes(TREE_BRANCHES, '            ', 1, defaultId)}
           </ui-tree>
         </div>
         <div class="finder-preview">
