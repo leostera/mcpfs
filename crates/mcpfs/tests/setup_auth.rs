@@ -242,6 +242,68 @@ async fn handle_mock_request(
                 )
             }
         }
+        ("POST", "/api/servers/cf") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    202,
+                    json!({
+                        "status": "pending_auth",
+                        "flowId": "flow_cf_ok",
+                        "signInUrl": "/api/auth/mcp/start?flow=flow_cf_ok",
+                        "expiresInSeconds": 300
+                    }),
+                )
+            }
+        }
+        ("POST", "/api/servers/expired") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (
+                    202,
+                    json!({
+                        "status": "pending_auth",
+                        "flowId": "flow_expired",
+                        "signInUrl": "/api/auth/mcp/start?flow=flow_expired",
+                        "expiresInSeconds": 300
+                    }),
+                )
+            }
+        }
+        ("GET", "/api/auth/mcp/status") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else if target.contains("flow=flow_expired") {
+                (200, json!({ "status": "expired" }))
+            } else if target.contains("flow=flow_cf_ok") {
+                let polls = seen_paths
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.as_str() == "GET /api/auth/mcp/status")
+                    .count();
+                if polls < 3 {
+                    (200, json!({ "status": "pending" }))
+                } else {
+                    (
+                        200,
+                        json!({
+                            "status": "ready",
+                            "server": {
+                                "name": "cf",
+                                "url": "https://mcp.cloudflare.com/mcp",
+                                "hasHeaders": false,
+                                "status": "ready"
+                            }
+                        }),
+                    )
+                }
+            } else {
+                (404, json!({ "error": "unknown flow" }))
+            }
+        }
         ("POST", "/api/servers/linear") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
@@ -812,13 +874,15 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     let _ = save_config; // keep helper referenced for type checks
 
-    // 1. `mcpfs add` handling 200 OK + code: "needs_sign_in" with relative signInUrl
+    // 1. `mcpfs add` handling legacy 200 OK + code: "needs_sign_in" (no flowId)
+    // Must NOT print a success checkmark prematurely.
     let xdg_path = xdg.path().to_path_buf();
     let add_linear = tokio::task::spawn_blocking(move || {
         Command::new(bin)
             .args(["add", "linear", "https://mcp.linear.app/mcp"])
             .env("XDG_CONFIG_HOME", &xdg_path)
             .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .env("MCPFS_NO_BROWSER", "1")
             .output()
             .unwrap()
     })
@@ -830,7 +894,10 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         "mcpfs add linear failed: {}",
         String::from_utf8_lossy(&add_linear.stderr)
     );
-    assert!(add_linear_out.contains("[sign-in required]"));
+    assert!(
+        !add_linear_out.contains("✓ Added"),
+        "pending sign-in must not print premature checkmark:\n{add_linear_out}"
+    );
     assert!(add_linear_out.contains(&format!(
         "Sign in to connect linear: {}/api/oauth/linear/start",
         srv.base_url
@@ -843,6 +910,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
             .args(["add", "notion", "https://mcp.notion.com/mcp"])
             .env("XDG_CONFIG_HOME", &xdg_path)
             .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .env("MCPFS_NO_BROWSER", "1")
             .output()
             .unwrap()
     })
@@ -854,12 +922,84 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         "mcpfs add notion failed: {}",
         String::from_utf8_lossy(&add_notion.stderr)
     );
-    assert!(add_notion_out.contains("[sign-in required]"));
+    assert!(
+        !add_notion_out.contains("✓ Added"),
+        "401 needs_sign_in must not print premature checkmark:\n{add_notion_out}"
+    );
     assert!(add_notion_out.contains(
         "Sign in to connect notion: https://alice.mcpfs.xyz/oauth/notion/start"
     ));
 
-    // 3. `mcpfs ls` renders [sign-in required] + resolved sign-in URL cleanly
+    // 3. `mcpfs add` handling `pending_auth` + `flowId`: polls /api/auth/mcp/status until `ready`
+    let xdg_path = xdg.path().to_path_buf();
+    let add_cf = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["add", "cf", "https://mcp.cloudflare.com/mcp"])
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .env("MCPFS_NO_BROWSER", "1")
+            .env("MCPFS_AUTH_POLL_MS", "15")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let add_cf_out = String::from_utf8_lossy(&add_cf.stdout);
+    assert!(
+        add_cf.status.success(),
+        "mcpfs add cf failed: {}",
+        String::from_utf8_lossy(&add_cf.stderr)
+    );
+    let sign_in_idx = add_cf_out
+        .find(&format!(
+            "Sign in to connect cf: {}/api/auth/mcp/start?flow=flow_cf_ok",
+            srv.base_url
+        ))
+        .expect("missing sign-in URL line");
+    let added_idx = add_cf_out
+        .find("✓ Added cf")
+        .expect("missing final ✓ Added cf confirmation after ready");
+    assert!(
+        sign_in_idx < added_idx,
+        "sign-in prompt must appear before ✓ Added confirmation:\n{add_cf_out}"
+    );
+    let status_polls = srv
+        .seen_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_str() == "GET /api/auth/mcp/status")
+        .count();
+    assert!(
+        status_polls >= 3,
+        "expected >= 3 polls to GET /api/auth/mcp/status, got {status_polls}"
+    );
+
+    // 4. `mcpfs add` handling expired OAuth flow: exits non-zero cleanly without Added confirmation
+    let xdg_path = xdg.path().to_path_buf();
+    let add_expired = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["add", "expired", "https://mcp.example.com/mcp"])
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .env("MCPFS_NO_BROWSER", "1")
+            .env("MCPFS_AUTH_POLL_MS", "15")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let add_expired_out = String::from_utf8_lossy(&add_expired.stdout);
+    assert!(
+        !add_expired.status.success(),
+        "expired sign-in must fail cleanly"
+    );
+    assert!(
+        !add_expired_out.contains("✓ Added"),
+        "expired sign-in must never print ✓ Added:\n{add_expired_out}"
+    );
+
+    // 5. `mcpfs ls` renders [sign-in required] + resolved sign-in URL cleanly
     let xdg_path = xdg.path().to_path_buf();
     let ls_out = tokio::task::spawn_blocking(move || {
         Command::new(bin)

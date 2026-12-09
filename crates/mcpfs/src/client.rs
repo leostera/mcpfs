@@ -20,11 +20,22 @@ pub struct ApiHttpError {
     pub message: String,
     pub code: Option<String>,
     pub sign_in_url: Option<String>,
+    pub flow_id: Option<String>,
 }
 
 impl ApiHttpError {
     pub fn needs_sign_in(&self) -> bool {
-        self.code.as_deref() == Some("needs_sign_in")
+        matches!(
+            self.code.as_deref(),
+            Some("needs_sign_in" | "pending_auth")
+        )
+    }
+
+    pub fn clean_flow_id(&self) -> Option<&str> {
+        self.flow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -154,22 +165,37 @@ pub struct ServerInfo {
     pub auth_status: Option<String>,
     #[serde(default)]
     pub sign_in_url: Option<String>,
+    #[serde(default, alias = "flow_id")]
+    pub flow_id: Option<String>,
 }
 
 impl ServerInfo {
     pub fn needs_sign_in(&self) -> bool {
-        self.code.as_deref() == Some("needs_sign_in")
-            || self.status.as_deref() == Some("needs_sign_in")
-            || self.auth_status.as_deref() == Some("needs_sign_in")
-            || self
-                .sign_in_url
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
+        matches!(
+            self.code.as_deref(),
+            Some("needs_sign_in" | "pending_auth")
+        ) || matches!(
+            self.status.as_deref(),
+            Some("needs_sign_in" | "pending_auth")
+        ) || matches!(
+            self.auth_status.as_deref(),
+            Some("needs_sign_in" | "pending_auth")
+        ) || self
+            .sign_in_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
     }
 
     pub fn clean_sign_in_url(&self) -> Option<&str> {
         self.sign_in_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn clean_flow_id(&self) -> Option<&str> {
+        self.flow_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -219,21 +245,37 @@ pub struct ServersResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddServerResponse {
-    pub server: ServerInfo,
+    #[serde(default)]
+    pub server: Option<ServerInfo>,
     #[serde(default)]
     pub sync: Option<SyncRecord>,
     #[serde(default)]
-    pub code: Option<String>,
+    pub status: Option<String>,
     #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "flow_id")]
+    pub flow_id: Option<String>,
+    #[serde(default, alias = "sign_in_url")]
     pub sign_in_url: Option<String>,
+    #[serde(default)]
+    pub expires_in_seconds: Option<u64>,
     #[serde(default)]
     pub message: Option<String>,
 }
 
 impl AddServerResponse {
     pub fn needs_sign_in(&self) -> bool {
-        self.code.as_deref() == Some("needs_sign_in")
-            || self.server.needs_sign_in()
+        matches!(
+            self.status.as_deref(),
+            Some("pending_auth" | "needs_sign_in")
+        ) || matches!(
+            self.code.as_deref(),
+            Some("pending_auth" | "needs_sign_in")
+        ) || self
+            .server
+            .as_ref()
+            .map(ServerInfo::needs_sign_in)
+            .unwrap_or(false)
             || self
                 .sign_in_url
                 .as_deref()
@@ -246,7 +288,51 @@ impl AddServerResponse {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.server.clean_sign_in_url())
+            .or_else(|| self.server.as_ref().and_then(ServerInfo::clean_sign_in_url))
+    }
+
+    pub fn clean_flow_id(&self) -> Option<&str> {
+        self.flow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.server.as_ref().and_then(ServerInfo::clean_flow_id))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthFlowState {
+    #[serde(alias = "pending_auth", alias = "needs_sign_in", alias = "in_progress")]
+    Pending,
+    #[serde(alias = "complete", alias = "completed", alias = "authenticated")]
+    Ready,
+    #[serde(alias = "timeout")]
+    Expired,
+    #[serde(alias = "error", alias = "denied", alias = "cancelled", other)]
+    Failed,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthStatusResponse {
+    #[serde(rename = "status")]
+    pub flow_state: McpAuthFlowState,
+    #[serde(default)]
+    pub server: Option<ServerInfo>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl McpAuthStatusResponse {
+    pub fn error_detail(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or(self.message.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -569,6 +655,12 @@ impl ApiClient {
             .await
     }
 
+    pub async fn mcp_auth_status(&self, flow_id: &str) -> Result<McpAuthStatusResponse> {
+        let path = format!("/auth/mcp/status?flow={}", urlencoding::encode(flow_id));
+        self.send_api_json(reqwest::Method::GET, &path, None, &[], true)
+            .await
+    }
+
     pub async fn remove_server(&self, name: &str) -> Result<RemoveServerResponse> {
         validate_name(ResourceKind::Server, name)?;
         let path = format!("/servers/{}", urlencoding::encode(name));
@@ -652,7 +744,7 @@ fn format_api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
     let parsed = serde_json::from_slice::<Value>(bytes).ok();
     let code = parsed
         .as_ref()
-        .and_then(|v| v.get("code"))
+        .and_then(|v| v.get("code").or_else(|| v.get("status")))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -664,6 +756,13 @@ fn format_api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
                 .or_else(|| v.get("sign_in_url"))
                 .or_else(|| v.get("authorizeUrl"))
         })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let flow_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("flowId").or_else(|| v.get("flow_id")))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -681,6 +780,7 @@ fn format_api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
         message,
         code,
         sign_in_url,
+        flow_id,
     })
 }
 

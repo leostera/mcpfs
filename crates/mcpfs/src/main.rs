@@ -16,7 +16,7 @@ use url::Url;
 use mcpfs::auth_flow::{LoopbackAuthListener, StdinLineReader, wait_for_auth_code};
 use mcpfs::client::{
     AddServerRequest, ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse,
-    AuthServerEntry, LoginAuth, SyncMode, SyncPolicy, UsernameClaimCompletion,
+    AuthServerEntry, LoginAuth, McpAuthFlowState, SyncMode, SyncPolicy, UsernameClaimCompletion,
     WorkspaceProvisioner, fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
@@ -862,15 +862,170 @@ async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
     spawn_background_daemon(&opts)
 }
 
+fn open_url_in_browser(url: &str) {
+    if std::env::var_os("MCPFS_NO_BROWSER").is_some()
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+    {
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    } else if cfg!(target_os = "linux")
+        && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn mcp_auth_poll_interval() -> Duration {
+    std::env::var("MCPFS_AUTH_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms >= 10)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(1500))
+}
+
+struct PendingServerSignIn<'a> {
+    name: &'a str,
+    mcp_url: &'a str,
+    sign_in_url: Option<&'a str>,
+    flow_id: Option<&'a str>,
+    expires_in_seconds: Option<u64>,
+}
+
 fn print_server_sign_in_prompt(worker_url: &str, name: &str, sign_in_url: Option<&str>) {
     match sign_in_url {
         Some(raw) => {
             let resolved = resolve_server_url(ServerOrigin(worker_url), raw);
-            println!("  Sign in to connect {name}: {resolved}");
+            println!("Sign in to connect {name}: {resolved}");
         }
         None => {
-            println!("  Sign in required to connect {name}.");
+            println!("Sign in required to connect {name}.");
         }
+    }
+}
+
+async fn poll_mcp_auth_flow(
+    client: &ApiClient,
+    name: &str,
+    mcp_url: &str,
+    flow_id: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let spinner = tty_spinner("Waiting for sign-in...");
+    let poll_interval = mcp_auth_poll_interval();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let outcome = loop {
+        match client.mcp_auth_status(flow_id).await {
+            Ok(status) => match status.flow_state {
+                McpAuthFlowState::Ready => break Ok(()),
+                McpAuthFlowState::Pending => {}
+                McpAuthFlowState::Expired => {
+                    break Err(anyhow::anyhow!(
+                        "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
+                    ));
+                }
+                McpAuthFlowState::Failed => {
+                    let detail = status.error_detail().unwrap_or("authorization failed");
+                    break Err(anyhow::anyhow!("sign-in failed for {name}: {detail}"));
+                }
+            },
+            Err(err) => {
+                if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
+                    && matches!(http_err.status, 400 | 401 | 403 | 404 | 410)
+                {
+                    break Err(anyhow::anyhow!(
+                        "sign-in expired or failed for {name}: {}",
+                        http_err.message
+                    ));
+                }
+                tracing::debug!("transient error polling auth status for {name}: {err:#}");
+            }
+        }
+
+        tokio::select! {
+            () = &mut deadline => {
+                break Err(anyhow::anyhow!(
+                    "sign-in timed out for {name} — run `mcpfs add {name} {mcp_url}` to try again"
+                ));
+            }
+            _ = tokio::signal::ctrl_c() => {
+                break Err(anyhow::anyhow!("sign-in cancelled — {name} was not added"));
+            }
+            () = tokio::time::sleep(poll_interval) => {}
+        }
+    };
+
+    spinner.finish_and_clear();
+    outcome
+}
+
+async fn handle_pending_server_sign_in(
+    client: &ApiClient,
+    cfg: &CliConfig,
+    pending: PendingServerSignIn<'_>,
+) -> Result<()> {
+    let resolved_url = pending
+        .sign_in_url
+        .map(|raw| resolve_server_url(ServerOrigin(&cfg.worker_url), raw));
+    match resolved_url.as_deref() {
+        Some(url) => {
+            println!("Sign in to connect {}: {url}", pending.name);
+            open_url_in_browser(url);
+        }
+        None => {
+            println!("Sign in required to connect {}.", pending.name);
+        }
+    }
+
+    let Some(flow_id) = pending.flow_id else {
+        println!("Once you finish signing in, run `mcpfs sync` to load its tools.");
+        return Ok(());
+    };
+
+    let timeout = Duration::from_secs(pending.expires_in_seconds.unwrap_or(300));
+    poll_mcp_auth_flow(client, pending.name, pending.mcp_url, flow_id, timeout).await?;
+
+    if let Some(mount_point) = notify_daemon_refresh().await {
+        println!(
+            "{} Added {} — {mount_point}/servers/{} ready",
+            check_mark(),
+            pending.name,
+            pending.name
+        );
+    } else {
+        println!("{} Added {} ({})", check_mark(), pending.name, pending.mcp_url);
+    }
+    Ok(())
+}
+
+async fn print_server_added(name: &str, url: &str, has_headers: bool, no_sync: bool) {
+    let auth_tag = if has_headers { " [auth]" } else { "" };
+    if no_sync {
+        println!("{} Added {} ({}){}", check_mark(), name, url, auth_tag);
+        println!("  Run `mcpfs sync` when ready to fetch its tools.");
+    } else if let Some(mount_point) = notify_daemon_refresh().await {
+        println!(
+            "{} Added {} — {mount_point}/servers/{name} ready",
+            check_mark(),
+            name
+        );
+    } else {
+        println!("{} Added {} ({}){}", check_mark(), name, url, auth_tag);
     }
 }
 
@@ -916,31 +1071,45 @@ async fn cmd_add(
             if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
                 && http_err.needs_sign_in()
             {
-                println!("✓ Added {name} ({mcp_url}) [sign-in required]");
-                print_server_sign_in_prompt(
-                    &cfg.worker_url,
-                    name,
-                    http_err.sign_in_url.as_deref(),
-                );
-                return Ok(());
+                return handle_pending_server_sign_in(
+                    &client,
+                    &cfg,
+                    PendingServerSignIn {
+                        name,
+                        mcp_url,
+                        sign_in_url: http_err.sign_in_url.as_deref(),
+                        flow_id: http_err.clean_flow_id(),
+                        expires_in_seconds: None,
+                    },
+                )
+                .await;
             }
             return Err(err);
         }
     };
 
     if res.needs_sign_in() {
-        println!("✓ Added {} ({}) [sign-in required]", res.server.name, res.server.url);
-        print_server_sign_in_prompt(&cfg.worker_url, &res.server.name, res.clean_sign_in_url());
-        return Ok(());
+        let srv_name = res.server.as_ref().map(|s| s.name.as_str()).unwrap_or(name);
+        let srv_url = res.server.as_ref().map(|s| s.url.as_str()).unwrap_or(mcp_url);
+        return handle_pending_server_sign_in(
+            &client,
+            &cfg,
+            PendingServerSignIn {
+                name: srv_name,
+                mcp_url: srv_url,
+                sign_in_url: res.clean_sign_in_url(),
+                flow_id: res.clean_flow_id(),
+                expires_in_seconds: res.expires_in_seconds,
+            },
+        )
+        .await;
     }
 
-    let auth_tag = if res.server.has_headers { " [auth]" } else { "" };
-    println!("✓ Added {} ({}){}", res.server.name, res.server.url, auth_tag);
-    if no_sync {
-        println!("  Run `mcpfs sync` when ready to fetch its tools.");
-    } else if let Some(mount_point) = notify_daemon_refresh().await {
-        println!("  Ready at {mount_point}/servers/{}/", res.server.name);
-    }
+    let (srv_name, srv_url, has_headers) = match &res.server {
+        Some(srv) => (srv.name.as_str(), srv.url.as_str(), srv.has_headers),
+        None => (name, mcp_url, !headers.is_empty()),
+    };
+    print_server_added(srv_name, srv_url, has_headers, no_sync).await;
     Ok(())
 }
 
