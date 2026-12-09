@@ -22,6 +22,7 @@ import {
   type WorkspacesListResponse,
   type WorkspaceSummary,
 } from "../api";
+import { workspacesSwrCache } from "../cache-slots";
 
 interface WorkspacesPageProps {
   readonly onNavigate: (to: string) => void;
@@ -49,8 +50,10 @@ export function WorkspacesPage({
   onSignedOut,
   onNotify,
 }: WorkspacesPageProps) {
-  const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [workspaces, setWorkspaces] = useState<readonly WorkspaceSummary[]>(
+    () => workspacesSwrCache.get() ?? [],
+  );
+  const [loading, setLoading] = useState(() => workspacesSwrCache.get() === undefined);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -64,10 +67,13 @@ export function WorkspacesPage({
   const [deletingName, setDeletingName] = useState<string | null>(null);
 
   const loadWorkspaces = useCallback(async () => {
-    setLoading(true);
+    if (workspacesSwrCache.get() === undefined) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await apiRequest<WorkspacesListResponse>("GET", "/api/workspaces");
+      workspacesSwrCache.set(res.workspaces);
       setWorkspaces(res.workspaces);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -144,7 +150,11 @@ export function WorkspacesPage({
     try {
       await apiRequest("DELETE", `/api/workspaces/${encodeURIComponent(name)}`);
       setConfirmDelete(null);
-      setWorkspaces((prev) => excludeWorkspaceByName(prev, name));
+      setWorkspaces((prev) => {
+        const next = excludeWorkspaceByName(prev, name);
+        workspacesSwrCache.set(next);
+        return next;
+      });
       onNotify(`Deleted ${name}`);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {

@@ -1,10 +1,17 @@
-import { DEFAULT_PUBLIC_DOMAIN } from "../email-auth";
+import {
+  DEFAULT_PUBLIC_DOMAIN,
+  isPublicDomainHost,
+  isReservedUsername,
+  VALID_USERNAME_RE,
+} from "../email-auth";
 import { base64UrlDecode, base64UrlEncode } from "../secrets";
 import { HttpError, isRecord, type SessionRequestMeta } from "../types";
 
 export const SESSION_COOKIE_NAME = "mcpfs_session";
+export const ACCOUNT_HINT_COOKIE_NAME = "mcpfs_account";
 export const WEB_HANDOFF_TTL_MS = 60_000;
 export const WEB_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
+export const WEB_SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
 
 const HANDOFF_PREFIX = "mcpfs_handoff_";
 const HANDOFF_SECRET_BYTES = 32;
@@ -78,6 +85,94 @@ export function clearSessionCookie(isHttps: boolean): string {
     parts.push("Secure");
   }
   return parts.join("; ");
+}
+
+/**
+ * Validate the non-secret `mcpfs_account` subdomain hint cookie strictly before
+ * ever using it in a redirect Location header (prevents open-redirect / CRLF / host injection).
+ */
+export function parseAccountHintCookie(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const candidate = raw.trim();
+  if (!VALID_USERNAME_RE.test(candidate) || isReservedUsername(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+export function buildAccountHintCookie(
+  username: string,
+  hostname: string,
+  isHttps: boolean,
+  maxAgeSeconds = WEB_SESSION_TTL_SECONDS,
+): string | null {
+  if (!isPublicDomainHost(hostname)) return null;
+  const safeUser = parseAccountHintCookie(username);
+  if (!safeUser) return null;
+  const parts = [
+    `${ACCOUNT_HINT_COOKIE_NAME}=${safeUser}`,
+    `Domain=.${DEFAULT_PUBLIC_DOMAIN}`,
+    "Path=/",
+    `Max-Age=${Math.max(0, Math.trunc(maxAgeSeconds))}`,
+    "SameSite=Lax",
+    "HttpOnly",
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function clearAccountHintCookie(hostname: string, isHttps: boolean): string | null {
+  if (!isPublicDomainHost(hostname)) return null;
+  const parts = [
+    `${ACCOUNT_HINT_COOKIE_NAME}=`,
+    `Domain=.${DEFAULT_PUBLIC_DOMAIN}`,
+    "Path=/",
+    "Max-Age=0",
+    "SameSite=Lax",
+    "HttpOnly",
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function appendWebSessionCookies(
+  headers: Headers,
+  params: {
+    readonly token: string;
+    readonly username: string;
+    readonly hostname: string;
+    readonly isHttps: boolean;
+    readonly maxAgeSeconds?: number;
+  },
+): void {
+  headers.append("Set-Cookie", buildSessionCookie(params.token, params.isHttps, params.maxAgeSeconds));
+  const hint = buildAccountHintCookie(
+    params.username,
+    params.hostname,
+    params.isHttps,
+    params.maxAgeSeconds,
+  );
+  if (hint) {
+    headers.append("Set-Cookie", hint);
+  }
+}
+
+export function appendClearWebSessionCookies(
+  headers: Headers,
+  params: {
+    readonly hostname: string;
+    readonly isHttps: boolean;
+  },
+): void {
+  headers.append("Set-Cookie", clearSessionCookie(params.isHttps));
+  const clearHint = clearAccountHintCookie(params.hostname, params.isHttps);
+  if (clearHint) {
+    headers.append("Set-Cookie", clearHint);
+  }
 }
 
 /**

@@ -22,6 +22,7 @@ import {
   type ServerInfo,
   type ServersListResponse,
 } from "../api";
+import { agentsSwrCache, serversSwrCache } from "../cache-slots";
 
 const AgentDetailDrawer = lazy(() =>
   import("../components/AgentDetailDrawer").then((m) => ({ default: m.AgentDetailDrawer })),
@@ -73,9 +74,9 @@ export function AgentsPage({
   initialOneTimeConn = null,
   onClearInitialOneTimeConn,
 }: AgentsPageProps) {
-  const [agents, setAgents] = useState<readonly AgentInfo[]>([]);
-  const [servers, setServers] = useState<readonly ServerInfo[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [agents, setAgents] = useState<readonly AgentInfo[]>(() => agentsSwrCache.get() ?? []);
+  const [servers, setServers] = useState<readonly ServerInfo[]>(() => serversSwrCache.get() ?? []);
+  const [loading, setLoading] = useState(() => agentsSwrCache.get() === undefined);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ProviderFilter>("all");
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
@@ -93,12 +94,16 @@ export function AgentsPage({
   }, [initialOneTimeConn]);
 
   const loadAll = useCallback(async () => {
-    setLoading(true);
+    if (agentsSwrCache.get() === undefined) {
+      setLoading(true);
+    }
     try {
       const [agentsRes, serversRes] = await Promise.all([
         apiRequest<AgentsListResponse>("GET", "/api/agents"),
         apiRequest<ServersListResponse>("GET", "/api/servers").catch(() => ({ servers: [] })),
       ]);
+      agentsSwrCache.set(agentsRes.agents);
+      serversSwrCache.set(serversRes.servers);
       setAgents(agentsRes.agents);
       setServers(serversRes.servers);
     } catch (err) {

@@ -8,7 +8,9 @@ import {
   type ServerInfo,
   type ServersListResponse,
 } from "./api";
+import { serversSwrCache } from "./cache-slots";
 import { Navbar } from "./components/Navbar";
+import { clearSwrCache } from "./swr-cache";
 
 const McpServersPage = lazy(() =>
   import("./pages/McpServersPage").then((m) => ({ default: m.McpServersPage })),
@@ -86,8 +88,12 @@ export function AuthenticatedShell({
   onNavigate,
   onSignedOut,
 }: AuthenticatedShellProps) {
-  const [servers, setServers] = useState<readonly ServerInfo[]>([]);
-  const [serversLoading, setServersLoading] = useState(false);
+  const [servers, setServers] = useState<readonly ServerInfo[]>(
+    () => serversSwrCache.get() ?? [],
+  );
+  const [serversLoading, setServersLoading] = useState(
+    () => serversSwrCache.get() === undefined,
+  );
   const [syncing, setSyncing] = useState(false);
   const [onboardOpen, setOnboardOpen] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
@@ -118,13 +124,17 @@ export function AuthenticatedShell({
 
   const loadServers = useCallback(
     async (toastMsg?: string) => {
-      setServersLoading(true);
+      if (serversSwrCache.get() === undefined) {
+        setServersLoading(true);
+      }
       try {
         const res = await apiRequest<ServersListResponse>("GET", "/api/servers");
+        serversSwrCache.set(res.servers);
         setServers(res.servers);
         if (toastMsg) showToast(toastMsg);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
+          clearSwrCache();
           onSignedOut(`${pathname}${search}`);
         }
       } finally {
@@ -158,6 +168,7 @@ export function AuthenticatedShell({
     } catch {
       // clear locally regardless
     }
+    clearSwrCache();
     setServers([]);
     onSignedOut();
   }, [onSignedOut]);

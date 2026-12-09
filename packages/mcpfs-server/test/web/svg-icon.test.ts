@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { CURATED_MCP_APPS } from "../src/account/catalog/apps-catalog";
-import { CONNECTOR_TEMPLATES } from "../src/connectors/templates";
-import { parseSvgIcon } from "../web/components/svg-icon-parser";
+import { CURATED_MCP_APPS } from "../../src/account/catalog/apps-catalog";
+import { CONNECTOR_TEMPLATES } from "../../src/connectors/templates";
+import { parseSvgIcon } from "../../web/components/svg-icon-parser";
 
 describe("SvgIcon parser", () => {
   it("parses every curated MCP app and connector template icon into safe geometric primitives", () => {

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
+  ApiError,
   apiRequest,
   formatRelativeTime,
   summarizeUserAgent,
@@ -16,6 +17,7 @@ import {
   type SessionKind,
   type SessionsResponse,
 } from "../api";
+import { devicesSwrCache } from "../cache-slots";
 
 interface DevicesPageProps {
   readonly onSignedOut: () => void;
@@ -38,24 +40,33 @@ function kindMeta(kind: SessionKind): { label: string; icon: typeof LaptopIcon }
 }
 
 export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPageProps) {
-  const [sessions, setSessions] = useState<readonly SessionInfo[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [sessions, setSessions] = useState<readonly SessionInfo[]>(
+    () => devicesSwrCache.get() ?? [],
+  );
+  const [loading, setLoading] = useState(() => devicesSwrCache.get() === undefined);
   const [error, setError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [confirmCurrentId, setConfirmCurrentId] = useState<string | null>(null);
 
   const loadSessions = useCallback(async () => {
-    setLoading(true);
+    if (devicesSwrCache.get() === undefined) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await apiRequest<SessionsResponse>("GET", "/api/sessions");
+      devicesSwrCache.set(res.sessions);
       setSessions(res.sessions);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load devices");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onSignedOut]);
 
   useEffect(() => {
     void loadSessions();
@@ -74,7 +85,11 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
         onSignedOut();
         return;
       }
-      setSessions((prev) => removeSessionById(prev, session.deviceId));
+      setSessions((prev) => {
+        const next = removeSessionById(prev, session.deviceId);
+        devicesSwrCache.set(next);
+        return next;
+      });
       onNotify(`Revoked ${session.deviceName}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to revoke session");

@@ -256,6 +256,7 @@ export type ResolvedWebSession =
       readonly username: string;
       readonly deviceId: string;
       readonly handoffRedirectUrl: string | null;
+      readonly renewedSessionToken?: string;
     };
 
 export async function resolveWebSessionForPage(
@@ -303,6 +304,7 @@ export async function resolveWebSessionForPage(
     username: verified.userId,
     deviceId: verified.deviceId,
     handoffRedirectUrl,
+    ...(verified.renewedExpiresAtMs !== undefined ? { renewedSessionToken: parsed.fullToken } : {}),
   };
 }
 

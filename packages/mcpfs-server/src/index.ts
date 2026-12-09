@@ -8,10 +8,21 @@ import {
   type CodemodeLoader,
 } from "./codemode-runner";
 import { DirectoryDO } from "./account/directory-do";
-import { extractTenantSubdomain, type AuthEmailMessage, type EmailSender } from "./email-auth";
+import {
+  ACCOUNT_HINT_COOKIE_NAME,
+  parseAccountHintCookie,
+  resolveAccountWebOrigin,
+} from "./account/web-auth";
+import {
+  extractTenantSubdomain,
+  isPublicDomainHost,
+  type AuthEmailMessage,
+  type EmailSender,
+} from "./email-auth";
 import { FAVICON_SVG } from "./routes/favicon";
 import { handleFixtureMcp, handleFixtureOAuth } from "./account/mcp/fixture-mcp";
 import { McpRpcError } from "./mcp-client";
+import { readCookieValue } from "./mcp-oauth";
 import { createAgentsRoutes } from "./routes/agents";
 import { createCatalogRoutes } from "./routes/catalog";
 import {
@@ -21,6 +32,7 @@ import {
   type CdnBucket,
   type CdnObject,
 } from "./routes/cdn";
+import { servePublicCachedResponse } from "./routes/edge-cache";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
 import { createFilesRoutes } from "./routes/files";
@@ -201,6 +213,43 @@ async function serveSpaIndex(
   );
 }
 
+const PUBLIC_API_CACHEABLE_PATHS = new Set(["/api/catalog", "/api/connectors/templates"]);
+
+function isPrivateNoStorePath(pathname: string): boolean {
+  if (PUBLIC_API_CACHEABLE_PATHS.has(pathname)) return false;
+  return (
+    pathname.startsWith("/api/") ||
+    pathname.startsWith("/auth/") ||
+    pathname.startsWith("/oauth/")
+  );
+}
+
+function resolveApexAccountRedirectUrl(
+  request: Request,
+  url: URL,
+  targetPath: string,
+): string | null {
+  if (!isPublicDomainHost(url.hostname)) return null;
+  if (extractTenantSubdomain(url.hostname) !== null) return null;
+  if (url.searchParams.get("switch") === "1") return null;
+  if (url.pathname.startsWith("/auth/login") && url.searchParams.has("claim")) return null;
+  const rawHint = readCookieValue(request.headers.get("Cookie"), ACCOUNT_HINT_COOKIE_NAME);
+  const username = parseAccountHintCookie(rawHint);
+  if (!username) return null;
+  const safePath = normalizeAppReturnTo(targetPath) ?? DEFAULT_APP_PATH;
+  const targetOrigin = resolveAccountWebOrigin(url.origin, url.hostname, username);
+  return `${targetOrigin}${safePath}`;
+}
+
+function buildApexHintRedirectResponse(location: string, varyAccept = false): Response {
+  const headers: Record<string, string> = {
+    Location: location,
+    "Cache-Control": "private, no-store",
+    Vary: varyAccept ? "Accept" : "Cookie",
+  };
+  return new Response(null, { status: 302, headers });
+}
+
 function buildHonoApp(
   authEnv: ControlPlaneAuthEnv,
   resolveAccountStub: AccountStubResolver,
@@ -232,21 +281,28 @@ function buildHonoApp(
     }
 
     await next();
+
+    if (isPrivateNoStorePath(url.pathname) && !c.res.headers.has("Cache-Control")) {
+      c.res.headers.set("Cache-Control", "private, no-store");
+    }
   });
 
   app.get("/health", () => Response.json({ ok: true, service: "mcpfs" }));
 
-  app.get(
-    "/favicon.svg",
-    () =>
-      new Response(FAVICON_SVG, {
-        status: 200,
-        headers: {
-          "Content-Type": "image/svg+xml; charset=utf-8",
-          "Cache-Control": "public, max-age=86400",
-        },
+  app.get("/favicon.svg", (c) => {
+    const url = c.get("reqUrl");
+    return servePublicCachedResponse({
+      request: c.req.raw,
+      cacheKeyUrl: `${url.origin}/favicon.svg`,
+      cacheControl: "public, max-age=86400, stale-while-revalidate=604800",
+      etagPrefix: "fav",
+      options,
+      build: () => ({
+        body: FAVICON_SVG,
+        contentType: "image/svg+xml; charset=utf-8",
       }),
-  );
+    });
+  });
 
   app.get("/", async (c) => {
     const url = c.get("reqUrl");
@@ -259,15 +315,26 @@ function buildHonoApp(
         resolveAccountStub,
         DEFAULT_APP_PATH,
       );
-      const location = session.authenticated
-        ? (session.handoffRedirectUrl ?? DEFAULT_APP_PATH)
-        : buildLoginRedirectUrl(DEFAULT_APP_PATH);
+      if (session.authenticated) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: session.handoffRedirectUrl ?? DEFAULT_APP_PATH,
+            Vary: "Accept",
+            "Cache-Control": "private, no-store",
+          },
+        });
+      }
+      const apexRedirect = resolveApexAccountRedirectUrl(c.req.raw, url, DEFAULT_APP_PATH);
+      if (apexRedirect) {
+        return buildApexHintRedirectResponse(apexRedirect, true);
+      }
       return new Response(null, {
         status: 302,
         headers: {
-          Location: location,
+          Location: buildLoginRedirectUrl(DEFAULT_APP_PATH),
           Vary: "Accept",
-          "Cache-Control": "no-store",
+          "Cache-Control": "private, no-store",
         },
       });
     }
@@ -327,6 +394,14 @@ function buildHonoApp(
     app.get(spaPath, async (c) => {
       const url = c.get("reqUrl");
       extractTenantSubdomain(url.hostname);
+      const apexRedirect = resolveApexAccountRedirectUrl(
+        c.req.raw,
+        url,
+        `${url.pathname}${url.search}`,
+      );
+      if (apexRedirect) {
+        return buildApexHintRedirectResponse(apexRedirect);
+      }
       return serveSpaIndex(c.req.raw, url, options?.assets, "private, no-cache");
     });
   }
@@ -335,6 +410,12 @@ function buildHonoApp(
     app.get(authSpaPath, async (c) => {
       const url = c.get("reqUrl");
       extractTenantSubdomain(url.hostname);
+      const nextTarget =
+        normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
+      const apexRedirect = resolveApexAccountRedirectUrl(c.req.raw, url, nextTarget);
+      if (apexRedirect) {
+        return buildApexHintRedirectResponse(apexRedirect);
+      }
       return serveSpaIndex(c.req.raw, url, options?.assets, "no-store");
     });
   }

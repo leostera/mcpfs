@@ -396,7 +396,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       () => stub,
     );
     expect(anonMe.status).toBe(200);
-    expect(anonMe.headers.get("Cache-Control")).toBe("no-store");
+    expect(anonMe.headers.get("Cache-Control")).toBe("private, no-store");
     expect(await anonMe.json()).toEqual({ authenticated: false });
 
     const authedMe = await handleWorkerRequest(
@@ -1170,7 +1170,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       { assets: fakeAssets, resolveDirectoryStub: () => dirStub },
     );
     expect(meRes.status).toBe(200);
-    expect(meRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(meRes.headers.get("Cache-Control")).toBe("private, no-store");
     const meJson: {
       authenticated: boolean;
       username?: string;

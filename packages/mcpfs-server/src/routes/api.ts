@@ -1,7 +1,11 @@
 import { Hono } from "hono";
 import {
-  clearSessionCookie,
+  ACCOUNT_HINT_COOKIE_NAME,
+  appendClearWebSessionCookies,
+  appendWebSessionCookies,
+  buildAccountHintCookie,
   extractSessionRequestMeta,
+  parseAccountHintCookie,
   resolveAccountWebOrigin,
 } from "../account/web-auth";
 import { authenticateControlPlane } from "../auth";
@@ -10,6 +14,7 @@ import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth";
 import { findCuratedAppByUrl, serializeCatalogEntry } from "../account/catalog/apps-catalog";
 import { serializeConnectorTemplatesForClient } from "../connectors/registry";
 import { resolveAccountUrl } from "../email-auth";
+import { readCookieValue } from "../mcp-oauth";
 import {
   HttpError,
   isRecord,
@@ -52,7 +57,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     if (!session.authenticated) {
       return Response.json(
         { authenticated: false },
-        { status: 200, headers: { "Cache-Control": "no-store" } },
+        { status: 200, headers: { "Cache-Control": "private, no-store" } },
       );
     }
     const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username);
@@ -71,6 +76,26 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         // Account profile enrichment is best-effort.
       }
     }
+    const headers = new Headers({ "Cache-Control": "private, no-store" });
+    const isHttps = url.protocol === "https:";
+    if (session.renewedSessionToken) {
+      appendWebSessionCookies(headers, {
+        token: session.renewedSessionToken,
+        username: session.username,
+        hostname: url.hostname,
+        isHttps,
+      });
+    } else {
+      const existingHint = parseAccountHintCookie(
+        readCookieValue(c.req.raw.headers.get("Cookie"), ACCOUNT_HINT_COOKIE_NAME),
+      );
+      if (existingHint !== session.username) {
+        const hintCookie = buildAccountHintCookie(session.username, url.hostname, isHttps);
+        if (hintCookie) {
+          headers.append("Set-Cookie", hintCookie);
+        }
+      }
+    }
     return Response.json(
       {
         authenticated: true,
@@ -82,7 +107,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         mcpUrl: `${webOrigin}/mcp`,
         ...(session.handoffRedirectUrl ? { handoffUrl: session.handoffRedirectUrl } : {}),
       },
-      { headers: { "Cache-Control": "no-store" } },
+      { headers },
     );
   });
 
@@ -461,9 +486,12 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     );
     assertUnscopedDeviceSession(auth);
     const result = await auth.stub.revokeAllSessions();
-    const headers: Record<string, string> = {};
+    const headers = new Headers();
     if (auth.authMode === "web-cookie") {
-      headers["Set-Cookie"] = clearSessionCookie(url.protocol === "https:");
+      appendClearWebSessionCookies(headers, {
+        hostname: url.hostname,
+        isHttps: url.protocol === "https:",
+      });
     }
     return Response.json(result, { headers });
   });
@@ -480,7 +508,15 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       resolveAccountStub,
     );
     assertUnscopedDeviceSession(auth);
-    return Response.json(unwrapDoResult(await auth.stub.revokeSession(deviceId)));
+    const result = unwrapDoResult(await auth.stub.revokeSession(deviceId));
+    const headers = new Headers();
+    if (auth.authMode === "web-cookie" && auth.deviceId === deviceId) {
+      appendClearWebSessionCookies(headers, {
+        hostname: url.hostname,
+        isHttps: url.protocol === "https:",
+      });
+    }
+    return Response.json(result, { headers });
   });
 
   return app;

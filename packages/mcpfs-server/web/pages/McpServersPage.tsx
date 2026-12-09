@@ -14,6 +14,7 @@ import {
   type ConnectorTemplatesResponse,
   type ServerInfo,
 } from "../api";
+import { catalogPagesSwrCache, connectorTemplatesSwrCache } from "../cache-slots";
 import { AppLogo } from "../components/AppLogo";
 import type { AppCardModel } from "../components/ServerDetailDrawer";
 
@@ -51,8 +52,6 @@ const EMPTY_CATALOG_COUNTS: CatalogCategoryCounts = {
   finance: 0,
   security: 0,
 };
-
-const clientCatalogCache = new Map<string, CatalogPageResponse>();
 
 function authModeLabel(auth: "oauth" | "instant" | "bearer" | undefined): string {
   if (auth === "instant") return "Instant";
@@ -166,7 +165,7 @@ async function fetchCatalogPage(
   signal?: AbortSignal,
 ): Promise<CatalogPageResponse> {
   const cacheKey = buildCatalogCacheKey(category, q, offset);
-  const hit = clientCatalogCache.get(cacheKey);
+  const hit = catalogPagesSwrCache.get(cacheKey);
   if (hit) return hit;
 
   const params = new URLSearchParams({
@@ -188,13 +187,17 @@ async function fetchCatalogPage(
   if (!isCatalogPageResponse(parsed)) {
     throw new Error("Invalid catalog response");
   }
-  clientCatalogCache.set(cacheKey, parsed);
+  catalogPagesSwrCache.set(cacheKey, parsed);
   return parsed;
 }
 
 async function fetchConnectorTemplates(): Promise<ConnectorTemplatesResponse | null> {
+  const cached = connectorTemplatesSwrCache.get();
+  if (cached) return cached;
   try {
-    return await apiRequest<ConnectorTemplatesResponse>("GET", "/api/connectors/templates");
+    const res = await apiRequest<ConnectorTemplatesResponse>("GET", "/api/connectors/templates");
+    connectorTemplatesSwrCache.set(res);
+    return res;
   } catch {
     return null;
   }
@@ -208,22 +211,34 @@ export function McpServersPage({
   onOpenAddCustom,
   onClearQueryBanner,
 }: McpServersPageProps) {
+  const initialCatalog = catalogPagesSwrCache.get(buildCatalogCacheKey("all", "", 0));
+  const initialTemplates = connectorTemplatesSwrCache.get();
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [templates, setTemplates] = useState<readonly ConnectorTemplateInfo[]>([]);
+  const [templates, setTemplates] = useState<readonly ConnectorTemplateInfo[]>(
+    () => initialTemplates?.templates ?? [],
+  );
   const [callbackUrl, setCallbackUrl] = useState<string>(
-    typeof window !== "undefined"
-      ? `${window.location.origin}/api/auth/connector/callback`
-      : "/api/auth/connector/callback",
+    () =>
+      initialTemplates?.callbackUrl ??
+      (typeof window !== "undefined"
+        ? `${window.location.origin}/api/auth/connector/callback`
+        : "/api/auth/connector/callback"),
   );
 
-  const [catalogItems, setCatalogItems] = useState<readonly SerializedCatalogEntry[]>([]);
-  const [catalogTotal, setCatalogTotal] = useState<number>(0);
-  const [catalogHasMore, setCatalogHasMore] = useState<boolean>(false);
-  const [catalogCounts, setCatalogCounts] = useState<CatalogCategoryCounts>(EMPTY_CATALOG_COUNTS);
-  const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
+  const [catalogItems, setCatalogItems] = useState<readonly SerializedCatalogEntry[]>(
+    () => initialCatalog?.items ?? [],
+  );
+  const [catalogTotal, setCatalogTotal] = useState<number>(() => initialCatalog?.total ?? 0);
+  const [catalogHasMore, setCatalogHasMore] = useState<boolean>(
+    () => initialCatalog?.hasMore ?? false,
+  );
+  const [catalogCounts, setCatalogCounts] = useState<CatalogCategoryCounts>(
+    () => initialCatalog?.counts ?? EMPTY_CATALOG_COUNTS,
+  );
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(() => !initialCatalog);
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -262,9 +277,10 @@ export function McpServersPage({
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
-    const isCached = clientCatalogCache.has(
-      buildCatalogCacheKey(activeCatalogCategory, debouncedQuery, 0),
-    );
+    const isCached =
+      catalogPagesSwrCache.get(
+        buildCatalogCacheKey(activeCatalogCategory, debouncedQuery, 0),
+      ) !== undefined;
     if (!isCached && catalogItems.length === 0) {
       setCatalogLoading(true);
     }

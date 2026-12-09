@@ -147,7 +147,9 @@ describe("MCP OAuth 2.1 Protected Resource & Authorization Server", () => {
     expect(browserGet.status).toBe(200);
     expect(browserGet.headers.get("Content-Type")).toContain("text/html");
     expect(browserGet.headers.get("Vary")).toBe("Accept");
-    expect(browserGet.headers.get("Cache-Control")).toBe("private, no-cache");
+    expect(browserGet.headers.get("Cache-Control")).toBe(
+      "public, max-age=300, stale-while-revalidate=3600",
+    );
     const browserHtml = await browserGet.text();
     expect(browserHtml).toContain("https://alice.mcpfs.xyz/mcp");
     expect(browserHtml).toContain("ChatGPT, Claude, Cursor, or Managed Agents");

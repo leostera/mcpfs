@@ -1,15 +1,15 @@
 import { Hono } from "hono";
 import {
+  buildAuthorizationServerMetadataPayload,
   buildAuthorizeRedirectUrl,
   buildMcpCorsHeaders,
   buildOAuthCsrfCookie,
+  buildProtectedResourceMetadataPayload,
   clearOAuthCsrfCookie,
   computePkceS256,
   constantTimeEqualStrings,
   generateOAuthCsrfToken,
-  handleAuthorizationServerMetadata,
   handleMcpCorsPreflight,
-  handleProtectedResourceMetadata,
   hashOAuthAuthCode,
   OAUTH_CSRF_COOKIE_NAME,
   oauthJsonError,
@@ -32,6 +32,9 @@ import {
   unwrapDoResult,
   type McpfsAppEnv,
 } from "./context";
+import { servePublicCachedResponse } from "./edge-cache";
+
+const WELL_KNOWN_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
 
 export function createOAuthRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
@@ -40,21 +43,43 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
   app.options("/.well-known/*", () => handleMcpCorsPreflight());
   app.options("/oauth/*", () => handleMcpCorsPreflight());
 
-  app.get("/.well-known/oauth-protected-resource", (c) =>
-    handleProtectedResourceMetadata(c.get("reqUrl")),
-  );
-  app.get("/.well-known/oauth-protected-resource/mcp", (c) =>
-    handleProtectedResourceMetadata(c.get("reqUrl")),
-  );
-  app.get("/.well-known/oauth-authorization-server", (c) =>
-    handleAuthorizationServerMetadata(c.get("reqUrl")),
-  );
-  app.get("/.well-known/oauth-authorization-server/mcp", (c) =>
-    handleAuthorizationServerMetadata(c.get("reqUrl")),
-  );
-  app.get("/.well-known/openid-configuration", (c) =>
-    handleAuthorizationServerMetadata(c.get("reqUrl")),
-  );
+  const serveProtectedResource = (c: { req: { raw: Request }; get: (k: "reqUrl") => URL } & { get: (k: "runtimeOptions") => McpfsAppEnv["Variables"]["runtimeOptions"] }) => {
+    const url = c.get("reqUrl");
+    return servePublicCachedResponse({
+      request: c.req.raw,
+      cacheKeyUrl: `${url.origin}/.well-known/oauth-protected-resource`,
+      cacheControl: WELL_KNOWN_CACHE_CONTROL,
+      etagPrefix: "wk-prm",
+      options: c.get("runtimeOptions"),
+      extraHeaders: buildMcpCorsHeaders(),
+      build: () => ({
+        body: JSON.stringify(buildProtectedResourceMetadataPayload(url)),
+        contentType: "application/json; charset=utf-8",
+      }),
+    });
+  };
+
+  const serveAuthServer = (c: { req: { raw: Request }; get: (k: "reqUrl") => URL } & { get: (k: "runtimeOptions") => McpfsAppEnv["Variables"]["runtimeOptions"] }) => {
+    const url = c.get("reqUrl");
+    return servePublicCachedResponse({
+      request: c.req.raw,
+      cacheKeyUrl: `${url.origin}/.well-known/oauth-authorization-server`,
+      cacheControl: WELL_KNOWN_CACHE_CONTROL,
+      etagPrefix: "wk-as",
+      options: c.get("runtimeOptions"),
+      extraHeaders: buildMcpCorsHeaders(),
+      build: () => ({
+        body: JSON.stringify(buildAuthorizationServerMetadataPayload(url)),
+        contentType: "application/json; charset=utf-8",
+      }),
+    });
+  };
+
+  app.get("/.well-known/oauth-protected-resource", (c) => serveProtectedResource(c));
+  app.get("/.well-known/oauth-protected-resource/mcp", (c) => serveProtectedResource(c));
+  app.get("/.well-known/oauth-authorization-server", (c) => serveAuthServer(c));
+  app.get("/.well-known/oauth-authorization-server/mcp", (c) => serveAuthServer(c));
+  app.get("/.well-known/openid-configuration", (c) => serveAuthServer(c));
 
   app.post("/oauth/register", async (c) => {
     try {

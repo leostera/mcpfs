@@ -99,6 +99,7 @@ import {
   readSingleToolCatalogRow,
   readSyncStateRow,
   readWorkspaceRows,
+  renewWebSessionIfExpiringSoon,
   replaceToolCatalogAtomic,
   requirePublicServerInfo,
   revokeAllSessionsAndPauseAgentsAtomic,
@@ -554,12 +555,14 @@ export class AccountDO extends DurableObject<Env> {
     const rows = this.ctx.storage.sql
       .exec<
         SessionLookupRow & {
+          kind: string | null;
+          expires_at_ms: number;
           last_active_at: string | null;
           client_ip: string | null;
           location: string | null;
         }
       >(
-        `SELECT device_id, device_name, allowed_servers_json, last_active_at, client_ip, location
+        `SELECT device_id, device_name, allowed_servers_json, kind, expires_at_ms, last_active_at, client_ip, location
          FROM device_sessions
          WHERE token_hash = ? AND expires_at_ms > ?`,
         hash,
@@ -579,12 +582,26 @@ export class AccountDO extends DurableObject<Env> {
       nowMs,
       requestMeta,
     );
+    const renewedExpiresAtMs = renewWebSessionIfExpiringSoon(
+      this.ctx.storage.sql,
+      row.device_id,
+      row.kind,
+      row.expires_at_ms,
+      nowMs,
+    );
+    if (renewedExpiresAtMs !== null) {
+      const nextEarliest = queryEarliestSessionExpiry(this.ctx.storage.sql);
+      if (nextEarliest !== null) {
+        await this.alarms.pruneExpiredSessions(nextEarliest);
+      }
+    }
     const allowedServers = parseStoredAllowedServers(row.allowed_servers_json);
     return {
       deviceId: row.device_id,
       deviceName: row.device_name,
       userId: meta.user_id,
       ...(allowedServers !== undefined ? { allowedServers } : {}),
+      ...(renewedExpiresAtMs !== null ? { renewedExpiresAtMs } : {}),
     };
   }
 

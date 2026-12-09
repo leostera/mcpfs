@@ -19,6 +19,7 @@ import {
   type AuditResponse,
   type SessionKind,
 } from "../api";
+import { activitySwrCache } from "../cache-slots";
 
 interface ActivityPageProps {
   readonly search: string;
@@ -149,8 +150,8 @@ function sessionKindLabel(kind: SessionKind | undefined): {
 }
 
 export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
-  const [calls, setCalls] = useState<readonly AuditEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [calls, setCalls] = useState<readonly AuditEntry[]>(() => activitySwrCache.get() ?? []);
+  const [loading, setLoading] = useState(() => activitySwrCache.get() === undefined);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState<string>(() => readInitialQuery(search));
   const [serverFilter, setServerFilter] = useState<string>(() => readInitialServer(search));
@@ -176,10 +177,13 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
   );
 
   const loadCalls = useCallback(async () => {
-    setLoading(true);
+    if (activitySwrCache.get() === undefined) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await apiRequest<AuditResponse>("GET", "/api/audit?limit=150");
+      activitySwrCache.set(res.calls);
       setCalls(res.calls);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load activity");

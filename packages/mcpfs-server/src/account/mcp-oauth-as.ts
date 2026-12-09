@@ -90,45 +90,47 @@ export function buildMcpWwwAuthenticateHeader(origin: string): string {
   return `Bearer realm="mcpfs", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`;
 }
 
+export function buildProtectedResourceMetadataPayload(url: URL): Record<string, unknown> {
+  return {
+    resource: `${url.origin}/mcp`,
+    authorization_servers: [url.origin],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["mcp"],
+  };
+}
+
+export function buildAuthorizationServerMetadataPayload(url: URL): Record<string, unknown> {
+  return {
+    issuer: url.origin,
+    authorization_endpoint: `${url.origin}/oauth/authorize`,
+    token_endpoint: `${url.origin}/oauth/token`,
+    registration_endpoint: `${url.origin}/oauth/register`,
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+    scopes_supported: ["mcp"],
+  };
+}
+
 export function handleProtectedResourceMetadata(url: URL): Response {
-  return Response.json(
-    {
-      resource: `${url.origin}/mcp`,
-      authorization_servers: [url.origin],
-      bearer_methods_supported: ["header"],
-      scopes_supported: ["mcp"],
+  return Response.json(buildProtectedResourceMetadataPayload(url), {
+    status: 200,
+    headers: {
+      "Cache-Control": "public, max-age=300, stale-while-revalidate=3600",
+      ...buildMcpCorsHeaders(),
     },
-    {
-      status: 200,
-      headers: {
-        "Cache-Control": "public, max-age=300",
-        ...buildMcpCorsHeaders(),
-      },
-    },
-  );
+  });
 }
 
 export function handleAuthorizationServerMetadata(url: URL): Response {
-  return Response.json(
-    {
-      issuer: url.origin,
-      authorization_endpoint: `${url.origin}/oauth/authorize`,
-      token_endpoint: `${url.origin}/oauth/token`,
-      registration_endpoint: `${url.origin}/oauth/register`,
-      response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code"],
-      code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
-      scopes_supported: ["mcp"],
+  return Response.json(buildAuthorizationServerMetadataPayload(url), {
+    status: 200,
+    headers: {
+      "Cache-Control": "public, max-age=300, stale-while-revalidate=3600",
+      ...buildMcpCorsHeaders(),
     },
-    {
-      status: 200,
-      headers: {
-        "Cache-Control": "public, max-age=300",
-        ...buildMcpCorsHeaders(),
-      },
-    },
-  );
+  });
 }
 
 export function validateOAuthRedirectUri(raw: unknown): string {

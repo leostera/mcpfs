@@ -10,9 +10,13 @@ import { extractTenantSubdomain } from "../email-auth";
 import { HttpError } from "../types";
 import {
   authenticateDeviceToken,
-  renderOAuthPage,
   type McpfsAppEnv,
 } from "./context";
+import { servePublicCachedResponse } from "./edge-cache";
+
+const MCP_HTML_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
+const MCP_HTML_CSP =
+  "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 async function handleMcpEndpoint(
   request: Request,
@@ -25,13 +29,23 @@ async function handleMcpEndpoint(
     const hasAuth = Boolean(request.headers.get("Authorization")?.trim());
     if (!hasAuth && accept.includes("text/html")) {
       const account = extractTenantSubdomain(url.hostname);
-      const html = renderMcpEndpointHtml({
-        endpointUrl: `${url.origin}/mcp`,
-        account,
-      });
-      return renderOAuthPage(200, html, {
-        Vary: "Accept",
-        "Cache-Control": "private, no-cache",
+      return servePublicCachedResponse({
+        request,
+        cacheKeyUrl: `${url.origin}/mcp?accept=html`,
+        cacheControl: MCP_HTML_CACHE_CONTROL,
+        etagPrefix: "mcp-html",
+        options: runtimeOptions,
+        extraHeaders: {
+          Vary: "Accept",
+          "Content-Security-Policy": MCP_HTML_CSP,
+        },
+        build: () => ({
+          body: renderMcpEndpointHtml({
+            endpointUrl: `${url.origin}/mcp`,
+            account,
+          }),
+          contentType: "text/html; charset=utf-8",
+        }),
       });
     }
   }

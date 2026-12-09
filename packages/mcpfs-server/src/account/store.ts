@@ -10,6 +10,7 @@ import {
 } from "../mcp-oauth";
 import { computeUserSlug, decryptJsonEnvelope } from "../secrets";
 import { constantTimeEqualStrings } from "./mcp-oauth-as";
+import { WEB_SESSION_RENEW_THRESHOLD_MS, WEB_SESSION_TTL_SECONDS } from "./web-auth";
 import {
   HttpError,
   isRecord,
@@ -661,6 +662,26 @@ export function touchDeviceSessionLastSeen(
     deviceId,
   );
   return true;
+}
+
+export function renewWebSessionIfExpiringSoon(
+  sql: SqlExecLike,
+  deviceId: string,
+  kind: string | null | undefined,
+  expiresAtMs: number,
+  nowMs: number,
+): number | null {
+  if (kind !== "web") return null;
+  if (expiresAtMs - nowMs >= WEB_SESSION_RENEW_THRESHOLD_MS) return null;
+  const nextExpiresAtMs = nowMs + WEB_SESSION_TTL_SECONDS * 1000;
+  sql.exec(
+    `UPDATE device_sessions
+     SET expires_at_ms = ?
+     WHERE device_id = ? AND kind = 'web'`,
+    nextExpiresAtMs,
+    deviceId,
+  );
+  return nextExpiresAtMs;
 }
 
 export function backfillCallLogForDeviceId(sql: SqlExecLike, deviceId: string): void {

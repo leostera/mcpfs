@@ -299,6 +299,7 @@ export interface VerifiedDeviceSession {
   readonly deviceName: string;
   readonly userId: string;
   readonly allowedServers?: readonly string[];
+  readonly renewedExpiresAtMs?: number;
 }
 
 export interface RpcCallInput {

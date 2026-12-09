@@ -1,8 +1,8 @@
 import { Hono } from "hono";
 import {
+  appendClearWebSessionCookies,
+  appendWebSessionCookies,
   assertCookieCsrf,
-  buildSessionCookie,
-  clearSessionCookie,
   extractSessionRequestMeta,
   parseWebHandoffToken,
   SESSION_COOKIE_NAME,
@@ -185,15 +185,18 @@ async function redirectOrSetWebSession(
     await stub.login(username, "Web browser", WEB_SESSION_TTL_SECONDS, undefined, "web", meta),
   );
   const isHttps = url.protocol === "https:";
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: safeReturnTo,
-      "Set-Cookie": buildSessionCookie(session.token, isHttps),
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
-    },
+  const headers = new Headers({
+    Location: safeReturnTo,
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
   });
+  appendWebSessionCookies(headers, {
+    token: session.token,
+    username,
+    hostname: url.hostname,
+    isHttps,
+  });
+  return new Response(null, { status: 302, headers });
 }
 
 async function finishWebAuthComplete(
@@ -238,18 +241,20 @@ async function finishWebAuthComplete(
     await stub.login(username, "Web browser", WEB_SESSION_TTL_SECONDS, undefined, "web", meta),
   );
   const isHttps = url.protocol === "https:";
+  const headers = new Headers({ "Cache-Control": "private, no-store" });
+  appendWebSessionCookies(headers, {
+    token: session.token,
+    username,
+    hostname: url.hostname,
+    isHttps,
+  });
   return Response.json(
     {
       status: "authenticated",
       username,
       redirectUrl: safeReturnTo,
     },
-    {
-      headers: {
-        "Set-Cookie": buildSessionCookie(session.token, isHttps),
-        "Cache-Control": "no-store",
-      },
-    },
+    { headers },
   );
 }
 
@@ -390,15 +395,18 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     }
     const isHttps = url.protocol === "https:";
     const safeNext = normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: safeNext,
-        "Set-Cookie": buildSessionCookie(redeemed.token, isHttps),
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-      },
+    const headers = new Headers({
+      Location: safeNext,
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
     });
+    appendWebSessionCookies(headers, {
+      token: redeemed.token,
+      username: parsed.userId,
+      hostname: url.hostname,
+      isHttps,
+    });
+    return new Response(null, { status: 302, headers });
   });
 
   app.post("/api/auth/web-handoff", async (c) => {
@@ -430,7 +438,6 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const isHttps = url.protocol === "https:";
-    const clearCookie = clearSessionCookie(isHttps);
     const cookieToken = readCookieValue(c.req.raw.headers.get("Cookie"), SESSION_COOKIE_NAME);
     if (cookieToken && isDeviceTokenFormat(cookieToken)) {
       assertCookieCsrf(c.req.raw, url);
@@ -451,15 +458,9 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         throw err;
       }
     }
-    return Response.json(
-      { ok: true },
-      {
-        headers: {
-          "Set-Cookie": clearCookie,
-          "Cache-Control": "no-store",
-        },
-      },
-    );
+    const headers = new Headers({ "Cache-Control": "private, no-store" });
+    appendClearWebSessionCookies(headers, { hostname: url.hostname, isHttps });
+    return Response.json({ ok: true }, { headers });
   });
 
   app.post("/api/auth/complete", async (c) => {
