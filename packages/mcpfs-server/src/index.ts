@@ -172,7 +172,7 @@ export async function handleWorkerRequest(
     if (fixtureResp) return fixtureResp;
 
     if (url.pathname === "/" && request.method === "GET") {
-      return buildRootWelcome(url);
+      return buildRootWelcome(request, url);
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
@@ -1679,21 +1679,35 @@ async function handleMcpEndpoint(
   }
 }
 
-function buildRootWelcome(url: URL): Response {
+function buildRootWelcome(request: Request, url: URL): Response {
   const account = extractTenantSubdomain(url.hostname);
+  const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
+  if (accept.includes("text/html")) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: "/apps",
+        Vary: "Accept",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
   const docsOrigin = `https://${DEFAULT_DOCS_DOMAIN}`;
-  return Response.json({
-    service: "mcpfs",
-    ...(account ? { account } : {}),
-    tagline: "self-hostable mcpfs for all your agents",
-    description:
-      "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
-    docs: docsOrigin,
-    llmsTxt: `${docsOrigin}/llms.txt`,
-    setupGuide: `${docsOrigin}/setup.md`,
-    getStarted: ["npx mcpfs-cli setup", `mcpfs add linear https://${EXAMPLE_MCP_DOMAIN}/mcp`],
-    usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
-  });
+  return Response.json(
+    {
+      service: "mcpfs",
+      ...(account ? { account } : {}),
+      tagline: "self-hostable mcpfs for all your agents",
+      description:
+        "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
+      docs: docsOrigin,
+      llmsTxt: `${docsOrigin}/llms.txt`,
+      setupGuide: `${docsOrigin}/setup.md`,
+      getStarted: ["npx mcpfs-cli setup", `mcpfs add linear https://${EXAMPLE_MCP_DOMAIN}/mcp`],
+      usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
+    },
+    { headers: { Vary: "Accept" } },
+  );
 }
 
 function buildNotFoundOrMethodNotAllowed(request: Request, url: URL): Response {

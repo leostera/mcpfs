@@ -464,8 +464,34 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       account: "leo",
     });
 
-    // Nested invalid subdomain on GET /: rejected with 403
-    const nestedRes = await handleWorkerRequest(new Request("https://a.b.mcpfs.xyz/"), {}, resolve);
+    // Browser Accept: text/html on GET / (apex & tenant subdomain) -> 302 /apps
+    const browserApex = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/", {
+        headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+      }),
+      {},
+      resolve,
+    );
+    expect(browserApex.status).toBe(302);
+    expect(browserApex.headers.get("Location")).toBe("/apps");
+    expect(browserApex.headers.get("Vary")).toBe("Accept");
+
+    const browserTenant = await handleWorkerRequest(
+      new Request("https://leo.mcpfs.xyz/", {
+        headers: { Accept: "text/html" },
+      }),
+      {},
+      resolve,
+    );
+    expect(browserTenant.status).toBe(302);
+    expect(browserTenant.headers.get("Location")).toBe("/apps");
+
+    // Nested invalid subdomain on GET /: rejected with 403 even with Accept: text/html
+    const nestedRes = await handleWorkerRequest(
+      new Request("https://a.b.mcpfs.xyz/", { headers: { Accept: "text/html" } }),
+      {},
+      resolve,
+    );
     expect(nestedRes.status).toBe(403);
 
     // Wrong HTTP methods on known routes -> 405 Method Not Allowed with Allow header
