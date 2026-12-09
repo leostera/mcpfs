@@ -104,7 +104,7 @@ export class DirectoryDO extends DurableObject<Env> {
     this.alarms = new DurabilityAlarms({
       scheduler: this.scheduler,
       channel: "directory-maintenance",
-      retries: { maxAttempts: 5 },
+      retries: { maxAttempts: 50 },
       handlers: {
         pruneExpiredAuth: async () => {
           await this.pruneExpiredAuthNow();
@@ -115,8 +115,10 @@ export class DirectoryDO extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
       const earliest = this.earliestPendingExpiry();
-      if (earliest !== null && (await this.ctx.storage.getAlarm()) === null) {
-        const alarmAt = computeNextPruneAlarmTime(earliest, Date.now());
+      const now = Date.now();
+      const physicalAlarm = await this.ctx.storage.getAlarm();
+      if (earliest !== null && (physicalAlarm === null || physicalAlarm < now - 60_000)) {
+        const alarmAt = computeNextPruneAlarmTime(earliest, now);
         if (alarmAt !== null) {
           await this.alarms.pruneExpiredAuth(alarmAt);
         }

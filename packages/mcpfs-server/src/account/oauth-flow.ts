@@ -190,6 +190,11 @@ export async function stagePendingOAuthServer(params: {
 
   params.storage.transactionSync(() => {
     pruneExpiredPendingOAuthRows(params.storage.sql, now);
+    params.storage.sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.serverName);
+    params.storage.sql.exec(
+      "DELETE FROM pending_oauth_servers WHERE server_name = ? AND status = 'pending'",
+      params.serverName,
+    );
     insertPendingOAuthServerRow(params.storage.sql, {
       flowId,
       flowHash,

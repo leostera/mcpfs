@@ -45,6 +45,7 @@ import {
   queryEarliestSessionExpiry,
   queryToolCatalogRows,
   readAccountMetaRow,
+  readFailedMaintenanceAlarmNames,
   readLatestPendingOAuthServerByName,
   readOAuthFlowRow,
   readPendingOAuthServerByFlowHash,
@@ -240,7 +241,7 @@ export class AccountDO extends DurableObject<Env> {
     this.ops = new Durability({
       scheduler: this.scheduler,
       channel: "account-sync",
-      retries: { maxAttempts: 3 },
+      retries: { maxAttempts: 10 },
       methods: {
         syncServers: { attemptTimeoutMs: 60_000 },
       },
@@ -256,7 +257,7 @@ export class AccountDO extends DurableObject<Env> {
     this.alarms = new DurabilityAlarms({
       scheduler: this.scheduler,
       channel: "account-maintenance",
-      retries: { maxAttempts: 5 },
+      retries: { maxAttempts: 50 },
       handlers: {
         pruneExpiredSessions: async () => {
           await this.sessionLock.runExclusive(async () => {
@@ -305,17 +306,13 @@ export class AccountDO extends DurableObject<Env> {
 
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
-      // Only reconcile maintenance alarms if the physical DO alarm is absent.
-      // Calling setAlarm() during an alarm wakeup when an alarm is already active
-      // cancels the in-flight alarm handler in workerd.
-      if ((await this.ctx.storage.getAlarm()) === null) {
-        await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "all");
-      }
+      await reconcileAccountDurability(this.ctx.storage, this.alarms, this.ops);
     });
   }
 
   override async alarm(info?: AlarmInvocationInfo): Promise<void> {
     await this.scheduler.alarm(info);
+    await healFailedMaintenanceAlarms(this.ctx.storage.sql, this.alarms);
   }
 
   async login(
@@ -962,7 +959,13 @@ export class AccountDO extends DurableObject<Env> {
       }
 
       const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
-      const oauthConfig = pending ?? existingRow;
+      if (existingRow && pending && pending.url !== existingRow.url) {
+        throw new HttpError(
+          409,
+          `Server "${flow.server_name}" URL changed while sign-in was in progress; start sign-in again`,
+        );
+      }
+      const oauthConfig = existingRow ?? pending;
       const discovery = parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
       if (!oauthConfig || !discovery || !oauthConfig.oauth_client_enc) {
         throw new HttpError(404, `Unknown or unconfigured MCP server "${flow.server_name}"`);
@@ -1022,33 +1025,42 @@ export class AccountDO extends DurableObject<Env> {
       }
 
       const updatedAt = new Date(now).toISOString();
-      const generation = pending
-        ? promotePendingOAuthServerAtomic(this.ctx.storage, {
-            pending,
+      let generation: number;
+      if (existingRow) {
+        generation = this.ctx.storage.transactionSync(() => {
+          const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
+          this.ctx.storage.sql.exec(
+            `UPDATE servers
+             SET oauth_discovery_json = COALESCE(oauth_discovery_json, ?),
+                 oauth_client_enc = COALESCE(oauth_client_enc, ?),
+                 oauth_grant_enc = ?,
+                 oauth_expires_at_ms = ?,
+                 oauth_generation = ?,
+                 status = 'ready',
+                 last_error = NULL,
+                 updated_at = ?
+             WHERE name = ?`,
+            oauthConfig.oauth_discovery_json,
+            oauthConfig.oauth_client_enc,
             grantEnc,
-            expiresAtMs: grant.expiresAtMs,
+            grant.expiresAtMs,
+            nextGen,
             updatedAt,
-          })
-        : this.ctx.storage.transactionSync(() => {
-            const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
-            this.ctx.storage.sql.exec(
-              `UPDATE servers
-               SET oauth_grant_enc = ?,
-                   oauth_expires_at_ms = ?,
-                   oauth_generation = ?,
-                   status = 'ready',
-                   last_error = NULL,
-                   updated_at = ?
-               WHERE name = ?`,
-              grantEnc,
-              grant.expiresAtMs,
-              nextGen,
-              updatedAt,
-              flow.server_name,
-            );
-            bumpAccountConfigVersion(this.ctx.storage.sql);
-            return nextGen;
-          });
+            flow.server_name,
+          );
+          bumpAccountConfigVersion(this.ctx.storage.sql);
+          return nextGen;
+        });
+      } else if (pending) {
+        generation = promotePendingOAuthServerAtomic(this.ctx.storage, {
+          pending,
+          grantEnc,
+          expiresAtMs: grant.expiresAtMs,
+          updatedAt,
+        });
+      } else {
+        throw new HttpError(404, `Unknown or unconfigured MCP server "${flow.server_name}"`);
+      }
 
       let toolsCount: number | undefined;
       const captureToolCount = (discovered: readonly DiscoveredServer[]): void => {
@@ -1058,16 +1070,19 @@ export class AccountDO extends DurableObject<Env> {
         await this.syncLock.runExclusive(() =>
           this.executeSyncSerialized(userId, params.selfOrigin, 0, captureToolCount),
         );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (flowId) {
-          await recordTerminalPendingStatus(
-            this.ctx.storage.sql,
-            (atMs) => this.alarms.prunePendingOAuth(atMs),
-            { flowId, status: "failed", error: msg, nowMs: Date.now() },
+      } catch {
+        // Server & OAuth grant are already durably committed; enqueue follow-up sync so
+        // Artifacts + tool_catalog converge automatically even if the immediate sync failed.
+        const postCommitMeta = readAccountMetaRow(this.ctx.storage.sql);
+        if (postCommitMeta) {
+          await scheduleFollowupSyncOp(
+            this.ops,
+            userId,
+            postCommitMeta.user_slug,
+            postCommitMeta.config_version,
+            params.selfOrigin,
           );
         }
-        throw err;
       }
 
       if (flowId) {
@@ -1606,9 +1621,6 @@ export class AccountDO extends DurableObject<Env> {
       throw redactError(err, redactionPatterns);
     }
 
-    replaceToolCatalogAtomic(this.ctx.storage, discovered, new Date().toISOString());
-    onDiscovered?.(discovered);
-
     const prePushMeta = readAccountMetaRow(this.ctx.storage.sql);
     if (prePushMeta && prePushMeta.config_version > version) {
       if (chase + 1 < MAX_CONFIG_CHASE_ITERATIONS) {
@@ -1620,6 +1632,9 @@ export class AccountDO extends DurableObject<Env> {
         "Account server configuration changed repeatedly during sync; follow-up sync scheduled",
       );
     }
+
+    replaceToolCatalogAtomic(this.ctx.storage, discovered, new Date().toISOString(), version);
+    onDiscovered?.(discovered);
 
     const projection = projectCodeMode({ servers: discovered });
     assertNoSecretsInProjectedFiles(projection.files, redactionPatterns);
@@ -1745,6 +1760,62 @@ async function backfillMissingToolCatalog(params: {
     }
   }
   upsertServerToolCatalogAtomic(params.storage, discovered, new Date().toISOString());
+}
+
+async function healFailedMaintenanceAlarms(
+  sql: SqlStorage,
+  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
+): Promise<void> {
+  const failed = readFailedMaintenanceAlarmNames(sql);
+  if (failed.length === 0) return;
+  const scopeByName: Record<string, "sessions" | "oauth" | "audit" | "pendingOAuth"> = {
+    pruneExpiredSessions: "sessions",
+    refreshOAuthGrants: "oauth",
+    pruneCallLog: "audit",
+    prunePendingOAuth: "pendingOAuth",
+  };
+  const scopes = new Set<"sessions" | "oauth" | "audit" | "pendingOAuth">();
+  for (const name of failed) {
+    const scope = scopeByName[name];
+    if (scope) scopes.add(scope);
+  }
+  await Promise.all([...scopes].map((scope) => rescheduleAccountAlarms(sql, alarms, scope)));
+}
+
+async function reconcileAccountDurability(
+  storage: DurableObjectStorage,
+  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
+  ops: InstanceType<
+    typeof Durability<{
+      syncServers: (call: DurableCall<SyncServersPayload>) => Promise<SyncRecord>;
+    }>
+  >,
+): Promise<void> {
+  const now = Date.now();
+  const alarmAt = await storage.getAlarm();
+  // Avoid calling setAlarm() during an active alarm wakeup (when alarmAt is imminent),
+  // as that cancels the in-flight alarm handler in workerd. Reconcile if the alarm is
+  // absent or wedged >60s in the past (e.g. after an output-gate break).
+  const isImminentWakeup = alarmAt !== null && alarmAt >= now - 60_000 && alarmAt <= now + 5_000;
+  if (alarmAt === null || alarmAt < now - 60_000) {
+    await rescheduleAccountAlarms(storage.sql, alarms, "all");
+  } else if (!isImminentWakeup) {
+    await healFailedMaintenanceAlarms(storage.sql, alarms);
+  }
+
+  if (!isImminentWakeup) {
+    const meta = readAccountMetaRow(storage.sql);
+    const syncState = readSyncStateRow(storage.sql);
+    if (meta && meta.self_origin && meta.config_version > (syncState?.configVersion ?? 0)) {
+      await scheduleFollowupSyncOp(
+        ops,
+        meta.user_id,
+        meta.user_slug,
+        meta.config_version,
+        meta.self_origin,
+      );
+    }
+  }
 }
 
 async function rescheduleAccountAlarms(

@@ -386,6 +386,7 @@ export function upsertServerRowAtomic(
         nextGen,
       );
       sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.name);
+      sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ? AND status = 'pending'", params.name);
     } else {
       sql.exec(
         `INSERT INTO servers (name, url, headers_enc, has_headers, updated_at, status, last_error)
@@ -716,9 +717,16 @@ export function replaceToolCatalogAtomic(
   storage: DurableObjectStorage,
   discovered: readonly DiscoveredServer[],
   updatedAt: string,
-): void {
+  expectedConfigVersion?: number,
+): boolean {
   const sql = storage.sql;
-  storage.transactionSync(() => {
+  return storage.transactionSync(() => {
+    if (expectedConfigVersion !== undefined) {
+      const currentVer = readAccountMetaRow(sql)?.config_version ?? 0;
+      if (currentVer !== expectedConfigVersion) {
+        return false;
+      }
+    }
     sql.exec("DELETE FROM tool_catalog");
     for (const srv of discovered) {
       for (const tool of srv.tools) {
@@ -736,7 +744,21 @@ export function replaceToolCatalogAtomic(
         );
       }
     }
+    return true;
   });
+}
+
+export function readFailedMaintenanceAlarmNames(sql: SqlStorage): string[] {
+  try {
+    const rows = sql
+      .exec<{ [key: string]: SqlStorageValue; name: string }>(
+        "SELECT name FROM durability_alarms WHERE status = 'failed'",
+      )
+      .toArray();
+    return rows.map((r) => r.name);
+  } catch {
+    return [];
+  }
 }
 
 export function upsertServerToolCatalogAtomic(
