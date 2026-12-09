@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
 import { findSpockBinary } from "vitest-spock/node";
 import { computePkceS256 } from "../src/account/mcp-oauth-as";
-import { FIXTURE_EXPECTED_SECRET, FIXTURE_OAUTH_ACCESS_TOKEN } from "../src/account/fixture-mcp";
+import { FIXTURE_EXPECTED_SECRET, FIXTURE_OAUTH_ACCESS_TOKEN } from "../src/account/mcp/fixture-mcp";
 import { isRecord } from "../src/types";
 
 const PORT = 8793;

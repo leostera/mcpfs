@@ -5,7 +5,7 @@ vi.mock("cloudflare:workers", () => ({
   RpcTarget: class RpcTarget {},
 }));
 
-import { searchToolCatalogRows, type ToolCatalogRow } from "../src/account/store";
+import { searchToolCatalogRows, type ToolCatalogRow } from "../../src/account/store";
 import {
   McpfsToolBridge,
   applyOutputBudget,
@@ -13,10 +13,10 @@ import {
   parseCodeRunInput,
   utf8ByteLength,
   type CodemodeLoader,
-} from "../src/codemode-runner";
-import { handleWorkerRequest, type AccountStub } from "../src/index";
-import { generateDeviceToken } from "../src/secrets";
-import { isRecord, type McpToolCallResult, type ToolSearchHit } from "../src/types";
+} from "../../src/codemode-runner";
+import { handleWorkerRequest, type AccountStub } from "../../src/index";
+import { generateDeviceToken } from "../../src/secrets";
+import { isRecord, type McpToolCallResult, type ToolSearchHit } from "../../src/types";
 
 function makeStub(overrides: Partial<AccountStub>): AccountStub {
   const unimplemented = () => {

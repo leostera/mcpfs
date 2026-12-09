@@ -6,6 +6,7 @@ import type { AsyncMutex } from "../sync-lock";
 import {
   HttpError,
   isRecord,
+  normalizeRepoRelativePath,
   parseWorkspaceName,
   type RepoCommitEntry,
   type RepoFileAction,
@@ -24,10 +25,12 @@ import {
 import { collectStoredAccountSecretPatterns } from "./oauth-flow";
 import { ensureAccountCoreRepos, type CoreReposStorageLike } from "./repos";
 import { ensureAccountMetaRow, type WorkspaceRow } from "./store";
+import { parseYamlFrontmatter } from "./mcp/yaml-frontmatter";
+
+export { normalizeRepoRelativePath };
 
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
-const MAX_PATH_LENGTH = 512;
-const MAX_PATH_SEGMENTS = 20;
+const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
 const MAX_COMMIT_LOG = 15;
 const MAX_PUSH_ATTEMPTS = 2;
 
@@ -37,7 +40,33 @@ const GIT_AUTHOR = {
 };
 
 const encoder = new TextEncoder();
-const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy);
+  const arr = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < arr.length; i++) {
+    hex += (arr[i] ?? 0).toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function encodeBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.byteLength));
+    let part = "";
+    for (let j = 0; j < chunk.length; j++) {
+      part += String.fromCharCode(chunk[j] ?? 0);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
 
 async function readBinaryFile(fs: MemoryFS, filepath: string): Promise<Uint8Array> {
   const raw = await fs.readFile(filepath);
@@ -98,74 +127,6 @@ const BUILTIN_SECRET_RULES: readonly SecretPatternRule[] = [
       /(?:^|\n)\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|DATABASE_PASSWORD)\s*=\s*['"]?[A-Za-z0-9/+_.-]{16,}['"]?/,
   },
 ];
-
-/**
- * Normalize and strictly validate a repository-relative file or folder path.
- * Rejects path traversal (`..`, `.`), leading slashes, backslashes, control chars,
- * and any `.git` path segment.
- */
-export function normalizeRepoRelativePath(
-  rawPath: string,
-  options?: { allowTrailingSlash?: boolean },
-): string {
-  if (typeof rawPath !== "string") {
-    throw new HttpError(400, "Path must be a string", undefined, "invalid_path");
-  }
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > MAX_PATH_LENGTH) {
-    throw new HttpError(
-      400,
-      `Path must be 1..${MAX_PATH_LENGTH} characters`,
-      undefined,
-      "invalid_path",
-    );
-  }
-  if (/[\0-\x1f\x7f]/.test(trimmed)) {
-    throw new HttpError(400, "Path contains invalid control characters", undefined, "invalid_path");
-  }
-  if (trimmed.includes("\\")) {
-    throw new HttpError(400, "Path must use forward slashes '/'", undefined, "invalid_path");
-  }
-  if (trimmed.startsWith("/")) {
-    throw new HttpError(400, "Path must be relative (no leading '/')", undefined, "invalid_path");
-  }
-  const normalized =
-    options?.allowTrailingSlash && trimmed.endsWith("/")
-      ? trimmed.replace(/\/+$/, "")
-      : trimmed;
-  if (!normalized || normalized.endsWith("/")) {
-    throw new HttpError(400, "Path must not be empty or end with '/'", undefined, "invalid_path");
-  }
-
-  const segments = normalized.split("/");
-  if (segments.length > MAX_PATH_SEGMENTS) {
-    throw new HttpError(
-      400,
-      `Path nesting exceeds maximum depth (${MAX_PATH_SEGMENTS})`,
-      undefined,
-      "invalid_path",
-    );
-  }
-  for (const seg of segments) {
-    if (!seg || seg === "." || seg === "..") {
-      throw new HttpError(
-        400,
-        "Path must not contain empty, '.', or '..' segments",
-        undefined,
-        "invalid_path",
-      );
-    }
-    if (seg.toLowerCase() === ".git") {
-      throw new HttpError(
-        400,
-        "Path must not reference '.git' internals",
-        undefined,
-        "invalid_path",
-      );
-    }
-  }
-  return segments.join("/");
-}
 
 /**
  * Pre-commit secret scanner for user-authored skills and workspace files.
@@ -448,10 +409,12 @@ async function collectFileEntries(fs: MemoryFS, dir: string): Promise<RepoFileEn
   const entries = await Promise.all(
     relPaths.map(async (relPath): Promise<RepoFileEntry> => {
       const bytes = await readBinaryFile(fs, `${dir}/${relPath}`);
+      const sha256 = await sha256HexBytes(bytes);
       return {
         path: relPath,
         size: bytes.byteLength,
         isBinary: isBinaryBytes(bytes),
+        sha256,
       };
     }),
   );
@@ -474,6 +437,7 @@ async function extractSkillsFromCheckout(
       const bytes = await readBinaryFile(fs, `${dir}/${entry.path}`);
       const markdown = isBinaryBytes(bytes) ? "" : strictDecoder.decode(bytes);
       const parsed = parseSkillFrontmatter(markdown);
+      const rawFrontmatter = markdown ? parseYamlFrontmatter(markdown) : null;
       const prefix = skillDir ? `${skillDir}/` : "";
       const relatedFiles = skillDir
         ? files.filter((f) => f.path.startsWith(prefix))
@@ -486,6 +450,7 @@ async function extractSkillsFromCheckout(
         dir: skillDir,
         tags: parsed.tags,
         files: relatedFiles,
+        ...(rawFrontmatter ? { frontmatter: rawFrontmatter } : {}),
       };
     }),
   );
@@ -559,11 +524,14 @@ export async function readArtifactsRepoFile(
     throw new HttpError(404, `File "${relPath}" not found`, undefined, "file_not_found");
   }
   const binary = isBinaryBytes(bytes) || bytes.byteLength > MAX_TEXT_FILE_BYTES;
+  const blobBase64 =
+    binary && bytes.byteLength <= MAX_BINARY_READ_BYTES ? encodeBase64(bytes) : undefined;
   return {
     path: relPath,
     size: bytes.byteLength,
     isBinary: binary,
     content: binary ? null : strictDecoder.decode(bytes),
+    ...(blobBase64 !== undefined ? { blobBase64 } : {}),
     commit: headCommit,
   };
 }

@@ -4,6 +4,16 @@ import {
   type CodemodeLoader,
 } from "../codemode-runner";
 import { McpRpcError } from "../mcp-client";
+import {
+  handleResourcesDirectoryRead,
+  handleResourcesList,
+  handleResourcesRead,
+  handleResourcesTemplatesList,
+  handleSkillsGet,
+  handleSkillsList,
+  McpJsonRpcError,
+  MCP_INTERNAL_ERROR_CODE,
+} from "./mcp/resources";
 import { extractSessionRequestMeta } from "./web-auth";
 import {
   HttpError,
@@ -15,6 +25,8 @@ import {
   type AuditQueryOptions,
   type McpToolCallResult,
   type PublicServerInfo,
+  type RepoFileAction,
+  type RepoFileActionResult,
   type RpcCallInput,
   type SessionRequestMeta,
   type ServerUpsertInput,
@@ -55,6 +67,11 @@ export interface McpSelfAccountStub {
     userId: string,
     rawName: string,
   ): Promise<McpDoResult<WorkspaceRepoInfo & { created: boolean }>>;
+  repoFiles(
+    userId: string,
+    action: RepoFileAction,
+    selfOrigin: string,
+  ): Promise<McpDoResult<RepoFileActionResult>>;
   listAuditCalls(
     query: AuditQueryOptions,
     allowedServers?: readonly string[],
@@ -85,7 +102,28 @@ export interface McpSelfAuthContext {
 }
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2025-06-18", "2024-11-05"]);
+const SUPPORTED_PROTOCOL_VERSIONS = [
+  "2026-07-28",
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+const SUPPORTED_PROTOCOL_VERSION_SET = new Set<string>(SUPPORTED_PROTOCOL_VERSIONS);
+const SERVER_DISCOVER_TTL_MS = 300_000;
+
+const SERVER_CAPABILITIES = {
+  tools: { listChanged: false },
+  resources: {},
+  extensions: {
+    "io.modelcontextprotocol/skills": {
+      directoryRead: true,
+    },
+  },
+};
+
+const SERVER_INSTRUCTIONS =
+  "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls). Skills and workspace files are exposed as MCP resources under file:///skills/... and file:///workspaces/<name>/... and via the io.modelcontextprotocol/skills extension (skills/list, skills/get, resources/directory/read).";
 
 interface McpSelfToolDefinition {
   readonly name: string;
@@ -261,15 +299,25 @@ export async function handleSelfMcpRequest(
   if (rpc.method === "initialize") {
     const requestedVersion =
       typeof rpc.params.protocolVersion === "string" ? rpc.params.protocolVersion : "";
-    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSION_SET.has(requestedVersion)
       ? requestedVersion
       : MCP_PROTOCOL_VERSION;
     return jsonRpcResult(id, {
       protocolVersion,
-      capabilities: { tools: { listChanged: false } },
+      capabilities: SERVER_CAPABILITIES,
       serverInfo: { name: "mcpfs", version: "0.4.0" },
-      instructions:
-        "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls).",
+      instructions: SERVER_INSTRUCTIONS,
+    });
+  }
+
+  if (rpc.method === "server/discover") {
+    return jsonRpcResult(id, {
+      resultType: "complete",
+      supportedVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+      capabilities: SERVER_CAPABILITIES,
+      instructions: SERVER_INSTRUCTIONS,
+      ttlMs: SERVER_DISCOVER_TTL_MS,
+      cacheScope: "private",
     });
   }
 
@@ -301,7 +349,45 @@ export async function handleSelfMcpRequest(
     return jsonRpcResult(id, result);
   }
 
+  const resourceOrSkillResponse = await dispatchResourceOrSkillMethod(id, rpc.method, rpc.params, url, auth);
+  if (resourceOrSkillResponse !== null) {
+    return resourceOrSkillResponse;
+  }
+
   return jsonRpcError(id, -32601, `Unsupported MCP method: ${rpc.method}`);
+}
+
+async function dispatchResourceOrSkillMethod(
+  id: string | number | null,
+  method: string,
+  params: Record<string, unknown>,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<Response | null> {
+  try {
+    switch (method) {
+      case "resources/list":
+        return jsonRpcResult(id, await handleResourcesList(params, url, auth));
+      case "resources/templates/list":
+        return jsonRpcResult(id, handleResourcesTemplatesList());
+      case "resources/read":
+        return jsonRpcResult(id, await handleResourcesRead(params, url, auth));
+      case "resources/directory/read":
+        return jsonRpcResult(id, await handleResourcesDirectoryRead(params, url, auth));
+      case "skills/list":
+        return jsonRpcResult(id, await handleSkillsList(params, url, auth));
+      case "skills/get":
+        return jsonRpcResult(id, await handleSkillsGet(params, url, auth));
+      default:
+        return null;
+    }
+  } catch (err) {
+    if (err instanceof McpJsonRpcError) {
+      return jsonRpcError(id, err.code, err.message, 200, err.data);
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return jsonRpcError(id, MCP_INTERNAL_ERROR_CODE, message);
+  }
 }
 
 async function parseJsonRpcRequest(
@@ -600,6 +686,11 @@ function jsonRpcError(
   code: number,
   message: string,
   status = 200,
+  data?: unknown,
 ): Response {
-  return Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
+  const error: Record<string, unknown> = { code, message };
+  if (data !== undefined) {
+    error.data = data;
+  }
+  return Response.json({ jsonrpc: "2.0", id, error }, { status });
 }

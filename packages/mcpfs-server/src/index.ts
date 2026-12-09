@@ -10,7 +10,7 @@ import {
 import { DirectoryDO } from "./account/directory-do";
 import { extractTenantSubdomain, type AuthEmailMessage, type EmailSender } from "./email-auth";
 import { FAVICON_SVG } from "./routes/favicon";
-import { handleFixtureMcp, handleFixtureOAuth } from "./account/fixture-mcp";
+import { handleFixtureMcp, handleFixtureOAuth } from "./account/mcp/fixture-mcp";
 import { McpRpcError } from "./mcp-client";
 import { createAgentsRoutes } from "./routes/agents";
 import { createCatalogRoutes } from "./routes/catalog";

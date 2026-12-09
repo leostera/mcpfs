@@ -1,7 +1,7 @@
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth";
 import { listConnectorMcpTools } from "../connectors/registry";
 import { parseConnectorConfigJson } from "../connectors/types";
-import { handleFixtureMcp, handleFixtureOAuth } from "./fixture-mcp";
+import { handleFixtureMcp, handleFixtureOAuth } from "./mcp/fixture-mcp";
 import { McpHttpClient, type FetchLike } from "../mcp-client";
 import type { DiscoveredServer, UpstreamServerConfig } from "../types";
 

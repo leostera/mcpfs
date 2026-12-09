@@ -9,8 +9,8 @@ import {
   McpTimeoutError,
   resolveSameOriginRedirect,
   type FetchLike,
-} from "../src/mcp-client";
-import { isRecord } from "../src/types";
+} from "../../src/mcp-client";
+import { isRecord } from "../../src/types";
 
 function jsonRpcOk(id: unknown, result: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {

@@ -1,5 +1,5 @@
-import { base64Encode } from "../secrets";
-import { isRecord, type McpTool } from "../types";
+import { base64Encode } from "../../secrets";
+import { isRecord, type McpTool } from "../../types";
 
 const EXPECTED_SECRET = "fixture-upstream-secret-do-not-leak";
 export const FIXTURE_OAUTH_ACCESS_TOKEN = "fixture-oauth-access-token-secret-v1";

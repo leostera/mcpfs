@@ -730,6 +730,7 @@ export interface RepoFileEntry {
   readonly path: string;
   readonly size: number;
   readonly isBinary: boolean;
+  readonly sha256?: string;
 }
 
 export interface RepoCommitEntry {
@@ -748,6 +749,7 @@ export interface SkillSummary {
   readonly dir: string;
   readonly tags: readonly string[];
   readonly files: readonly RepoFileEntry[];
+  readonly frontmatter?: Readonly<Record<string, unknown>>;
 }
 
 export interface SkillsListResult {
@@ -771,6 +773,7 @@ export interface RepoFileReadResult {
   readonly size: number;
   readonly isBinary: boolean;
   readonly content: string | null;
+  readonly blobBase64?: string;
   readonly commit: string | null;
 }
 
@@ -822,6 +825,77 @@ const RepoFileWriteBodySchema = z.object({
   content: z.string().max(524_288),
   message: z.string().max(240).optional(),
 });
+
+const MAX_REPO_PATH_LENGTH = 512;
+const MAX_REPO_PATH_SEGMENTS = 20;
+
+/**
+ * Normalize and strictly validate a repository-relative file or folder path.
+ * Rejects path traversal (`..`, `.`), leading slashes, backslashes, control chars,
+ * and any `.git` path segment.
+ */
+export function normalizeRepoRelativePath(
+  rawPath: string,
+  options?: { allowTrailingSlash?: boolean },
+): string {
+  if (typeof rawPath !== "string") {
+    throw new HttpError(400, "Path must be a string", undefined, "invalid_path");
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.length > MAX_REPO_PATH_LENGTH) {
+    throw new HttpError(
+      400,
+      `Path must be 1..${MAX_REPO_PATH_LENGTH} characters`,
+      undefined,
+      "invalid_path",
+    );
+  }
+  if (/[\0-\x1f\x7f]/.test(trimmed)) {
+    throw new HttpError(400, "Path contains invalid control characters", undefined, "invalid_path");
+  }
+  if (trimmed.includes("\\")) {
+    throw new HttpError(400, "Path must use forward slashes '/'", undefined, "invalid_path");
+  }
+  if (trimmed.startsWith("/")) {
+    throw new HttpError(400, "Path must be relative (no leading '/')", undefined, "invalid_path");
+  }
+  const normalized =
+    options?.allowTrailingSlash && trimmed.endsWith("/")
+      ? trimmed.replace(/\/+$/, "")
+      : trimmed;
+  if (!normalized || normalized.endsWith("/")) {
+    throw new HttpError(400, "Path must not be empty or end with '/'", undefined, "invalid_path");
+  }
+
+  const segments = normalized.split("/");
+  if (segments.length > MAX_REPO_PATH_SEGMENTS) {
+    throw new HttpError(
+      400,
+      `Path nesting exceeds maximum depth (${MAX_REPO_PATH_SEGMENTS})`,
+      undefined,
+      "invalid_path",
+    );
+  }
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new HttpError(
+        400,
+        "Path must not contain empty, '.', or '..' segments",
+        undefined,
+        "invalid_path",
+      );
+    }
+    if (seg.toLowerCase() === ".git") {
+      throw new HttpError(
+        400,
+        "Path must not reference '.git' internals",
+        undefined,
+        "invalid_path",
+      );
+    }
+  }
+  return segments.join("/");
+}
 
 export function parseRepoFileWriteInput(rawBody: unknown): RepoFileWriteInput {
   if (!isRecord(rawBody)) {

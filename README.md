@@ -63,6 +63,7 @@ Hosted and mobile agents (Cloudflare Managed Agents, Claude Managed Agents, Grok
 
 - **URL:** `https://<username>.mcpfs.xyz/mcp`
 - **Tool discovery & execution:** `search_tools`, `describe_tool`, `call_tool`, and **`run_code`** — executes multi-tool JS scripts (`mcpfs.<server>.<tool>(args)`) inside an isolated zero-egress cloud sandbox with full `act_…` audit logging.
+- **MCP Resources & Final `SEP-2640` Skills (`io.modelcontextprotocol/skills`):** exposes `file:///skills/...` and `file:///workspaces/<name>/...` over standard `resources/list`, `resources/read`, `resources/templates/list`, and `resources/directory/read` (`directoryRead: true`), plus `skills/list` and `skills/get` with verbatim YAML frontmatter and SHA-256 file manifests.
 - **Account tools:** `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `sync_mcp_servers`, `list_workspaces`, `create_workspace`, `audit_log`.
 
 ```js
