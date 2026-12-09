@@ -611,6 +611,11 @@ body,
   color: var(--err);
 }
 
+.status-neutral {
+  background: var(--surface-subtle);
+  color: var(--ink-3);
+}
+
 /* Drawer & Dialog Backdrops (ui-sdk) */
 .backdrop,
 .drawer-backdrop,
@@ -3804,6 +3809,53 @@ button:disabled {
   .wizard-select-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.wizard-connect-bar {
+  margin-top: 14px;
+  display: flex;
+  justify-content: flex-start;
+}
+
+.provider-settings-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.provider-settings-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.provider-endpoint-hint {
+  overflow-wrap: anywhere;
+}
+
+.provider-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agent-run-error-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.provider-pill.provider-openai {
+  background: color-mix(in srgb, var(--ok) 12%, var(--surface-subtle));
+  color: var(--ok);
 }
 
 /* Accessibility */

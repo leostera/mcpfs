@@ -3,13 +3,21 @@ import {
   ArrowRightIcon,
   CheckIcon,
   CopyIcon,
+  KeyRoundIcon,
   LogOutIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
   UserIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { ApiError, apiRequest, type AuthenticatedMe } from "../api";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ApiError,
+  apiRequest,
+  type AuthenticatedMe,
+  type ProviderInfo,
+  type ProvidersListResponse,
+} from "../api";
+import { ConnectProviderDialog, replaceProviderInList } from "../components/ConnectProviderDialog";
 
 interface SettingsPageProps {
   readonly me: AuthenticatedMe;
@@ -29,10 +37,60 @@ export function SettingsPage({
   onNotify,
 }: SettingsPageProps) {
   const [copiedField, setCopiedField] = useState<"account" | "mcp" | null>(null);
+  const [providers, setProviders] = useState<readonly ProviderInfo[]>([]);
+  const [providersLoading, setProvidersLoading] = useState(true);
+  const [editingProvider, setEditingProvider] = useState<ProviderInfo | null>(null);
+  const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
+  const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [revokingOthers, setRevokingOthers] = useState(false);
   const [confirmSignOutAll, setConfirmSignOutAll] = useState(false);
   const [signingOutAll, setSigningOutAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const loadProviders = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const res = await apiRequest<ProvidersListResponse>("GET", "/api/providers");
+      setProviders(res.providers);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to load providers");
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [onSignedOut]);
+
+  useEffect(() => {
+    void loadProviders();
+  }, [loadProviders]);
+
+  useEffect(() => {
+    if (window.location.hash === "#providers") {
+      document.getElementById("providers")?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, []);
+
+  const handleDisconnectProvider = async (provider: ProviderInfo) => {
+    setDisconnectingId(provider.id);
+    setError(null);
+    try {
+      await apiRequest("DELETE", `/api/providers/${encodeURIComponent(provider.id)}`);
+      setConfirmDisconnectId(null);
+      await loadProviders();
+      onNotify(`Disconnected ${provider.label}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to disconnect provider");
+    } finally {
+      setDisconnectingId(null);
+    }
+  };
 
   useEffect(() => {
     if (!copiedField) return;
@@ -172,6 +230,96 @@ export function SettingsPage({
         </div>
       </section>
 
+      <section id="providers" className="settings-card" aria-labelledby="settings-providers-heading">
+        <div className="settings-card-head">
+          <KeyRoundIcon size={15} aria-hidden="true" />
+          <h2 id="settings-providers-heading" className="settings-card-title">
+            Providers
+          </h2>
+        </div>
+
+        <div className="settings-rows">
+          {providersLoading && providers.length === 0 ? (
+            <div className="list-row skeleton-row" aria-busy="true" />
+          ) : (
+            providers.map((p) => {
+              const confirming = confirmDisconnectId === p.id;
+              const disconnecting = disconnectingId === p.id;
+              return (
+                <div key={p.id} className="settings-row provider-settings-row">
+                  <div className="settings-row-info">
+                    <div className="provider-settings-head">
+                      <span className="settings-label">{p.label}</span>
+                      <span className={`status-pill ${p.connected ? "status-ok" : "status-neutral"}`}>
+                        {p.connected ? "Connected" : "Not connected"}
+                      </span>
+                    </div>
+                    {p.connected && (p.keyHint || p.endpointUrl) ? (
+                      <div className="provider-settings-meta">
+                        {p.keyHint ? <code className="mono">{p.keyHint}</code> : null}
+                        {p.endpointUrl ? (
+                          <code className="mono provider-endpoint-hint">{p.endpointUrl}</code>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="provider-settings-actions">
+                    {p.connected ? (
+                      confirming ? (
+                        <div className="repo-delete-confirm">
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={disconnecting}
+                            onClick={() => void handleDisconnectProvider(p)}
+                          >
+                            {disconnecting ? "Disconnecting…" : "Confirm"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={disconnecting}
+                            onClick={() => setConfirmDisconnectId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditingProvider(p)}
+                          >
+                            Update
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-danger-sm"
+                            onClick={() => setConfirmDisconnectId(p.id)}
+                          >
+                            Disconnect
+                          </button>
+                        </>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => setEditingProvider(p)}
+                      >
+                        Connect
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
       <section className="settings-card" aria-labelledby="settings-security-heading">
         <div className="settings-card-head">
           <ShieldCheckIcon size={15} aria-hidden="true" />
@@ -279,6 +427,14 @@ export function SettingsPage({
           </div>
         </div>
       </section>
+      <ConnectProviderDialog
+        provider={editingProvider}
+        onClose={() => setEditingProvider(null)}
+        onSaved={(saved) => {
+          setProviders((prev) => replaceProviderInList(prev, saved));
+          onNotify(`Connected ${saved.label}`);
+        }}
+      />
     </div>
   );
 }

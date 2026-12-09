@@ -44,12 +44,14 @@ const PROVIDER_FILTERS: ReadonlyArray<{ readonly id: ProviderFilter; readonly la
   { id: "all", label: "All" },
   { id: "cloudflare", label: "Cloudflare" },
   { id: "claude", label: "Claude" },
+  { id: "openai", label: "OpenAI" },
   { id: "custom", label: "Custom" },
 ];
 
 function providerLabel(provider: AgentProvider): string {
   if (provider === "cloudflare") return "Cloudflare";
   if (provider === "claude") return "Claude";
+  if (provider === "openai") return "OpenAI";
   return "Custom";
 }
 

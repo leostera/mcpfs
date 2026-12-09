@@ -690,8 +690,36 @@ export function parseRepoFileWriteInput(rawBody: unknown): RepoFileWriteInput {
   };
 }
 
-export type AgentProvider = "cloudflare" | "claude" | "custom";
+export type AgentProvider = "cloudflare" | "claude" | "openai" | "custom";
+export type AccountProviderId = "cloudflare" | "claude" | "openai";
 export type AgentStatus = "active" | "paused" | "revoked";
+
+export interface PublicProviderInfo {
+  readonly id: AccountProviderId;
+  readonly label: string;
+  readonly connected: boolean;
+  readonly keyHint?: string;
+  readonly accountId?: string;
+  readonly endpointUrl?: string;
+  readonly connectedAt?: string;
+  readonly updatedAt?: string;
+}
+
+export interface ProviderUpsertInput {
+  readonly apiKey?: string;
+  readonly accountId?: string | null;
+  readonly endpointUrl?: string | null;
+}
+
+export type ProviderAction =
+  | { readonly op: "list" }
+  | { readonly op: "upsert"; readonly id: AccountProviderId; readonly input: ProviderUpsertInput }
+  | { readonly op: "delete"; readonly id: AccountProviderId };
+
+export type ProviderActionResult =
+  | { readonly providers: readonly PublicProviderInfo[] }
+  | { readonly provider: PublicProviderInfo }
+  | { readonly deleted: true; readonly id: AccountProviderId };
 
 export interface PublicAgentInfo {
   readonly id: string;
@@ -789,7 +817,14 @@ export type AgentActionResult =
   | AgentRunResult
   | { readonly deleted: true; readonly id: string; readonly revokedDeviceId: string | null };
 
-const AgentProviderSchema = z.enum(["cloudflare", "claude", "custom"]);
+const AgentProviderSchema = z.enum(["cloudflare", "claude", "openai", "custom"]);
+const AccountProviderIdSchema = z.enum(["cloudflare", "claude", "openai"]);
+
+const ProviderUpsertBodySchema = z.object({
+  apiKey: z.string().max(4096).optional(),
+  accountId: z.string().max(128).nullable().optional(),
+  endpointUrl: z.string().max(1024).nullable().optional(),
+});
 
 const AgentCreateBodySchema = z.object({
   name: z.string().min(1).max(80),
@@ -824,8 +859,57 @@ const AgentRunBodySchema = z.object({
 
 function defaultModelForProvider(provider: AgentProvider): string {
   if (provider === "claude") return "claude-sonnet-4-5";
+  if (provider === "openai") return "gpt-5";
   if (provider === "cloudflare") return "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
   return "custom";
+}
+
+export function parseAccountProviderId(raw: string): AccountProviderId {
+  const checked = AccountProviderIdSchema.safeParse(raw.trim().toLowerCase());
+  if (!checked.success) {
+    throw new HttpError(400, `Unsupported provider "${raw}"`);
+  }
+  return checked.data;
+}
+
+export function parseProviderUpsertInput(
+  id: AccountProviderId,
+  rawBody: unknown,
+): ProviderUpsertInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = ProviderUpsertBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    throw new HttpError(400, checked.error.issues[0]?.message ?? "Invalid provider payload");
+  }
+  const rawApiKey = checked.data.apiKey;
+  const apiKey = rawApiKey !== undefined ? rawApiKey.trim() : undefined;
+  if (apiKey !== undefined && (apiKey.length === 0 || /[\r\n\0]/.test(apiKey))) {
+    throw new HttpError(400, "Field 'apiKey' must be a non-empty single-line secret");
+  }
+  const rawAccountId = checked.data.accountId;
+  const accountId =
+    rawAccountId === undefined
+      ? undefined
+      : rawAccountId === null || rawAccountId.trim() === ""
+        ? null
+        : rawAccountId.trim();
+  if (accountId && /[\r\n\0]/.test(accountId)) {
+    throw new HttpError(400, "Field 'accountId' contains invalid characters");
+  }
+  const endpointUrl =
+    checked.data.endpointUrl !== undefined
+      ? parseOptionalAgentEndpointUrl(checked.data.endpointUrl)
+      : undefined;
+  if (id !== "cloudflare" && endpointUrl !== undefined && endpointUrl !== null) {
+    // Allow optional custom endpoint override if provided, otherwise ignore
+  }
+  return {
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+  };
 }
 
 function parseOptionalAgentEndpointUrl(raw: string | null | undefined): string | null {

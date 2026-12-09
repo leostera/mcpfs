@@ -3,5 +3,5 @@
 % Route handlers invoking server/session/skills/workspace mutations must call assertUnscopedDeviceSession.
 ts:expr(_, Scope, "call", Method, File, Line),
 matchesRegex(File, "^packages/mcpfs-server/src/routes/"),
-matchesRegex(Method, "^(upsertServer|deleteServer|setServerOAuthClient|prepareServerSignIn|revokeSession|revokeAllSessions|ensureWorkspace|deleteWorkspace|agents)$"),
+matchesRegex(Method, "^(upsertServer|deleteServer|setServerOAuthClient|prepareServerSignIn|revokeSession|revokeAllSessions|ensureWorkspace|deleteWorkspace|agents|providers)$"),
 !ts:expr(_, Scope, "call", "assertUnscopedDeviceSession", File, _)

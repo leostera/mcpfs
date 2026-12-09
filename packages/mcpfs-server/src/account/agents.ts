@@ -30,6 +30,11 @@ import {
 } from "../types";
 import { collectStoredAccountSecretPatterns, resolveMasterKeyForEnv } from "./oauth-flow";
 import {
+  providerCatalogLabel,
+  readConnectedProviderIds,
+  resolveDecryptedProviderCredential,
+} from "./providers";
+import {
   ensureAccountMetaRow,
   normalizeAllowedServers,
   queryEarliestSessionExpiry,
@@ -43,6 +48,7 @@ export interface AgentStorageLike {
 }
 
 const CLAUDE_API_HOST = "api.anthropic.com";
+const OPENAI_API_HOST = "api.openai.com";
 const AGENT_UPSTREAM_TIMEOUT_MS = 45_000;
 
 function resolveClaudeApiUrl(env: unknown, path: "/v1/agents" | "/v1/messages"): string {
@@ -57,6 +63,22 @@ function resolveClaudeApiUrl(env: unknown, path: "/v1/agents" | "/v1/messages"):
     return new URL(path, override).toString();
   }
   const url = new URL(`https://${CLAUDE_API_HOST}`);
+  url.pathname = path;
+  return url.toString();
+}
+
+function resolveOpenAiApiUrl(env: unknown, path: "/v1/responses"): string {
+  const override =
+    typeof env === "object" &&
+    env !== null &&
+    "OPENAI_API_BASE" in env &&
+    typeof env.OPENAI_API_BASE === "string"
+      ? env.OPENAI_API_BASE.trim()
+      : "";
+  if (override) {
+    return new URL(path, override).toString();
+  }
+  const url = new URL(`https://${OPENAI_API_HOST}`);
   url.pathname = path;
   return url.toString();
 }
@@ -83,7 +105,7 @@ interface AgentRow {
 }
 
 function parseProvider(raw: string): AgentProvider {
-  if (raw === "cloudflare" || raw === "claude" || raw === "custom") return raw;
+  if (raw === "cloudflare" || raw === "claude" || raw === "openai" || raw === "custom") return raw;
   return "custom";
 }
 
@@ -108,11 +130,17 @@ function resolveAccountMcpUrl(selfOrigin: string, userId: string): string {
   return `${webOrigin}/mcp`;
 }
 
-function rowToPublicAgent(row: AgentRow, mcpUrl: string): PublicAgentInfo {
+function rowToPublicAgent(
+  row: AgentRow,
+  mcpUrl: string,
+  connectedProviders?: ReadonlySet<string>,
+): PublicAgentInfo {
+  const provider = parseProvider(row.provider);
+  const hasAccountProvider = connectedProviders !== undefined && connectedProviders.has(provider);
   return {
     id: row.id,
     name: row.name,
-    provider: parseProvider(row.provider),
+    provider,
     model: row.model,
     systemPrompt: row.system_prompt,
     endpointUrl: row.endpoint_url,
@@ -123,7 +151,7 @@ function rowToPublicAgent(row: AgentRow, mcpUrl: string): PublicAgentInfo {
     sessionDeviceId: row.session_device_id,
     mcpUrl,
     status: parseStatus(row.status),
-    hasCredentials: row.has_credentials === 1,
+    hasCredentials: row.has_credentials === 1 || hasAccountProvider,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -228,6 +256,24 @@ function extractTextFromUpstreamBody(body: unknown, rawText: string): { output: 
           : typeof body.session_id === "string"
             ? body.session_id
             : undefined;
+    if (typeof body.output_text === "string" && body.output_text.length > 0) {
+      return { output: body.output_text, ...(remoteRunId ? { remoteRunId } : {}) };
+    }
+    if (Array.isArray(body.output)) {
+      const texts: string[] = [];
+      for (const item of body.output) {
+        if (isRecord(item) && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (isRecord(part) && typeof part.text === "string") {
+              texts.push(part.text);
+            }
+          }
+        }
+      }
+      if (texts.length > 0) {
+        return { output: texts.join("\n"), ...(remoteRunId ? { remoteRunId } : {}) };
+      }
+    }
     if (Array.isArray(body.content)) {
       const texts = body.content
         .filter((b): b is Record<string, unknown> => isRecord(b) && typeof b.text === "string")
@@ -380,7 +426,8 @@ export async function executeAccountAgentAction(params: {
 
   if (action.op === "list") {
     const rows = listAgentRows(storage.sql);
-    return { agents: rows.map((row) => rowToPublicAgent(row, mcpUrl)) };
+    const connectedProviders = readConnectedProviderIds(storage.sql);
+    return { agents: rows.map((row) => rowToPublicAgent(row, mcpUrl, connectedProviders)) };
   }
 
   if (action.op === "create") {
@@ -850,7 +897,7 @@ async function runAgent(params: {
     throw new HttpError(500, "Agent MCP session credential could not be unwrapped");
   }
 
-  const providerSecret = row.provider_secret_enc
+  const legacyAgentSecret = row.provider_secret_enc
     ? await decryptAgentSecret({
         envelopeJson: row.provider_secret_enc,
         purpose: "agent-provider-secret",
@@ -860,23 +907,48 @@ async function runAgent(params: {
       })
     : null;
 
+  const accountProvider =
+    provider === "claude" || provider === "cloudflare" || provider === "openai"
+      ? await resolveDecryptedProviderCredential({
+          sql: storage.sql,
+          env,
+          userId,
+          selfOrigin,
+          id: provider,
+        })
+      : null;
+
+  const providerSecret = accountProvider?.secret ?? legacyAgentSecret;
+  const effectiveEndpointUrl = row.endpoint_url ?? accountProvider?.endpointUrl ?? null;
+
   if (provider === "claude" && !providerSecret) {
     throw new HttpError(
       400,
-      "Configure an encrypted Anthropic API key on this agent before running tasks.",
+      `Connect ${providerCatalogLabel("claude")} in Settings before running this agent.`,
       undefined,
-      "missing_provider_credentials",
+      "provider_not_connected",
+      { provider: "claude", connectUrl: "/settings#providers" },
     );
   }
-  if (provider === "cloudflare" && (!row.endpoint_url || !providerSecret)) {
+  if (provider === "openai" && !providerSecret) {
     throw new HttpError(
       400,
-      "Configure both a Cloudflare Managed Agents endpoint URL and bearer token before running tasks.",
+      `Connect ${providerCatalogLabel("openai")} in Settings before running this agent.`,
       undefined,
-      "missing_provider_credentials",
+      "provider_not_connected",
+      { provider: "openai", connectUrl: "/settings#providers" },
     );
   }
-  if (provider === "custom" && !row.endpoint_url) {
+  if (provider === "cloudflare" && (!effectiveEndpointUrl || !providerSecret)) {
+    throw new HttpError(
+      400,
+      `Connect ${providerCatalogLabel("cloudflare")} in Settings before running this agent.`,
+      undefined,
+      "provider_not_connected",
+      { provider: "cloudflare", connectUrl: "/settings#providers" },
+    );
+  }
+  if (provider === "custom" && !effectiveEndpointUrl) {
     throw new HttpError(
       400,
       "Configure an HTTPS endpoint URL on this custom agent to dispatch runs, or connect your external runtime directly using the scoped MCP URL.",
@@ -900,7 +972,7 @@ async function runAgent(params: {
   let body: Record<string, unknown>;
 
   if (provider === "claude") {
-    targetUrl = row.endpoint_url ?? resolveClaudeApiUrl(params.env, "/v1/messages");
+    targetUrl = effectiveEndpointUrl ?? resolveClaudeApiUrl(params.env, "/v1/messages");
     headers = {
       "Content-Type": "application/json",
       "x-api-key": providerSecret ?? "",
@@ -921,8 +993,28 @@ async function runAgent(params: {
         },
       ],
     };
+  } else if (provider === "openai") {
+    targetUrl = effectiveEndpointUrl ?? resolveOpenAiApiUrl(params.env, "/v1/responses");
+    headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${providerSecret ?? ""}`,
+    };
+    body = {
+      model: row.model,
+      ...(effectiveSystem ? { instructions: effectiveSystem } : {}),
+      input: input.prompt,
+      tools: [
+        {
+          type: "mcp",
+          server_label: "mcpfs",
+          server_url: mcpUrl,
+          headers: { Authorization: `Bearer ${scopedMcpToken}` },
+          require_approval: "never",
+        },
+      ],
+    };
   } else {
-    targetUrl = row.endpoint_url ?? "";
+    targetUrl = effectiveEndpointUrl ?? "";
     headers = {
       "Content-Type": "application/json",
       ...(providerSecret ? { Authorization: `Bearer ${providerSecret}` } : {}),

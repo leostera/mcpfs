@@ -20,16 +20,20 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  ApiError,
   apiRequest,
   formatRelativeTime,
+  type AccountProviderId,
   type AgentInfo,
   type AgentMcpConnection,
   type AgentRunResponse,
   type AgentUpdateResponse,
   type AuditEntry,
   type AuditResponse,
+  type ProviderInfo,
   type ServerInfo,
 } from "../api";
+import { ConnectProviderDialog, providerDisplayLabel } from "./ConnectProviderDialog";
 
 interface AgentDetailDrawerProps {
   readonly agent: AgentInfo | null;
@@ -60,6 +64,8 @@ export function AgentDetailDrawer({
   const [prompt, setPrompt] = useState("");
   const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  const [missingProvider, setMissingProvider] = useState<AccountProviderId | null>(null);
+  const [connectDialogProvider, setConnectDialogProvider] = useState<ProviderInfo | null>(null);
   const [runs, setRuns] = useState<readonly AgentRunResponse[]>([]);
   const [auditCalls, setAuditCalls] = useState<readonly AuditEntry[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
@@ -80,6 +86,7 @@ export function AgentDetailDrawer({
     setDraftAllowed(agent?.allowedServers ?? []);
     setRotatedConn(null);
     setRunError(null);
+    setMissingProvider(null);
     setConfirmRevoke(false);
     setRuns([]);
   }, [agent?.id, agent?.updatedAt]);
@@ -130,6 +137,7 @@ export function AgentDetailDrawer({
     if (!agent || !prompt.trim() || running) return;
     setRunning(true);
     setRunError(null);
+    setMissingProvider(null);
     try {
       const res = await apiRequest<AgentRunResponse>(
         "POST",
@@ -139,6 +147,15 @@ export function AgentDetailDrawer({
       setRuns((prev) => [res, ...prev]);
       setPrompt("");
     } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.code === "provider_not_connected" &&
+        (agent.provider === "cloudflare" ||
+          agent.provider === "claude" ||
+          agent.provider === "openai")
+      ) {
+        setMissingProvider(agent.provider);
+      }
       setRunError(err instanceof Error ? err.message : "Run failed");
     } finally {
       setRunning(false);
@@ -236,7 +253,9 @@ export function AgentDetailDrawer({
                       ? "Cloudflare"
                       : agent.provider === "claude"
                         ? "Claude"
-                        : "Custom"}
+                        : agent.provider === "openai"
+                          ? "OpenAI"
+                          : "Custom"}
                   </span>
                 </div>
                 <DrawerDescription className="drawer-desc mono">
@@ -295,7 +314,26 @@ export function AgentDetailDrawer({
                   </div>
                 </form>
 
-                {runError ? <p className="field-error">{runError}</p> : null}
+                {runError ? (
+                  <div className="agent-run-error-box">
+                    <p className="field-error">{runError}</p>
+                    {missingProvider ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() =>
+                          setConnectDialogProvider({
+                            id: missingProvider,
+                            label: providerDisplayLabel(missingProvider),
+                            connected: false,
+                          })
+                        }
+                      >
+                        Connect {providerDisplayLabel(missingProvider)}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {runs.length > 0 ? (
                   <div className="run-history">
@@ -464,6 +502,14 @@ export function AgentDetailDrawer({
           </div>
         ) : null}
       </DrawerContent>
+      <ConnectProviderDialog
+        provider={connectDialogProvider}
+        onClose={() => setConnectDialogProvider(null)}
+        onSaved={() => {
+          setMissingProvider(null);
+          setRunError(null);
+        }}
+      />
     </Drawer>
   );
 }

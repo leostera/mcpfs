@@ -168,8 +168,28 @@ export interface RepoFileDeleteResponse {
   readonly changed: boolean;
 }
 
-export type AgentProvider = "cloudflare" | "claude" | "custom";
+export type AgentProvider = "cloudflare" | "claude" | "openai" | "custom";
+export type AccountProviderId = "cloudflare" | "claude" | "openai";
 export type AgentStatus = "active" | "paused" | "revoked";
+
+export interface ProviderInfo {
+  readonly id: AccountProviderId;
+  readonly label: string;
+  readonly connected: boolean;
+  readonly keyHint?: string;
+  readonly accountId?: string;
+  readonly endpointUrl?: string;
+  readonly connectedAt?: string;
+  readonly updatedAt?: string;
+}
+
+export interface ProvidersListResponse {
+  readonly providers: readonly ProviderInfo[];
+}
+
+export interface ProviderUpsertResponse {
+  readonly provider: ProviderInfo;
+}
 
 export interface AgentInfo {
   readonly id: string;

@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
@@ -5,6 +6,10 @@ vi.mock("cloudflare:workers", () => ({
 }));
 
 import { executeAccountAgentAction } from "../src/account/agents";
+import { collectStoredAccountSecretPatterns } from "../src/account/oauth-flow";
+import { buildProviderKeyHint, executeAccountProviderAction } from "../src/account/providers";
+import { captureDoResult } from "../src/account/repos";
+import { ensureAccountSchema, type SqlExecLike } from "../src/account/store";
 import { SESSION_COOKIE_NAME } from "../src/account/web-auth";
 import { handleWorkerRequest, type AccountStub } from "../src/index";
 import { generateDeviceToken, sha256Hex } from "../src/secrets";
@@ -13,6 +18,7 @@ import {
   HttpError,
   parseAgentCreateInput,
   type AgentActionResult,
+  type ProviderAction,
   type PublicAgentInfo,
 } from "../src/types";
 
@@ -568,7 +574,8 @@ describe("Agents HTTP routes, SPA fallback, CSRF Origin, and least-privilege sco
         }
         return { ok: true, value: { content: [{ type: "text", text: "ok" }] } };
       },
-      listAuditCalls: unimplemented,
+      providers: unimplemented,
+    listAuditCalls: unimplemented,
     getAuditCall: unimplemented,
       queryToolCatalog: unimplemented,
     };
@@ -675,5 +682,364 @@ describe("Agents HTTP routes, SPA fallback, CSRF Origin, and least-privilege sco
         endpointUrl: "http://evil.example/run",
       }),
     ).toThrow(HttpError);
+  });
+});
+
+function toSqliteBinding(v: SqlStorageValue): string | number | Uint8Array | null {
+  if (v === null) return null;
+  if (typeof v === "string" || typeof v === "number") return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  return String(v);
+}
+
+function isPlainSqlRow(val: unknown): val is Record<string, SqlStorageValue> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function makeRealSqliteAgentStorage(): {
+  db: DatabaseSync;
+  storage: { sql: SqlExecLike; transactionSync<T>(fn: () => T): T };
+} {
+  const db = new DatabaseSync(":memory:");
+  const sql: SqlExecLike = {
+    exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+      query: string,
+      ...bindings: unknown[]
+    ): { toArray(): T[] } {
+      const trimmed = query.trim();
+      if (trimmed.includes(";") && bindings.length === 0 && !trimmed.toUpperCase().startsWith("SELECT")) {
+        db.exec(trimmed);
+        return { toArray: () => [] };
+      }
+      const stmt = db.prepare(trimmed);
+      const params = bindings.map((b) =>
+        b === null || typeof b === "string" || typeof b === "number" || b instanceof ArrayBuffer
+          ? toSqliteBinding(b)
+          : null,
+      );
+      const upper = trimmed.toUpperCase();
+      const rawRows: unknown[] =
+        upper.startsWith("SELECT") || upper.startsWith("PRAGMA")
+          ? stmt.all(...params)
+          : (stmt.run(...params), []);
+      const rows: T[] = [];
+      for (const r of rawRows) {
+        if (isPlainSqlRow(r)) {
+          const plain: Record<string, SqlStorageValue> = {};
+          for (const [k, v] of Object.entries(r)) plain[k] = v;
+          rows.push(Object.assign(Object.create(null), plain));
+        }
+      }
+      return { toArray: () => rows };
+    },
+  };
+  ensureAccountSchema(sql);
+  return {
+    db,
+    storage: {
+      sql,
+      transactionSync: <T,>(fn: () => T): T => fn(),
+    },
+  };
+}
+
+describe("account-level providers (GET/PUT/DELETE /api/providers & agent run resolution)", () => {
+  it("encrypts provider secrets at rest, never leaks plaintext in API responses, and includes them in redaction patterns", async () => {
+    const { db, storage } = makeRealSqliteAgentStorage();
+    const env = { MCPFS_MASTER_KEY: "test-master-key-material-for-providers-unit-test" };
+    const origin = "https://alice.mcpfs.xyz";
+
+    expect(buildProviderKeyHint("sk-ant-api03-secret-value-4f9a")).toBe("sk-ant-…4f9a");
+    expect(buildProviderKeyHint("sk-proj-secret-value-99aa")).toBe("sk-proj-…99aa");
+    expect(buildProviderKeyHint("cf-token-abcdef1234")).toBe("••••1234");
+
+    const webToken = generateDeviceToken("alice");
+    const scopedToken = generateDeviceToken("alice");
+    const cookieHeader = `${SESSION_COOKIE_NAME}=${webToken}`;
+
+    const stub: AccountStub = {
+      login: vi.fn(),
+      verifyDeviceToken: vi.fn(async (tok: string) => {
+        if (tok === webToken) return { userId: "alice", deviceId: "web-1", deviceName: "Browser" };
+        if (tok === scopedToken) {
+          return {
+            userId: "alice",
+            deviceId: "agent-dev",
+            deviceName: "Agent",
+            allowedServers: ["linear"],
+          };
+        }
+        return null;
+      }),
+      listSessions: vi.fn(),
+      mcpOAuthCode: vi.fn(),
+      webHandoff: vi.fn(),
+      revokeSession: vi.fn(),
+      revokeAllSessions: vi.fn(),
+      bootstrap: vi.fn(),
+      listServers: vi.fn(),
+      upsertServer: vi.fn(),
+      deleteServer: vi.fn(),
+      setServerOAuthClient: vi.fn(),
+      prepareServerSignIn: vi.fn(),
+      getOAuthFlowStatus: vi.fn(),
+      openOAuthFlow: vi.fn(),
+      completeOAuthFlow: vi.fn(),
+      syncNow: vi.fn(),
+      enqueueSync: vi.fn(),
+      getSyncOperation: vi.fn(),
+      listWorkspaces: vi.fn(),
+      ensureWorkspace: vi.fn(),
+      deleteWorkspace: vi.fn(),
+      repoFiles: vi.fn(),
+      agents: vi.fn(),
+      providers: vi.fn(async (userId: string, action: ProviderAction, selfOrigin: string) =>
+        captureDoResult(() =>
+          executeAccountProviderAction({ storage, env, userId, action, selfOrigin }),
+        ),
+      ),
+      invokeTool: vi.fn(),
+      listAuditCalls: vi.fn(),
+      getAuditCall: vi.fn(),
+      queryToolCatalog: vi.fn(),
+    };
+
+    const call = (req: Request) => handleWorkerRequest(req, {}, () => stub);
+
+    // Scoped agent token is blocked (403)
+    const scopedRes = await call(
+      new Request(`${origin}/api/providers`, {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+    );
+    expect(scopedRes.status).toBe(403);
+
+    // Cross-origin CSRF cookie PUT is blocked (403)
+    const csrfRes = await call(
+      new Request(`${origin}/api/providers/claude`, {
+        method: "PUT",
+        headers: {
+          Cookie: cookieHeader,
+          Origin: "https://evil.example",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: "sk-ant-api03-secret-value-4f9a" }),
+      }),
+    );
+    expect(csrfRes.status).toBe(403);
+
+    // Initial GET lists all 3 supported providers as disconnected
+    const initialRes = await call(
+      new Request(`${origin}/api/providers`, {
+        headers: { Cookie: cookieHeader },
+      }),
+    );
+    expect(initialRes.status).toBe(200);
+    const initialJson = await initialRes.json();
+    expect(initialJson).toEqual({
+      providers: [
+        { id: "cloudflare", label: "Cloudflare", connected: false },
+        { id: "claude", label: "Claude", connected: false },
+        { id: "openai", label: "OpenAI / Codex", connected: false },
+      ],
+    });
+
+    // PUT /api/providers/claude stores encrypted secret & returns masked hint only
+    const claudeSecret = "sk-ant-api03-super-secret-claude-key-4f9a";
+    const putClaudeRes = await call(
+      new Request(`${origin}/api/providers/claude`, {
+        method: "PUT",
+        headers: {
+          Cookie: cookieHeader,
+          Origin: origin,
+          "X-Requested-With": "mcpfs-web",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: claudeSecret }),
+      }),
+    );
+    expect(putClaudeRes.status).toBe(200);
+    const putClaudeText = await putClaudeRes.text();
+    expect(putClaudeText).not.toContain(claudeSecret);
+    expect(JSON.parse(putClaudeText)).toMatchObject({
+      provider: {
+        id: "claude",
+        label: "Claude",
+        connected: true,
+        keyHint: "sk-ant-…4f9a",
+      },
+    });
+
+    // Verify zero plaintext secret in SQLite providers table
+    const rawDbDump = JSON.stringify(db.prepare("SELECT * FROM providers").all());
+    expect(rawDbDump).not.toContain(claudeSecret);
+    expect(rawDbDump).toContain("AES-256-GCM");
+
+    // Account secret redaction patterns include the connected provider key
+    const patterns = await collectStoredAccountSecretPatterns(storage.sql, env, "alice", origin);
+    expect(patterns).toContain(claudeSecret);
+
+    // Unsupported provider ID returns 400
+    const badProviderRes = await call(
+      new Request(`${origin}/api/providers/unknown-ai`, {
+        method: "PUT",
+        headers: {
+          Cookie: cookieHeader,
+          Origin: origin,
+          "X-Requested-With": "mcpfs-web",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: "secret-1234567890" }),
+      }),
+    );
+    expect(badProviderRes.status).toBe(400);
+
+    // DELETE /api/providers/claude disconnects cleanly
+    const delRes = await call(
+      new Request(`${origin}/api/providers/claude`, {
+        method: "DELETE",
+        headers: {
+          Cookie: cookieHeader,
+          Origin: origin,
+          "X-Requested-With": "mcpfs-web",
+        },
+      }),
+    );
+    expect(delRes.status).toBe(200);
+
+    const afterDelRes = await call(
+      new Request(`${origin}/api/providers`, {
+        headers: { Cookie: cookieHeader },
+      }),
+    );
+    const afterDel = await afterDelRes.json();
+    expect(afterDel).toEqual({
+      providers: [
+        { id: "cloudflare", label: "Cloudflare", connected: false },
+        { id: "claude", label: "Claude", connected: false },
+        { id: "openai", label: "OpenAI / Codex", connected: false },
+      ],
+    });
+  });
+
+  it("resolves account-level OpenAI & Cloudflare provider credentials on agent run and returns provider_not_connected when missing", async () => {
+    const { storage } = makeRealSqliteAgentStorage();
+    const sessionLock = new AsyncMutex();
+    const env = { MCPFS_MASTER_KEY: "test-master-key-material-for-agent-providers" };
+    const origin = "https://alice.mcpfs.xyz";
+
+    // Create an OpenAI agent with NO per-agent credential
+    const created = await executeAccountAgentAction({
+      storage,
+      env,
+      sessionLock,
+      armPruneSessions: async () => undefined,
+      rescheduleSessionsAlarm: async () => undefined,
+      userId: "alice",
+      selfOrigin: origin,
+      action: {
+        op: "create",
+        input: {
+          name: "codex-reviewer",
+          provider: "openai",
+          model: "gpt-5",
+          systemPrompt: "Review PRs concisely.",
+          allowedServers: ["github"],
+          skills: [],
+        },
+      },
+    });
+    if (!("agent" in created)) throw new Error("Expected agent create result");
+    const agentId = created.agent.id;
+
+    // Running before connecting OpenAI throws 400 provider_not_connected with connectUrl
+    let missingErr: unknown = null;
+    try {
+      await executeAccountAgentAction({
+        storage,
+        env,
+        sessionLock,
+        armPruneSessions: async () => undefined,
+        rescheduleSessionsAlarm: async () => undefined,
+        userId: "alice",
+        selfOrigin: origin,
+        action: { op: "run", id: agentId, input: { prompt: "Summarize open PRs" } },
+      });
+    } catch (err) {
+      missingErr = err;
+    }
+    expect(missingErr).toBeInstanceOf(HttpError);
+    if (missingErr instanceof HttpError) {
+      expect(missingErr.status).toBe(400);
+      expect(missingErr.errorCode).toBe("provider_not_connected");
+      expect(missingErr.extra).toEqual({
+        provider: "openai",
+        connectUrl: "/settings#providers",
+      });
+    }
+
+    // Now connect OpenAI at the account level
+    const openAiKey = "sk-proj-openai-live-test-secret-7788";
+    await executeAccountProviderAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: origin,
+      action: { op: "upsert", id: "openai", input: { apiKey: openAiKey } },
+    });
+
+    // Running now dispatches to OpenAI Responses API with MCP connector & redacts secret echo
+    let capturedUrl = "";
+    let capturedAuth = "";
+    let capturedBody = "";
+    const fakeFetch: typeof fetch = async (input, init) => {
+      capturedUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const hdrs = new Headers(init?.headers);
+      capturedAuth = hdrs.get("Authorization") ?? "";
+      capturedBody = typeof init?.body === "string" ? init.body : "";
+      return new Response(
+        JSON.stringify({
+          id: "resp_123",
+          output_text: `PR #42 looks great (echo ${openAiKey})`,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const runRes = await executeAccountAgentAction({
+      storage,
+      env,
+      sessionLock,
+      armPruneSessions: async () => undefined,
+      rescheduleSessionsAlarm: async () => undefined,
+      userId: "alice",
+      selfOrigin: origin,
+      fetchImpl: fakeFetch,
+      action: { op: "run", id: agentId, input: { prompt: "Summarize open PRs" } },
+    });
+
+    expect(capturedUrl).toBe("https://api.openai.com/v1/responses");
+    expect(capturedAuth).toBe(`Bearer ${openAiKey}`);
+    const parsedReq: unknown = JSON.parse(capturedBody);
+    expect(parsedReq).toMatchObject({
+      model: "gpt-5",
+      input: "Summarize open PRs",
+      tools: [
+        {
+          type: "mcp",
+          server_label: "mcpfs",
+          server_url: "https://alice.mcpfs.xyz/mcp",
+          require_approval: "never",
+        },
+      ],
+    });
+
+    expect("output" in runRes).toBe(true);
+    if ("output" in runRes) {
+      expect(runRes.status).toBe("completed");
+      expect(runRes.remoteRunId).toBe("resp_123");
+      expect(runRes.output).toContain("PR #42 looks great");
+      expect(runRes.output).not.toContain(openAiKey);
+    }
   });
 });

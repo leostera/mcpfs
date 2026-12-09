@@ -22,6 +22,7 @@ import {
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
 import { executeAccountAgentAction } from "./account/agents";
+import { executeAccountProviderAction } from "./account/providers";
 import { executeAccountRepoFileAction } from "./account/repo-files";
 import {
   generateOAuthAuthCode,
@@ -160,6 +161,8 @@ import {
   type AgentActionResult,
   type AuditCallEntry,
   type AuditQueryOptions,
+  type ProviderAction,
+  type ProviderActionResult,
   type BootstrapPayload,
   type DeviceSessionLogin,
   type DiscoveredServer,
@@ -1428,13 +1431,17 @@ export class AccountDO extends DurableObject<Env> {
 
   async agents(userId: string, action: AgentAction, selfOrigin: string): Promise<DoResult<AgentActionResult>> {
     const reschedule = () => rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions").catch(ignoreError);
-    return captureDoResult(() =>
-      executeAccountAgentAction({
-        storage: this.ctx.storage, env: this.env, sessionLock: this.locks.session,
-        armPruneSessions: (atMs) => this.alarms.pruneExpiredSessions(atMs),
-        rescheduleSessionsAlarm: reschedule, userId, action, selfOrigin,
-      }),
-    );
+    return captureDoResult(() => executeAccountAgentAction({
+      storage: this.ctx.storage, env: this.env, sessionLock: this.locks.session,
+      armPruneSessions: (atMs) => this.alarms.pruneExpiredSessions(atMs),
+      rescheduleSessionsAlarm: reschedule, userId, action, selfOrigin,
+    }));
+  }
+
+  async providers(userId: string, action: ProviderAction, selfOrigin: string): Promise<DoResult<ProviderActionResult>> {
+    return captureDoResult(() => executeAccountProviderAction({
+      storage: this.ctx.storage, env: this.env, userId, action, selfOrigin,
+    }));
   }
 
   async invokeTool(
@@ -1611,91 +1618,21 @@ export class AccountDO extends DurableObject<Env> {
         throw err;
       }
       if (err instanceof McpAuthRequiredError) {
-        return this.handleRpcAuthRequired(userId, targetRow, input, selfOrigin, err, redactionPatterns);
+        return handleUpstreamRpcAuthRequired({
+          storage: this.ctx.storage,
+          env: this.env,
+          armPrunePendingOAuth: (atMs) => this.alarms.prunePendingOAuth(atMs),
+          renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
+          targetRow,
+          input,
+          selfOrigin,
+          authErr: err,
+          redactionPatterns,
+          userId,
+        });
       }
       throw redactError(err, redactionPatterns);
     }
-  }
-
-  private async handleRpcAuthRequired(
-    userId: string,
-    targetRow: ServerRow,
-    input: RpcCallInput,
-    selfOrigin: string,
-    authErr: McpAuthRequiredError,
-    redactionPatterns: readonly string[],
-  ): Promise<McpToolCallResult> {
-    // Re-read current server state: if a newer OAuth sign-in or URL change already
-    // advanced oauth_generation while this RPC was in flight, never downgrade it.
-    const latestRow = readServerRow(this.ctx.storage.sql, targetRow.name);
-    if (!latestRow) {
-      throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
-    }
-    if (latestRow.oauth_generation > targetRow.oauth_generation) {
-      throw new HttpError(
-        401,
-        `MCP server "${targetRow.name}" credentials rotated during request; retry`,
-        undefined,
-        "credentials_rotated",
-        { server: targetRow.name },
-      );
-    }
-
-    if (latestRow.oauth_grant_enc) {
-      const renewed = await this.renewOAuthGrant(userId, latestRow, selfOrigin, true);
-      if (renewed) {
-        const retryServer: UpstreamServerConfig = {
-          name: latestRow.name,
-          url: latestRow.url,
-          headers: { Authorization: `Bearer ${renewed.accessToken}` },
-        };
-        const retryPatterns = collectRedactionPatterns(
-          [retryServer.headers],
-          [...redactionPatterns, renewed.accessToken, renewed.refreshToken],
-        );
-        const retryClient = createUpstreamClient(retryServer, selfOrigin, extractAuthEnv(this.env));
-        try {
-          const retryResult = await retryClient.callTool(input.tool, input.arguments);
-          return redactToolCallResult(retryResult, retryPatterns);
-        } catch (retryErr) {
-          if (!(retryErr instanceof McpAuthRequiredError)) {
-            throw redactError(retryErr, retryPatterns);
-          }
-        }
-      }
-    }
-
-    markServerNeedsSignInRow(
-      this.ctx.storage.sql,
-      latestRow.name,
-      latestRow.oauth_generation,
-      "Upstream MCP server returned HTTP 401 Unauthorized",
-    );
-    let prep: { status: ServerConnectionStatus; signInUrl: string | null } = {
-      status: "needs_sign_in",
-      signInUrl: null,
-    };
-    try {
-      prep = await prepareOAuthForServerRow(
-        this.ctx.storage,
-        this.env,
-        (atMs) => this.alarms.prunePendingOAuth(atMs),
-        userId,
-        latestRow.name,
-        selfOrigin,
-        authErr.wwwAuthenticate,
-        latestRow.oauth_generation,
-      );
-    } catch (err) {
-      if (!(err instanceof OAuthError)) {
-        prep = { status: "needs_sign_in", signInUrl: null };
-      }
-    }
-    const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
-    throw new HttpError(401, `MCP server "${latestRow.name}" requires sign-in`, undefined, code, {
-      server: latestRow.name,
-      ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
-    });
   }
 
   private async renewOAuthGrant(
@@ -1857,6 +1794,51 @@ export class AccountDO extends DurableObject<Env> {
     return record;
   }
 
+}
+
+async function handleUpstreamRpcAuthRequired(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+  readonly userId: string;
+  readonly targetRow: ServerRow;
+  readonly input: RpcCallInput;
+  readonly selfOrigin: string;
+  readonly authErr: McpAuthRequiredError;
+  readonly redactionPatterns: readonly string[];
+}): Promise<McpToolCallResult> {
+  const { storage, env, armPrunePendingOAuth, renewGrant, userId, targetRow, input, selfOrigin, authErr, redactionPatterns } = params;
+  const latestRow = readServerRow(storage.sql, targetRow.name);
+  if (!latestRow) throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
+  if (latestRow.oauth_generation > targetRow.oauth_generation) {
+    throw new HttpError(401, `MCP server "${targetRow.name}" credentials rotated during request; retry`, undefined, "credentials_rotated", { server: targetRow.name });
+  }
+  if (latestRow.oauth_grant_enc) {
+    const renewed = await renewGrant(latestRow, true);
+    if (renewed) {
+      const retryServer: UpstreamServerConfig = { name: latestRow.name, url: latestRow.url, headers: { Authorization: `Bearer ${renewed.accessToken}` } };
+      const retryPatterns = collectRedactionPatterns([retryServer.headers], [...redactionPatterns, renewed.accessToken, renewed.refreshToken]);
+      const retryClient = createUpstreamClient(retryServer, selfOrigin, extractAuthEnv(env));
+      try {
+        return redactToolCallResult(await retryClient.callTool(input.tool, input.arguments), retryPatterns);
+      } catch (retryErr) {
+        if (!(retryErr instanceof McpAuthRequiredError)) throw redactError(retryErr, retryPatterns);
+      }
+    }
+  }
+  markServerNeedsSignInRow(storage.sql, latestRow.name, latestRow.oauth_generation, "Upstream MCP server returned HTTP 401 Unauthorized");
+  let prep: { status: ServerConnectionStatus; signInUrl: string | null } = { status: "needs_sign_in", signInUrl: null };
+  try {
+    prep = await prepareOAuthForServerRow(storage, env, armPrunePendingOAuth, userId, latestRow.name, selfOrigin, authErr.wwwAuthenticate, latestRow.oauth_generation);
+  } catch (err) {
+    if (!(err instanceof OAuthError)) prep = { status: "needs_sign_in", signInUrl: null };
+  }
+  const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
+  throw new HttpError(401, `MCP server "${latestRow.name}" requires sign-in`, undefined, code, {
+    server: latestRow.name,
+    ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
+  });
 }
 
 async function backfillMissingToolCatalog(params: {

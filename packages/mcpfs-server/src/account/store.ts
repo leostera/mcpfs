@@ -319,6 +319,14 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS providers (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      secret_enc TEXT NOT NULL,
+      connected_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_agents_created ON agents(created_at);
     CREATE TABLE IF NOT EXISTS sync_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),

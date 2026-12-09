@@ -50,6 +50,43 @@ export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
  * Decrypt all stored server headers and OAuth tokens for an account without
  * making upstream network calls, returning redaction/secret-scan patterns.
  */
+async function collectStoredProviderSecretPatterns(
+  sql: SqlExecLike,
+  userId: string,
+  masterKey: string,
+): Promise<readonly string[]> {
+  let rows: Array<{ id: string; secret_enc: string }> = [];
+  try {
+    rows = sql
+      .exec<{ [key: string]: SqlStorageValue; id: string; secret_enc: string }>(
+        "SELECT id, secret_enc FROM providers WHERE secret_enc IS NOT NULL",
+      )
+      .toArray();
+  } catch {
+    return [];
+  }
+  const decrypted = await Promise.all(
+    rows.map(async (row) => {
+      if (!row.secret_enc) return null;
+      try {
+        const dec = await decryptJsonEnvelope({
+          envelopeJson: row.secret_enc,
+          purpose: "account-provider-secret",
+          accountId: userId,
+          serverName: `provider:${row.id}`,
+          masterKeyMaterial: masterKey,
+        });
+        return isRecord(dec) && typeof dec.secret === "string" && dec.secret.length > 0
+          ? dec.secret
+          : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return decrypted.filter((s): s is string => s !== null);
+}
+
 async function collectStoredAgentSecretPatterns(
   sql: SqlExecLike,
   userId: string,
@@ -97,7 +134,7 @@ export async function collectStoredAccountSecretPatterns(
   const rows = readServerRows(sql);
   const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
 
-  const [perRow, agentSecrets] = await Promise.all([
+  const [perRow, agentSecrets, providerSecrets] = await Promise.all([
     Promise.all(
       rows.map(async (row) => {
         let headers: Readonly<Record<string, string>> | undefined;
@@ -132,11 +169,12 @@ export async function collectStoredAccountSecretPatterns(
       }),
     ),
     collectStoredAgentSecretPatterns(sql, userId, masterKey),
+    collectStoredProviderSecretPatterns(sql, userId, masterKey),
   ]);
 
   return collectRedactionPatterns(
     perRow.map((r) => r.headers),
-    [...perRow.flatMap((r) => r.extras), ...agentSecrets],
+    [...perRow.flatMap((r) => r.extras), ...agentSecrets, ...providerSecrets],
   );
 }
 

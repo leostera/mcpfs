@@ -8,13 +8,17 @@ import {
   FolderIcon,
   PlusIcon,
   ServerIcon,
+  SparklesIcon,
 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   ApiError,
   apiRequest,
+  type AccountProviderId,
   type AgentCreateResponse,
   type AgentProvider,
+  type ProviderInfo,
+  type ProvidersListResponse,
   type ServerInfo,
   type ServersListResponse,
   type SkillsListResponse,
@@ -22,6 +26,7 @@ import {
   type WorkspacesListResponse,
   type WorkspaceSummary,
 } from "../api";
+import { ConnectProviderDialog, replaceProviderInList } from "../components/ConnectProviderDialog";
 
 interface NewAgentPageProps {
   readonly onNavigate: (to: string, opts?: { replace?: boolean }) => void;
@@ -54,11 +59,20 @@ const PLATFORMS: ReadonlyArray<{
     defaultModel: "claude-sonnet-4-5",
   },
   {
+    id: "openai",
+    title: "OpenAI / Codex",
+    defaultModel: "gpt-5",
+  },
+  {
     id: "custom",
     title: "Custom Remote Agent",
     defaultModel: "custom",
   },
 ];
+
+function isAccountProvider(id: AgentProvider): id is AccountProviderId {
+  return id === "cloudflare" || id === "claude" || id === "openai";
+}
 
 function toggleStringItem(list: readonly string[], item: string): string[] {
   return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];
@@ -93,17 +107,35 @@ async function fetchToolsAndSkills(): Promise<{
 
 function StepPlatform({
   provider,
+  providers,
+  providersLoaded,
   onSelectProvider,
+  onConnectProvider,
 }: {
   readonly provider: AgentProvider;
+  readonly providers: readonly ProviderInfo[];
+  readonly providersLoaded: boolean;
   readonly onSelectProvider: (next: AgentProvider) => void;
+  readonly onConnectProvider: (info: ProviderInfo) => void;
 }) {
+  const byId = new Map<AccountProviderId, ProviderInfo>();
+  for (const p of providers) byId.set(p.id, p);
+  const selectedInfo = isAccountProvider(provider) ? byId.get(provider) ?? null : null;
+
   return (
     <div className="wizard-step-panel">
       <div className="wizard-platform-grid" role="radiogroup" aria-label="Platform">
         {PLATFORMS.map((p) => {
-          const Icon = p.id === "cloudflare" ? CloudIcon : p.id === "claude" ? BotIcon : CpuIcon;
+          const Icon =
+            p.id === "cloudflare"
+              ? CloudIcon
+              : p.id === "claude"
+                ? BotIcon
+                : p.id === "openai"
+                  ? SparklesIcon
+                  : CpuIcon;
           const selected = provider === p.id;
+          const info = isAccountProvider(p.id) ? byId.get(p.id) : undefined;
           return (
             <button
               key={p.id}
@@ -118,6 +150,11 @@ function StepPlatform({
                 <Icon size={17} />
               </span>
               <span className="wizard-choice-title">{p.title}</span>
+              {providersLoaded && info ? (
+                <span className={`status-pill ${info.connected ? "status-ok" : "status-neutral"}`}>
+                  {info.connected ? "Connected" : "Not connected"}
+                </span>
+              ) : null}
               <span className="wizard-choice-check" aria-hidden="true">
                 {selected ? <CheckIcon size={14} /> : null}
               </span>
@@ -125,6 +162,18 @@ function StepPlatform({
           );
         })}
       </div>
+
+      {providersLoaded && selectedInfo && !selectedInfo.connected ? (
+        <div className="wizard-connect-bar">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => onConnectProvider(selectedInfo)}
+          >
+            Connect {selectedInfo.label}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -426,6 +475,9 @@ function StepWorkspace({
 export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPageProps) {
   const [step, setStep] = useState<WizardStep>(1);
   const [provider, setProvider] = useState<AgentProvider>("claude");
+  const [providers, setProviders] = useState<readonly ProviderInfo[]>([]);
+  const [providersLoaded, setProvidersLoaded] = useState(false);
+  const [connectingProvider, setConnectingProvider] = useState<ProviderInfo | null>(null);
 
   const [name, setName] = useState("");
   const [model, setModel] = useState(defaultModelFor("claude"));
@@ -445,6 +497,29 @@ export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPag
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const res = await apiRequest<ProvidersListResponse>("GET", "/api/providers");
+        if (!active) return;
+        setProviders(res.providers);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onSignedOut();
+          return;
+        }
+      } finally {
+        if (active) setProvidersLoaded(true);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [onSignedOut]);
 
   useEffect(() => {
     if (step !== 3 || toolsLoaded) return;
@@ -637,7 +712,13 @@ export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPag
       <form className="wizard-card" onSubmit={(e) => void handleSubmit(e)}>
         <div key={step} className="wizard-card-body">
           {step === 1 ? (
-            <StepPlatform provider={provider} onSelectProvider={handleSelectProvider} />
+            <StepPlatform
+              provider={provider}
+              providers={providers}
+              providersLoaded={providersLoaded}
+              onSelectProvider={handleSelectProvider}
+              onConnectProvider={setConnectingProvider}
+            />
           ) : step === 2 ? (
             <StepIdentity
               name={name}
@@ -705,6 +786,14 @@ export function NewAgentPage({ onNavigate, onSignedOut, onCreated }: NewAgentPag
           )}
         </div>
       </form>
+
+      <ConnectProviderDialog
+        provider={connectingProvider}
+        onClose={() => setConnectingProvider(null)}
+        onSaved={(saved) => {
+          setProviders((prev) => replaceProviderInList(prev, saved));
+        }}
+      />
     </section>
   );
 }

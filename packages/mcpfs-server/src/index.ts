@@ -10,6 +10,7 @@ import { createAgentsRoutes } from "./routes/agents";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
 import { createFilesRoutes } from "./routes/files";
+import { createProvidersRoutes } from "./routes/providers";
 import {
   buildLoginRedirectUrl,
   DEFAULT_APP_PATH,
@@ -91,6 +92,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],
   "/api/agents": ["GET", "POST"],
+  "/api/providers": ["GET"],
   "/api/skills": ["GET"],
   "/api/skills/file": ["GET", "PUT", "DELETE"],
   "/api/workspaces": ["GET"],
@@ -106,6 +108,7 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/audit\/[^/]+$/, ["GET"]],
   [/^\/api\/agents\/[^/]+\/run$/, ["POST"]],
   [/^\/api\/agents\/[^/]+$/, ["PATCH", "DELETE"]],
+  [/^\/api\/providers\/[^/]+$/, ["PUT", "DELETE"]],
   [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],
   [/^\/api\/servers\/[^/]+\/sign-in$/, ["POST"]],
@@ -320,6 +323,7 @@ function buildHonoApp(
   app.route("/", createApiRoutes());
   app.route("/", createFilesRoutes());
   app.route("/", createAgentsRoutes());
+  app.route("/", createProvidersRoutes());
 
   app.notFound((c) => {
     const url = c.get("reqUrl") ?? new URL(c.req.raw.url);
