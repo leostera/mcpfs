@@ -1,28 +1,23 @@
 /**
- * The mcpfs v2 landing page: Anthropic's "Code execution with MCP" filesystem as a service on
- * Cloudflare Artifacts — one mounted volume at /Volumes/mcpfs/ on macOS or git clone in any
- * Cloudflare Sandbox / CI.
+ * The mcpfs landing page: warm paper, restrained layout, zero internal jargon, focused on what
+ * developers and coding agents get.
  */
-import { comparisonTable, renderFolders, renderSafetyGrid, renderTree } from './comparison.ts';
+import { comparisonTable, renderFolders, renderSafetyList, renderTree } from './comparison.ts';
 import { esc } from './html.ts';
 import { AUTHOR_URL, NPM_PACKAGE, NPM_URL, onboardPrompt, ORG_URL, ORIGIN, REPO_URL } from './onboarding.ts';
 import { paint, SESSIONS } from './sessions.ts';
 
 const AGENTS = ['pi', 'claude', 'codex', 'opencode'] as const;
 
-export const INSTALLS = [
-  { id: 'npx', label: 'npx', cmd: `npx ${NPM_PACKAGE} setup` },
-  { id: 'npm', label: 'npm', cmd: `npm i -g ${NPM_PACKAGE}` },
-  { id: 'pnpm', label: 'pnpm', cmd: `pnpm add -g ${NPM_PACKAGE}` },
-  { id: 'curl', label: 'curl', cmd: `curl -fsSL ${ORIGIN}/install.sh | sh` },
-] as const;
+export const SETUP_COMMAND = `npx ${NPM_PACKAGE} setup`;
 
 export const QUICKSTART_COMMANDS = [
-  'npx mcpfs-cli setup',
+  SETUP_COMMAND,
   'mcpfs add linear https://mcp.linear.app/mcp',
 ] as const;
 
 export const QUICKSTART_TS = `import linear from "/Volumes/mcpfs/servers/linear";
+
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);`;
 
@@ -38,13 +33,6 @@ export function landing(): string {
   const marks = AGENTS.map(
     (agent) => `<img src="/logos/${agent}.svg" width="22" height="22" alt="">`,
   ).join('');
-
-  const installTabs = INSTALLS.map(
-    (item, index) =>
-      `<button type="button" class="install-tab" data-install-cmd="${esc(item.cmd)}" aria-pressed="${index === 0}">${esc(item.label)}</button>`,
-  ).join('');
-
-  const firstInstall = INSTALLS[0];
 
   const tabs = SESSIONS.map(
     (session, index) =>
@@ -66,14 +54,14 @@ export function landing(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#faf8f4" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#131615" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Anthropic's Code execution with MCP filesystem — as a service on Cloudflare Artifacts. One mounted volume at /Volumes/mcpfs/ on macOS or git clone in any Cloudflare Sandbox / CI.">
-<meta property="og:title" content="mcpfs: Code execution with MCP on Cloudflare Artifacts">
-<meta property="og:description" content="One mounted volume at /Volumes/mcpfs/ on macOS (or git clone in any Cloudflare Sandbox / CI). Typed TypeScript modules for MCP servers, synced skills, repo-per-folder workspaces, and Varlock-grade secret safety.">
+<meta name="description" content="Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
+<meta property="og:title" content="mcpfs: self-hostable mcpfs for all your agents">
+<meta property="og:description" content="Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.">
 <meta property="og:url" content="${ORIGIN}">
 <link rel="icon" type="image/svg+xml" href="/mcpfs.svg">
 <link rel="stylesheet" href="/site.css">
 <script src="/site.js" defer></script>
-<title>mcpfs: Code execution with MCP on Cloudflare Artifacts</title>
+<title>mcpfs: self-hostable mcpfs for all your agents</title>
 </head>
 <body>
 <a class="github-link" href="${REPO_URL}" aria-label="mcpfs on GitHub" title="mcpfs on GitHub">
@@ -83,39 +71,35 @@ export function landing(): string {
 </a>
 <div class="page">
 <header class="hero">
-  <img class="mark" src="/mcpfs.svg" width="88" height="88" alt="">
+  <img class="mark" src="/mcpfs.svg" width="84" height="84" alt="">
   <h1 id="title">mcpfs</h1>
-  <p class="tagline">Anthropic’s <em>“Code execution with MCP”</em> filesystem — as a service on Cloudflare Artifacts</p>
-  <p class="description">One mounted volume at <code>/Volumes/mcpfs/</code> on macOS — or <code>git clone</code> in any Cloudflare Sandbox or CI. Coding agents import typed TypeScript modules from <code>servers/</code>, save reusable scripts in <code>skills/</code>, and spin up per-task Git workspaces under <code>workspace/</code> with zero secrets on disk or in Git.</p>
-  <div class="actions">
-    <div class="onboard-action">
-      <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Prompt copied: paste it into your agent">
-        <span>Onboard your agent</span><span class="marks">${marks}</span>
-      </button>
-      <p class="copy-toast" role="status" hidden></p>
-    </div>
-    <div class="install" aria-label="Install mcpfs">
-      <div class="install-tabs" role="group" aria-label="Install method">${installTabs}</div>
-      <div class="install-cmd-wrap">
-        <code class="install-cmd">${esc(firstInstall.cmd)}</code>
-        <button type="button" class="install-copy" data-copy="${esc(firstInstall.cmd)}" data-toast="Command copied">Copy</button>
-        <p class="copy-toast" role="status" hidden></p>
-      </div>
-    </div>
-    <p class="small">Cloudflare Artifacts · /Volumes/mcpfs/ on macOS · git clone in Sandboxes &amp; CI · schemas for agents, secrets for humans</p>
+  <p class="tagline">self-hostable mcpfs for all your agents</p>
+  <p class="description">Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>
+  <div class="onboard-action">
+    <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Setup prompt copied">
+      <span>Onboard your agent</span><span class="marks">${marks}</span>
+    </button>
+    <p class="copy-toast" role="status" hidden></p>
   </div>
+  <p class="install">
+    or set it up yourself:
+    <span class="install-action">
+      <button type="button" class="install-command" title="Copy setup command" data-copy="${esc(SETUP_COMMAND)}" data-toast="Setup command copied"><code>${esc(SETUP_COMMAND)}</code></button>
+      <span class="copy-toast" role="status" hidden></span>
+    </span>
+  </p>
 </header>
 <main>
   <section class="section" aria-labelledby="quickstart">
-    <h2 id="quickstart">Two commands, then just write TypeScript</h2>
-    <p>Enter your email, click the sign-in link or paste the code, and claim your username at <code>${ORIGIN}/u/&lt;username&gt;</code>. Your volume mounts at <code>/Volumes/mcpfs/</code> automatically — then connect an MCP server:</p>
+    <h2 id="quickstart">Two commands, then write TypeScript</h2>
+    <p>Sign in with your email, claim your username at <code>${ORIGIN}/u/&lt;username&gt;</code>, and add an MCP server.</p>
     <pre class="code"><code>${renderQuickstartCommands()}</code></pre>
-    <p>Now any coding agent imports typed TypeScript modules straight from <code>/Volumes/mcpfs/servers/</code> — filtering and composing in code without stuffing raw tool schemas into context:</p>
-    <pre class="code code-ts"><code>${renderQuickstartTs()}</code></pre>
+    <p>Then any coding agent imports typed modules straight from <code>/Volumes/mcpfs/servers/</code>:</p>
+    <pre class="code"><code>${renderQuickstartTs()}</code></pre>
   </section>
   <section class="section shots" aria-labelledby="walkthrough">
-    <h2 id="walkthrough">How code-mode MCP works end to end</h2>
-    <p>Sign in once by email, connect remote MCP servers, compile their JSON Schemas into Git-versioned TypeScript modules, and keep every credential off your machine.</p>
+    <h2 id="walkthrough">How it works</h2>
+    <p>Connect an MCP server once, use it from any coding agent as plain files, and review every tool change like code.</p>
     <div class="turn">
       <div class="steps" role="tablist" aria-orientation="vertical" aria-label="Walkthrough steps">
       ${tabs}
@@ -126,26 +110,25 @@ export function landing(): string {
     </div>
   </section>
   <section class="section" aria-labelledby="layout">
-    <h2 id="layout">Three Artifacts-backed folders under /Volumes/mcpfs/</h2>
-    <p>One mounted volume on macOS — backed by three distinct Cloudflare Artifacts repository semantics so schemas, skills, and task workspaces scale cleanly.</p>
-${renderFolders()}
+    <h2 id="layout">What lives in /Volumes/mcpfs/</h2>
+    <p>One mounted folder on macOS — or plain <code>git clone</code> on Linux, CI, and sandboxes.</p>
     <pre class="code"><code>${renderTree()}</code></pre>
-    <p class="note">Every <code>mkdir</code> under <code>/Volumes/mcpfs/workspace/</code> provisions its own Cloudflare Artifacts repository — giving agents effectively infinite isolated storage with per-task Git history and instant <code>repo.fork()</code>.</p>
+${renderFolders()}
   </section>
   <section class="section" aria-labelledby="safety">
     <h2 id="safety">Schemas for agents, secrets for humans</h2>
-    <p>Varlock-grade secret safety is built into every layer from macOS Keychain to Cloudflare’s <code>AccountDO</code> — so agents get full TypeScript ergonomics without ever seeing a token.</p>
-${renderSafetyGrid()}
+    <p>Your agents get full TypeScript autocomplete and Git history without ever handling a credential.</p>
+${renderSafetyList()}
   </section>
   <section class="section" aria-labelledby="compare">
-    <h2 id="compare">Mount on macOS or git clone in any sandbox</h2>
-    <p>Use the native <code>/Volumes/mcpfs/</code> volume on macOS with <code>mcpfsd</code>, or run plain <code>git clone</code> in any Cloudflare Sandbox, Linux host, or CI job — backed by the exact same Artifacts repositories.</p>
+    <h2 id="compare">Mount on macOS or clone anywhere</h2>
+    <p>Use the mounted volume locally, or run <code>git clone</code> in CI and sandboxes.</p>
 ${comparisonTable()}
   </section>
 </main>
 <footer>
   <p>made with &lt;3 by <a href="${AUTHOR_URL}">@leostera</a> at <a href="${ORG_URL}">@cloudflare</a></p>
-  <p class="links"><a href="${REPO_URL}">GitHub</a> · <a href="${NPM_URL}">npm</a> · <a href="/llms.txt">llms.txt</a> · <a href="/install.sh">install.sh</a></p>
+  <p class="links"><a href="${REPO_URL}">GitHub</a><a href="${NPM_URL}">npm</a><a href="/llms.txt">llms.txt</a><a href="/install.sh">install.sh</a></p>
 </footer>
 </div>
 </body>

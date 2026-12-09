@@ -1,6 +1,6 @@
 /**
- * Walkthrough sessions grounded in mcpfs v2: zero-friction setup, Anthropic's "Code execution
- * with MCP" filesystem on Cloudflare Artifacts, mounted at /Volumes/mcpfs/.
+ * Interactive walkthrough grounded in mcpfs: zero-friction setup, typed TypeScript imports,
+ * diffable tool updates, shared skills & workspaces, and zero secrets on disk.
  */
 import { esc } from './html.ts';
 
@@ -19,8 +19,7 @@ export const SESSIONS: readonly Session[] = [
     title: 'npx mcpfs-cli setup',
     look: 'terminal',
     name: 'Sign in & mount',
-    caption:
-      'enter your email, click the link or paste the code, claim your username at mcpfs.leostera.dev/u/<username>, and /Volumes/mcpfs is ready.',
+    caption: 'enter your email, confirm with the link or code, claim your username, and /Volumes/mcpfs/ is ready.',
     text: `$ npx mcpfs-cli setup
 Email: leo@example.com
 ✓ Sent sign-in link and code to leo@example.com
@@ -32,17 +31,15 @@ Choose your username: leostera
 ✓ Mounted /Volumes/mcpfs — ready for your agents
 
 $ mcpfs add linear https://mcp.linear.app/mcp
-✓ Connected linear — 18 typed tools ready in /Volumes/mcpfs/servers/linear/`,
+✓ Connected linear (18 tools ready in /Volumes/mcpfs/servers/linear/)`,
   },
   {
     id: 'code',
     title: 'agent-task.ts',
     look: 'editor',
     name: 'Write TypeScript',
-    caption:
-      'agents import typed modules from /Volumes/mcpfs/servers/ — filtering data in code instead of bloating context.',
-    text: `// Anthropic's "Code execution with MCP" — typed modules, zero prompt bloat.
-import linear from "/Volumes/mcpfs/servers/linear";
+    caption: 'agents import typed functions and filter data in code instead of bloating their context window.',
+    text: `import linear from "/Volumes/mcpfs/servers/linear";
 
 const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
@@ -53,11 +50,9 @@ console.log(open.map((i) => i.identifier));`,
     id: 'diff',
     title: 'git diff servers/',
     look: 'editor',
-    name: 'Diff every schema',
-    caption:
-      'servers/ is a read-only Cloudflare Artifacts repo: every MCP schema change is a git diff, pinnable by SHA.',
-    text: `# Every MCP server's JSON Schema compiles into a reviewable TypeScript commit.
-diff --git a/linear/listIssues.ts b/linear/listIssues.ts
+    name: 'Diff every tool change',
+    caption: 'upstream MCP tool updates land as ordinary Git commits you can inspect and pin by SHA.',
+    text: `diff --git a/linear/listIssues.ts b/linear/listIssues.ts
 --- a/linear/listIssues.ts
 +++ b/linear/listIssues.ts
 @@ -4,6 +4,8 @@ export interface ListIssuesInput {
@@ -71,35 +66,32 @@ diff --git a/linear/listIssues.ts b/linear/listIssues.ts
     id: 'folders',
     title: 'skills/ & workspace/',
     look: 'terminal',
-    name: 'Skills & workspaces',
-    caption:
-      'save reusable scripts + SKILL.md in skills/, or mkdir a workspace folder for its own Artifacts repo with instant repo.fork().',
+    name: 'Share skills & workspaces',
+    caption: 'save reusable scripts in skills/ and create isolated, Git-backed folders under workspace/.',
     text: `$ cat > /Volumes/mcpfs/skills/triage-urgent/SKILL.md <<'EOF'
 # Triage Urgent Issues
 Import /Volumes/mcpfs/servers/linear and write P1/P2 digests to workspace/.
 EOF
-✓ Synced skills/triage-urgent/SKILL.md across your machines & sandboxes
+✓ Synced skills/triage-urgent/SKILL.md to all your machines
 
 $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
-✓ Created isolated workspace /Volumes/mcpfs/workspace/eng-sprint-42
-  Full Git history enabled · instant repo.fork() ready`,
+✓ Created isolated workspace /Volumes/mcpfs/workspace/eng-sprint-42`,
   },
   {
     id: 'safety',
     title: 'mcpfs status',
     look: 'terminal',
     name: 'Zero secrets on disk',
-    caption:
-      'schemas for agents, secrets for humans: your agents see typed TypeScript files and never touch a token.',
+    caption: 'agents only ever see typed schemas; your OAuth tokens and API keys stay off your machine.',
     text: `$ mcpfs status
-  account: https://mcpfs.leostera.dev/u/leostera
-  volume:  /Volumes/mcpfs (mounted)
-  servers: linear (18 tools · 7a4c91e)
-  skills:  synced
-  secrets: 0 on disk · 0 in Git
+  account  https://mcpfs.leostera.dev/u/leostera
+  volume   /Volumes/mcpfs (mounted)
+  servers  linear (18 tools)
+  skills   synced
+  secrets  none on disk
 
 $ grep -rn "lin_api_" /Volumes/mcpfs/
-  (0 matches — schemas live on disk, secrets stay off your machine)`,
+  (0 matches)`,
   },
 ];
 
@@ -137,9 +129,7 @@ export function paint(text: string): string {
       if (line.startsWith('#') || line.trimStart().startsWith('//')) {
         return `<span class="c">${escaped}</span>`;
       }
-      if (
-        /^\s{2}(Click the link|Full Git history|account:|volume:|servers:|skills:|secrets:|\(0 matches)/.test(line)
-      ) {
+      if (/^\s{2}(Click the link|account\s|volume\s|servers\s|skills\s|secrets\s|\(0 matches)/.test(line)) {
         return `<span class="d">${escaped}</span>`;
       }
       if (TS_LINE_START.test(line)) {

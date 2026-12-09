@@ -1,6 +1,6 @@
-// Copy buttons (onboarding prompt and install commands).
+// Copy buttons (onboarding prompt and inline setup command).
 for (const button of document.querySelectorAll('[data-copy]')) {
-  const toast = button.parentElement.querySelector('.copy-toast');
+  const toast = button.parentElement?.querySelector('.copy-toast');
   let timer;
   button.addEventListener('click', async () => {
     const text = button.dataset.copy;
@@ -23,19 +23,6 @@ for (const button of document.querySelectorAll('[data-copy]')) {
     toast.hidden = false;
     clearTimeout(timer);
     timer = setTimeout(() => (toast.hidden = true), 2500);
-  });
-}
-
-// Install method switcher (npm / pnpm / curl).
-const installTabs = [...document.querySelectorAll('.install-tab')];
-const installCmd = document.querySelector('.install-cmd');
-const installCopy = document.querySelector('.install-copy');
-for (const tab of installTabs) {
-  tab.addEventListener('click', () => {
-    for (const t of installTabs) t.setAttribute('aria-pressed', String(t === tab));
-    const cmd = tab.dataset.installCmd;
-    if (installCmd && cmd) installCmd.textContent = cmd;
-    if (installCopy && cmd) installCopy.dataset.copy = cmd;
   });
 }
 

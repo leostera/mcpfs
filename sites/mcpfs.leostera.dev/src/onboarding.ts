@@ -18,20 +18,19 @@ export const ORG_URL = siteConfig.orgUrl;
 
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to set up mcpfs.`;
 
-export const onboarding = `# mcpfs: Code execution with MCP — as a service on Cloudflare Artifacts
+export const onboarding = `# mcpfs: self-hostable mcpfs for all your agents
 
-mcpfs turns Anthropic's "Code execution with MCP" filesystem into a hosted service on Cloudflare
-Artifacts. Every remote MCP server compiles into typed TypeScript modules inside one mounted volume
-at \`/Volumes/mcpfs/\` on macOS — or plain \`git clone\` in any Cloudflare Sandbox or CI runner.
+mcpfs mounts your remote MCP servers as typed TypeScript modules under \`/Volumes/mcpfs/\` on
+macOS — or lets you \`git clone\` them in Linux, CI, and sandboxes.
 
-Instead of loading dozens of tool schemas and raw JSON payloads into your context window, import
+Instead of loading huge tool definitions and raw JSON payloads into every agent prompt, import
 typed modules from \`/Volumes/mcpfs/servers/\`, filter and compose in TypeScript, save reusable
-scripts in \`/Volumes/mcpfs/skills/\`, and create isolated per-task Git repos under
-\`/Volumes/mcpfs/workspace/<folder>/\`.
+scripts in \`/Volumes/mcpfs/skills/\`, and create isolated Git-backed workspaces under
+\`/Volumes/mcpfs/workspace/<name>/\`.
 
-## Quickstart (2 commands)
+## Quickstart
 
-Run \`npx mcpfs-cli setup\` and connect your first MCP server:
+Run setup once and connect your first MCP server:
 
 \`\`\`sh
 npx mcpfs-cli setup
@@ -44,7 +43,7 @@ During \`setup\`:
 3. On first sign-in, claim your username to get \`${ORIGIN}/u/<username>\`.
 4. \`/Volumes/mcpfs/\` mounts automatically and is ready for your agents.
 
-Or install a prebuilt release binary directly (macOS arm64/x64, Linux x64/arm64):
+Or install the standalone binary directly (macOS arm64/x64, Linux x64/arm64):
 
 \`\`\`sh
 curl -fsSL ${ORIGIN}/install.sh | sh
@@ -59,48 +58,32 @@ const open = (await linear.listIssues({ team: "ENG" }))
   .filter((i) => i.priority <= 2);
 \`\`\`
 
-## The 3 Artifacts-backed folders under /Volumes/mcpfs/
+## Inside /Volumes/mcpfs/
 
-1. \`/Volumes/mcpfs/servers/\` — read-only Cloudflare Artifacts repo
-   - Typed \`.ts\` modules compiled from each MCP server's JSON Schema (with \`/Volumes/mcpfs/client.ts\`).
-   - Every upstream schema change lands as a \`git diff\` and is pinnable by commit SHA.
-   - Import directly: \`import linear from "/Volumes/mcpfs/servers/linear"\`.
+- \`/Volumes/mcpfs/servers/\` — read-only typed \`.ts\` modules generated from each connected MCP server. Every upstream tool update is a reviewable \`git diff\` and pinnable by commit SHA.
+- \`/Volumes/mcpfs/skills/\` — read-write folder where agents save reusable TypeScript scripts and \`SKILL.md\` guides that sync across all your machines and sandboxes.
+- \`/Volumes/mcpfs/workspace/<name>/\` — every folder you \`mkdir\` is its own isolated Git repository with independent history, ready to clone or fork for parallel tasks.
 
-2. \`/Volumes/mcpfs/skills/\` — read-write Cloudflare Artifacts repo
-   - Save reusable TypeScript scripts and \`SKILL.md\` guides here.
-   - Changes are leak-scanned and automatically synced across every machine and sandbox.
+## Sandboxes & CI
 
-3. \`/Volumes/mcpfs/workspace/<folder>/\` — one Cloudflare Artifacts repo per folder
-   - Running \`mkdir /Volumes/mcpfs/workspace/<task>\` provisions a dedicated Cloudflare Artifacts repo.
-   - Effectively infinite isolated workspace storage with per-task Git history and instant \`repo.fork()\`.
-
-## Cloudflare Sandboxes & CI (git clone)
-
-On Linux, CI runners, or ephemeral Cloudflare Sandboxes without a macOS mount, clone the Artifacts
-repositories directly with standard \`git clone\`:
-- Clone \`servers\` at a pinned commit SHA for reproducible typed tool modules.
-- Clone \`skills\` to reuse your team's \`SKILL.md\` guides and TypeScript workflows.
-- Clone or fork (\`repo.fork()\`) any \`workspace/<folder>\` repository per agent task.
+On Linux, CI runners, or ephemeral sandboxes without a macOS mount, \`git clone\` your \`servers\`,
+\`skills\`, or \`workspace/<name>\` repositories directly and run the same TypeScript modules.
 
 ## CLI commands
 
 - \`npx mcpfs-cli setup\` — sign in by email (magic link or code), claim \`${ORIGIN}/u/<username>\`, and mount \`/Volumes/mcpfs/\`
-- \`mcpfs add <name> <mcp-url>\` — connect an upstream MCP server and compile typed \`.ts\` modules in \`/Volumes/mcpfs/servers/<name>/\`
+- \`mcpfs add <name> <mcp-url>\` — connect an MCP server and generate typed \`.ts\` modules under \`/Volumes/mcpfs/servers/<name>/\`
 - \`mcpfs ls\` — list connected MCP servers and sync status
-- \`mcpfs sync\` — re-discover upstream schemas and commit any TypeScript diffs
-- \`mcpfs rm <name>\` — remove an upstream MCP server and delete its stored credentials
-- \`mcpfs status\` — inspect account URL, mount health, synced servers, and active workspaces
-- \`mcpfs logout\` — revoke this device session and clear saved credentials
+- \`mcpfs sync\` — refresh upstream tool definitions and commit any TypeScript diffs
+- \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
+- \`mcpfs status\` — show your account URL, mount status, connected servers, and workspaces
+- \`mcpfs logout\` — sign out this device and remove local session credentials
 
-## Varlock-grade secret safety
+## Security: schemas for agents, secrets for humans
 
-Schemas for agents, secrets for humans:
-
-- **Keychain-only device token:** setup stores the device token in macOS Keychain — never plaintext on disk.
-- **Local Unix socket RPC:** \`/Volumes/mcpfs/client.ts\` calls \`mcpfsd\` over a local Unix socket; agents never hold credentials or talk to upstream MCP servers directly.
-- **Cloudflare-only AES-GCM decryption:** \`AccountDO\` decrypts upstream OAuth tokens and API keys via AES-GCM inside Cloudflare only.
-- **Response & error scrubbing:** \`AccountDO\` scrubs secrets (\`>=12 chars\`) from all RPC responses and error messages before they return to the client.
-- **Pre-commit leak scanning:** \`mcpfsd\` leak-scans \`skills/\` and \`workspace/\` before committing anything to Cloudflare Artifacts.
+- Upstream OAuth tokens and API keys never live on your laptop or in Git history.
+- Tool responses and errors are automatically scrubbed of accidental secret leaks before reaching an agent.
+- Edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
 
 Source: ${REPO_URL}
 `;
