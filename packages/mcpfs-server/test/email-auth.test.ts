@@ -39,6 +39,7 @@ function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
     deleteServer: unimplemented,
     setServerOAuthClient: unimplemented,
     prepareServerSignIn: unimplemented,
+    getOAuthFlowStatus: unimplemented,
     openOAuthFlow: unimplemented,
     completeOAuthFlow: unimplemented,
     syncNow: unimplemented,

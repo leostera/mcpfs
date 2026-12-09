@@ -439,7 +439,7 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
     });
     assert.equal(removedPrefix.status, 404, "Removed /u/:username/api/* prefix must return 404");
 
-    console.log("11) Testing upstream MCP OAuth 2.1 DCR, sealed flow cookie CSRF guard, device allowlist & /api/audit...");
+    console.log("11) Testing upstream MCP OAuth 2.1 pending registration, status polling, sealed flow cookie CSRF guard & /api/audit...");
     const oauthAdd = await jsonFetch("/api/servers/oauth-demo", {
       method: "POST",
       headers: authHeaders(aliceToken, { "Content-Type": "application/json" }),
@@ -448,7 +448,27 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
         sync: true,
       }),
     });
+    assert.equal(oauthAdd.status, "pending_auth");
+    assert.equal(oauthAdd.server, "oauth-demo");
+    const oauthFlowId = requireStr(oauthAdd, "flowId");
     const oauthSignInUrl = requireStr(oauthAdd, "signInUrl");
+
+    // Server MUST NOT appear in GET /api/servers before OAuth succeeds
+    const preAuthServers = await jsonFetch("/api/servers", {
+      headers: authHeaders(aliceToken),
+    });
+    assert.ok(
+      Array.isArray(preAuthServers.servers) &&
+        !JSON.stringify(preAuthServers.servers).includes('"oauth-demo"'),
+      "Pending OAuth server must not appear in GET /api/servers before authorization",
+    );
+
+    const pendingStatus = await jsonFetch(`/api/auth/mcp/status?flow=${encodeURIComponent(oauthFlowId)}`, {
+      headers: authHeaders(aliceToken),
+    });
+    assert.equal(pendingStatus.status, "pending");
+    assert.equal(pendingStatus.server, "oauth-demo");
+
     const oauthStart = await fetch(oauthSignInUrl, {
       redirect: "manual",
       headers: { Connection: "close" },
@@ -469,6 +489,13 @@ console.log(JSON.stringify({ ok: true, sum, echoed, reflected }));
       { headers: { Cookie: oauthCookie } },
     );
     assert.equal(oauthDone.status, 200);
+
+    const readyStatus = await jsonFetch(`/api/auth/mcp/status?flow=${encodeURIComponent(oauthFlowId)}`, {
+      headers: authHeaders(aliceToken),
+    });
+    assert.equal(readyStatus.status, "ready");
+    assert.equal(readyStatus.server, "oauth-demo");
+    assert.ok(typeof readyStatus.toolsCount === "number" && readyStatus.toolsCount >= 1);
 
     const oauthRpc = await jsonFetch("/api/rpc", {
       method: "POST",

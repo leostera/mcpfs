@@ -1,0 +1,384 @@
+import type { ControlPlaneAuthEnv } from "../auth";
+import {
+  buildOAuthCallbackUrl,
+  buildOAuthStartUrl,
+  discoverOAuthMetadata,
+  generateOAuthFlowToken,
+  generatePkceVerifier,
+  OAUTH_FLOW_TTL_MS,
+  parseStoredDiscovery,
+  registerOAuthClient,
+  type OAuthGrant,
+} from "../mcp-oauth";
+import {
+  decryptHeaders,
+  encryptJsonEnvelope,
+  resolveMasterKeyMaterial,
+  sha256Hex,
+} from "../secrets";
+import { computeEarliestPruneTarget, computeNextPruneAlarmTime } from "../sync-lock";
+import {
+  HttpError,
+  isRecord,
+  type DiscoveredServer,
+  type ServerConnectionStatus,
+  type UpstreamServerConfig,
+} from "../types";
+import { createOAuthFetch } from "./discover";
+import {
+  decryptStoredOAuthGrant,
+  insertPendingOAuthServerRow,
+  markPendingOAuthServerTerminal,
+  pruneExpiredPendingOAuthRows,
+  queryEarliestPendingOAuthExpiry,
+  readServerRow,
+  type ServerRow,
+} from "./store";
+
+export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
+
+export function extractAuthEnv(env: Env): ControlPlaneAuthEnv {
+  const raw: unknown = env;
+  if (!isRecord(raw)) return {};
+  return {
+    CF_ACCESS_TEAM_DOMAIN:
+      typeof raw.CF_ACCESS_TEAM_DOMAIN === "string" ? raw.CF_ACCESS_TEAM_DOMAIN : undefined,
+    CF_ACCESS_AUD: typeof raw.CF_ACCESS_AUD === "string" ? raw.CF_ACCESS_AUD : undefined,
+    MCPFS_ADMIN_TOKEN:
+      typeof raw.MCPFS_ADMIN_TOKEN === "string" ? raw.MCPFS_ADMIN_TOKEN : undefined,
+    MCPFS_ENABLE_FIXTURE:
+      typeof raw.MCPFS_ENABLE_FIXTURE === "string" ? raw.MCPFS_ENABLE_FIXTURE : undefined,
+    MCPFS_MASTER_KEY:
+      typeof raw.MCPFS_MASTER_KEY === "string" ? raw.MCPFS_MASTER_KEY : undefined,
+  };
+}
+
+export function resolveMasterKeyForEnv(env: Env, selfOrigin: string): string {
+  const hostname = new URL(selfOrigin).hostname;
+  return resolveMasterKeyMaterial(extractAuthEnv(env).MCPFS_MASTER_KEY, hostname);
+}
+
+export function findServerToolCount(
+  servers: readonly DiscoveredServer[],
+  serverName: string,
+): number | undefined {
+  for (const srv of servers) {
+    if (srv.name === serverName) return srv.tools.length;
+  }
+  return undefined;
+}
+
+export async function armPendingOAuthPruneAlarm(
+  sql: SqlStorage,
+  armPruneAlarm: (atMs: number) => Promise<unknown>,
+  candidateExpiryMs: number,
+  nowMs: number,
+): Promise<void> {
+  const prevEarliest = queryEarliestPendingOAuthExpiry(sql);
+  const target = computeEarliestPruneTarget(prevEarliest, candidateExpiryMs);
+  const alarmAt = computeNextPruneAlarmTime(target, nowMs);
+  if (alarmAt !== null) {
+    await armPruneAlarm(alarmAt);
+  }
+}
+
+export async function recordTerminalPendingStatus(
+  sql: SqlStorage,
+  armPruneAlarm: (atMs: number) => Promise<unknown>,
+  params: {
+    readonly flowId: string;
+    readonly status: "ready" | "failed";
+    readonly toolsCount?: number;
+    readonly error?: string;
+    readonly nowMs: number;
+  },
+): Promise<void> {
+  const expiresAtMs = params.nowMs + TERMINAL_PENDING_TTL_MS;
+  await armPendingOAuthPruneAlarm(sql, armPruneAlarm, expiresAtMs, params.nowMs);
+  markPendingOAuthServerTerminal(sql, {
+    flowId: params.flowId,
+    status: params.status,
+    ...(params.toolsCount !== undefined ? { toolsCount: params.toolsCount } : {}),
+    ...(params.error !== undefined ? { error: params.error } : {}),
+    expiresAtMs,
+  });
+}
+
+export async function createOAuthFlowLinkRow(
+  sql: SqlStorage,
+  armPruneAlarm: (atMs: number) => Promise<unknown>,
+  userId: string,
+  serverName: string,
+  selfOrigin: string,
+): Promise<string> {
+  const now = Date.now();
+  const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
+  const flowToken = generateOAuthFlowToken(userId);
+  const flowHash = await sha256Hex(flowToken);
+  const codeVerifier = generatePkceVerifier();
+  await armPendingOAuthPruneAlarm(sql, armPruneAlarm, expiresAtMs, now);
+  sql.exec("DELETE FROM oauth_flows WHERE expires_at_ms <= ?", now);
+  sql.exec(
+    `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
+     VALUES (?, NULL, ?, ?, NULL, 0, 0, ?, ?)`,
+    flowHash,
+    serverName,
+    codeVerifier,
+    now,
+    expiresAtMs,
+  );
+  return buildOAuthStartUrl(selfOrigin, flowToken);
+}
+
+export async function stagePendingOAuthServer(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: Env;
+  readonly armPruneAlarm: (atMs: number) => Promise<unknown>;
+  readonly userId: string;
+  readonly serverName: string;
+  readonly url: string;
+  readonly headersEnc: string | null;
+  readonly hasHeaders: boolean;
+  readonly selfOrigin: string;
+  readonly wwwAuthenticate: string | null;
+}): Promise<{
+  readonly status: "pending_auth" | "needs_client";
+  readonly server: string;
+  readonly signInUrl: string | null;
+  readonly flowId: string;
+}> {
+  const oauthFetch = createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env));
+  const discovery = await discoverOAuthMetadata(params.url, params.wwwAuthenticate, oauthFetch);
+  const masterKey = resolveMasterKeyForEnv(params.env, params.selfOrigin);
+
+  let clientEnc: string | null = null;
+  if (discovery.registrationEndpoint) {
+    const registered = await registerOAuthClient(
+      discovery,
+      buildOAuthCallbackUrl(params.selfOrigin),
+      oauthFetch,
+    );
+    if (registered) {
+      clientEnc = await encryptJsonEnvelope({
+        payload: registered,
+        purpose: "oauth-client",
+        accountId: params.userId,
+        serverName: params.serverName,
+        masterKeyMaterial: masterKey,
+      });
+    }
+  }
+
+  const now = Date.now();
+  const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
+  const flowId = crypto.randomUUID();
+  let flowHash: string | null = null;
+  let codeVerifier: string | null = null;
+  let signInUrl: string | null = null;
+
+  if (clientEnc) {
+    const flowToken = generateOAuthFlowToken(params.userId);
+    flowHash = await sha256Hex(flowToken);
+    codeVerifier = generatePkceVerifier();
+    signInUrl = buildOAuthStartUrl(params.selfOrigin, flowToken);
+  }
+
+  // Arm prunePendingOAuth BEFORE inserting rows so expired pending registrations
+  // are always cleaned up even under storage faults.
+  await armPendingOAuthPruneAlarm(params.storage.sql, params.armPruneAlarm, expiresAtMs, now);
+
+  params.storage.transactionSync(() => {
+    pruneExpiredPendingOAuthRows(params.storage.sql, now);
+    insertPendingOAuthServerRow(params.storage.sql, {
+      flowId,
+      flowHash,
+      serverName: params.serverName,
+      url: params.url,
+      headersEnc: params.headersEnc,
+      hasHeaders: params.hasHeaders,
+      discoveryJson: JSON.stringify(discovery),
+      clientEnc,
+      createdAtMs: now,
+      expiresAtMs,
+    });
+    if (flowHash && codeVerifier) {
+      params.storage.sql.exec(
+        `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+        flowHash,
+        flowId,
+        params.serverName,
+        codeVerifier,
+        now,
+        expiresAtMs,
+      );
+    }
+  });
+
+  return {
+    status: signInUrl ? "pending_auth" : "needs_client",
+    server: params.serverName,
+    signInUrl,
+    flowId,
+  };
+}
+
+export async function prepareOAuthForServerRow(
+  storage: DurableObjectStorage,
+  env: Env,
+  armPruneAlarm: (atMs: number) => Promise<unknown>,
+  userId: string,
+  serverName: string,
+  selfOrigin: string,
+  wwwAuthenticate: string | null,
+  expectedGeneration?: number,
+): Promise<{ status: ServerConnectionStatus; signInUrl: string | null; flowId: string }> {
+  const sql = storage.sql;
+  const row = readServerRow(sql, serverName);
+  if (!row) {
+    throw new HttpError(404, `Unknown MCP server "${serverName}"`);
+  }
+  const guardGen = expectedGeneration ?? row.oauth_generation;
+
+  const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(env));
+  let discovery = parseStoredDiscovery(row.oauth_discovery_json);
+  if (!discovery) {
+    discovery = await discoverOAuthMetadata(row.url, wwwAuthenticate, oauthFetch);
+    sql.exec(
+      "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
+      JSON.stringify(discovery),
+      new Date().toISOString(),
+      serverName,
+      guardGen,
+    );
+  }
+
+  const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
+  let clientEnc = row.oauth_client_enc;
+  if (!clientEnc && discovery.registrationEndpoint) {
+    const registered = await registerOAuthClient(
+      discovery,
+      buildOAuthCallbackUrl(selfOrigin),
+      oauthFetch,
+    );
+    if (registered) {
+      clientEnc = await encryptJsonEnvelope({
+        payload: registered,
+        purpose: "oauth-client",
+        accountId: userId,
+        serverName,
+        masterKeyMaterial: masterKey,
+      });
+      sql.exec(
+        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        clientEnc,
+        new Date().toISOString(),
+        serverName,
+        guardGen,
+      );
+    }
+  }
+
+  const now = Date.now();
+  const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
+  const flowId = crypto.randomUUID();
+
+  if (!clientEnc) {
+    sql.exec(
+      `UPDATE servers SET status = 'needs_client', last_error = ?, updated_at = ?
+       WHERE name = ? AND oauth_generation = ?`,
+      "Server does not support Dynamic Client Registration; register an OAuth client ID",
+      new Date().toISOString(),
+      serverName,
+      guardGen,
+    );
+    return { status: "needs_client", signInUrl: null, flowId };
+  }
+
+  sql.exec(
+    `UPDATE servers SET status = 'needs_sign_in', last_error = NULL, updated_at = ?
+     WHERE name = ? AND oauth_generation = ?`,
+    new Date().toISOString(),
+    serverName,
+    guardGen,
+  );
+
+  const flowToken = generateOAuthFlowToken(userId);
+  const flowHash = await sha256Hex(flowToken);
+  const codeVerifier = generatePkceVerifier();
+  await armPendingOAuthPruneAlarm(sql, armPruneAlarm, expiresAtMs, now);
+  storage.transactionSync(() => {
+    pruneExpiredPendingOAuthRows(sql, now);
+    insertPendingOAuthServerRow(sql, {
+      flowId,
+      flowHash,
+      serverName,
+      url: row.url,
+      headersEnc: row.headers_enc,
+      hasHeaders: row.has_headers === 1,
+      discoveryJson: JSON.stringify(discovery),
+      clientEnc,
+      createdAtMs: now,
+      expiresAtMs,
+    });
+    sql.exec(
+      `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
+       VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+      flowHash,
+      flowId,
+      serverName,
+      codeVerifier,
+      now,
+      expiresAtMs,
+    );
+  });
+  return { status: "needs_sign_in", signInUrl: buildOAuthStartUrl(selfOrigin, flowToken), flowId };
+}
+
+export async function decryptServerRowsWithOAuth(params: {
+  readonly sql: SqlStorage;
+  readonly env: Env;
+  readonly userId: string;
+  readonly rows: readonly ServerRow[];
+  readonly selfOrigin: string;
+  readonly targetServerName?: string;
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+}): Promise<{ servers: UpstreamServerConfig[]; extraSecrets: string[] }> {
+  const { env, userId, rows, selfOrigin, targetServerName, renewGrant } = params;
+  const needsDecrypt = rows.some((r) => Boolean(r.headers_enc || r.oauth_grant_enc));
+  const masterKey = needsDecrypt ? resolveMasterKeyForEnv(env, selfOrigin) : "";
+  const extraSecrets: string[] = [];
+
+  const servers = await Promise.all(
+    rows.map(async (row): Promise<UpstreamServerConfig> => {
+      const mergedHeaders: Record<string, string> = {};
+      if (row.headers_enc) {
+        const decrypted = await decryptHeaders({
+          envelopeJson: row.headers_enc,
+          accountId: userId,
+          serverName: row.name,
+          masterKeyMaterial: masterKey,
+        });
+        Object.assign(mergedHeaders, decrypted);
+      }
+      if (row.oauth_grant_enc) {
+        const grant =
+          targetServerName === undefined || targetServerName === row.name
+            ? await renewGrant(row, false)
+            : await decryptStoredOAuthGrant(userId, row.name, row.oauth_grant_enc, masterKey);
+        if (grant) {
+          mergedHeaders.Authorization = `Bearer ${grant.accessToken}`;
+          extraSecrets.push(grant.accessToken);
+          if (grant.refreshToken) {
+            extraSecrets.push(grant.refreshToken);
+          }
+        }
+      }
+      return Object.keys(mergedHeaders).length > 0
+        ? { name: row.name, url: row.url, headers: mergedHeaders }
+        : { name: row.name, url: row.url };
+    }),
+  );
+
+  return { servers, extraSecrets };
+}

@@ -23,6 +23,7 @@ const VERIFY_FLOW_COOKIE: Bool;
 const REFUSE_CROSS_ORIGIN_REDIRECT: Bool;
 const ENFORCE_SERVER_ALLOWLIST: Bool;
 const BLOCK_SCOPED_ADMIN_MUTATIONS: Bool;
+const COMMIT_ONLY_AFTER_OAUTH: Bool;
 
 type Gen = 0..=MAX_GEN;
 type ConnStatus = | NeedsClient | NeedsSignIn | Ready
@@ -34,6 +35,7 @@ type ServerHost = | HostA | HostB
 struct State {
     host: ServerHost,
     grant_host: ServerHost,
+    server_active: Bool,
     has_grant: Bool,
     status: ConnStatus,
     oauth_generation: Gen,
@@ -54,6 +56,7 @@ impl State {
         State {
             host: HostA,
             grant_host: HostA,
+            server_active: false,
             has_grant: false,
             status: NeedsClient,
             oauth_generation: 0,
@@ -71,10 +74,12 @@ impl State {
     }
 
     // Dynamic Client Registration succeeds or manual client saved via POST /api/servers/:name/oauth-client.
+    // With COMMIT_ONLY_AFTER_OAUTH, pending OAuth servers stay out of the active servers table until callback succeeds.
     action register_client(self) -> State {
         require self.status == NeedsClient;
         Self {
             ..self,
+            server_active: self.server_active || !COMMIT_ONLY_AFTER_OAUTH,
             status: NeedsSignIn,
         }
     }
@@ -100,6 +105,7 @@ impl State {
             Self {
                 ..self,
                 grant_host: self.host,
+                server_active: true,
                 has_grant: true,
                 status: Ready,
                 oauth_generation: next_gen,
@@ -118,6 +124,7 @@ impl State {
         Self {
             ..self,
             grant_host: self.host,
+            server_active: true,
             has_grant: true,
             status: Ready,
             oauth_generation: next_gen,
@@ -301,6 +308,10 @@ impl State {
         !self.audit_has_payload
     }
 
+    fn no_unauthorized_pending_server_in_active_list(self) -> Bool {
+        !self.server_active || self.oauth_generation > 0
+    }
+
     fn generation_monotonic(self, next: State) -> Bool {
         next.oauth_generation >= self.oauth_generation
     }
@@ -315,6 +326,7 @@ model safe {
     const REFUSE_CROSS_ORIGIN_REDIRECT = true;
     const ENFORCE_SERVER_ALLOWLIST = true;
     const BLOCK_SCOPED_ADMIN_MUTATIONS = true;
+    const COMMIT_ONLY_AFTER_OAUTH = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -325,6 +337,7 @@ model safe {
         State::no_credential_redirect_leak,
         State::device_scope_enforced,
         State::audit_metadata_only,
+        State::no_unauthorized_pending_server_in_active_list,
     ];
     step_properties = [State::generation_monotonic];
     deadlock = false;
@@ -370,4 +383,10 @@ model bug_scoped_admin_escalation {
     ..safe;
     const BLOCK_SCOPED_ADMIN_MUTATIONS = false;
     expect = invariant(State::device_scope_enforced);
+}
+
+model bug_premature_commit_before_oauth {
+    ..safe;
+    const COMMIT_ONLY_AFTER_OAUTH = false;
+    expect = invariant(State::no_unauthorized_pending_server_in_active_list);
 }

@@ -8,7 +8,18 @@ import {
   type DurableCall,
   type DurableOperationResult,
 } from "durability";
-import type { ControlPlaneAuthEnv } from "./auth";
+import { createOAuthFetch, createUpstreamClient, discoverAllServers } from "./account/discover";
+import {
+  armPendingOAuthPruneAlarm,
+  createOAuthFlowLinkRow,
+  decryptServerRowsWithOAuth,
+  extractAuthEnv,
+  findServerToolCount,
+  prepareOAuthForServerRow,
+  recordTerminalPendingStatus,
+  resolveMasterKeyForEnv,
+  stagePendingOAuthServer,
+} from "./account/oauth-flow";
 import {
   allocateNextOAuthGeneration,
   bumpAccountConfigVersion,
@@ -18,20 +29,28 @@ import {
   ensureAccountSchema,
   markServerNeedsSignInRow,
   normalizeAllowedServers,
+  parsePendingOAuthStatus,
   parseServerStatus,
   parseStoredAllowedServers,
+  promotePendingOAuthServerAtomic,
+  pruneExpiredPendingOAuthRows,
   queryAuditCalls,
   queryEarliestCallLogAt,
   queryEarliestOAuthExpiry,
+  queryEarliestPendingOAuthExpiry,
   queryEarliestSessionExpiry,
   readAccountMetaRow,
+  readLatestPendingOAuthServerByName,
   readOAuthFlowRow,
+  readPendingOAuthServerByFlowHash,
+  readPendingOAuthServerByFlowId,
   readPublicServers,
   readServerRow,
   readServerRows,
   readSyncStateRow,
   readWorkspaceRows,
   requirePublicServerInfo,
+  updatePendingOAuthServerClient,
   upsertServerRowAtomic,
   writeSyncStateRow,
   type AccountMetaRow,
@@ -45,7 +64,6 @@ import {
   mintRepoToken,
   pushProjectionToArtifacts,
 } from "./artifacts-sync";
-import { createOAuthFetch, createUpstreamClient, discoverAllServers } from "./account/discover";
 import { timingSafeEqualHex } from "./email-auth";
 import { McpAuthRequiredError, McpRpcError, McpTimeoutError } from "./mcp-client";
 import {
@@ -53,7 +71,6 @@ import {
   buildOAuthCallbackUrl,
   buildOAuthStartUrl,
   computePkceChallenge,
-  discoverOAuthMetadata,
   exchangeOAuthCode,
   generateFlowCookieNonce,
   generateOAuthFlowToken,
@@ -62,7 +79,6 @@ import {
   OAuthError,
   parseStoredDiscovery,
   refreshOAuthToken,
-  registerOAuthClient,
   sealFlowState,
   type OAuthClient,
   type OAuthDiscovery,
@@ -73,13 +89,11 @@ import {
   assertNoSecretsInProjectedFiles,
   collectRedactionPatterns,
   computeUserSlug,
-  decryptHeaders,
   encryptHeaders,
   encryptJsonEnvelope,
   generateDeviceToken,
   redactError,
   redactToolCallResult,
-  resolveMasterKeyMaterial,
   sha256Hex,
 } from "./secrets";
 import {
@@ -96,19 +110,22 @@ import {
 } from "./sync-lock";
 import {
   HttpError,
-  isRecord,
   parseValidName,
   parseWorkspaceName,
   type AuditCallEntry,
   type AuditQueryOptions,
   type BootstrapPayload,
   type DeviceSessionLogin,
+  type DiscoveredServer,
   type McpToolCallResult,
   type OAuthClientInput,
+  type OAuthFlowStatusResponse,
   type PublicServerInfo,
   type RpcCallInput,
   type ServerConnectionStatus,
   type ServerUpsertInput,
+  type ServerUpsertResult,
+  type SetOAuthClientResult,
   type SyncRecord,
   type UpstreamServerConfig,
   type VerifiedDeviceSession,
@@ -156,7 +173,8 @@ interface CountRow {
 type MaintenanceAlarmChannel =
   | "pruneExpiredSessions"
   | "refreshOAuthGrants"
-  | "pruneCallLog";
+  | "pruneCallLog"
+  | "prunePendingOAuth";
 
 /**
  * SQLite-backed per-user Durable Object for mcpfs v2, built on `durability`:
@@ -220,7 +238,29 @@ export class AccountDO extends DurableObject<Env> {
           });
         },
         refreshOAuthGrants: async () => {
-          await this.refreshDueOAuthGrantsNow();
+          const meta = readAccountMetaRow(this.ctx.storage.sql);
+          if (!meta || !meta.self_origin) {
+            await this.rescheduleMaintenanceAlarms("oauth");
+            return;
+          }
+          const selfOrigin = meta.self_origin;
+          const dueRows = this.ctx.storage.sql
+            .exec<ServerRow>(
+              `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
+                      oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+                      oauth_generation, oauth_expires_at_ms
+               FROM servers
+               WHERE status = 'ready'
+                 AND oauth_grant_enc IS NOT NULL
+                 AND oauth_expires_at_ms IS NOT NULL
+                 AND oauth_expires_at_ms <= ?`,
+              Date.now() + OAUTH_REFRESH_LEAD_MS,
+            )
+            .toArray();
+          await Promise.all(
+            dueRows.map((row) => this.renewOAuthGrant(meta.user_id, row, selfOrigin, false)),
+          );
+          await this.rescheduleMaintenanceAlarms("oauth");
         },
         pruneCallLog: async () => {
           this.ctx.storage.sql.exec(
@@ -228,6 +268,10 @@ export class AccountDO extends DurableObject<Env> {
             Date.now() - CALL_LOG_RETENTION_MS,
           );
           await this.rescheduleMaintenanceAlarms("audit");
+        },
+        prunePendingOAuth: async () => {
+          pruneExpiredPendingOAuthRows(this.ctx.storage.sql, Date.now());
+          await this.rescheduleMaintenanceAlarms("pendingOAuth");
         },
       },
     });
@@ -419,7 +463,7 @@ export class AccountDO extends DurableObject<Env> {
     userId: string,
     input: ServerUpsertInput,
     selfOrigin: string,
-  ): Promise<DoResult<{ server: PublicServerInfo; sync?: SyncRecord; signInUrl?: string | null }>> {
+  ): Promise<DoResult<ServerUpsertResult>> {
     return captureDoResult(async () => {
       const name = parseValidName(input.name, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
@@ -437,11 +481,42 @@ export class AccountDO extends DurableObject<Env> {
 
       const existing = readServerRow(this.ctx.storage.sql, name);
       const urlChanged = existing !== null && existing.url !== input.url;
+      const updatedAt = new Date().toISOString();
+
+      // When adding a brand-new server (or switching to a new URL) with sync enabled,
+      // probe upstream BEFORE committing to the active servers table so an unauthorized
+      // OAuth server never pollutes GET /api/servers or /Volumes/mcpfs/servers/.
+      if (input.sync && (existing === null || urlChanged)) {
+        const probeConfig: UpstreamServerConfig =
+          hasHeaders && input.headers
+            ? { name, url: input.url, headers: input.headers }
+            : { name, url: input.url };
+        const probePatterns = collectRedactionPatterns([input.headers]);
+        try {
+          await discoverAllServers([probeConfig], selfOrigin, extractAuthEnv(this.env));
+        } catch (err) {
+          if (err instanceof McpAuthRequiredError) {
+            return stagePendingOAuthServer({
+              storage: this.ctx.storage,
+              env: this.env,
+              armPruneAlarm: (atMs) => this.alarms.prunePendingOAuth(atMs),
+              userId,
+              serverName: name,
+              url: input.url,
+              headersEnc,
+              hasHeaders,
+              selfOrigin,
+              wwwAuthenticate: err.wwwAuthenticate,
+            });
+          }
+          throw redactError(err, probePatterns);
+        }
+      }
+
       const nextStatus: ServerConnectionStatus =
         existing !== null && !urlChanged && !input.sync && !hasHeaders
           ? parseServerStatus(existing.status)
           : "ready";
-      const updatedAt = new Date().toISOString();
 
       // Atomically persist server config (wiping OAuth credentials & advancing
       // oauth_generation when URL changes) and bump config_version.
@@ -474,16 +549,19 @@ export class AccountDO extends DurableObject<Env> {
       } catch (err) {
         if (err instanceof McpAuthRequiredError) {
           const prep = await prepareOAuthForServerRow(
-            this.ctx.storage.sql,
+            this.ctx.storage,
             this.env,
+            (atMs) => this.alarms.prunePendingOAuth(atMs),
             userId,
             name,
             selfOrigin,
             err.wwwAuthenticate,
           );
           return {
-            server: requirePublicServerInfo(this.ctx.storage.sql, name),
+            status: prep.signInUrl ? "pending_auth" : "needs_client",
+            server: name,
             signInUrl: prep.signInUrl,
+            flowId: prep.flowId,
           };
         }
         throw err;
@@ -523,15 +601,10 @@ export class AccountDO extends DurableObject<Env> {
     rawName: string,
     clientInput: OAuthClientInput,
     selfOrigin: string,
-  ): Promise<DoResult<{ server: PublicServerInfo; signInUrl: string }>> {
+  ): Promise<DoResult<SetOAuthClientResult>> {
     return captureDoResult(async () => {
       const name = parseValidName(rawName, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
-      const row = readServerRow(this.ctx.storage.sql, name);
-      if (!row) {
-        throw new HttpError(404, `Unknown MCP server "${name}"`);
-      }
-
       const clientEnc = await encryptJsonEnvelope({
         payload: { clientId: clientInput.clientId, clientSecret: clientInput.clientSecret ?? null },
         purpose: "oauth-client",
@@ -540,31 +613,79 @@ export class AccountDO extends DurableObject<Env> {
         masterKeyMaterial: resolveMasterKeyForEnv(this.env, selfOrigin),
       });
 
-      const nextStatus: ServerConnectionStatus = row.oauth_grant_enc ? "ready" : "needs_sign_in";
-      this.ctx.storage.sql.exec(
-        `UPDATE servers
-         SET oauth_client_enc = ?, status = ?, last_error = NULL, updated_at = ?
-         WHERE name = ?`,
-        clientEnc,
-        nextStatus,
-        new Date().toISOString(),
-        name,
-      );
+      const row = readServerRow(this.ctx.storage.sql, name);
+      if (row) {
+        const nextStatus: ServerConnectionStatus = row.oauth_grant_enc ? "ready" : "needs_sign_in";
+        this.ctx.storage.sql.exec(
+          `UPDATE servers
+           SET oauth_client_enc = ?, status = ?, last_error = NULL, updated_at = ?
+           WHERE name = ?`,
+          clientEnc,
+          nextStatus,
+          new Date().toISOString(),
+          name,
+        );
 
-      const prep = await prepareOAuthForServerRow(
-        this.ctx.storage.sql,
-        this.env,
-        userId,
-        name,
-        selfOrigin,
-        null,
-      );
-      if (!prep.signInUrl) {
-        throw new HttpError(502, `Failed to prepare OAuth sign-in URL for server "${name}"`);
+        const prep = await prepareOAuthForServerRow(
+          this.ctx.storage,
+          this.env,
+          (atMs) => this.alarms.prunePendingOAuth(atMs),
+          userId,
+          name,
+          selfOrigin,
+          null,
+        );
+        if (!prep.signInUrl) {
+          throw new HttpError(502, `Failed to prepare OAuth sign-in URL for server "${name}"`);
+        }
+        return {
+          server: requirePublicServerInfo(this.ctx.storage.sql, name),
+          signInUrl: prep.signInUrl,
+          flowId: prep.flowId,
+        };
       }
+
+      // Attach manual client to a pending OAuth registration without committing to servers yet.
+      const now = Date.now();
+      const pending = readLatestPendingOAuthServerByName(this.ctx.storage.sql, name, now);
+      if (!pending) {
+        throw new HttpError(404, `Unknown MCP server "${name}"`);
+      }
+
+      const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
+      const flowToken = generateOAuthFlowToken(userId);
+      const flowHash = await sha256Hex(flowToken);
+      const codeVerifier = generatePkceVerifier();
+      await armPendingOAuthPruneAlarm(
+        this.ctx.storage.sql,
+        (atMs) => this.alarms.prunePendingOAuth(atMs),
+        expiresAtMs,
+        now,
+      );
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
+           VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+          flowHash,
+          pending.flow_id,
+          name,
+          codeVerifier,
+          now,
+          expiresAtMs,
+        );
+        updatePendingOAuthServerClient(this.ctx.storage.sql, {
+          flowId: pending.flow_id,
+          flowHash,
+          clientEnc,
+          expiresAtMs,
+        });
+      });
+
       return {
-        server: requirePublicServerInfo(this.ctx.storage.sql, name),
-        signInUrl: prep.signInUrl,
+        status: "pending_auth" as const,
+        server: name,
+        signInUrl: buildOAuthStartUrl(selfOrigin, flowToken),
+        flowId: pending.flow_id,
       };
     });
   }
@@ -573,14 +694,50 @@ export class AccountDO extends DurableObject<Env> {
     userId: string,
     rawName: string,
     selfOrigin: string,
-  ): Promise<DoResult<{ status: ServerConnectionStatus; signInUrl: string | null }>> {
+  ): Promise<DoResult<{ status: ServerConnectionStatus; signInUrl: string | null; flowId: string }>> {
     return captureDoResult(async () => {
       const name = parseValidName(rawName, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
       if (!readServerRow(this.ctx.storage.sql, name)) {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
-      return prepareOAuthForServerRow(this.ctx.storage.sql, this.env, userId, name, selfOrigin, null);
+      return prepareOAuthForServerRow(
+        this.ctx.storage,
+        this.env,
+        (atMs) => this.alarms.prunePendingOAuth(atMs),
+        userId,
+        name,
+        selfOrigin,
+        null,
+      );
+    });
+  }
+
+  async getOAuthFlowStatus(
+    flowId: string,
+    allowedServers?: readonly string[],
+  ): Promise<DoResult<OAuthFlowStatusResponse>> {
+    return captureDoResult(async () => {
+      const now = Date.now();
+      const pending = readPendingOAuthServerByFlowId(this.ctx.storage.sql, flowId);
+      if (!pending || pending.expires_at_ms <= now) {
+        throw new HttpError(404, "Unknown or expired OAuth flow");
+      }
+      if (allowedServers !== undefined && !allowedServers.includes(pending.server_name)) {
+        throw new HttpError(
+          403,
+          `Device session is not allowed to inspect OAuth flow for server "${pending.server_name}"`,
+        );
+      }
+      const status = parsePendingOAuthStatus(pending.status);
+      return {
+        status,
+        server: pending.server_name,
+        ...(status === "ready" && pending.tools_count !== null
+          ? { toolsCount: pending.tools_count }
+          : {}),
+        ...(status === "failed" && pending.error ? { error: pending.error } : {}),
+      };
     });
   }
 
@@ -598,14 +755,22 @@ export class AccountDO extends DurableObject<Env> {
         throw new HttpError(400, "OAuth sign-in link is invalid, expired, or already used");
       }
 
-      const row = readServerRow(this.ctx.storage.sql, flow.server_name);
-      const discovery = parseStoredDiscovery(row?.oauth_discovery_json ?? null);
-      if (!row || !discovery || !row.oauth_client_enc) {
+      const pending = readPendingOAuthServerByFlowHash(this.ctx.storage.sql, flowHash);
+      const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
+      const oauthConfig =
+        pending && pending.expires_at_ms > now ? pending : existingRow;
+      const discovery = parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
+      if (!oauthConfig || !discovery || !oauthConfig.oauth_client_enc) {
         throw new HttpError(400, "Server OAuth client configuration is missing");
       }
 
       const masterKey = resolveMasterKeyForEnv(this.env, selfOrigin);
-      const client = await decryptStoredOAuthClient(userId, row.name, row.oauth_client_enc, masterKey);
+      const client = await decryptStoredOAuthClient(
+        userId,
+        flow.server_name,
+        oauthConfig.oauth_client_enc,
+        masterKey,
+      );
       if (!client) {
         throw new HttpError(500, "Stored OAuth client configuration could not be decrypted");
       }
@@ -629,7 +794,14 @@ export class AccountDO extends DurableObject<Env> {
 
       const codeChallenge = await computePkceChallenge(flow.code_verifier);
       const state = await sealFlowState(
-        { v: 1, accountId: userId, serverName: row.name, flowHash, nonceHash, exp: flow.expires_at_ms },
+        {
+          v: 1,
+          accountId: userId,
+          serverName: flow.server_name,
+          flowHash,
+          nonceHash,
+          exp: flow.expires_at_ms,
+        },
         masterKey,
       );
       const authorizeUrl = buildOAuthAuthorizationUrl({
@@ -639,7 +811,7 @@ export class AccountDO extends DurableObject<Env> {
         codeChallenge,
         state,
       });
-      return { authorizeUrl, cookieNonce, serverName: row.name };
+      return { authorizeUrl, cookieNonce, serverName: flow.server_name };
     });
   }
 
@@ -650,8 +822,9 @@ export class AccountDO extends DurableObject<Env> {
       readonly cookieNonceHash: string;
       readonly code: string;
       readonly selfOrigin: string;
+      readonly oauthError?: string;
     },
-  ): Promise<DoResult<{ serverName: string; generation: number }>> {
+  ): Promise<DoResult<{ serverName: string; generation: number; toolsCount?: number }>> {
     return captureDoResult(async () => {
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, params.selfOrigin);
       const now = Date.now();
@@ -675,33 +848,67 @@ export class AccountDO extends DurableObject<Env> {
         throw new HttpError(400, "OAuth flow was already redeemed");
       }
 
-      const row = readServerRow(this.ctx.storage.sql, flow.server_name);
-      const discovery = parseStoredDiscovery(row?.oauth_discovery_json ?? null);
-      if (!row || !discovery || !row.oauth_client_enc) {
+      const pending = readPendingOAuthServerByFlowHash(this.ctx.storage.sql, params.flowHash);
+      const flowId = pending?.flow_id ?? flow.flow_id;
+
+      if (params.oauthError) {
+        const errMsg = `The MCP provider declined sign-in (${params.oauthError}).`;
+        if (flowId) {
+          await recordTerminalPendingStatus(
+            this.ctx.storage.sql,
+            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            { flowId, status: "failed", error: errMsg, nowMs: now },
+          );
+        }
+        throw new HttpError(400, errMsg);
+      }
+
+      const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
+      const oauthConfig = pending ?? existingRow;
+      const discovery = parseStoredDiscovery(oauthConfig?.oauth_discovery_json ?? null);
+      if (!oauthConfig || !discovery || !oauthConfig.oauth_client_enc) {
         throw new HttpError(404, `Unknown or unconfigured MCP server "${flow.server_name}"`);
       }
 
       const masterKey = resolveMasterKeyForEnv(this.env, params.selfOrigin);
-      const client = await decryptStoredOAuthClient(userId, row.name, row.oauth_client_enc, masterKey);
+      const client = await decryptStoredOAuthClient(
+        userId,
+        flow.server_name,
+        oauthConfig.oauth_client_enc,
+        masterKey,
+      );
       if (!client) {
         throw new HttpError(500, "Stored OAuth client configuration could not be decrypted");
       }
 
-      const grant = await exchangeOAuthCode({
-        discovery,
-        client,
-        code: params.code,
-        codeVerifier: flow.code_verifier,
-        callbackUrl: buildOAuthCallbackUrl(params.selfOrigin),
-        fetchImpl: createOAuthFetch(params.selfOrigin, extractAuthEnv(this.env)),
-        nowMs: now,
-      });
+      let grant: OAuthGrant;
+      try {
+        grant = await exchangeOAuthCode({
+          discovery,
+          client,
+          code: params.code,
+          codeVerifier: flow.code_verifier,
+          callbackUrl: buildOAuthCallbackUrl(params.selfOrigin),
+          fetchImpl: createOAuthFetch(params.selfOrigin, extractAuthEnv(this.env)),
+          nowMs: now,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flowId) {
+          await recordTerminalPendingStatus(
+            this.ctx.storage.sql,
+            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            { flowId, status: "failed", error: msg, nowMs: now },
+          );
+        }
+        throw err;
+      }
 
       const grantEnc = await encryptJsonEnvelope({
         payload: grant,
         purpose: "oauth-grant",
         accountId: userId,
-        serverName: row.name,
+        serverName: flow.server_name,
         masterKeyMaterial: masterKey,
       });
 
@@ -716,28 +923,73 @@ export class AccountDO extends DurableObject<Env> {
         }
       }
 
-      const generation = this.ctx.storage.transactionSync(() => {
-        const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
-        this.ctx.storage.sql.exec(
-          `UPDATE servers
-           SET oauth_grant_enc = ?,
-               oauth_expires_at_ms = ?,
-               oauth_generation = ?,
-               status = 'ready',
-               last_error = NULL,
-               updated_at = ?
-           WHERE name = ?`,
-          grantEnc,
-          grant.expiresAtMs,
-          nextGen,
-          new Date(now).toISOString(),
-          row.name,
-        );
-        bumpAccountConfigVersion(this.ctx.storage.sql);
-        return nextGen;
-      });
+      const updatedAt = new Date(now).toISOString();
+      const generation = pending
+        ? promotePendingOAuthServerAtomic(this.ctx.storage, {
+            pending,
+            grantEnc,
+            expiresAtMs: grant.expiresAtMs,
+            updatedAt,
+          })
+        : this.ctx.storage.transactionSync(() => {
+            const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
+            this.ctx.storage.sql.exec(
+              `UPDATE servers
+               SET oauth_grant_enc = ?,
+                   oauth_expires_at_ms = ?,
+                   oauth_generation = ?,
+                   status = 'ready',
+                   last_error = NULL,
+                   updated_at = ?
+               WHERE name = ?`,
+              grantEnc,
+              grant.expiresAtMs,
+              nextGen,
+              updatedAt,
+              flow.server_name,
+            );
+            bumpAccountConfigVersion(this.ctx.storage.sql);
+            return nextGen;
+          });
 
-      return { serverName: row.name, generation };
+      let toolsCount: number | undefined;
+      const captureToolCount = (discovered: readonly DiscoveredServer[]): void => {
+        toolsCount = findServerToolCount(discovered, flow.server_name);
+      };
+      try {
+        await this.syncLock.runExclusive(() =>
+          this.executeSyncSerialized(userId, params.selfOrigin, 0, captureToolCount),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flowId) {
+          await recordTerminalPendingStatus(
+            this.ctx.storage.sql,
+            (atMs) => this.alarms.prunePendingOAuth(atMs),
+            { flowId, status: "failed", error: msg, nowMs: Date.now() },
+          );
+        }
+        throw err;
+      }
+
+      if (flowId) {
+        await recordTerminalPendingStatus(
+          this.ctx.storage.sql,
+          (atMs) => this.alarms.prunePendingOAuth(atMs),
+          {
+            flowId,
+            status: "ready",
+            ...(toolsCount !== undefined ? { toolsCount } : {}),
+            nowMs: Date.now(),
+          },
+        );
+      }
+
+      return {
+        serverName: flow.server_name,
+        generation,
+        ...(toolsCount !== undefined ? { toolsCount } : {}),
+      };
     });
   }
 
@@ -984,7 +1236,13 @@ export class AccountDO extends DurableObject<Env> {
     if (status === "needs_sign_in" || status === "needs_client") {
       const signInUrl =
         status === "needs_sign_in" && targetRow.oauth_client_enc && targetRow.oauth_discovery_json
-          ? await createOAuthFlowLinkRow(this.ctx.storage.sql, userId, targetRow.name, selfOrigin)
+          ? await createOAuthFlowLinkRow(
+              this.ctx.storage.sql,
+              (atMs) => this.alarms.prunePendingOAuth(atMs),
+              userId,
+              targetRow.name,
+              selfOrigin,
+            )
           : null;
       throw new HttpError(
         401,
@@ -1088,8 +1346,9 @@ export class AccountDO extends DurableObject<Env> {
     };
     try {
       prep = await prepareOAuthForServerRow(
-        this.ctx.storage.sql,
+        this.ctx.storage,
         this.env,
+        (atMs) => this.alarms.prunePendingOAuth(atMs),
         userId,
         latestRow.name,
         selfOrigin,
@@ -1222,36 +1481,11 @@ export class AccountDO extends DurableObject<Env> {
     }
   }
 
-  private async refreshDueOAuthGrantsNow(): Promise<void> {
-    const meta = readAccountMetaRow(this.ctx.storage.sql);
-    if (!meta || !meta.self_origin) {
-      await this.rescheduleMaintenanceAlarms("oauth");
-      return;
-    }
-    const selfOrigin = meta.self_origin;
-    const dueRows = this.ctx.storage.sql
-      .exec<ServerRow>(
-        `SELECT name, url, headers_enc, has_headers, updated_at, status, last_error,
-                oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-                oauth_generation, oauth_expires_at_ms
-         FROM servers
-         WHERE status = 'ready'
-           AND oauth_grant_enc IS NOT NULL
-           AND oauth_expires_at_ms IS NOT NULL
-           AND oauth_expires_at_ms <= ?`,
-        Date.now() + OAUTH_REFRESH_LEAD_MS,
-      )
-      .toArray();
-    await Promise.all(
-      dueRows.map((row) => this.renewOAuthGrant(meta.user_id, row, selfOrigin, false)),
-    );
-    await this.rescheduleMaintenanceAlarms("oauth");
-  }
-
   private async executeSyncSerialized(
     userId: string,
     selfOrigin: string,
     chase = 0,
+    onDiscovered?: (servers: readonly DiscoveredServer[]) => void,
   ): Promise<SyncRecord> {
     const repos = await this.ensureCoreRepos(userId);
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
@@ -1287,10 +1521,12 @@ export class AccountDO extends DurableObject<Env> {
       throw redactError(err, redactionPatterns);
     }
 
+    onDiscovered?.(discovered);
+
     const prePushMeta = readAccountMetaRow(this.ctx.storage.sql);
     if (prePushMeta && prePushMeta.config_version > version) {
       if (chase + 1 < MAX_CONFIG_CHASE_ITERATIONS) {
-        return this.executeSyncSerialized(userId, selfOrigin, chase + 1);
+        return this.executeSyncSerialized(userId, selfOrigin, chase + 1, onDiscovered);
       }
       await scheduleFollowupSyncOp(this.ops, userId, prePushMeta.user_slug, prePushMeta.config_version, selfOrigin);
       throw new HttpError(
@@ -1435,7 +1671,7 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   private async rescheduleMaintenanceAlarms(
-    scope: "all" | "sessions" | "oauth" | "audit",
+    scope: "all" | "sessions" | "oauth" | "audit" | "pendingOAuth",
   ): Promise<void> {
     const now = Date.now();
     if (scope === "all" || scope === "sessions") {
@@ -1469,12 +1705,18 @@ export class AccountDO extends DurableObject<Env> {
         await this.alarms.pruneCallLog.cancel();
       }
     }
+    if (scope === "all" || scope === "pendingOAuth") {
+      const nextAt = computeNextPruneAlarmTime(
+        queryEarliestPendingOAuthExpiry(this.ctx.storage.sql),
+        now,
+      );
+      if (nextAt !== null) {
+        await this.alarms.prunePendingOAuth(nextAt);
+      } else if (scope === "pendingOAuth") {
+        await this.alarms.prunePendingOAuth.cancel();
+      }
+    }
   }
-}
-
-function resolveMasterKeyForEnv(env: Env, selfOrigin: string): string {
-  const hostname = new URL(selfOrigin).hostname;
-  return resolveMasterKeyMaterial(extractAuthEnv(env).MCPFS_MASTER_KEY, hostname);
 }
 
 async function ensureAccountMetaRow(
@@ -1506,155 +1748,6 @@ async function ensureAccountMetaRow(
     throw new HttpError(500, "Failed to initialize account metadata");
   }
   return created;
-}
-
-async function createOAuthFlowLinkRow(
-  sql: SqlStorage,
-  userId: string,
-  serverName: string,
-  selfOrigin: string,
-): Promise<string> {
-  const now = Date.now();
-  sql.exec("DELETE FROM oauth_flows WHERE expires_at_ms <= ?", now);
-  const flowToken = generateOAuthFlowToken(userId);
-  const flowHash = await sha256Hex(flowToken);
-  const codeVerifier = generatePkceVerifier();
-  sql.exec(
-    `INSERT INTO oauth_flows (flow_hash, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms)
-     VALUES (?, ?, ?, NULL, 0, 0, ?, ?)`,
-    flowHash,
-    serverName,
-    codeVerifier,
-    now,
-    now + OAUTH_FLOW_TTL_MS,
-  );
-  return buildOAuthStartUrl(selfOrigin, flowToken);
-}
-
-async function prepareOAuthForServerRow(
-  sql: SqlStorage,
-  env: Env,
-  userId: string,
-  serverName: string,
-  selfOrigin: string,
-  wwwAuthenticate: string | null,
-  expectedGeneration?: number,
-): Promise<{ status: ServerConnectionStatus; signInUrl: string | null }> {
-  const row = readServerRow(sql, serverName);
-  if (!row) {
-    throw new HttpError(404, `Unknown MCP server "${serverName}"`);
-  }
-  const guardGen = expectedGeneration ?? row.oauth_generation;
-
-  const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(env));
-  let discovery = parseStoredDiscovery(row.oauth_discovery_json);
-  if (!discovery) {
-    discovery = await discoverOAuthMetadata(row.url, wwwAuthenticate, oauthFetch);
-    sql.exec(
-      "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
-      JSON.stringify(discovery),
-      new Date().toISOString(),
-      serverName,
-      guardGen,
-    );
-  }
-
-  const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
-  let hasClient = Boolean(row.oauth_client_enc);
-  if (!hasClient && discovery.registrationEndpoint) {
-    const registered = await registerOAuthClient(
-      discovery,
-      buildOAuthCallbackUrl(selfOrigin),
-      oauthFetch,
-    );
-    if (registered) {
-      const clientEnc = await encryptJsonEnvelope({
-        payload: registered,
-        purpose: "oauth-client",
-        accountId: userId,
-        serverName,
-        masterKeyMaterial: masterKey,
-      });
-      sql.exec(
-        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
-        clientEnc,
-        new Date().toISOString(),
-        serverName,
-        guardGen,
-      );
-      hasClient = true;
-    }
-  }
-
-  if (!hasClient) {
-    sql.exec(
-      `UPDATE servers SET status = 'needs_client', last_error = ?, updated_at = ?
-       WHERE name = ? AND oauth_generation = ?`,
-      "Server does not support Dynamic Client Registration; register an OAuth client ID",
-      new Date().toISOString(),
-      serverName,
-      guardGen,
-    );
-    return { status: "needs_client", signInUrl: null };
-  }
-
-  sql.exec(
-    `UPDATE servers SET status = 'needs_sign_in', last_error = NULL, updated_at = ?
-     WHERE name = ? AND oauth_generation = ?`,
-    new Date().toISOString(),
-    serverName,
-    guardGen,
-  );
-  const signInUrl = await createOAuthFlowLinkRow(sql, userId, serverName, selfOrigin);
-  return { status: "needs_sign_in", signInUrl };
-}
-
-async function decryptServerRowsWithOAuth(params: {
-  readonly sql: SqlStorage;
-  readonly env: Env;
-  readonly userId: string;
-  readonly rows: readonly ServerRow[];
-  readonly selfOrigin: string;
-  readonly targetServerName?: string;
-  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
-}): Promise<{ servers: UpstreamServerConfig[]; extraSecrets: string[] }> {
-  const { env, userId, rows, selfOrigin, targetServerName, renewGrant } = params;
-  const needsDecrypt = rows.some((r) => Boolean(r.headers_enc || r.oauth_grant_enc));
-  const masterKey = needsDecrypt ? resolveMasterKeyForEnv(env, selfOrigin) : "";
-  const extraSecrets: string[] = [];
-
-  const servers = await Promise.all(
-    rows.map(async (row): Promise<UpstreamServerConfig> => {
-      const mergedHeaders: Record<string, string> = {};
-      if (row.headers_enc) {
-        const decrypted = await decryptHeaders({
-          envelopeJson: row.headers_enc,
-          accountId: userId,
-          serverName: row.name,
-          masterKeyMaterial: masterKey,
-        });
-        Object.assign(mergedHeaders, decrypted);
-      }
-      if (row.oauth_grant_enc) {
-        const grant =
-          targetServerName === undefined || targetServerName === row.name
-            ? await renewGrant(row, false)
-            : await decryptStoredOAuthGrant(userId, row.name, row.oauth_grant_enc, masterKey);
-        if (grant) {
-          mergedHeaders.Authorization = `Bearer ${grant.accessToken}`;
-          extraSecrets.push(grant.accessToken);
-          if (grant.refreshToken) {
-            extraSecrets.push(grant.refreshToken);
-          }
-        }
-      }
-      return Object.keys(mergedHeaders).length > 0
-        ? { name: row.name, url: row.url, headers: mergedHeaders }
-        : { name: row.name, url: row.url };
-    }),
-  );
-
-  return { servers, extraSecrets };
 }
 
 async function scheduleFollowupSyncOp(
@@ -1718,18 +1811,4 @@ async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult<T>> {
   }
 }
 
-function extractAuthEnv(env: Env): ControlPlaneAuthEnv {
-  const raw: unknown = env;
-  if (!isRecord(raw)) return {};
-  return {
-    CF_ACCESS_TEAM_DOMAIN:
-      typeof raw.CF_ACCESS_TEAM_DOMAIN === "string" ? raw.CF_ACCESS_TEAM_DOMAIN : undefined,
-    CF_ACCESS_AUD: typeof raw.CF_ACCESS_AUD === "string" ? raw.CF_ACCESS_AUD : undefined,
-    MCPFS_ADMIN_TOKEN:
-      typeof raw.MCPFS_ADMIN_TOKEN === "string" ? raw.MCPFS_ADMIN_TOKEN : undefined,
-    MCPFS_ENABLE_FIXTURE:
-      typeof raw.MCPFS_ENABLE_FIXTURE === "string" ? raw.MCPFS_ENABLE_FIXTURE : undefined,
-    MCPFS_MASTER_KEY:
-      typeof raw.MCPFS_MASTER_KEY === "string" ? raw.MCPFS_MASTER_KEY : undefined,
-  };
-}
+

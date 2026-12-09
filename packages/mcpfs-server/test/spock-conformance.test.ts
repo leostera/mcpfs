@@ -732,6 +732,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     const trace = createTrace({
       host: "HostA",
       grant_host: "HostA",
+      server_active: false,
       has_grant: false,
       status: "NeedsClient",
       oauth_generation: 0,
@@ -747,7 +748,8 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       audit_has_payload: false,
     });
 
-    // 1. Register an OAuth-protected MCP server without DCR -> transitions to needs_client
+    // 1. Register an OAuth-protected MCP server without DCR -> staged in pending_oauth_servers,
+    // MUST NOT appear in GET /api/servers until OAuth sign-in succeeds!
     const addRes = await jsonFetch("/api/servers/oauth-srv", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -756,17 +758,31 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
         sync: true,
       }),
     });
-    expect(isRecord(addRes.server) && addRes.server.status).toBe("needs_client");
+    expect(addRes.status).toBe("needs_client");
+    expect(addRes.server).toBe("oauth-srv");
+    const flowId = requireString(addRes, "flowId");
 
-    // 2. Save manual OAuth client -> needs_sign_in + signInUrl
+    const serversBeforeAuth = await jsonFetch("/api/servers");
+    const listBeforeAuth = Array.isArray(serversBeforeAuth.servers) ? serversBeforeAuth.servers : [];
+    expect(listBeforeAuth.some((s) => isRecord(s) && s.name === "oauth-srv")).toBe(false);
+
+    const statusPending = await jsonFetch(`/api/auth/mcp/status?flow=${encodeURIComponent(flowId)}`);
+    expect(statusPending).toEqual({ status: "pending", server: "oauth-srv" });
+
+    // 2. Save manual OAuth client -> still pending_auth (NOT in GET /api/servers yet!) + signInUrl
     const clientRes = await jsonFetch("/api/servers/oauth-srv/oauth-client", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ clientId: "manual-client-1", clientSecret: "manual-secret-123456" }),
     });
-    expect(isRecord(clientRes.server) && clientRes.server.status).toBe("needs_sign_in");
+    expect(clientRes.status).toBe("pending_auth");
+    expect(clientRes.server).toBe("oauth-srv");
+    expect(clientRes.flowId).toBe(flowId);
     const signInUrl = requireString(clientRes, "signInUrl");
-    trace.step("register_client", { status: "NeedsSignIn" });
+    const serversAfterClient = await jsonFetch("/api/servers");
+    const listAfterClient = Array.isArray(serversAfterClient.servers) ? serversAfterClient.servers : [];
+    expect(listAfterClient.some((s) => isRecord(s) && s.name === "oauth-srv")).toBe(false);
+    trace.step("register_client", { server_active: false, status: "NeedsSignIn" });
 
     // 3. Open GET /auth/mcp/start?flow=... -> 302 redirect + HttpOnly mcpfs_oauth_flow cookie
     const startRes = await fetch(signInUrl, {
@@ -782,19 +798,25 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(state.length).toBeGreaterThan(20);
     trace.step("open_oauth_flow", { flow: "Opened" });
 
-    // 4. Login CSRF attack: callback without browser flow cookie -> 403
+    // 4. Login CSRF attack: callback without browser flow cookie -> 403, still NOT active
     const csrfRes = await rawFetch(
       `/auth/mcp/callback?code=code-ok-1&state=${encodeURIComponent(state)}`,
     );
     expect(csrfRes.status).toBe(403);
     trace.step("callback_csrf_mismatch", { csrf_bypass: csrfRes.status === 200 });
 
-    // 5. Legitimate callback with matching browser flow cookie -> 200, generation = 1, ready
+    // 5. Legitimate callback with matching browser flow cookie -> 200, promotes into servers,
+    // syncs immediately, and updates GET /api/auth/mcp/status to ready with toolsCount!
     const cbRes = await rawFetch(
       `/auth/mcp/callback?code=code-ok-1&state=${encodeURIComponent(state)}`,
       { headers: { Cookie: cookiePair } },
     );
     expect(cbRes.status).toBe(200);
+    const statusReady = await jsonFetch(`/api/auth/mcp/status?flow=${encodeURIComponent(flowId)}`);
+    expect(statusReady.status).toBe("ready");
+    expect(statusReady.server).toBe("oauth-srv");
+    expect(typeof statusReady.toolsCount === "number" && statusReady.toolsCount >= 1).toBe(true);
+
     const serversAfter = await jsonFetch("/api/servers");
     const srvList = Array.isArray(serversAfter.servers) ? serversAfter.servers : [];
     const oauthSrv = srvList.find((s) => isRecord(s) && s.name === "oauth-srv");
@@ -804,12 +826,47 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     expect(isRecord(oauthSrv) && oauthSrv.hasOAuth).toBe(true);
     trace.step("complete_oauth_flow", {
       grant_host: "HostA",
+      server_active: true,
       has_grant: true,
       status: "Ready",
       oauth_generation: 1,
       active_grant_gen: 1,
       flow: "Redeemed",
     });
+
+    // 5b. Declined OAuth callback marks pending flow as failed and NEVER pollutes GET /api/servers
+    const declinedAdd = await jsonFetch("/api/servers/oauth-declined", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp?auth=oauth`,
+        sync: true,
+      }),
+    });
+    expect(declinedAdd.status).toBe("pending_auth");
+    const declinedFlowId = requireString(declinedAdd, "flowId");
+    const declinedSignIn = requireString(declinedAdd, "signInUrl");
+    const declinedStart = await fetch(declinedSignIn, {
+      redirect: "manual",
+      headers: { Connection: "close" },
+    });
+    const declinedCookie = (declinedStart.headers.get("Set-Cookie") ?? "").split(";")[0] ?? "";
+    const declinedState = new URL(declinedStart.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    const declinedCb = await rawFetch(
+      `/auth/mcp/callback?error=access_denied&state=${encodeURIComponent(declinedState)}`,
+      { headers: { Cookie: declinedCookie } },
+    );
+    expect(declinedCb.status).toBe(400);
+    const declinedStatus = await jsonFetch(
+      `/api/auth/mcp/status?flow=${encodeURIComponent(declinedFlowId)}`,
+    );
+    expect(declinedStatus.status).toBe("failed");
+    expect(declinedStatus.server).toBe("oauth-declined");
+    const serversAfterDecline = await jsonFetch("/api/servers");
+    const listAfterDecline = Array.isArray(serversAfterDecline.servers)
+      ? serversAfterDecline.servers
+      : [];
+    expect(listAfterDecline.some((s) => isRecord(s) && s.name === "oauth-declined")).toBe(false);
 
     // 6. Scoped device session: allowedServers = ["oauth-srv"]
     const scopedLogin = await jsonFetch("/api/login", {

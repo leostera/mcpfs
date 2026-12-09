@@ -1,7 +1,7 @@
-% OAuth preparation updates on servers in AccountDO must guard against stale generations.
+% OAuth preparation updates on servers must guard against stale generations.
 %
 % Every UPDATE servers inside prepareOAuthForServerRow must include oauth_generation = ?.
-ts:expr(_, Scope, _, Sql, "packages/mcpfs-server/src/account-do.ts", Line),
+ts:expr(_, Scope, _, Sql, "packages/mcpfs-server/src/account/oauth-flow.ts", Line),
 matchesRegex(Scope, "prepareOAuthForServerRow"),
 matchesRegex(Sql, "UPDATE servers"),
 !matchesRegex(Sql, "oauth_generation = \?")

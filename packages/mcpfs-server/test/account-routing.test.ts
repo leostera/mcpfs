@@ -24,6 +24,7 @@ function makeStub(overrides: Partial<AccountStub>): AccountStub {
     deleteServer: unimplemented,
     setServerOAuthClient: unimplemented,
     prepareServerSignIn: unimplemented,
+    getOAuthFlowStatus: unimplemented,
     openOAuthFlow: unimplemented,
     completeOAuthFlow: unimplemented,
     syncNow: unimplemented,
@@ -505,5 +506,60 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       error: "Not Found",
       path: "/api/does-not-exist",
     });
+
+    // GET /api/auth/mcp/status?flow=... requires flow query param and supports device token auth
+    const aliceToken = generateDeviceToken("alice");
+    const statusStub = makeStub({
+      verifyDeviceToken: vi.fn(async () => ({
+        deviceId: "dev-1",
+        deviceName: "laptop",
+        userId: "alice",
+      })),
+      getOAuthFlowStatus: vi.fn(async (flowId) =>
+        flowId === "flow-ready"
+          ? { ok: true as const, value: { status: "ready" as const, server: "cf", toolsCount: 7 } }
+          : { ok: false as const, status: 404, error: "Unknown or expired OAuth flow" },
+      ),
+    });
+    const { resolve: resolveStatus } = makeResolver(new Map([["alice", statusStub]]));
+
+    const missingFlow = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/auth/mcp/status", {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolveStatus,
+    );
+    expect(missingFlow.status).toBe(400);
+
+    const wrongStatusMethod = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/auth/mcp/status?flow=flow-ready", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolveStatus,
+    );
+    expect(wrongStatusMethod.status).toBe(405);
+    expect(wrongStatusMethod.headers.get("Allow")).toBe("GET");
+
+    const okStatus = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/auth/mcp/status?flow=flow-ready", {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolveStatus,
+    );
+    expect(okStatus.status).toBe(200);
+    expect(await okStatus.json()).toEqual({ status: "ready", server: "cf", toolsCount: 7 });
+
+    const crossSubStatus = await handleWorkerRequest(
+      new Request("https://bob.mcpfs.xyz/api/auth/mcp/status?flow=flow-ready", {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+      {},
+      resolveStatus,
+    );
+    expect(crossSubStatus.status).toBe(403);
   });
 });

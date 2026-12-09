@@ -66,6 +66,7 @@ export type AccountStub = Pick<
   | "deleteServer"
   | "setServerOAuthClient"
   | "prepareServerSignIn"
+  | "getOAuthFlowStatus"
   | "openOAuthFlow"
   | "completeOAuthFlow"
   | "syncNow"
@@ -188,6 +189,9 @@ async function tryHandleAuthRoutes(
   }
   if (url.pathname === "/auth/mcp/callback" && request.method === "GET") {
     return handleMcpOAuthCallback(request, url, authEnv, resolveAccountStub);
+  }
+  if (url.pathname === "/api/auth/mcp/status" && request.method === "GET") {
+    return handleMcpOAuthStatus(request, url, authEnv, resolveAccountStub);
   }
   return null;
 }
@@ -458,6 +462,22 @@ async function handleMcpOAuthStart(
   });
 }
 
+async function handleMcpOAuthStatus(
+  request: Request,
+  url: URL,
+  authEnv: ControlPlaneAuthEnv,
+  resolveAccountStub: AccountStubResolver,
+): Promise<Response> {
+  const flowId = url.searchParams.get("flow")?.trim();
+  if (!flowId) {
+    throw new HttpError(400, "Missing flow query parameter");
+  }
+  const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+  return Response.json(
+    unwrapDoResult(await auth.stub.getOAuthFlowStatus(flowId, auth.allowedServers)),
+  );
+}
+
 async function handleMcpOAuthCallback(
   request: Request,
   url: URL,
@@ -470,7 +490,7 @@ async function handleMcpOAuthCallback(
   const code = url.searchParams.get("code");
   const rawState = url.searchParams.get("state") ?? "";
 
-  if (oauthError || !code || !rawState) {
+  if (!rawState || (!oauthError && !code)) {
     return oauthHtmlResponse(400, clearCookie, {
       ok: false,
       title: "Sign-in cancelled",
@@ -507,21 +527,24 @@ async function handleMcpOAuthCallback(
   const result = await stub.completeOAuthFlow(state.accountId, {
     flowHash: state.flowHash,
     cookieNonceHash,
-    code,
+    code: code ?? "",
     selfOrigin: url.origin,
+    ...(oauthError ? { oauthError } : {}),
   });
   if (!result.ok) {
     return oauthHtmlResponse(result.status, clearCookie, {
       ok: false,
-      title: "Sign-in failed",
+      title: oauthError ? "Sign-in cancelled" : "Sign-in failed",
       message: result.error,
     });
   }
 
+  const toolsSummary =
+    result.value.toolsCount !== undefined ? `, ${result.value.toolsCount} tool(s) synced` : "";
   return oauthHtmlResponse(200, clearCookie, {
     ok: true,
     title: "Connected",
-    message: `Server "${result.value.serverName}" is now signed in (grant generation ${result.value.generation}). You can close this tab.`,
+    message: `Server "${result.value.serverName}" is now signed in (grant generation ${result.value.generation}${toolsSummary}). You can close this tab.`,
   });
 }
 
@@ -774,6 +797,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/auth/complete": ["POST"],
   "/auth/mcp/start": ["GET"],
   "/auth/mcp/callback": ["GET"],
+  "/api/auth/mcp/status": ["GET"],
   "/api/login": ["POST"],
   "/api/whoami": ["GET"],
   "/api/bootstrap": ["GET"],
@@ -803,18 +827,22 @@ function resolveAllowedMethodsForPath(pathname: string): readonly string[] | nul
   return null;
 }
 
+const DEFAULT_DOCS_DOMAIN = "mcpfs.leostera.dev";
+const EXAMPLE_MCP_DOMAIN = "mcp.linear.app";
+
 function buildRootWelcome(url: URL): Response {
   const account = extractTenantSubdomain(url.hostname);
+  const docsOrigin = `https://${DEFAULT_DOCS_DOMAIN}`;
   return Response.json({
     service: "mcpfs",
     ...(account ? { account } : {}),
     tagline: "self-hostable mcpfs for all your agents",
     description:
       "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
-    docs: "https://mcpfs.leostera.dev",
-    llmsTxt: "https://mcpfs.leostera.dev/llms.txt",
-    setupGuide: "https://mcpfs.leostera.dev/setup.md",
-    getStarted: ["npx mcpfs-cli setup", "mcpfs add linear https://mcp.linear.app/mcp"],
+    docs: docsOrigin,
+    llmsTxt: `${docsOrigin}/llms.txt`,
+    setupGuide: `${docsOrigin}/setup.md`,
+    getStarted: ["npx mcpfs-cli setup", `mcpfs add linear https://${EXAMPLE_MCP_DOMAIN}/mcp`],
     usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
   });
 }

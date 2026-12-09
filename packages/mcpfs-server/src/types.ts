@@ -24,6 +24,33 @@ export interface OAuthClientInput {
   readonly clientSecret?: string;
 }
 
+export type PendingOAuthFlowStatus = "pending" | "ready" | "failed";
+
+export interface OAuthFlowStatusResponse {
+  readonly status: PendingOAuthFlowStatus;
+  readonly server: string;
+  readonly toolsCount?: number;
+  readonly error?: string;
+}
+
+export type ServerUpsertResult =
+  | { readonly server: PublicServerInfo; readonly sync?: SyncRecord }
+  | {
+      readonly status: "pending_auth" | "needs_client";
+      readonly server: string;
+      readonly signInUrl: string | null;
+      readonly flowId: string;
+    };
+
+export type SetOAuthClientResult =
+  | { readonly server: PublicServerInfo; readonly signInUrl: string; readonly flowId: string }
+  | {
+      readonly status: "pending_auth";
+      readonly server: string;
+      readonly signInUrl: string;
+      readonly flowId: string;
+    };
+
 export interface AuditCallEntry {
   readonly id: string;
   readonly deviceId: string;

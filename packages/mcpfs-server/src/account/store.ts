@@ -10,6 +10,7 @@ import {
   parseValidName,
   type AuditCallEntry,
   type AuditQueryOptions,
+  type PendingOAuthFlowStatus,
   type PublicServerInfo,
   type ServerConnectionStatus,
   type SyncRecord,
@@ -55,11 +56,29 @@ export interface SessionLookupRow {
 export interface OAuthFlowRow {
   [key: string]: SqlStorageValue;
   flow_hash: string;
+  flow_id: string | null;
   server_name: string;
   code_verifier: string;
   cookie_nonce_hash: string | null;
   opened: number;
   redeemed: number;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
+export interface PendingOAuthServerRow {
+  [key: string]: SqlStorageValue;
+  flow_id: string;
+  flow_hash: string | null;
+  server_name: string;
+  url: string;
+  headers_enc: string | null;
+  has_headers: number;
+  oauth_discovery_json: string | null;
+  oauth_client_enc: string | null;
+  status: string;
+  tools_count: number | null;
+  error: string | null;
   created_at_ms: number;
   expires_at_ms: number;
 }
@@ -141,6 +160,7 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       ON device_sessions (expires_at_ms);
     CREATE TABLE IF NOT EXISTS oauth_flows (
       flow_hash TEXT PRIMARY KEY,
+      flow_id TEXT,
       server_name TEXT NOT NULL,
       code_verifier TEXT NOT NULL,
       cookie_nonce_hash TEXT,
@@ -151,6 +171,25 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     );
     CREATE INDEX IF NOT EXISTS idx_oauth_flows_expires
       ON oauth_flows (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS pending_oauth_servers (
+      flow_id TEXT PRIMARY KEY,
+      flow_hash TEXT,
+      server_name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      headers_enc TEXT,
+      has_headers INTEGER NOT NULL DEFAULT 0,
+      oauth_discovery_json TEXT,
+      oauth_client_enc TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      tools_count INTEGER,
+      error TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_oauth_servers_expires
+      ON pending_oauth_servers (expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_pending_oauth_servers_name
+      ON pending_oauth_servers (server_name);
     CREATE TABLE IF NOT EXISTS call_log (
       id TEXT PRIMARY KEY,
       device_id TEXT NOT NULL,
@@ -192,6 +231,7 @@ export function ensureAccountSchema(sql: SqlStorage): void {
     "ALTER TABLE servers ADD COLUMN oauth_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE servers ADD COLUMN oauth_expires_at_ms INTEGER",
     "ALTER TABLE device_sessions ADD COLUMN allowed_servers_json TEXT",
+    "ALTER TABLE oauth_flows ADD COLUMN flow_id TEXT",
   ];
   for (const stmt of migrations) {
     try {
@@ -324,6 +364,7 @@ export function deleteServerRowAtomic(storage: DurableObjectStorage, name: strin
       return false;
     }
     sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", name);
+    sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ?", name);
     bumpAccountConfigVersion(sql);
     return true;
   });
@@ -345,13 +386,214 @@ export function readServerRow(sql: SqlStorage, name: string): ServerRow | null {
 export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRow | null {
   const rows = sql
     .exec<OAuthFlowRow>(
-      `SELECT flow_hash, server_name, code_verifier, cookie_nonce_hash,
+      `SELECT flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash,
               opened, redeemed, created_at_ms, expires_at_ms
        FROM oauth_flows WHERE flow_hash = ?`,
       flowHash,
     )
     .toArray();
   return rows[0] ?? null;
+}
+
+export function parsePendingOAuthStatus(raw: string | null | undefined): PendingOAuthFlowStatus {
+  if (raw === "ready" || raw === "failed") return raw;
+  return "pending";
+}
+
+export function insertPendingOAuthServerRow(
+  sql: SqlStorage,
+  row: {
+    readonly flowId: string;
+    readonly flowHash: string | null;
+    readonly serverName: string;
+    readonly url: string;
+    readonly headersEnc: string | null;
+    readonly hasHeaders: boolean;
+    readonly discoveryJson: string | null;
+    readonly clientEnc: string | null;
+    readonly createdAtMs: number;
+    readonly expiresAtMs: number;
+  },
+): void {
+  sql.exec(
+    `INSERT INTO pending_oauth_servers (
+       flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+       oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+       created_at_ms, expires_at_ms
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`,
+    row.flowId,
+    row.flowHash,
+    row.serverName,
+    row.url,
+    row.headersEnc,
+    row.hasHeaders ? 1 : 0,
+    row.discoveryJson,
+    row.clientEnc,
+    row.createdAtMs,
+    row.expiresAtMs,
+  );
+}
+
+export function readPendingOAuthServerByFlowId(
+  sql: SqlStorage,
+  flowId: string,
+): PendingOAuthServerRow | null {
+  const rows = sql
+    .exec<PendingOAuthServerRow>(
+      `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+              oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+              created_at_ms, expires_at_ms
+       FROM pending_oauth_servers WHERE flow_id = ?`,
+      flowId,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function readPendingOAuthServerByFlowHash(
+  sql: SqlStorage,
+  flowHash: string,
+): PendingOAuthServerRow | null {
+  const rows = sql
+    .exec<PendingOAuthServerRow>(
+      `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+              oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+              created_at_ms, expires_at_ms
+       FROM pending_oauth_servers WHERE flow_hash = ?`,
+      flowHash,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function readLatestPendingOAuthServerByName(
+  sql: SqlStorage,
+  serverName: string,
+  nowMs: number,
+): PendingOAuthServerRow | null {
+  const rows = sql
+    .exec<PendingOAuthServerRow>(
+      `SELECT flow_id, flow_hash, server_name, url, headers_enc, has_headers,
+              oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+              created_at_ms, expires_at_ms
+       FROM pending_oauth_servers
+       WHERE server_name = ? AND status = 'pending' AND expires_at_ms > ?
+       ORDER BY created_at_ms DESC
+       LIMIT 1`,
+      serverName,
+      nowMs,
+    )
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function updatePendingOAuthServerClient(
+  sql: SqlStorage,
+  params: {
+    readonly flowId: string;
+    readonly flowHash: string;
+    readonly clientEnc: string;
+    readonly expiresAtMs: number;
+  },
+): void {
+  sql.exec(
+    `UPDATE pending_oauth_servers
+     SET oauth_client_enc = ?, flow_hash = ?, status = 'pending', error = NULL, expires_at_ms = ?
+     WHERE flow_id = ?`,
+    params.clientEnc,
+    params.flowHash,
+    params.expiresAtMs,
+    params.flowId,
+  );
+}
+
+export function markPendingOAuthServerTerminal(
+  sql: SqlStorage,
+  params: {
+    readonly flowId: string;
+    readonly status: "ready" | "failed";
+    readonly toolsCount?: number;
+    readonly error?: string;
+    readonly expiresAtMs: number;
+  },
+): void {
+  sql.exec(
+    `UPDATE pending_oauth_servers
+     SET status = ?, tools_count = ?, error = ?, expires_at_ms = ?
+     WHERE flow_id = ?`,
+    params.status,
+    params.toolsCount ?? null,
+    params.error ?? null,
+    params.expiresAtMs,
+    params.flowId,
+  );
+}
+
+export function promotePendingOAuthServerAtomic(
+  storage: DurableObjectStorage,
+  params: {
+    readonly pending: PendingOAuthServerRow;
+    readonly grantEnc: string;
+    readonly expiresAtMs: number | null;
+    readonly updatedAt: string;
+  },
+): number {
+  const sql = storage.sql;
+  return storage.transactionSync(() => {
+    const nextGen = allocateNextOAuthGeneration(sql);
+    sql.exec(
+      `INSERT INTO servers (
+         name, url, headers_enc, has_headers, updated_at, status, last_error,
+         oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+         oauth_generation, oauth_expires_at_ms
+       )
+       VALUES (?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET
+         url = excluded.url,
+         headers_enc = excluded.headers_enc,
+         has_headers = excluded.has_headers,
+         updated_at = excluded.updated_at,
+         status = 'ready',
+         last_error = NULL,
+         oauth_discovery_json = excluded.oauth_discovery_json,
+         oauth_client_enc = excluded.oauth_client_enc,
+         oauth_grant_enc = excluded.oauth_grant_enc,
+         oauth_generation = excluded.oauth_generation,
+         oauth_expires_at_ms = excluded.oauth_expires_at_ms`,
+      params.pending.server_name,
+      params.pending.url,
+      params.pending.headers_enc,
+      params.pending.has_headers,
+      params.updatedAt,
+      params.pending.oauth_discovery_json,
+      params.pending.oauth_client_enc,
+      params.grantEnc,
+      nextGen,
+      params.expiresAtMs,
+    );
+    bumpAccountConfigVersion(sql);
+    return nextGen;
+  });
+}
+
+export function queryEarliestPendingOAuthExpiry(sql: SqlStorage): number | null {
+  const p = sql
+    .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM pending_oauth_servers")
+    .toArray()[0]?.min_val;
+  const f = sql
+    .exec<MinNumberRow>("SELECT MIN(expires_at_ms) AS min_val FROM oauth_flows")
+    .toArray()[0]?.min_val;
+  const pNum = typeof p === "number" ? p : null;
+  const fNum = typeof f === "number" ? f : null;
+  if (pNum === null) return fNum;
+  if (fNum === null) return pNum;
+  return Math.min(pNum, fNum);
+}
+
+export function pruneExpiredPendingOAuthRows(sql: SqlStorage, nowMs: number): void {
+  sql.exec("DELETE FROM pending_oauth_servers WHERE expires_at_ms <= ?", nowMs);
+  sql.exec("DELETE FROM oauth_flows WHERE expires_at_ms <= ?", nowMs);
 }
 
 export function readWorkspaceRows(sql: SqlStorage): WorkspaceRow[] {
