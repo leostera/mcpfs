@@ -1,5 +1,8 @@
 use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -270,6 +273,8 @@ async fn write_http_html(
 /// (such as username selection) and never blocks Tokio runtime shutdown.
 pub struct StdinLineReader {
     rx: mpsc::UnboundedReceiver<io::Result<Option<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
     eof: bool,
 }
 
@@ -281,13 +286,65 @@ impl fmt::Debug for StdinLineReader {
     }
 }
 
+impl Drop for StdinLineReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl StdinLineReader {
+    /// Spawns a cancellable stdin reader that polls fd 0 before reading so
+    /// stopping it releases the TTY cleanly before spawning child commands like sudo.
     pub fn spawn_stdin() -> Self {
-        Self::from_reader(io::BufReader::new(io::stdin()))
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut reader = io::BufReader::new(io::stdin());
+            while !stop_thread.load(Ordering::Acquire) {
+                match poll_stdin_ready(50) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+                if stop_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            rx,
+            stop,
+            handle: Some(handle),
+            eof: false,
+        }
     }
 
     pub fn from_reader<R: BufRead + Send + 'static>(mut reader: R) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             loop {
                 let mut line = String::new();
@@ -308,7 +365,20 @@ impl StdinLineReader {
                 }
             }
         });
-        Self { rx, eof: false }
+        Self {
+            rx,
+            stop,
+            handle: None,
+            eof: false,
+        }
+    }
+
+    /// Stops polling stdin and waits for the reader thread to release fd 0.
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Reads the next line, returning `Ok(None)` at EOF.
@@ -379,4 +449,22 @@ pub async fn wait_for_auth_code(
             bail!("sign-in timed out — run `mcpfs setup` to try again")
         }
     }
+}
+
+fn poll_stdin_ready(timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd points to a single valid pollfd struct for STDIN_FILENO.
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
 }

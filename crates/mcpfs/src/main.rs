@@ -526,6 +526,9 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         .await?;
     }
 
+    // Release stdin before spawning sudo or any child process that reads from the TTY.
+    stdin.stop();
+
     let AuthCompleteResponse::Authenticated {
         username,
         account_url,
