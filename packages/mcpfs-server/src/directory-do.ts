@@ -10,6 +10,7 @@ import {
   generateSixDigitCode,
   hashAuthCode,
   hashClaimToken,
+  isReservedUsername,
   MAX_VERIFY_ATTEMPTS,
   parseAuthCode,
   parseNormalizedEmail,
@@ -250,12 +251,11 @@ export class DirectoryDO extends DurableObject<Env> {
           throw new HttpError(401, "Invalid or expired sign-in code");
         }
 
-        // Single-use code: consume immediately on match.
-        this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE email = ?", email);
-
         const existingUser = this.readUserByEmail(email);
         if (existingUser) {
-          await this.reschedulePruneAlarm();
+          // Single-use code: consume immediately on match.
+          this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE email = ?", email);
+          await this.reschedulePruneAlarmBestEffort();
           return {
             status: "existing_user" as const,
             email,
@@ -267,16 +267,10 @@ export class DirectoryDO extends DurableObject<Env> {
         const claimHash = await hashClaimToken(claimToken);
         const claimExpiresAtMs = now + CLAIM_TOKEN_TTL_MS;
 
-        // Arm prune alarm BEFORE inserting the claim row.
+        // Arm prune alarm BEFORE modifying SQLite so a storage fault cannot burn
+        // the challenge without persisting the claim or leave an orphaned claim row.
         await this.armPruneAlarmFor(claimExpiresAtMs, now);
-
-        this.ctx.storage.sql.exec(
-          `INSERT INTO username_claims (claim_hash, email, expires_at_ms)
-           VALUES (?, ?, ?)`,
-          claimHash,
-          email,
-          claimExpiresAtMs,
-        );
+        this.burnChallengeAndInsertClaim(email, claimHash, claimExpiresAtMs);
 
         const suggestedUsername = this.suggestAvailableUsername(email);
         return {
@@ -324,14 +318,31 @@ export class DirectoryDO extends DurableObject<Env> {
           throw new HttpError(409, `Username "${username}" is already taken`);
         }
         if (outcome === "email_taken") {
-          await this.reschedulePruneAlarm();
+          await this.reschedulePruneAlarmBestEffort();
           throw new HttpError(409, "An account with this email already has a username");
         }
 
-        await this.reschedulePruneAlarm();
+        await this.reschedulePruneAlarmBestEffort();
         return { username, email: claimRow.email };
       }),
     );
+  }
+
+  private burnChallengeAndInsertClaim(
+    email: string,
+    claimHash: string,
+    claimExpiresAtMs: number,
+  ): void {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE email = ?", email);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO username_claims (claim_hash, email, expires_at_ms)
+         VALUES (?, ?, ?)`,
+        claimHash,
+        email,
+        claimExpiresAtMs,
+      );
+    });
   }
 
   private executeClaimTransaction(
@@ -408,13 +419,13 @@ export class DirectoryDO extends DurableObject<Env> {
 
   private suggestAvailableUsername(email: string): string {
     const base = deriveBaseUsername(email);
-    if (!this.readUserByUsername(base)) {
+    if (!isReservedUsername(base) && !this.readUserByUsername(base)) {
       return base;
     }
     const prefix = base.slice(0, 26).replace(/-+$/, "") || "user";
     for (let suffix = 2; suffix <= 20; suffix++) {
       const candidate = `${prefix}-${suffix}`;
-      if (!this.readUserByUsername(candidate)) {
+      if (!isReservedUsername(candidate) && !this.readUserByUsername(candidate)) {
         return candidate;
       }
     }
@@ -455,6 +466,14 @@ export class DirectoryDO extends DurableObject<Env> {
       await this.alarms.pruneExpiredAuth(nextAlarmAt);
     } else {
       await this.alarms.pruneExpiredAuth.cancel();
+    }
+  }
+
+  private async reschedulePruneAlarmBestEffort(): Promise<void> {
+    try {
+      await this.reschedulePruneAlarm();
+    } catch {
+      // Previously armed alarm still fires and self-cleans safely.
     }
   }
 

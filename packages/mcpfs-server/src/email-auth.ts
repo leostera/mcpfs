@@ -119,6 +119,10 @@ export function parseNormalizedEmail(raw: unknown): string {
 /**
  * Parse and validate a public username (`/^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/`).
  */
+export function isReservedUsername(username: string): boolean {
+  return RESERVED_USERNAMES.has(username.toLowerCase());
+}
+
 export function parseUsername(raw: unknown): string {
   if (typeof raw !== "string") {
     throw new HttpError(400, "Field 'username' must be a string");
@@ -442,11 +446,11 @@ export function deriveBaseUsername(email: string): string {
 
   if (cleaned.length === 0) {
     cleaned = "user";
-  } else if (cleaned.length < 3) {
+  } else if (cleaned.length < 3 || isReservedUsername(cleaned)) {
     cleaned = `${cleaned}-user`;
   }
 
-  return VALID_USERNAME_RE.test(cleaned) ? cleaned : "user1";
+  return VALID_USERNAME_RE.test(cleaned) && !isReservedUsername(cleaned) ? cleaned : "user1";
 }
 
 export function buildMagicLinkUrl(

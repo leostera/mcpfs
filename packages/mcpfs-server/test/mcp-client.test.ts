@@ -133,6 +133,13 @@ describe("McpHttpClient", () => {
         "https://mcp.example",
       ),
     ).toThrow(McpRpcError);
+    expect(() =>
+      resolveSameOriginRedirect(
+        "https://mcp.example/mcp",
+        "https://user:pass@mcp.example/steal",
+        "https://mcp.example",
+      ),
+    ).toThrow(McpRpcError);
 
     const seenUrls: string[] = [];
     const seenRedirectModes: (string | undefined)[] = [];

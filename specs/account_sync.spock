@@ -13,6 +13,7 @@ const GUARD_MONOTONIC: Bool;
 const SERIALIZE_SYNCS: Bool;
 const FOLLOWUP_ON_STALE: Bool;
 const CHECK_SECRETS_BEFORE_PUSH: Bool;
+const ATOMIC_CONFIG_MUTATION: Bool;
 
 type Version = 0..=MAX_VERSION;
 type JobState = | Idle | Syncing(Version)
@@ -25,6 +26,7 @@ struct State {
     repo_ver: Version,
     durable_pending: Bool,
     secret_leaked_to_repo: Bool,
+    untracked_server_drift: Bool,
     workers: Map<Worker, JobState>,
 }
 
@@ -38,6 +40,7 @@ impl State {
             repo_ver: 0,
             durable_pending: false,
             secret_leaked_to_repo: false,
+            untracked_server_drift: false,
             workers: { w -> Idle for w: Worker },
         }
     }
@@ -60,6 +63,18 @@ impl State {
             ..self,
             config_ver: self.config_ver + 1,
             durable_pending: true,
+        }
+    }
+
+    // Without transactionSync wrapping server mutation + config_ver bump,
+    // a storage fault between statements deletes/updates a server without
+    // advancing config_ver, leaving Artifacts HEAD permanently stale.
+    action mutate_without_version_bump_crash(self) -> State {
+        require !ATOMIC_CONFIG_MUTATION;
+        require self.synced_ver == self.config_ver;
+        Self {
+            ..self,
+            untracked_server_drift: true,
         }
     }
 
@@ -118,6 +133,7 @@ impl State {
         any {
             self.provision_core_repos(),
             self.update_servers(),
+            self.mutate_without_version_bump_crash(),
             any w: Worker {
                 any {
                     self.start_sync(w),
@@ -138,6 +154,10 @@ impl State {
 
     fn no_secrets_in_artifacts(self) -> Bool {
         !self.secret_leaked_to_repo
+    }
+
+    fn no_untracked_server_drift(self) -> Bool {
+        !self.untracked_server_drift
     }
 
     fn synced_monotonic(self, next: State) -> Bool {
@@ -163,12 +183,14 @@ model safe {
     const SERIALIZE_SYNCS = true;
     const FOLLOWUP_ON_STALE = true;
     const CHECK_SECRETS_BEFORE_PUSH = true;
+    const ATOMIC_CONFIG_MUTATION = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::synced_never_exceeds_config,
         State::core_repos_ready_when_synced,
         State::no_secrets_in_artifacts,
+        State::no_untracked_server_drift,
     ];
     step_properties = [State::synced_monotonic, State::repo_monotonic];
     properties = [State::always_converges];
@@ -209,4 +231,12 @@ model bug_secret_leak_to_artifacts {
     properties = [];
     fairness = [];
     expect = invariant(State::no_secrets_in_artifacts);
+}
+
+model bug_nonatomic_mutation_skips_version_bump {
+    ..safe;
+    const ATOMIC_CONFIG_MUTATION = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::no_untracked_server_drift);
 }

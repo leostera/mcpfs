@@ -527,6 +527,10 @@ describe("Worker email auth endpoints and /api/* O(1) device-token routing", () 
     expect(extractTenantSubdomain("127.0.0.1")).toBeNull();
     expect(() => parseUsername("api")).toThrow(HttpError);
     expect(() => parseUsername("www")).toThrow(HttpError);
+    // Derived username suggestions must never return reserved subdomains
+    expect(parseUsername(deriveBaseUsername("api@example.com"))).toBe("api-user");
+    expect(parseUsername(deriveBaseUsername("www@example.com"))).toBe("www-user");
+    expect(parseUsername(deriveBaseUsername("admin@example.com"))).toBe("admin-user");
 
     const aliceToken = generateDeviceToken("alice");
     const aliceStub = makeAccountStub({

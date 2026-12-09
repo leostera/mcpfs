@@ -363,4 +363,67 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       signInUrl: "https://alice.mcpfs.xyz/auth/mcp/start?flow=tok",
     });
   });
+
+  it("confines scoped device sessions (403 on admin mutations, filtered server/audit views)", async () => {
+    const scopedToken = generateDeviceToken("alice");
+    const stub = makeStub({
+      verifyDeviceToken: vi.fn(async () => ({
+        deviceId: "dev-sandbox",
+        deviceName: "sandbox",
+        userId: "alice",
+        allowedServers: ["github"],
+      })),
+      listServers: vi.fn(async () => ({
+        servers: [
+          { name: "github", url: "https://gh.example", hasHeaders: true, updatedAt: "2030-01-01T00:00:00Z" },
+          { name: "stripe", url: "https://st.example", hasHeaders: true, updatedAt: "2030-01-01T00:00:00Z" },
+        ],
+        lastSync: null,
+      })),
+      listAuditCalls: vi.fn(async (_q, allowed) => ({
+        calls: allowed?.includes("github")
+          ? [{ id: "1", deviceId: "dev-sandbox", server: "github", tool: "list", at: "2030-01-01T00:00:00Z", durationMs: 5, isError: false }]
+          : [],
+      })),
+    });
+    const { resolve } = makeResolver(new Map([["alice", stub]]));
+
+    // Filtered GET /api/servers only exposes allowed servers
+    const listRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/servers", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      resolve,
+    );
+    expect(listRes.status).toBe(200);
+    const listBody: unknown = await listRes.json();
+    expect(isRecord(listBody) && Array.isArray(listBody.servers) && listBody.servers.length).toBe(1);
+
+    // Admin mutations and disallowed audit queries must return 403
+    for (const [method, path, body] of [
+      ["POST", "/api/servers/stripe", { url: "https://evil.example/mcp" }],
+      ["DELETE", "/api/servers/github", undefined],
+      ["POST", "/api/servers/github/oauth-client", { clientId: "x" }],
+      ["POST", "/api/servers/github/sign-in", undefined],
+      ["POST", "/api/sync", undefined],
+      ["DELETE", "/api/sessions", undefined],
+      ["DELETE", "/api/sessions/dev-other", undefined],
+      ["GET", "/api/audit?server=stripe", undefined],
+    ] as const) {
+      const res = await handleWorkerRequest(
+        new Request(`https://alice.mcpfs.xyz${path}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${scopedToken}`,
+            ...(body ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }),
+        {},
+        resolve,
+      );
+      expect(res.status, `scoped token ${method} ${path} must be 403`).toBe(403);
+    }
+  });
 });

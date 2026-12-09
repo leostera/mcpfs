@@ -20,6 +20,7 @@ export interface AccountMetaRow {
   user_id: string;
   user_slug: string;
   config_version: number;
+  next_oauth_generation: number;
   servers_repo: string | null;
   servers_remote: string | null;
   skills_repo: string | null;
@@ -106,6 +107,7 @@ export function ensureAccountSchema(sql: SqlStorage): void {
       user_id TEXT NOT NULL,
       user_slug TEXT NOT NULL,
       config_version INTEGER NOT NULL DEFAULT 0,
+      next_oauth_generation INTEGER NOT NULL DEFAULT 0,
       servers_repo TEXT,
       servers_remote TEXT,
       skills_repo TEXT,
@@ -181,6 +183,7 @@ export function ensureAccountSchema(sql: SqlStorage): void {
 
   const migrations = [
     "ALTER TABLE account_meta ADD COLUMN self_origin TEXT",
+    "ALTER TABLE account_meta ADD COLUMN next_oauth_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE servers ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'",
     "ALTER TABLE servers ADD COLUMN last_error TEXT",
     "ALTER TABLE servers ADD COLUMN oauth_discovery_json TEXT",
@@ -202,7 +205,7 @@ export function ensureAccountSchema(sql: SqlStorage): void {
 export function readAccountMetaRow(sql: SqlStorage): AccountMetaRow | null {
   const rows = sql
     .exec<AccountMetaRow>(
-      `SELECT user_id, user_slug, config_version, servers_repo, servers_remote,
+      `SELECT user_id, user_slug, config_version, next_oauth_generation, servers_repo, servers_remote,
               skills_repo, skills_remote, self_origin, created_at
        FROM account_meta WHERE id = 1`,
     )
@@ -215,6 +218,22 @@ export function bumpAccountConfigVersion(sql: SqlStorage): number {
   return readAccountMetaRow(sql)?.config_version ?? 0;
 }
 
+/**
+ * Allocate a strictly monotonic per-account OAuth generation counter so
+ * delete + recreate of a server never reuses a prior generation number (kills ABA races).
+ */
+export function allocateNextOAuthGeneration(sql: SqlStorage): number {
+  const rows = sql
+    .exec<{ [key: string]: SqlStorageValue; next_oauth_generation: number }>(
+      `UPDATE account_meta
+       SET next_oauth_generation = next_oauth_generation + 1
+       WHERE id = 1
+       RETURNING next_oauth_generation`,
+    )
+    .toArray();
+  return rows[0]?.next_oauth_generation ?? 1;
+}
+
 export function readServerRows(sql: SqlStorage): ServerRow[] {
   return sql
     .exec<ServerRow>(
@@ -224,6 +243,90 @@ export function readServerRows(sql: SqlStorage): ServerRow[] {
        FROM servers ORDER BY name ASC`,
     )
     .toArray();
+}
+
+export function upsertServerRowAtomic(
+  storage: DurableObjectStorage,
+  params: {
+    readonly name: string;
+    readonly url: string;
+    readonly headersEnc: string | null;
+    readonly hasHeaders: boolean;
+    readonly updatedAt: string;
+    readonly nextStatus: ServerConnectionStatus;
+    readonly urlChanged: boolean;
+  },
+): void {
+  const sql = storage.sql;
+  storage.transactionSync(() => {
+    if (params.urlChanged) {
+      const nextGen = allocateNextOAuthGeneration(sql);
+      sql.exec(
+        `INSERT INTO servers (
+           name, url, headers_enc, has_headers, updated_at, status, last_error,
+           oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+           oauth_generation, oauth_expires_at_ms
+         )
+         VALUES (?, ?, ?, ?, ?, 'ready', NULL, NULL, NULL, NULL, ?, NULL)
+         ON CONFLICT(name) DO UPDATE SET
+           url = excluded.url,
+           headers_enc = excluded.headers_enc,
+           has_headers = excluded.has_headers,
+           updated_at = excluded.updated_at,
+           status = 'ready',
+           last_error = NULL,
+           oauth_discovery_json = NULL,
+           oauth_client_enc = NULL,
+           oauth_grant_enc = NULL,
+           oauth_generation = excluded.oauth_generation,
+           oauth_expires_at_ms = NULL`,
+        params.name,
+        params.url,
+        params.headersEnc,
+        params.hasHeaders ? 1 : 0,
+        params.updatedAt,
+        nextGen,
+      );
+      sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.name);
+    } else {
+      sql.exec(
+        `INSERT INTO servers (name, url, headers_enc, has_headers, updated_at, status, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(name) DO UPDATE SET
+           url = excluded.url,
+           headers_enc = excluded.headers_enc,
+           has_headers = excluded.has_headers,
+           updated_at = excluded.updated_at,
+           status = excluded.status,
+           last_error = NULL`,
+        params.name,
+        params.url,
+        params.headersEnc,
+        params.hasHeaders ? 1 : 0,
+        params.updatedAt,
+        params.nextStatus,
+      );
+    }
+    bumpAccountConfigVersion(sql);
+  });
+}
+
+export function deleteServerRowAtomic(storage: DurableObjectStorage, name: string): boolean {
+  const sql = storage.sql;
+  return storage.transactionSync(() => {
+    const rows = sql
+      .exec<{ [key: string]: SqlStorageValue; name: string }>(
+        "DELETE FROM servers WHERE name = ? RETURNING name",
+        name,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return false;
+    }
+    sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", name);
+    bumpAccountConfigVersion(sql);
+    return true;
+  });
 }
 
 export function readServerRow(sql: SqlStorage, name: string): ServerRow | null {
@@ -301,7 +404,14 @@ export function writeSyncStateRow(sql: SqlStorage, record: SyncRecord): void {
   );
 }
 
-export function queryAuditCalls(sql: SqlStorage, query: AuditQueryOptions): AuditCallEntry[] {
+export function queryAuditCalls(
+  sql: SqlStorage,
+  query: AuditQueryOptions,
+  allowedServers?: readonly string[],
+): AuditCallEntry[] {
+  if (allowedServers !== undefined && allowedServers.length === 0) {
+    return [];
+  }
   const clauses: string[] = [];
   const bindings: SqlStorageValue[] = [];
   if (query.beforeMs !== undefined) {
@@ -315,6 +425,11 @@ export function queryAuditCalls(sql: SqlStorage, query: AuditQueryOptions): Audi
   if (query.deviceId !== undefined) {
     clauses.push("device_id = ?");
     bindings.push(query.deviceId);
+  }
+  if (allowedServers !== undefined) {
+    const placeholders = allowedServers.map(() => "?").join(", ");
+    clauses.push(`server IN (${placeholders})`);
+    bindings.push(...allowedServers);
   }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = sql

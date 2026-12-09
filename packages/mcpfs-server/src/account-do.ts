@@ -10,9 +10,11 @@ import {
 } from "durability";
 import type { ControlPlaneAuthEnv } from "./auth";
 import {
+  allocateNextOAuthGeneration,
   bumpAccountConfigVersion,
   decryptStoredOAuthClient,
   decryptStoredOAuthGrant,
+  deleteServerRowAtomic,
   ensureAccountSchema,
   markServerNeedsSignInRow,
   normalizeAllowedServers,
@@ -30,6 +32,7 @@ import {
   readSyncStateRow,
   readWorkspaceRows,
   requirePublicServerInfo,
+  upsertServerRowAtomic,
   writeSyncStateRow,
   type AccountMetaRow,
   type ServerRow,
@@ -171,6 +174,7 @@ export class AccountDO extends DurableObject<Env> {
   private readonly syncLock = new AsyncMutex();
   private readonly repoInitLock = new AsyncMutex();
   private readonly sessionLock = new AsyncMutex();
+  private readonly auditLock = new AsyncMutex();
   private readonly rpcLimiter = new DeviceConcurrencyLimiter(MAX_CONCURRENT_RPC_PER_DEVICE);
   private readonly refreshing = new Map<string, Promise<OAuthGrant | null>>();
   private readonly ops: InstanceType<
@@ -230,6 +234,9 @@ export class AccountDO extends DurableObject<Env> {
 
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
+      // Only reconcile maintenance alarms if the physical DO alarm is absent.
+      // Calling setAlarm() during an alarm wakeup when an alarm is already active
+      // cancels the in-flight alarm handler in workerd.
       if ((await this.ctx.storage.getAlarm()) === null) {
         await this.rescheduleMaintenanceAlarms("all");
       }
@@ -329,7 +336,11 @@ export class AccountDO extends DurableObject<Env> {
         if (rows.length === 0) {
           throw new HttpError(404, `Unknown device session "${deviceId}"`);
         }
-        await this.rescheduleMaintenanceAlarms("sessions");
+        try {
+          await this.rescheduleMaintenanceAlarms("sessions");
+        } catch {
+          // Previously armed earlier alarm still fires and self-cleans safely.
+        }
         return { revoked: true as const, deviceId };
       }),
     );
@@ -424,24 +435,32 @@ export class AccountDO extends DurableObject<Env> {
         });
       }
 
+      const existing = readServerRow(this.ctx.storage.sql, name);
+      const urlChanged = existing !== null && existing.url !== input.url;
+      const nextStatus: ServerConnectionStatus =
+        existing !== null && !urlChanged && !input.sync && !hasHeaders
+          ? parseServerStatus(existing.status)
+          : "ready";
       const updatedAt = new Date().toISOString();
-      this.ctx.storage.sql.exec(
-        `INSERT INTO servers (name, url, headers_enc, has_headers, updated_at, status, last_error)
-         VALUES (?, ?, ?, ?, ?, 'ready', NULL)
-         ON CONFLICT(name) DO UPDATE SET
-           url = excluded.url,
-           headers_enc = excluded.headers_enc,
-           has_headers = excluded.has_headers,
-           updated_at = excluded.updated_at,
-           status = 'ready',
-           last_error = NULL`,
+
+      // Atomically persist server config (wiping OAuth credentials & advancing
+      // oauth_generation when URL changes) and bump config_version.
+      upsertServerRowAtomic(this.ctx.storage, {
         name,
-        input.url,
+        url: input.url,
         headersEnc,
-        hasHeaders ? 1 : 0,
+        hasHeaders,
         updatedAt,
-      );
-      bumpAccountConfigVersion(this.ctx.storage.sql);
+        nextStatus,
+        urlChanged,
+      });
+      if (urlChanged) {
+        try {
+          await this.rescheduleMaintenanceAlarms("oauth");
+        } catch {
+          // Existing alarm will self-clean safely.
+        }
+      }
 
       if (!input.sync) {
         return { server: requirePublicServerInfo(this.ctx.storage.sql, name) };
@@ -481,18 +500,16 @@ export class AccountDO extends DurableObject<Env> {
       const name = parseValidName(rawName, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
 
-      const rows = this.ctx.storage.sql
-        .exec<{ [key: string]: SqlStorageValue; name: string }>(
-          "DELETE FROM servers WHERE name = ? RETURNING name",
-          name,
-        )
-        .toArray();
-      if (rows.length === 0) {
+      // Atomically delete server + pending OAuth flows and bump config_version so a
+      // storage fault can never leave a deleted server lingering in Artifacts HEAD.
+      if (!deleteServerRowAtomic(this.ctx.storage, name)) {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
-      this.ctx.storage.sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", name);
-      bumpAccountConfigVersion(this.ctx.storage.sql);
-      await this.rescheduleMaintenanceAlarms("oauth");
+      try {
+        await this.rescheduleMaintenanceAlarms("oauth");
+      } catch {
+        // Previously armed earlier alarm still fires and self-cleans safely.
+      }
 
       const sync = await this.syncLock.runExclusive(() =>
         this.executeSyncSerialized(userId, selfOrigin),
@@ -688,26 +705,38 @@ export class AccountDO extends DurableObject<Env> {
         masterKeyMaterial: masterKey,
       });
 
-      const updatedRows = this.ctx.storage.sql
-        .exec<{ [key: string]: SqlStorageValue; oauth_generation: number }>(
+      // Arm the proactive refresh alarm BEFORE persisting the grant so a storage
+      // fault cannot leave an expiring OAuth grant without a scheduled refresh.
+      if (grant.expiresAtMs !== null) {
+        const prevEarliest = queryEarliestOAuthExpiry(this.ctx.storage.sql);
+        const targetExpiry = computeEarliestPruneTarget(prevEarliest, grant.expiresAtMs);
+        const alarmAt = computeNextOAuthRefreshAlarmTime(targetExpiry, now);
+        if (alarmAt !== null) {
+          await this.alarms.refreshOAuthGrants(alarmAt);
+        }
+      }
+
+      const generation = this.ctx.storage.transactionSync(() => {
+        const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
+        this.ctx.storage.sql.exec(
           `UPDATE servers
            SET oauth_grant_enc = ?,
                oauth_expires_at_ms = ?,
-               oauth_generation = oauth_generation + 1,
+               oauth_generation = ?,
                status = 'ready',
                last_error = NULL,
                updated_at = ?
-           WHERE name = ?
-           RETURNING oauth_generation`,
+           WHERE name = ?`,
           grantEnc,
           grant.expiresAtMs,
+          nextGen,
           new Date(now).toISOString(),
           row.name,
-        )
-        .toArray();
-      const generation = updatedRows[0]?.oauth_generation ?? row.oauth_generation + 1;
+        );
+        bumpAccountConfigVersion(this.ctx.storage.sql);
+        return nextGen;
+      });
 
-      await this.rescheduleMaintenanceAlarms("oauth");
       return { serverName: row.name, generation };
     });
   }
@@ -877,8 +906,11 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
-  async listAuditCalls(query: AuditQueryOptions): Promise<{ calls: AuditCallEntry[] }> {
-    return { calls: queryAuditCalls(this.ctx.storage.sql, query) };
+  async listAuditCalls(
+    query: AuditQueryOptions,
+    allowedServers?: readonly string[],
+  ): Promise<{ calls: AuditCallEntry[] }> {
+    return { calls: queryAuditCalls(this.ctx.storage.sql, query, allowedServers) };
   }
 
   private async executeAuditedRpc(
@@ -907,22 +939,33 @@ export class AccountDO extends DurableObject<Env> {
       isError = true;
       throw err;
     } finally {
-      const prevEarliest = queryEarliestCallLogAt(this.ctx.storage.sql);
-      this.ctx.storage.sql.exec(
-        `INSERT INTO call_log (id, device_id, server, tool, at, at_ms, duration_ms, is_error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        crypto.randomUUID(),
-        deviceId,
-        input.server,
-        input.tool,
-        new Date(startMs).toISOString(),
-        startMs,
-        Math.max(0, Date.now() - startMs),
-        isError ? 1 : 0,
-      );
-      if (prevEarliest === null) {
-        await this.rescheduleMaintenanceAlarms("audit");
-      }
+      const durationMs = Math.max(0, Date.now() - startMs);
+      await this.auditLock.runExclusive(async () => {
+        const now = Date.now();
+        // Arm the 30-day retention prune alarm BEFORE inserting the call_log row
+        // so a storage fault cannot leave audit entries permanently unpruned.
+        const prevEarliest = queryEarliestCallLogAt(this.ctx.storage.sql);
+        const targetRetention = computeEarliestPruneTarget(
+          prevEarliest !== null ? prevEarliest + CALL_LOG_RETENTION_MS : null,
+          startMs + CALL_LOG_RETENTION_MS,
+        );
+        const alarmAt = computeNextPruneAlarmTime(targetRetention, now);
+        if (alarmAt !== null) {
+          await this.alarms.pruneCallLog(alarmAt);
+        }
+        this.ctx.storage.sql.exec(
+          `INSERT INTO call_log (id, device_id, server, tool, at, at_ms, duration_ms, is_error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          crypto.randomUUID(),
+          deviceId,
+          input.server,
+          input.tool,
+          new Date(startMs).toISOString(),
+          startMs,
+          durationMs,
+          isError ? 1 : 0,
+        );
+      });
     }
   }
 
@@ -993,12 +1036,28 @@ export class AccountDO extends DurableObject<Env> {
     authErr: McpAuthRequiredError,
     redactionPatterns: readonly string[],
   ): Promise<McpToolCallResult> {
-    if (targetRow.oauth_grant_enc) {
-      const renewed = await this.renewOAuthGrant(userId, targetRow, selfOrigin, true);
+    // Re-read current server state: if a newer OAuth sign-in or URL change already
+    // advanced oauth_generation while this RPC was in flight, never downgrade it.
+    const latestRow = readServerRow(this.ctx.storage.sql, targetRow.name);
+    if (!latestRow) {
+      throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
+    }
+    if (latestRow.oauth_generation > targetRow.oauth_generation) {
+      throw new HttpError(
+        401,
+        `MCP server "${targetRow.name}" credentials rotated during request; retry`,
+        undefined,
+        "credentials_rotated",
+        { server: targetRow.name },
+      );
+    }
+
+    if (latestRow.oauth_grant_enc) {
+      const renewed = await this.renewOAuthGrant(userId, latestRow, selfOrigin, true);
       if (renewed) {
         const retryServer: UpstreamServerConfig = {
-          name: targetRow.name,
-          url: targetRow.url,
+          name: latestRow.name,
+          url: latestRow.url,
           headers: { Authorization: `Bearer ${renewed.accessToken}` },
         };
         const retryPatterns = collectRedactionPatterns(
@@ -1019,8 +1078,8 @@ export class AccountDO extends DurableObject<Env> {
 
     markServerNeedsSignInRow(
       this.ctx.storage.sql,
-      targetRow.name,
-      targetRow.oauth_generation,
+      latestRow.name,
+      latestRow.oauth_generation,
       "Upstream MCP server returned HTTP 401 Unauthorized",
     );
     let prep: { status: ServerConnectionStatus; signInUrl: string | null } = {
@@ -1032,9 +1091,10 @@ export class AccountDO extends DurableObject<Env> {
         this.ctx.storage.sql,
         this.env,
         userId,
-        targetRow.name,
+        latestRow.name,
         selfOrigin,
         authErr.wwwAuthenticate,
+        latestRow.oauth_generation,
       );
     } catch (err) {
       if (!(err instanceof OAuthError)) {
@@ -1042,8 +1102,8 @@ export class AccountDO extends DurableObject<Env> {
       }
     }
     const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
-    throw new HttpError(401, `MCP server "${targetRow.name}" requires sign-in`, undefined, code, {
-      server: targetRow.name,
+    throw new HttpError(401, `MCP server "${latestRow.name}" requires sign-in`, undefined, code, {
+      server: latestRow.name,
       ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
     });
   }
@@ -1340,27 +1400,30 @@ export class AccountDO extends DurableObject<Env> {
         }),
       ]);
 
-      this.ctx.storage.sql.exec(
-        `UPDATE account_meta
-         SET servers_repo = ?, servers_remote = ?, skills_repo = ?, skills_remote = ?
-         WHERE id = 1`,
-        serversRepo,
-        serversSeeded.remote,
-        skillsRepo,
-        skillsSeeded.remote,
-      );
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE account_meta
+           SET servers_repo = ?, servers_remote = ?, skills_repo = ?, skills_remote = ?
+           WHERE id = 1`,
+          serversRepo,
+          serversSeeded.remote,
+          skillsRepo,
+          skillsSeeded.remote,
+        );
 
-      if (!readSyncStateRow(this.ctx.storage.sql)) {
-        writeSyncStateRow(this.ctx.storage.sql, {
-          repo: serversRepo,
-          remote: serversSeeded.remote,
-          commit: serversSeeded.commit,
-          configVersion: meta.config_version,
-          changed: serversSeeded.created,
-          syncedAt: new Date().toISOString(),
-          summary: emptyProjection.summary,
-        });
-      }
+        if (!readSyncStateRow(this.ctx.storage.sql)) {
+          // Empty seed projection only represents configVersion 0, never any already-saved servers.
+          writeSyncStateRow(this.ctx.storage.sql, {
+            repo: serversRepo,
+            remote: serversSeeded.remote,
+            commit: serversSeeded.commit,
+            configVersion: 0,
+            changed: serversSeeded.created,
+            syncedAt: new Date().toISOString(),
+            summary: emptyProjection.summary,
+          });
+        }
+      });
 
       return {
         serversRepo,
@@ -1475,21 +1538,24 @@ async function prepareOAuthForServerRow(
   serverName: string,
   selfOrigin: string,
   wwwAuthenticate: string | null,
+  expectedGeneration?: number,
 ): Promise<{ status: ServerConnectionStatus; signInUrl: string | null }> {
   const row = readServerRow(sql, serverName);
   if (!row) {
     throw new HttpError(404, `Unknown MCP server "${serverName}"`);
   }
+  const guardGen = expectedGeneration ?? row.oauth_generation;
 
   const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(env));
   let discovery = parseStoredDiscovery(row.oauth_discovery_json);
   if (!discovery) {
     discovery = await discoverOAuthMetadata(row.url, wwwAuthenticate, oauthFetch);
     sql.exec(
-      "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ?",
+      "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
       JSON.stringify(discovery),
       new Date().toISOString(),
       serverName,
+      guardGen,
     );
   }
 
@@ -1510,10 +1576,11 @@ async function prepareOAuthForServerRow(
         masterKeyMaterial: masterKey,
       });
       sql.exec(
-        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ?",
+        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
         clientEnc,
         new Date().toISOString(),
         serverName,
+        guardGen,
       );
       hasClient = true;
     }
@@ -1521,18 +1588,22 @@ async function prepareOAuthForServerRow(
 
   if (!hasClient) {
     sql.exec(
-      `UPDATE servers SET status = 'needs_client', last_error = ?, updated_at = ? WHERE name = ?`,
+      `UPDATE servers SET status = 'needs_client', last_error = ?, updated_at = ?
+       WHERE name = ? AND oauth_generation = ?`,
       "Server does not support Dynamic Client Registration; register an OAuth client ID",
       new Date().toISOString(),
       serverName,
+      guardGen,
     );
     return { status: "needs_client", signInUrl: null };
   }
 
   sql.exec(
-    `UPDATE servers SET status = 'needs_sign_in', last_error = NULL, updated_at = ? WHERE name = ?`,
+    `UPDATE servers SET status = 'needs_sign_in', last_error = NULL, updated_at = ?
+     WHERE name = ? AND oauth_generation = ?`,
     new Date().toISOString(),
     serverName,
+    guardGen,
   );
   const signInUrl = await createOAuthFlowLinkRow(sql, userId, serverName, selfOrigin);
   return { status: "needs_sign_in", signInUrl };

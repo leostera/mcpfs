@@ -730,6 +730,9 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
 
   test("real AccountDO OAuth 2.1, sealed flow cookie CSRF, device allowlist & metadata-only audit conform to specs/mcp_oauth_and_audit.spock", async () => {
     const trace = createTrace({
+      host: "HostA",
+      grant_host: "HostA",
+      has_grant: false,
       status: "NeedsClient",
       oauth_generation: 0,
       active_grant_gen: 0,
@@ -739,6 +742,7 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       csrf_bypass: false,
       redirect_leak: false,
       scope_bypass: false,
+      stale_401_downgrade: false,
       audit_entries: 0,
       audit_has_payload: false,
     });
@@ -795,9 +799,12 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
     const srvList = Array.isArray(serversAfter.servers) ? serversAfter.servers : [];
     const oauthSrv = srvList.find((s) => isRecord(s) && s.name === "oauth-srv");
     expect(isRecord(oauthSrv) && oauthSrv.status).toBe("ready");
-    expect(isRecord(oauthSrv) && oauthSrv.oauthGeneration).toBe(1);
+    const gen1 = isRecord(oauthSrv) && typeof oauthSrv.oauthGeneration === "number" ? oauthSrv.oauthGeneration : 0;
+    expect(gen1).toBeGreaterThanOrEqual(1);
     expect(isRecord(oauthSrv) && oauthSrv.hasOAuth).toBe(true);
     trace.step("complete_oauth_flow", {
+      grant_host: "HostA",
+      has_grant: true,
       status: "Ready",
       oauth_generation: 1,
       active_grant_gen: 1,
@@ -847,7 +854,46 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       audit_entries: 2,
     });
 
-    // 9. GET /api/audit returns metadata-only records (zero arguments/results)
+    // 9. Scoped device cannot mutate server configs, revoke sessions, or query disallowed audit logs
+    const scopedAdminMutate = await rawFetch("/api/servers/other-srv", {
+      method: "POST",
+      headers: bearerHeaders(scopedToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ url: "https://evil.example/mcp", sync: false }),
+    });
+    expect(scopedAdminMutate.status).toBe(403);
+    const scopedRevoke = await rawFetch("/api/sessions", {
+      method: "DELETE",
+      headers: bearerHeaders(scopedToken),
+    });
+    expect(scopedRevoke.status).toBe(403);
+    const scopedDisallowedAudit = await rawFetch("/api/audit?server=other-srv", {
+      headers: bearerHeaders(scopedToken),
+    });
+    expect(scopedDisallowedAudit.status).toBe(403);
+    trace.step("scoped_device_admin_mutation", { scope_bypass: false });
+
+    // 10. Changing server URL wipes stored OAuth credentials and advances oauth_generation
+    const urlChanged = await jsonFetch("/api/servers/oauth-srv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "https://different-host.example/mcp", sync: false }),
+    });
+    expect(isRecord(urlChanged.server) && urlChanged.server.hasOAuth).toBe(false);
+    const gen2 =
+      isRecord(urlChanged.server) && typeof urlChanged.server.oauthGeneration === "number"
+        ? urlChanged.server.oauthGeneration
+        : 0;
+    expect(gen2).toBeGreaterThan(gen1);
+    trace.step("change_server_url", {
+      host: "HostB",
+      has_grant: false,
+      status: "NeedsClient",
+      oauth_generation: 2,
+      active_grant_gen: 2,
+      flow: "NoFlow",
+    });
+
+    // 11. GET /api/audit returns metadata-only records (zero arguments/results)
     const audit = await jsonFetch(`/api/audit?deviceId=${encodeURIComponent(scopedDeviceId)}`);
     const calls = Array.isArray(audit.calls) ? audit.calls : [];
     expect(calls).toHaveLength(2);

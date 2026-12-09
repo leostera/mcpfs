@@ -33,5 +33,7 @@ deny = [
   "require-cookie-verification-on-oauth-callback",
   "require-generation-guard-on-oauth-refresh",
   "require-subdomain-guard-on-device-auth",
+  "require-generation-guard-on-oauth-prepare",
+  "require-unscoped-device-on-admin-routes",
 ]
 off = []

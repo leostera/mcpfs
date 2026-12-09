@@ -55,6 +55,12 @@ export function resolveSameOriginRedirect(
       `Refused cross-origin redirect from ${allowedOrigin} to ${nextUrl.origin}; credentials are never forwarded across origins`,
     );
   }
+  if (nextUrl.username !== "" || nextUrl.password !== "") {
+    throw new McpRpcError(
+      -32000,
+      "Refused upstream MCP redirect containing embedded URL credentials",
+    );
+  }
   return nextUrl.toString();
 }
 

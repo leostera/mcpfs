@@ -209,12 +209,27 @@ async function tryHandleApiRoutes(
   }
   if (url.pathname === "/api/bootstrap" && request.method === "GET") {
     const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
-    return Response.json(unwrapDoResult(await auth.stub.bootstrap(auth.userId)));
+    const payload = unwrapDoResult(await auth.stub.bootstrap(auth.userId));
+    if (auth.allowedServers !== undefined) {
+      const allowed = new Set(auth.allowedServers);
+      return Response.json({
+        ...payload,
+        servers: payload.servers.filter((srv) => allowed.has(srv.name)),
+      });
+    }
+    return Response.json(payload);
   }
   if (url.pathname === "/api/audit" && request.method === "GET") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
     const query = parseAuditQuery(url.searchParams);
-    return Response.json(await auth.stub.listAuditCalls(query));
+    if (
+      auth.allowedServers !== undefined &&
+      query.server !== undefined &&
+      !auth.allowedServers.includes(query.server)
+    ) {
+      throw new HttpError(403, `Device session is not allowed to view audit logs for server "${query.server}"`);
+    }
+    return Response.json(await auth.stub.listAuditCalls(query, auth.allowedServers));
   }
   if (url.pathname === "/api/rpc" && request.method === "POST") {
     const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
@@ -278,13 +293,22 @@ async function tryHandleServerRoutes(
 ): Promise<Response | null> {
   if (url.pathname === "/api/servers" && request.method === "GET") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
-    return Response.json(await auth.stub.listServers());
+    const res = await auth.stub.listServers();
+    if (auth.allowedServers !== undefined) {
+      const allowed = new Set(auth.allowedServers);
+      return Response.json({
+        ...res,
+        servers: res.servers.filter((srv) => allowed.has(srv.name)),
+      });
+    }
+    return Response.json(res);
   }
 
   const oauthClientMatch = /^\/api\/servers\/([^/]+)\/oauth-client$/.exec(url.pathname);
   if (oauthClientMatch && request.method === "POST") {
     const serverName = parseServerPathParam(oauthClientMatch[1]);
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     const input = parseOAuthClientInput(await readJsonBody(request));
     return Response.json(
       unwrapDoResult(await auth.stub.setServerOAuthClient(auth.userId, serverName, input, url.origin)),
@@ -295,6 +319,7 @@ async function tryHandleServerRoutes(
   if (signInMatch && request.method === "POST") {
     const serverName = parseServerPathParam(signInMatch[1]);
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(await auth.stub.prepareServerSignIn(auth.userId, serverName, url.origin)),
     );
@@ -306,11 +331,13 @@ async function tryHandleServerRoutes(
 
   if (request.method === "POST") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     const input = parseServerUpsertInput(serverName, await readJsonBody(request));
     return Response.json(unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin)));
   }
   if (request.method === "DELETE") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(await auth.stub.deleteServer(auth.userId, serverName, url.origin)),
     );
@@ -326,6 +353,7 @@ async function tryHandleSyncRoutes(
 ): Promise<Response | null> {
   if (url.pathname === "/api/sync" && request.method === "POST") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     if (url.searchParams.get("async") === "1") {
       const idempotencyKey = request.headers.get("Idempotency-Key") ?? undefined;
       const enqueued = unwrapDoResult(
@@ -383,6 +411,7 @@ async function tryHandleSessionRoutes(
 ): Promise<Response | null> {
   if (url.pathname === "/api/sessions" && request.method === "DELETE") {
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     return Response.json(await auth.stub.revokeAllSessions());
   }
 
@@ -392,6 +421,7 @@ async function tryHandleSessionRoutes(
     if (!rawDeviceId) throw new HttpError(400, "Missing device id");
     const deviceId = decodePathParam(rawDeviceId, "device id");
     const auth = await authenticateDeviceOrControlPlane(request, authEnv, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
     return Response.json(unwrapDoResult(await auth.stub.revokeSession(deviceId)));
   }
   return null;
@@ -656,6 +686,17 @@ async function deliverAuthEmail(
     }
     const detail = err instanceof Error ? err.message : String(err);
     console.warn(`[mcpfs auth] local email send failed; using loopback devCode (${detail})`);
+  }
+}
+
+function assertUnscopedDeviceSession(auth: AuthenticatedContext): void {
+  if (auth.allowedServers !== undefined) {
+    throw new HttpError(
+      403,
+      "Scoped device session is not allowed to perform administrative actions",
+      undefined,
+      "scoped_session_forbidden",
+    );
   }
 }
 

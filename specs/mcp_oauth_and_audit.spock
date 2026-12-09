@@ -1,29 +1,40 @@
 // Formal specification of mcpfs v2 upstream MCP OAuth 2.1, no-credential-redirect,
-// per-device server allowlist scoping, and metadata-only audit logging:
-// 1. Monotonic OAuth grant generation: every completed sign-in increments
-//    oauth_generation; an in-flight refresh for generation g may only land if
-//    oauth_generation == g (never overwriting a newer sign-in).
-// 2. Sealed state + browser flow cookie CSRF guard: /auth/mcp/callback rejects
+// per-device server allowlist scoping, URL-change credential isolation, and
+// metadata-only audit logging:
+// 1. Monotonic OAuth grant generation: every completed sign-in (and URL change)
+//    strictly advances oauth_generation; an in-flight refresh or stale 401 from
+//    generation g may never overwrite or downgrade a newer generation > g.
+// 2. URL-change credential isolation: changing a server's URL wipes any stored
+//    OAuth grant/client/discovery and advances oauth_generation so credentials
+//    from host A are never forwarded to host B.
+// 3. Sealed state + browser flow cookie CSRF guard: /auth/mcp/callback rejects
 //    any callback without a matching browser flow cookie nonce hash.
-// 3. No-credential-redirect guard: upstream MCP fetches use redirect: "manual"
+// 4. No-credential-redirect guard: upstream MCP fetches use redirect: "manual"
 //    and refuse to forward credentials to any different origin.
-// 4. Per-device server allowlist & metadata-only audit log: scoped device
-//    sessions receive 403 on disallowed servers, and call_log records metadata
-//    only (zero arguments or results).
+// 5. Per-device server allowlist & least-privilege confinement: scoped device
+//    sessions receive 403 on disallowed servers AND on admin mutations, and
+//    call_log records metadata only (zero arguments or results).
 
 const MAX_GEN: Int;
 const GUARD_REFRESH_GENERATION: Bool;
+const GUARD_STALE_401_GENERATION: Bool;
+const WIPE_OAUTH_ON_URL_CHANGE: Bool;
 const VERIFY_FLOW_COOKIE: Bool;
 const REFUSE_CROSS_ORIGIN_REDIRECT: Bool;
 const ENFORCE_SERVER_ALLOWLIST: Bool;
+const BLOCK_SCOPED_ADMIN_MUTATIONS: Bool;
 
 type Gen = 0..=MAX_GEN;
 type ConnStatus = | NeedsClient | NeedsSignIn | Ready
 type FlowState = | NoFlow | Opened | Redeemed
 type RefreshState = | Idle | InFlight(Gen)
 type DeviceScope = | ServerAOnly | AllServers
+type ServerHost = | HostA | HostB
 
 struct State {
+    host: ServerHost,
+    grant_host: ServerHost,
+    has_grant: Bool,
     status: ConnStatus,
     oauth_generation: Gen,
     active_grant_gen: Gen,
@@ -33,6 +44,7 @@ struct State {
     csrf_bypass: Bool,
     redirect_leak: Bool,
     scope_bypass: Bool,
+    stale_401_downgrade: Bool,
     audit_entries: 0..=4,
     audit_has_payload: Bool,
 }
@@ -40,6 +52,9 @@ struct State {
 impl State {
     action init() -> State {
         State {
+            host: HostA,
+            grant_host: HostA,
+            has_grant: false,
             status: NeedsClient,
             oauth_generation: 0,
             active_grant_gen: 0,
@@ -49,6 +64,7 @@ impl State {
             csrf_bypass: false,
             redirect_leak: false,
             scope_bypass: false,
+            stale_401_downgrade: false,
             audit_entries: 0,
             audit_has_payload: false,
         }
@@ -83,6 +99,8 @@ impl State {
             let next_gen = self.oauth_generation + 1;
             Self {
                 ..self,
+                grant_host: self.host,
+                has_grant: true,
                 status: Ready,
                 oauth_generation: next_gen,
                 active_grant_gen: next_gen,
@@ -99,6 +117,8 @@ impl State {
         let next_gen = self.oauth_generation + 1;
         Self {
             ..self,
+            grant_host: self.host,
+            has_grant: true,
             status: Ready,
             oauth_generation: next_gen,
             active_grant_gen: next_gen,
@@ -109,6 +129,7 @@ impl State {
     // Proactive refresh alarm starts renewing the current grant generation.
     action begin_refresh(self) -> State {
         require self.status == Ready;
+        require self.has_grant;
         require self.refresh == Idle;
         Self {
             ..self,
@@ -120,14 +141,14 @@ impl State {
     action finish_refresh(self) -> State {
         require let InFlight(g) = self.refresh;
         if GUARD_REFRESH_GENERATION {
-            if g == self.oauth_generation {
+            if g == self.oauth_generation && self.has_grant {
                 Self {
                     ..self,
                     active_grant_gen: g,
                     refresh: Idle,
                 }
             } else {
-                // Stale refresh discarded because a newer sign-in already advanced oauth_generation.
+                // Stale refresh discarded because a newer sign-in or URL change advanced oauth_generation.
                 Self {
                     ..self,
                     refresh: Idle,
@@ -138,6 +159,45 @@ impl State {
                 ..self,
                 active_grant_gen: g,
                 refresh: Idle,
+            }
+        }
+    }
+
+    // Stale RPC using an older generation (< oauth_generation) receives HTTP 401 after a newer sign-in landed.
+    action stale_401_arrives(self) -> State {
+        require self.status == Ready;
+        require self.oauth_generation >= 2;
+        if GUARD_STALE_401_GENERATION {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                status: NeedsSignIn,
+                stale_401_downgrade: true,
+            }
+        }
+    }
+
+    // Owner updates the server URL from HostA to HostB via POST /api/servers/:name.
+    action change_server_url(self) -> State {
+        require self.host == HostA;
+        require self.has_grant;
+        require self.oauth_generation < MAX_GEN;
+        if WIPE_OAUTH_ON_URL_CHANGE {
+            let next_gen = self.oauth_generation + 1;
+            Self {
+                ..self,
+                host: HostB,
+                has_grant: false,
+                status: NeedsClient,
+                oauth_generation: next_gen,
+                active_grant_gen: next_gen,
+                flow: NoFlow,
+            }
+        } else {
+            Self {
+                ..self,
+                host: HostB,
             }
         }
     }
@@ -183,6 +243,19 @@ impl State {
         }
     }
 
+    // Scoped device (ServerAOnly) attempts an admin mutation (POST/DELETE /api/servers/* or /api/sessions*).
+    action scoped_device_admin_mutation(self) -> State {
+        require self.device_scope == ServerAOnly;
+        if BLOCK_SCOPED_ADMIN_MUTATIONS {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                scope_bypass: true,
+            }
+        }
+    }
+
     action next(self) -> State {
         any {
             self.register_client(),
@@ -191,14 +264,25 @@ impl State {
             self.complete_oauth_flow(),
             self.begin_refresh(),
             self.finish_refresh(),
+            self.stale_401_arrives(),
+            self.change_server_url(),
             self.upstream_cross_origin_redirect(),
             self.rpc_allowed_server(),
             self.rpc_disallowed_server(),
+            self.scoped_device_admin_mutation(),
         }
     }
 
     fn no_stale_refresh_overwrite(self) -> Bool {
         self.status != Ready || self.active_grant_gen == self.oauth_generation
+    }
+
+    fn no_stale_401_downgrade(self) -> Bool {
+        !self.stale_401_downgrade
+    }
+
+    fn no_oauth_grant_after_url_change(self) -> Bool {
+        !self.has_grant || self.grant_host == self.host
     }
 
     fn no_csrf_grant(self) -> Bool {
@@ -223,15 +307,20 @@ impl State {
 }
 
 model safe {
-    const MAX_GEN = 2;
+    const MAX_GEN = 3;
     const GUARD_REFRESH_GENERATION = true;
+    const GUARD_STALE_401_GENERATION = true;
+    const WIPE_OAUTH_ON_URL_CHANGE = true;
     const VERIFY_FLOW_COOKIE = true;
     const REFUSE_CROSS_ORIGIN_REDIRECT = true;
     const ENFORCE_SERVER_ALLOWLIST = true;
+    const BLOCK_SCOPED_ADMIN_MUTATIONS = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::no_stale_refresh_overwrite,
+        State::no_stale_401_downgrade,
+        State::no_oauth_grant_after_url_change,
         State::no_csrf_grant,
         State::no_credential_redirect_leak,
         State::device_scope_enforced,
@@ -245,6 +334,18 @@ model bug_stale_refresh_overwrite {
     ..safe;
     const GUARD_REFRESH_GENERATION = false;
     expect = invariant(State::no_stale_refresh_overwrite);
+}
+
+model bug_stale_401_clobbers_new_gen {
+    ..safe;
+    const GUARD_STALE_401_GENERATION = false;
+    expect = invariant(State::no_stale_401_downgrade);
+}
+
+model bug_url_change_keeps_oauth_grant {
+    ..safe;
+    const WIPE_OAUTH_ON_URL_CHANGE = false;
+    expect = invariant(State::no_oauth_grant_after_url_change);
 }
 
 model bug_csrf_cookie_skipped {
@@ -262,5 +363,11 @@ model bug_cross_origin_redirect_leak {
 model bug_allowlist_bypass {
     ..safe;
     const ENFORCE_SERVER_ALLOWLIST = false;
+    expect = invariant(State::device_scope_enforced);
+}
+
+model bug_scoped_admin_escalation {
+    ..safe;
+    const BLOCK_SCOPED_ADMIN_MUTATIONS = false;
     expect = invariant(State::device_scope_enforced);
 }
