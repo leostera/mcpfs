@@ -124,6 +124,10 @@ export async function handleWorkerRequest(
     const fixtureResp = await tryHandleFixture(request, url, authEnv);
     if (fixtureResp) return fixtureResp;
 
+    if (url.pathname === "/" && request.method === "GET") {
+      return buildRootWelcome(url);
+    }
+
     if (url.pathname === "/health" && request.method === "GET") {
       return Response.json({ ok: true, service: "mcpfs" });
     }
@@ -134,7 +138,7 @@ export async function handleWorkerRequest(
     const apiResp = await tryHandleApiRoutes(request, url, authEnv, resolveAccountStub);
     if (apiResp) return apiResp;
 
-    return buildNotFoundManifest(url, authEnv);
+    return buildNotFoundOrMethodNotAllowed(request, url);
   } catch (err) {
     return formatErrorResponse(err);
   }
@@ -342,7 +346,7 @@ async function tryHandleServerRoutes(
       unwrapDoResult(await auth.stub.deleteServer(auth.userId, serverName, url.origin)),
     );
   }
-  throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
+  return null;
 }
 
 async function tryHandleSyncRoutes(
@@ -400,7 +404,7 @@ async function tryHandleWorkspaceRoutes(
     const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
     return Response.json(unwrapDoResult(await auth.stub.deleteWorkspace(wsName)));
   }
-  throw new HttpError(405, `Unsupported method ${request.method} on ${url.pathname}`);
+  return null;
 }
 
 async function tryHandleSessionRoutes(
@@ -762,37 +766,79 @@ function parseServerPathParam(rawName: string | undefined): string {
   return parseValidName(decodePathParam(rawName, "server name"), "server name");
 }
 
-function buildNotFoundManifest(url: URL, authEnv: ControlPlaneAuthEnv): Response {
+const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
+  "/": ["GET"],
+  "/health": ["GET"],
+  "/api/auth/start": ["POST"],
+  "/auth/click": ["GET"],
+  "/api/auth/complete": ["POST"],
+  "/auth/mcp/start": ["GET"],
+  "/auth/mcp/callback": ["GET"],
+  "/api/login": ["POST"],
+  "/api/whoami": ["GET"],
+  "/api/bootstrap": ["GET"],
+  "/api/audit": ["GET"],
+  "/api/rpc": ["POST"],
+  "/api/servers": ["GET"],
+  "/api/sync": ["POST"],
+  "/api/workspaces": ["GET"],
+  "/api/sessions": ["DELETE"],
+};
+
+const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],
+  [/^\/api\/servers\/[^/]+\/sign-in$/, ["POST"]],
+  [/^\/api\/servers\/[^/]+$/, ["POST", "DELETE"]],
+  [/^\/api\/sync\/[^/]+$/, ["GET"]],
+  [/^\/api\/workspaces\/[^/]+$/, ["POST", "DELETE"]],
+  [/^\/api\/sessions\/[^/]+$/, ["DELETE"]],
+];
+
+function resolveAllowedMethodsForPath(pathname: string): readonly string[] | null {
+  const exact = EXACT_ROUTE_METHODS[pathname];
+  if (exact) return exact;
+  for (const [pattern, methods] of PATTERN_ROUTE_METHODS) {
+    if (pattern.test(pathname)) return methods;
+  }
+  return null;
+}
+
+function buildRootWelcome(url: URL): Response {
+  const account = extractTenantSubdomain(url.hostname);
+  return Response.json({
+    service: "mcpfs",
+    ...(account ? { account } : {}),
+    tagline: "self-hostable mcpfs for all your agents",
+    description:
+      "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
+    docs: "https://mcpfs.leostera.dev",
+    llmsTxt: "https://mcpfs.leostera.dev/llms.txt",
+    setupGuide: "https://mcpfs.leostera.dev/setup.md",
+    getStarted: ["npx mcpfs-cli setup", "mcpfs add linear https://mcp.linear.app/mcp"],
+    usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
+  });
+}
+
+function buildNotFoundOrMethodNotAllowed(request: Request, url: URL): Response {
+  const allow = resolveAllowedMethodsForPath(url.pathname);
+  if (allow) {
+    return Response.json(
+      {
+        error: "Method Not Allowed",
+        method: request.method,
+        path: url.pathname,
+        allow,
+      },
+      {
+        status: 405,
+        headers: { Allow: allow.join(", ") },
+      },
+    );
+  }
   return Response.json(
     {
-      service: "mcpfs",
-      version: "v2",
-      routes: {
-        health: "GET /health",
-        authStart: "POST /api/auth/start",
-        authClick: "GET /auth/click",
-        authComplete: "POST /api/auth/complete",
-        mcpOAuthStart: "GET /auth/mcp/start",
-        mcpOAuthCallback: "GET /auth/mcp/callback",
-        login: "POST /api/login",
-        whoami: "GET /api/whoami",
-        bootstrap: "GET /api/bootstrap",
-        listServers: "GET /api/servers",
-        upsertServer: "POST /api/servers/:name",
-        deleteServer: "DELETE /api/servers/:name",
-        setOAuthClient: "POST /api/servers/:name/oauth-client",
-        prepareSignIn: "POST /api/servers/:name/sign-in",
-        sync: "POST /api/sync[?async=1]",
-        syncStatus: "GET /api/sync/:opId",
-        listWorkspaces: "GET /api/workspaces",
-        createWorkspace: "POST /api/workspaces/:name",
-        deleteWorkspace: "DELETE /api/workspaces/:name",
-        rpc: "POST /api/rpc",
-        audit: "GET /api/audit",
-        revokeSession: "DELETE /api/sessions/:deviceId",
-        revokeAllSessions: "DELETE /api/sessions",
-        ...(isFixtureEnabled(url, authEnv) ? { fixtureMcp: "POST /_fixture/mcp" } : {}),
-      },
+      error: "Not Found",
+      path: url.pathname,
     },
     { status: 404 },
   );

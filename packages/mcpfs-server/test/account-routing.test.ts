@@ -426,4 +426,84 @@ describe("Worker O(1) AccountDO routing and v2 wire contract", () => {
       expect(res.status, `scoped token ${method} ${path} must be 403`).toBe(403);
     }
   });
+
+  it("serves agent-friendly welcome JSON on GET / (with account on <username>.mcpfs.xyz) and 404/405 elsewhere", async () => {
+    const { resolve } = makeResolver(new Map());
+    const expectedBase = {
+      service: "mcpfs",
+      tagline: "self-hostable mcpfs for all your agents",
+      description:
+        "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
+      docs: "https://mcpfs.leostera.dev",
+      llmsTxt: "https://mcpfs.leostera.dev/llms.txt",
+      setupGuide: "https://mcpfs.leostera.dev/setup.md",
+      getStarted: ["npx mcpfs-cli setup", "mcpfs add linear https://mcp.linear.app/mcp"],
+      usage: 'import linear from "/Volumes/mcpfs/servers/linear"; await linear.listIssues();',
+    };
+
+    // Apex host: welcome payload without account
+    const apexRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/"), {}, resolve);
+    expect(apexRes.status).toBe(200);
+    expect(await apexRes.json()).toEqual(expectedBase);
+
+    // Shared host (api.mcpfs.xyz): welcome payload without account
+    const sharedRes = await handleWorkerRequest(new Request("https://api.mcpfs.xyz/"), {}, resolve);
+    expect(sharedRes.status).toBe(200);
+    expect(await sharedRes.json()).toEqual(expectedBase);
+
+    // Tenant subdomain (<username>.mcpfs.xyz): includes account
+    const tenantRes = await handleWorkerRequest(new Request("https://leo.mcpfs.xyz/"), {}, resolve);
+    expect(tenantRes.status).toBe(200);
+    expect(await tenantRes.json()).toEqual({
+      ...expectedBase,
+      account: "leo",
+    });
+
+    // Nested invalid subdomain on GET /: rejected with 403
+    const nestedRes = await handleWorkerRequest(new Request("https://a.b.mcpfs.xyz/"), {}, resolve);
+    expect(nestedRes.status).toBe(403);
+
+    // Wrong HTTP methods on known routes -> 405 Method Not Allowed with Allow header
+    const wrongAuthStart = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/auth/start", { method: "GET" }),
+      {},
+      resolve,
+    );
+    expect(wrongAuthStart.status).toBe(405);
+    expect(wrongAuthStart.headers.get("Allow")).toBe("POST");
+    expect(await wrongAuthStart.json()).toEqual({
+      error: "Method Not Allowed",
+      method: "GET",
+      path: "/api/auth/start",
+      allow: ["POST"],
+    });
+
+    const wrongRoot = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/", { method: "POST" }),
+      {},
+      resolve,
+    );
+    expect(wrongRoot.status).toBe(405);
+    expect(wrongRoot.headers.get("Allow")).toBe("GET");
+
+    const wrongServer = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/servers/linear", { method: "PUT" }),
+      {},
+      resolve,
+    );
+    expect(wrongServer.status).toBe(405);
+    expect(wrongServer.headers.get("Allow")).toBe("POST, DELETE");
+
+    // Truly unknown routes -> 404 Not Found without route map dump
+    const notFound = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/does-not-exist"),
+      {},
+      resolve,
+    );
+    expect(notFound.status).toBe(404);
+    expect(await notFound.json()).toEqual({
+      error: "Not Found",
+      path: "/api/does-not-exist",
+    });
+  });
 });
