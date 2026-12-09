@@ -3,8 +3,9 @@ use std::io::BufRead;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeader {
@@ -98,10 +99,66 @@ pub fn is_sensitive_header_name(key: &str) -> bool {
     lower == "authorization"
         || lower == "proxy-authorization"
         || lower == "cookie"
+        || lower.starts_with("cf-access-")
         || lower.contains("token")
         || lower.contains("secret")
         || lower.contains("api-key")
         || lower.contains("apikey")
+}
+
+pub fn has_cf_access_headers(headers: &BTreeMap<String, String>) -> bool {
+    headers.keys().any(|k| {
+        let lower = k.trim().to_ascii_lowercase();
+        lower == "cf-access-client-id"
+            || lower == "cf-access-client-secret"
+            || lower == "cf-access-token"
+            || lower == "cf-access-jwt-assertion"
+    })
+}
+
+/// Extracts `scheme://host[:port]` from an MCP endpoint URL for `cloudflared access`.
+pub fn mcp_origin_from_url(raw_url: &str) -> Result<String> {
+    let parsed = Url::parse(raw_url.trim())
+        .with_context(|| format!("invalid MCP server URL {raw_url:?}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("MCP server URL {raw_url:?} is missing a host"))?;
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Ok(origin)
+}
+
+/// Prompts for Cloudflare Access Service Token headers (`CF-Access-Client-Id`
+/// and `CF-Access-Client-Secret`), resolving any `op://...` references.
+pub fn collect_cf_access_service_token_headers<P, O>(
+    mut prompt_fn: P,
+    mut op_resolver: O,
+) -> Result<BTreeMap<String, String>>
+where
+    P: FnMut(&str) -> Result<String>,
+    O: FnMut(&str) -> Result<String>,
+{
+    let raw_id = prompt_fn("CF-Access-Client-Id (supports op://...): ")?;
+    let client_id = resolve_op_references(raw_id.trim(), &mut op_resolver)?;
+    if client_id.trim().is_empty() {
+        bail!("CF-Access-Client-Id is required");
+    }
+
+    let raw_secret = prompt_fn("CF-Access-Client-Secret (supports op://...): ")?;
+    let client_secret = resolve_op_references(raw_secret.trim(), &mut op_resolver)?;
+    if client_secret.trim().is_empty() {
+        bail!("CF-Access-Client-Secret is required");
+    }
+
+    let mut headers = BTreeMap::new();
+    headers.insert("CF-Access-Client-Id".to_string(), client_id.trim().to_string());
+    headers.insert(
+        "CF-Access-Client-Secret".to_string(),
+        client_secret.trim().to_string(),
+    );
+    Ok(headers)
 }
 
 pub fn prompt_hidden_tty(prompt: &str) -> Result<String> {

@@ -242,6 +242,44 @@ async fn handle_mock_request(
                 )
             }
         }
+        ("POST", "/api/servers/internal") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                let has_service_token = body
+                    .get("headers")
+                    .and_then(|h| h.get("CF-Access-Client-Id"))
+                    .and_then(Value::as_str)
+                    .is_some()
+                    && body
+                        .get("headers")
+                        .and_then(|h| h.get("CF-Access-Client-Secret"))
+                        .and_then(Value::as_str)
+                        .is_some();
+                if has_service_token {
+                    (
+                        200,
+                        json!({
+                            "server": {
+                                "name": "internal",
+                                "url": "https://internal.example.com/mcp",
+                                "hasHeaders": true,
+                                "status": "ready"
+                            }
+                        }),
+                    )
+                } else {
+                    (
+                        401,
+                        json!({
+                            "code": "cloudflare_access_required",
+                            "error": "Cloudflare Access authentication required",
+                            "url": "https://internal.example.com/mcp"
+                        }),
+                    )
+                }
+            }
+        }
         ("POST", "/api/servers/cf") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
@@ -1124,6 +1162,63 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         String::from_utf8_lossy(&sync_out.stderr)
     );
     assert!(sync_stdout.contains("updated"));
+
+    // 7. Cloudflare Access gate detection + non-interactive guidance + --header-stdin success
+    let xdg_path = xdg.path().to_path_buf();
+    let cf_access_blocked = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["add", "internal", "https://internal.example.com/mcp"])
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        !cf_access_blocked.status.success(),
+        "non-interactive cf access gate must fail cleanly with header guidance"
+    );
+    let cf_err = String::from_utf8_lossy(&cf_access_blocked.stderr);
+    assert!(
+        cf_err.contains("--header CF-Access-Client-Id --header CF-Access-Client-Secret"),
+        "expected service token header guidance in stderr:\n{cf_err}"
+    );
+
+    let xdg_path = xdg.path().to_path_buf();
+    let cf_access_ok = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(bin)
+            .args([
+                "add",
+                "internal",
+                "https://internal.example.com/mcp",
+                "--header-stdin",
+                "--cf-access",
+            ])
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "CF-Access-Client-Id=id_12345").unwrap();
+            writeln!(stdin, "CF-Access-Client-Secret=sec_67890").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let cf_ok_out = String::from_utf8_lossy(&cf_access_ok.stdout);
+    assert!(
+        cf_access_ok.status.success(),
+        "mcpfs add with CF-Access service token failed: {}",
+        String::from_utf8_lossy(&cf_access_ok.stderr)
+    );
+    assert!(cf_ok_out.contains("✓ Added internal"));
 
     // Verify ZERO infrastructure jargon in add/ls output
     let combined = format!("{add_linear_out}\n{add_notion_out}\n{ls_stdout}").to_ascii_lowercase();

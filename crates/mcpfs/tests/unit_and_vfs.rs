@@ -23,7 +23,10 @@ use mcpfs::keychain::{
     EnvFallbackTokenStore, MemoryTokenStore, SecretToken, TokenStore, TokenStoreError,
 };
 use mcpfs::secretscan::{scan_content, scan_staged_index, scan_worktree};
-use mcpfs::secrets_input::{HeaderCollectionOptions, collect_server_headers};
+use mcpfs::secrets_input::{
+    HeaderCollectionOptions, collect_cf_access_service_token_headers, collect_server_headers,
+    mcp_origin_from_url,
+};
 use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, SocketClient, WorkspaceStatus};
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
@@ -575,6 +578,37 @@ fn secrets_input_supports_stdin_hidden_prompt_and_op_refs() {
     assert_eq!(
         headers.get("X-Prompted").map(String::as_str),
         Some("hidden-secret-value")
+    );
+
+    // Cloudflare Access Service Token helper resolves op:// references and extracts origin cleanly
+    let cf_headers = collect_cf_access_service_token_headers(
+        |prompt| {
+            if prompt.contains("Client-Id") {
+                Ok("op://Dev/CFAccess/id".to_string())
+            } else {
+                Ok("op://Dev/CFAccess/secret".to_string())
+            }
+        },
+        |reference| match reference {
+            "op://Dev/CFAccess/id" => Ok("cf-id-123".to_string()),
+            "op://Dev/CFAccess/secret" => Ok("cf-secret-456".to_string()),
+            other => anyhow::bail!("unexpected op ref {other}"),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cf_headers.get("CF-Access-Client-Id").map(String::as_str),
+        Some("cf-id-123")
+    );
+    assert_eq!(
+        cf_headers
+            .get("CF-Access-Client-Secret")
+            .map(String::as_str),
+        Some("cf-secret-456")
+    );
+    assert_eq!(
+        mcp_origin_from_url("https://internal.example.com:8443/mcp/v1").unwrap(),
+        "https://internal.example.com:8443"
     );
 }
 

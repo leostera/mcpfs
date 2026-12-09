@@ -31,6 +31,10 @@ impl ApiHttpError {
         )
     }
 
+    pub fn requires_cf_access(&self) -> bool {
+        self.code.as_deref() == Some("cloudflare_access_required")
+    }
+
     pub fn clean_flow_id(&self) -> Option<&str> {
         self.flow_id
             .as_deref()

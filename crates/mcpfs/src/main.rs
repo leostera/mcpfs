@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -27,7 +28,8 @@ use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
 use mcpfs::keychain::{SecretToken, default_token_store, token_account_for_config};
 use mcpfs::secrets_input::{
-    HeaderCollectionOptions, collect_server_headers, default_op_read, prompt_hidden_tty,
+    HeaderCollectionOptions, collect_cf_access_service_token_headers, collect_server_headers,
+    default_op_read, has_cf_access_headers, mcp_origin_from_url, prompt_hidden_tty,
 };
 use mcpfs::socket::SocketClient;
 use mcpfs::ui::CliUi;
@@ -99,6 +101,27 @@ struct DaemonCmdArgs {
     log_path: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct AddCmdArgs {
+    name: String,
+    mcp_url: String,
+    /// Header: Key=op://..., Key (hidden prompt), or Key=Value (repeatable)
+    #[arg(long = "header")]
+    headers: Vec<String>,
+    /// Read headers (Key=Value lines) from stdin
+    #[arg(long)]
+    header_stdin: bool,
+    /// Prompt interactively (hidden) for a Bearer token
+    #[arg(long)]
+    auth: bool,
+    /// Authenticate to a Cloudflare Access-protected MCP server
+    #[arg(long)]
+    cf_access: bool,
+    /// Skip syncing tools immediately
+    #[arg(long)]
+    no_sync: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Sign in with your email and mount /Volumes/mcpfs
@@ -118,22 +141,7 @@ enum Commands {
         no_mount: bool,
     },
     /// Connect an MCP server
-    Add {
-        name: String,
-        mcp_url: String,
-        /// Header: Key=op://..., Key (hidden prompt), or Key=Value (repeatable)
-        #[arg(long = "header")]
-        headers: Vec<String>,
-        /// Read headers (Key=Value lines) from stdin
-        #[arg(long)]
-        header_stdin: bool,
-        /// Prompt interactively (hidden) for a Bearer token
-        #[arg(long)]
-        auth: bool,
-        /// Skip syncing tools immediately
-        #[arg(long)]
-        no_sync: bool,
-    },
+    Add(AddCmdArgs),
     /// Disconnect an MCP server
     #[command(alias = "remove")]
     Rm { name: String },
@@ -224,14 +232,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             )
             .await
         }
-        Commands::Add {
-            name,
-            mcp_url,
-            headers,
-            header_stdin,
-            auth,
-            no_sync,
-        } => cmd_add(&name, &mcp_url, &headers, header_stdin, auth, no_sync).await,
+        Commands::Add(args) => cmd_add(args).await,
         Commands::Rm { name } => cmd_remove(&name).await,
         Commands::Ls => cmd_list().await,
         Commands::Sync { async_mode } => cmd_sync(async_mode).await,
@@ -471,11 +472,7 @@ impl SetupInput {
             ui.remark(&format!("(local dev code: {dev_code})"));
         }
 
-        if ui.is_rich() {
-            print!("│  Code: ");
-        } else {
-            print!("Code: ");
-        }
+        print!("{}Code: ", ui.rail_prompt_prefix());
         io::stdout().flush()?;
         let timeout = Duration::from_secs(if start_res.expires_in_seconds > 0 {
             start_res.expires_in_seconds
@@ -506,7 +503,14 @@ impl SetupInput {
                 }
             },
         };
-        if code_source.is_callback() {
+        if ui.is_rich() {
+            if code_source.is_callback() {
+                print!("\r\x1b[2K");
+                io::stdout().flush()?;
+            } else {
+                println!("{}", ui.rail_prompt_prefix().trim_end());
+            }
+        } else if code_source.is_callback() {
             println!();
         }
         Ok(code_source.code().to_string())
@@ -625,12 +629,11 @@ struct InstalledSkills {
 }
 
 impl InstalledSkills {
-    fn formatted_paths(&self) -> String {
+    fn relative_paths(&self) -> Vec<String> {
         self.paths
             .iter()
             .map(|p| format_home_relative(&self.home, p))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect()
     }
 }
 
@@ -783,10 +786,7 @@ fn install_agent_skills() -> Result<InstalledSkills> {
 fn install_and_report_agent_skill(ui: CliUi) {
     match install_agent_skills() {
         Ok(installed) => {
-            ui.success(&format!(
-                "Installed agent skill ({})",
-                installed.formatted_paths()
-            ));
+            ui.success_list("Installed agent skill", &installed.relative_paths());
         }
         Err(err) => {
             tracing::warn!("install agent skill failed: {err:#}");
@@ -804,10 +804,7 @@ fn cmd_skill(mode: SkillMode) -> Result<()> {
             let ui = CliUi::detect();
             ui.intro("mcpfs skill");
             let installed = install_agent_skills()?;
-            ui.success(&format!(
-                "Installed agent skill ({})",
-                installed.formatted_paths()
-            ));
+            ui.success_list("Installed agent skill", &installed.relative_paths());
             ui.outro("Skill ready");
             Ok(())
         }
@@ -1155,80 +1152,168 @@ async fn print_server_added(ui: CliUi, name: &str, url: &str, has_headers: bool,
     ui.outro("Done");
 }
 
-async fn cmd_add(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfAccessMethod {
+    ServiceToken,
+    CloudflaredLogin,
+}
+
+fn collect_cf_access_headers(
+    ui: CliUi,
     name: &str,
     mcp_url: &str,
-    header_flags: &[String],
-    header_stdin: bool,
-    prompt_auth: bool,
-    no_sync: bool,
+) -> Result<BTreeMap<String, String>> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        bail!(
+            "Cloudflare Access authentication is required for {name} ({mcp_url}). \
+             Pass --header CF-Access-Client-Id --header CF-Access-Client-Secret \
+             (or --header-stdin / op://... references), or run interactively with \
+             `mcpfs add {name} {mcp_url} --cf-access`."
+        );
+    }
+
+    let has_cloudflared = which_in_path("cloudflared");
+    let method = if has_cloudflared {
+        cliclack::select("Choose how to authenticate with Cloudflare Access")
+            .item(
+                CfAccessMethod::ServiceToken,
+                "Cloudflare Access Service Token",
+                "recommended, never expires",
+            )
+            .item(
+                CfAccessMethod::CloudflaredLogin,
+                "Sign in via cloudflared",
+                "opens browser session",
+            )
+            .interact()
+            .map_err(|_| anyhow::anyhow!("authentication cancelled"))?
+    } else {
+        ui.info("Using Cloudflare Access Service Token (supports op://... references).");
+        CfAccessMethod::ServiceToken
+    };
+
+    match method {
+        CfAccessMethod::ServiceToken => {
+            collect_cf_access_service_token_headers(prompt_hidden_tty, default_op_read)
+        }
+        CfAccessMethod::CloudflaredLogin => {
+            let origin = mcp_origin_from_url(mcp_url)?;
+            let token = match fetch_cloudflared_access_token(&origin) {
+                Ok(tok) => tok,
+                Err(_) => {
+                    ui.info(&format!("Opening browser sign-in for {origin}..."));
+                    run_cloudflared_login(&origin)?;
+                    fetch_cloudflared_access_token(&origin)?
+                }
+            };
+            let mut headers = BTreeMap::new();
+            headers.insert("cf-access-token".to_string(), token);
+            Ok(headers)
+        }
+    }
+}
+
+async fn submit_add_server(
+    ui: CliUi,
+    client: &ApiClient,
+    cfg: &CliConfig,
+    args: &AddCmdArgs,
+    headers: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    validate_name(ResourceKind::Server, name)?;
+    let sync_policy = if args.no_sync {
+        SyncPolicy::SkipSync
+    } else {
+        SyncPolicy::SyncNow
+    };
+    let mut retried_cf_access = false;
+
+    let res = loop {
+        let req = AddServerRequest {
+            name: &args.name,
+            server_url: &args.mcp_url,
+            headers,
+            sync_policy,
+        };
+        match client.add_server(req).await {
+            Ok(r) => break r,
+            Err(err) => {
+                if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
+                    if http_err.requires_cf_access() && !retried_cf_access {
+                        retried_cf_access = true;
+                        ui.warning("This server is protected by Cloudflare Access.");
+                        let extra = collect_cf_access_headers(ui, &args.name, &args.mcp_url)?;
+                        headers.extend(extra);
+                        continue;
+                    }
+                    if http_err.needs_sign_in() {
+                        let pending = PendingServerSignIn {
+                            name: &args.name,
+                            mcp_url: &args.mcp_url,
+                            sign_in_url: http_err.sign_in_url.as_deref(),
+                            flow_id: http_err.clean_flow_id(),
+                            expires_in_seconds: None,
+                        };
+                        return handle_pending_server_sign_in(ui, client, cfg, pending).await;
+                    }
+                }
+                ui.outro_cancel("Could not add server");
+                return Err(err);
+            }
+        }
+    };
+
+    if res.needs_sign_in() {
+        let pending = PendingServerSignIn {
+            name: res
+                .server
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .unwrap_or(&args.name),
+            mcp_url: res
+                .server
+                .as_ref()
+                .map(|s| s.url.as_str())
+                .unwrap_or(&args.mcp_url),
+            sign_in_url: res.clean_sign_in_url(),
+            flow_id: res.clean_flow_id(),
+            expires_in_seconds: res.expires_in_seconds,
+        };
+        return handle_pending_server_sign_in(ui, client, cfg, pending).await;
+    }
+
+    let (srv_name, srv_url, has_headers) = match &res.server {
+        Some(srv) => (srv.name.as_str(), srv.url.as_str(), srv.has_headers),
+        None => (args.name.as_str(), args.mcp_url.as_str(), !headers.is_empty()),
+    };
+    print_server_added(ui, srv_name, srv_url, has_headers, args.no_sync).await;
+    Ok(())
+}
+
+async fn cmd_add(args: AddCmdArgs) -> Result<()> {
+    validate_name(ResourceKind::Server, &args.name)?;
     let ui = CliUi::detect();
     ui.intro("mcpfs add");
 
     let stdin = io::stdin();
-    let headers = collect_server_headers(
-        header_flags,
+    let mut headers = collect_server_headers(
+        &args.headers,
         HeaderCollectionOptions {
-            read_stdin: header_stdin,
-            prompt_bearer_auth: prompt_auth,
+            read_stdin: args.header_stdin,
+            prompt_bearer_auth: args.auth,
         },
         stdin.lock(),
         prompt_hidden_tty,
         default_op_read,
     )?;
 
-    let cfg = load_config()?;
-    let client = ApiClient::from_config(&cfg, default_token_store())?;
-    let sync_policy = if no_sync {
-        SyncPolicy::SkipSync
-    } else {
-        SyncPolicy::SyncNow
-    };
-    let req = AddServerRequest {
-        name,
-        server_url: mcp_url,
-        headers: &headers,
-        sync_policy,
-    };
-    let res = match client.add_server(req).await {
-        Ok(r) => r,
-        Err(err) => {
-            if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
-                && http_err.needs_sign_in()
-            {
-                let pending = PendingServerSignIn {
-                    name,
-                    mcp_url,
-                    sign_in_url: http_err.sign_in_url.as_deref(),
-                    flow_id: http_err.clean_flow_id(),
-                    expires_in_seconds: None,
-                };
-                return handle_pending_server_sign_in(ui, &client, &cfg, pending).await;
-            }
-            ui.outro_cancel("Could not add server");
-            return Err(err);
-        }
-    };
-
-    if res.needs_sign_in() {
-        let pending = PendingServerSignIn {
-            name: res.server.as_ref().map(|s| s.name.as_str()).unwrap_or(name),
-            mcp_url: res.server.as_ref().map(|s| s.url.as_str()).unwrap_or(mcp_url),
-            sign_in_url: res.clean_sign_in_url(),
-            flow_id: res.clean_flow_id(),
-            expires_in_seconds: res.expires_in_seconds,
-        };
-        return handle_pending_server_sign_in(ui, &client, &cfg, pending).await;
+    if args.cf_access && !has_cf_access_headers(&headers) {
+        let extra = collect_cf_access_headers(ui, &args.name, &args.mcp_url)?;
+        headers.extend(extra);
     }
 
-    let (srv_name, srv_url, has_headers) = match &res.server {
-        Some(srv) => (srv.name.as_str(), srv.url.as_str(), srv.has_headers),
-        None => (name, mcp_url, !headers.is_empty()),
-    };
-    print_server_added(ui, srv_name, srv_url, has_headers, no_sync).await;
-    Ok(())
+    let cfg = load_config()?;
+    let client = ApiClient::from_config(&cfg, default_token_store())?;
+    submit_add_server(ui, &client, &cfg, &args, &mut headers).await
 }
 
 async fn cmd_remove(name: &str) -> Result<()> {
