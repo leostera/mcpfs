@@ -2,4 +2,4 @@
 %
 % McpfsAccount.upsertServer must encrypt headers via encryptHeaders, never JSON.stringify directly.
 ts:expr(_, Scope, "call", "stringify", "packages/mcpfs-server/src/account-do.ts", Line),
-matchesRegex(Scope, "^packages/mcpfs-server/src/account-do\.ts#McpfsAccount\.upsertServer")
+matchesRegex(Scope, "^packages/mcpfs-server/src/account-do\.ts#Account\.upsertServer")

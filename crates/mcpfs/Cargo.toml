@@ -1,6 +1,6 @@
 [package]
 name = "mcpfs"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Mount your MCP servers, skills, and workspaces as local files"
 license = "MIT"
@@ -28,7 +28,7 @@ http-body-util = "0.1"
 hyper = { version = "1.6", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
-mcpfs-sync-core = { version = "0.5.0", path = "../mcpfs-sync-core" }
+mcpfs-sync-core = { version = "0.6.0", path = "../mcpfs-sync-core" }
 nfsserve = "0.11.0"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
