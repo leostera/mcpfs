@@ -18,7 +18,10 @@ use tempfile::TempDir;
 
 use mcpfs::client::{WorkspaceBootstrap, WorkspaceProvisioner};
 use mcpfs::fs::UnifiedVolumeFS;
-use mcpfs::gitrepo::{ReadOnlyGitRepo, TreeSnapshot, WorkspaceRegistry, WritableGitRepo, WritableRepoSpec};
+use mcpfs::gitrepo::{
+    ReadOnlyGitRepo, ReadOnlyRepoSpec, TreeSnapshot, WorkspaceRegistry, WritableGitRepo,
+    WritableRepoSpec,
+};
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -317,4 +320,206 @@ async fn dst_secret_leak_blocks_auto_commit_until_remediated() {
     assert!(!skills_repo.head().is_empty());
     let pushed = run_git_sync(&skills_bare, &["show", "refs/heads/main:deploy.ts"]);
     assert!(pushed.contains("process.env.LINEAR_KEY"));
+}
+
+struct FlakyOnceProvisioner {
+    remotes_root: PathBuf,
+    delay: Duration,
+    attempts_by_name: std::sync::Mutex<BTreeMap<String, usize>>,
+}
+
+#[async_trait]
+impl WorkspaceProvisioner for FlakyOnceProvisioner {
+    async fn create_workspace(&self, name: &str) -> anyhow::Result<WorkspaceBootstrap> {
+        let attempt = {
+            let mut map = self.attempts_by_name.lock().unwrap();
+            let entry = map.entry(name.to_string()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        tokio::time::sleep(self.delay).await;
+        if attempt == 1 {
+            anyhow::bail!("transient upstream error for {name}");
+        }
+        let bare = self.remotes_root.join(format!("ws-{name}.git"));
+        if !bare.exists() {
+            init_bare_repo(&bare);
+        }
+        Ok(WorkspaceBootstrap {
+            name: name.to_string(),
+            repo: format!("u-dst-ws-{name}"),
+            remote: bare.to_string_lossy().to_string(),
+            token: String::new(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            created_at: None,
+            created: Some(true),
+        })
+    }
+
+    async fn delete_workspace(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dst_workspace_provision_transient_failure_and_retry_storm() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+
+    let provisioner = Arc::new(FlakyOnceProvisioner {
+        remotes_root: tmp.path().join("remotes"),
+        delay: Duration::from_millis(200),
+        attempts_by_name: std::sync::Mutex::new(BTreeMap::new()),
+    });
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        Default::default(),
+    ));
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(1),
+        Some(provisioner.clone()),
+    ));
+    let vfs = Arc::new(UnifiedVolumeFS::new(servers_repo, skills_repo, ws_reg.clone()));
+    let ws_root = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
+
+    // 12 concurrent tasks race on 2 workspaces; first attempt fails, retries must wake cleanly with zero deadlocks.
+    let targets = ["phoenix", "nebula"];
+    let mut handles = Vec::new();
+    for i in 0..12usize {
+        let vfs_c = vfs.clone();
+        let name = targets[i % targets.len()].to_string();
+        handles.push(tokio::spawn(async move {
+            loop {
+                match vfs_c.mkdir(ws_root, &name.as_bytes().into()).await {
+                    Ok((ws_id, _)) => {
+                        let fname = format!("item-{i}.txt");
+                        let (fid, _) = vfs_c
+                            .create(ws_id, &fname.as_bytes().into(), empty_sattr())
+                            .await
+                            .unwrap();
+                        vfs_c.write(fid, 0, format!("ok-{i}\n").as_bytes()).await.unwrap();
+                        break;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    ws_reg.close_all().await;
+    let attempts = provisioner.attempts_by_name.lock().unwrap().clone();
+    for name in targets {
+        assert_eq!(
+            attempts.get(name).copied(),
+            Some(2),
+            "expected exactly 1 failed + 1 succeeded attempt for {name}"
+        );
+        let bare = tmp.path().join(format!("remotes/ws-{name}.git"));
+        let files = run_git_sync(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        assert_eq!(files.lines().count(), 6);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dst_interleaved_snapshot_swaps_partial_writes_and_shutdown_drain() {
+    let tmp = TempDir::new().unwrap();
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let servers_bare = tmp.path().join("servers.git");
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&servers_bare);
+    init_bare_repo(&skills_bare);
+
+    let servers_repo = Arc::new(
+        ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+            remote: servers_bare.to_string_lossy().to_string(),
+            token: String::new(),
+            branch: "main".into(),
+            cache_dir: tmp.path().join("cache/servers.git"),
+        })
+        .await
+        .unwrap(),
+    );
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(5),
+    })
+    .await
+    .unwrap();
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(5),
+        None,
+    ));
+    let vfs = UnifiedVolumeFS::new(servers_repo.clone(), skills_repo.clone(), ws_reg);
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    let (fid, _) = vfs
+        .create(skills_id, &b"counter.txt"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(fid, 0, b"hello world 0000\n").await.unwrap();
+
+    // Interleave 3 server snapshot swaps with partial mid-file writes, truncates, and forced flushes.
+    for ver in 1..=3u32 {
+        let work = scratch.join(format!("srv-v{ver}"));
+        run_git_sync(
+            &scratch,
+            &["clone", &servers_bare.to_string_lossy(), &work.to_string_lossy()],
+        );
+        run_git_sync(&work, &["config", "user.email", "dst@mcpfs.local"]);
+        run_git_sync(&work, &["config", "user.name", "mcpfs-dst"]);
+        std::fs::write(work.join("client.ts"), format!("export const V = {ver};\n")).unwrap();
+        run_git_sync(&work, &["add", "-A"]);
+        run_git_sync(&work, &["commit", "-m", &format!("v{ver}")]);
+        run_git_sync(&work, &["push", "origin", "main"]);
+
+        servers_repo.fetch().await.unwrap();
+        let client_id = vfs.lookup(vfs.root_dir(), &b"client.ts"[..].into()).await.unwrap();
+        let (bytes, _) = vfs.read(client_id, 0, 1024).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes), format!("export const V = {ver};\n"));
+
+        // Partial overwrite in the middle of skills/counter.txt
+        vfs.write(fid, 12, format!("{ver:04}").as_bytes()).await.unwrap();
+        if ver == 2 {
+            skills_repo.flush_now().await.unwrap();
+        }
+        tokio::time::advance(Duration::from_millis(400)).await;
+    }
+
+    // Truncate via setattr and drain cleanly on shutdown close().
+    let mut trunc_attr = empty_sattr();
+    trunc_attr.size = set_size3::size(16);
+    vfs.setattr(fid, trunc_attr).await.unwrap();
+    skills_repo.close().await.unwrap();
+
+    let pushed = run_git_sync(&skills_bare, &["show", "refs/heads/main:counter.txt"]);
+    assert_eq!(pushed, "hello world 0003");
 }

@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::client::{WorkspaceBootstrap, WorkspaceProvisioner};
 use crate::config::{ResourceKind, validate_name};
-use crate::secretscan::{SecretFinding, format_findings, scan_worktree};
+use crate::secretscan::{SecretFinding, format_findings, scan_staged_index, scan_worktree};
 use crate::sync_core::{
     DirtyFlushCoordinator, FlushCompletion, FlushOutcome, ProvisionDecision, SnapshotSlot,
     WorkspaceProvisionCoordinator,
@@ -634,6 +634,26 @@ impl WritableGitRepo {
             return Ok(false);
         }
 
+        // Re-scan the exact immutable Git index blobs after `git add -A` so a
+        // concurrent write racing between `scan_worktree` and `git add` cannot
+        // smuggle a secret or unsafe symlink into the commit.
+        let dir_for_staged_scan = self.dir.clone();
+        let staged_findings =
+            tokio::task::spawn_blocking(move || scan_staged_index(&dir_for_staged_scan))
+                .await
+                .context("join staged secret scanner task")??;
+        if !staged_findings.is_empty() {
+            self.unstage_all_locked().await;
+            let summary = format_findings(&staged_findings);
+            tracing::warn!(
+                "[secret-scan] REFUSED staged commit in {}: {}",
+                self.label,
+                summary
+            );
+            *self.last_findings.lock().expect("findings lock") = staged_findings;
+            bail!("secret detected in {}: {}", self.label, summary);
+        }
+
         let msg = format!(
             "mcpfs: sync {} ({})",
             self.label,
@@ -654,6 +674,15 @@ impl WritableGitRepo {
         .await?;
         self.refresh_head_locked().await;
         Ok(true)
+    }
+
+    async fn unstage_all_locked(&self) {
+        if run_git(Some(&self.dir), &["reset", "--mixed", "--quiet"])
+            .await
+            .is_err()
+        {
+            let _ = run_git(Some(&self.dir), &["rm", "-r", "--cached", "--quiet", "."]).await;
+        }
     }
 
     async fn push_committed_locked(&self) -> Result<()> {
@@ -908,22 +937,31 @@ impl WorkspaceRegistry {
                             .or_insert_with(|| Arc::new(Notify::new()))
                             .clone()
                     };
-                    notify.notified().await;
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    // Register in Notify's wait queue BEFORE re-checking in_flight so
+                    // a concurrent finish_success/finish_failure cannot drop our wakeup.
+                    notified.as_mut().enable();
+                    if !self.coordinator.is_in_flight(name) {
+                        continue;
+                    }
+                    notified.await;
                 }
                 ProvisionDecision::MustProvision => {
                     let result = self.provision_and_mount(name).await;
-                    let notify = self.waiters.lock().expect("waiters lock").remove(name);
                     match result {
                         Ok(repo) => {
                             self.coordinator.finish_success(name, repo.clone());
-                            if let Some(n) = notify {
+                            if let Some(n) = self.waiters.lock().expect("waiters lock").remove(name)
+                            {
                                 n.notify_waiters();
                             }
                             return Ok(repo);
                         }
                         Err(err) => {
                             self.coordinator.finish_failure(name);
-                            if let Some(n) = notify {
+                            if let Some(n) = self.waiters.lock().expect("waiters lock").remove(name)
+                            {
                                 n.notify_waiters();
                             }
                             return Err(err);

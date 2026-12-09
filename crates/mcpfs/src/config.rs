@@ -1,8 +1,10 @@
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -178,11 +180,38 @@ pub fn launch_agent_path() -> Result<PathBuf> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("create private temp file {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync {}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename into {}", path.display()));
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 0600 {}", path.display()))?;
     Ok(())
@@ -271,11 +300,25 @@ pub fn is_daemon_alive(rec: &DaemonRecord) -> bool {
 }
 
 pub fn matches_daemon_command(cmdline: &str, rec: &DaemonRecord) -> bool {
-    if !cmdline.contains("daemon") || !cmdline.contains("mcpfs") {
+    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let has_mcpfs = tokens
+        .first()
+        .map(|bin| bin.contains("mcpfs"))
+        .unwrap_or(false);
+    let has_daemon = tokens.iter().any(|&tok| tok == "daemon" || tok == "_daemon");
+    if !has_mcpfs || !has_daemon {
         return false;
     }
-    if !rec.mount_point.is_empty() && !cmdline.contains(&rec.mount_point) {
-        return false;
+    if !rec.mount_point.is_empty() {
+        let mp = rec.mount_point.as_str();
+        let exact_match = tokens.iter().any(|&tok| {
+            tok == mp
+                || tok.strip_prefix("--mountpoint=") == Some(mp)
+                || tok.strip_prefix("--mount=") == Some(mp)
+        });
+        if !exact_match {
+            return false;
+        }
     }
     true
 }

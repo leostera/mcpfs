@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Read};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use url::Url;
@@ -151,24 +151,66 @@ impl LoopbackAuthListener {
     }
 }
 
+struct CallbackParams {
+    code: String,
+    nonce: String,
+}
+
+fn extract_callback_params(parsed: &Url) -> Option<CallbackParams> {
+    let mut code: Option<String> = None;
+    let mut nonce: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "code" {
+            if code.is_some() {
+                return None;
+            }
+            code = Some(v.into_owned());
+        } else if k == "state" {
+            if nonce.is_some() {
+                return None;
+            }
+            nonce = Some(v.into_owned());
+        }
+    }
+    let nonce = nonce?;
+    let cleaned = normalize_pasted_code(&code?);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(CallbackParams {
+        code: cleaned,
+        nonce,
+    })
+}
+
 async fn handle_callback_connection(
     stream: &mut TcpStream,
     expected_state: &str,
 ) -> Result<Option<String>> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 || n > MAX_CALLBACK_REQUEST_BYTES {
+    let n = (&mut reader)
+        .take(MAX_CALLBACK_REQUEST_BYTES as u64)
+        .read_line(&mut request_line)
+        .await?;
+    if n == 0 || (n >= MAX_CALLBACK_REQUEST_BYTES && !request_line.ends_with('\n')) {
         return Ok(None);
     }
 
     // Drain headers up to the blank line so browsers don't see a connection reset.
     let mut total = n;
     loop {
+        let remaining = MAX_CALLBACK_REQUEST_BYTES.saturating_sub(total);
+        if remaining == 0 {
+            break;
+        }
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = (&mut reader)
+            .take(remaining as u64)
+            .read_line(&mut line)
+            .await?;
         total += read;
-        if read == 0 || line == "\r\n" || line == "\n" || total > MAX_CALLBACK_REQUEST_BYTES {
+        if read == 0 || line == "\r\n" || line == "\n" || !line.ends_with('\n') {
             break;
         }
     }
@@ -179,51 +221,31 @@ async fn handle_callback_connection(
         write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
         return Ok(None);
     }
-    let method = parts[0];
-    let target = parts[1];
-
-    if method != "GET" {
+    if parts[0] != "GET" {
         write_http_html(stream, 405, "Method Not Allowed", INVALID_HTML).await?;
         return Ok(None);
     }
 
-    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{}", parts[1])) else {
         write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
         return Ok(None);
     };
-
     if parsed.path() != "/callback" {
         write_http_html(stream, 404, "Not Found", "Not found").await?;
         return Ok(None);
     }
 
-    let mut code = None;
-    let mut state = None;
-    for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => state = Some(v.into_owned()),
-            _ => {}
-        }
-    }
-
-    let Some(raw_state) = state else {
+    let Some(params) = extract_callback_params(&parsed) else {
         write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
         return Ok(None);
     };
-    if !constant_time_eq(raw_state.as_bytes(), expected_state.as_bytes()) {
-        write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
-        return Ok(None);
-    }
-
-    let cleaned = code.map(|c| normalize_pasted_code(&c)).unwrap_or_default();
-    if cleaned.is_empty() {
+    if !constant_time_eq(params.nonce.as_bytes(), expected_state.as_bytes()) {
         write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
         return Ok(None);
     }
 
     write_http_html(stream, 200, "OK", SUCCESS_HTML).await?;
-    Ok(Some(cleaned))
+    Ok(Some(params.code))
 }
 
 async fn write_http_html(

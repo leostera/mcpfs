@@ -14,7 +14,11 @@ use tokio::sync::oneshot;
 use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
 use crate::config::{ResourceKind, validate_name};
 
+use std::time::Duration;
+
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,9 +145,15 @@ struct ParsedHttpRequest {
 async fn read_http_request(stream: &mut UnixStream) -> Result<Option<ParsedHttpRequest>> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
+    let n = (&mut reader)
+        .take(MAX_SOCKET_HEADER_BYTES as u64)
+        .read_line(&mut request_line)
+        .await?;
     if n == 0 {
         return Ok(None);
+    }
+    if n >= MAX_SOCKET_HEADER_BYTES && !request_line.ends_with('\n') {
+        bail!("HTTP request line exceeds limit");
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -157,32 +167,56 @@ async fn read_http_request(stream: &mut UnixStream) -> Result<Option<ParsedHttpR
         .unwrap_or(raw_target)
         .to_string();
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut total_header_bytes = n;
     loop {
+        let remaining = MAX_SOCKET_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            bail!("HTTP headers exceed limit");
+        }
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = (&mut reader)
+            .take(remaining as u64)
+            .read_line(&mut line)
+            .await?;
+        total_header_bytes += read;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if !line.ends_with('\n') {
+            bail!("HTTP headers exceed limit");
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "content-length" {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| anyhow::anyhow!("invalid Content-Length header"))?;
+                if content_length.is_some() {
+                    bail!("duplicate Content-Length header");
+                }
+                content_length = Some(parsed);
             } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
             }
         }
     }
 
+    if chunked && content_length.is_some() {
+        bail!("conflicting Transfer-Encoding and Content-Length headers");
+    }
+
     let body = if chunked {
         read_chunked_body(&mut reader).await?
-    } else if content_length > 0 {
-        if content_length > MAX_SOCKET_BODY_BYTES {
+    } else if let Some(len) = content_length
+        && len > 0
+    {
+        if len > MAX_SOCKET_BODY_BYTES {
             bail!("request body exceeds limit");
         }
-        let mut buf = vec![0u8; content_length];
+        let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).await?;
         buf
     } else {
@@ -325,7 +359,10 @@ async fn handle_connection(
     rpc: Arc<dyn RpcForwarder>,
     control: Arc<dyn DaemonControl>,
 ) -> Result<()> {
-    let Some(req) = read_http_request(&mut stream).await? else {
+    let req = tokio::time::timeout(SOCKET_READ_TIMEOUT, read_http_request(&mut stream))
+        .await
+        .context("unix socket read timeout")??;
+    let Some(req) = req else {
         return Ok(());
     };
     let resp = route_socket_request(&req, rpc.as_ref(), control.as_ref()).await;

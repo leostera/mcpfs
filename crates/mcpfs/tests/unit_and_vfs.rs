@@ -22,7 +22,7 @@ use mcpfs::gitrepo::{
 use mcpfs::keychain::{
     EnvFallbackTokenStore, MemoryTokenStore, SecretToken, TokenStore, TokenStoreError,
 };
-use mcpfs::secretscan::{scan_content, scan_worktree};
+use mcpfs::secretscan::{scan_content, scan_staged_index, scan_worktree};
 use mcpfs::secrets_input::{HeaderCollectionOptions, collect_server_headers};
 use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, SocketClient, WorkspaceStatus};
 
@@ -637,5 +637,125 @@ fn validate_name_and_daemon_pid_safety() {
     };
     assert!(!matches_daemon_command("/Applications/Safari.app/Safari", &rec));
     assert!(!matches_daemon_command("/usr/local/bin/mcpfs daemon --mountpoint /tmp/other", &rec));
-    assert!(matches_daemon_command("/usr/local/bin/mcpfs daemon --foreground --mountpoint /Volumes/mcpfs", &rec));
+    assert!(!matches_daemon_command(
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Volumes/mcpfs-2",
+        &rec
+    ));
+    assert!(matches_daemon_command(
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint /Volumes/mcpfs",
+        &rec
+    ));
+    assert!(matches_daemon_command(
+        "/usr/local/bin/mcpfs daemon --foreground --mountpoint=/Volumes/mcpfs",
+        &rec
+    ));
+}
+
+#[tokio::test]
+async fn bug_hunt_regressions_vfs_symlinks_inodes_utf16_staged_scan_and_socket_smuggling() {
+    // 1. UTF-16LE (BOM & BOM-less) and UTF-16BE secrets must never bypass scan_content
+    let secret = format!("const tok = \"ghp_{}\";\n", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let mut utf16le_bom = vec![0xFFu8, 0xFEu8];
+    let mut utf16le_raw = Vec::new();
+    let mut utf16be_bom = vec![0xFEu8, 0xFFu8];
+    for u in secret.encode_utf16() {
+        utf16le_bom.extend_from_slice(&u.to_le_bytes());
+        utf16le_raw.extend_from_slice(&u.to_le_bytes());
+        utf16be_bom.extend_from_slice(&u.to_be_bytes());
+    }
+    assert!(!scan_content("a.ts", &utf16le_bom).is_empty());
+    assert!(!scan_content("b.ts", &utf16le_raw).is_empty());
+    assert!(!scan_content("c.ts", &utf16be_bom).is_empty());
+
+    // 2. Staged index scan catches TOCTOU secrets & unsafe symlinks directly in the Git index
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("staged_repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git_sync(&repo_dir, &["init", "-b", "main"]);
+    let staged_secret = format!("export const k = \"lin_api_{}\";\n", "z".repeat(24));
+    std::fs::write(repo_dir.join("secret.ts"), &staged_secret).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", repo_dir.join("escape")).unwrap();
+    run_git_sync(&repo_dir, &["add", "-A"]);
+    // Even if the worktree file is overwritten to clean bytes after `git add -A`,
+    // scan_staged_index inspects the exact staged index blobs and still blocks!
+    std::fs::write(repo_dir.join("secret.ts"), "export const k = 'clean';\n").unwrap();
+    let staged_findings = scan_staged_index(&repo_dir).unwrap();
+    assert!(staged_findings.iter().any(|f| f.rule == "linear-api-key"));
+    assert!(staged_findings.iter().any(|f| f.rule == "unsafe-symlink"));
+
+    // 3. VFS blocks symlink escapes, invalidates removed inodes, and handles partial writes + truncate
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", skills_repo.dir().join("evil_link")).unwrap();
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        HashMap::new(),
+    ));
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(60),
+        None,
+    ));
+    let vfs = UnifiedVolumeFS::new(servers_repo, skills_repo.clone(), ws_reg);
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    // Symlink lookup/read inside skills/ must be rejected with NFS3ERR_ACCES
+    assert!(matches!(
+        vfs.lookup(skills_id, &b"evil_link"[..].into()).await,
+        Err(nfsstat3::NFS3ERR_ACCES)
+    ));
+    // Flush must also refuse committing the unsafe symlink
+    assert!(skills_repo.flush_now().await.is_err());
+    std::fs::remove_file(skills_repo.dir().join("evil_link")).unwrap();
+
+    // Remove invalidates inode so stale handles return NFS3ERR_STALE
+    let (fid, _) = vfs
+        .create(skills_id, &b"temp.txt"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(fid, 0, b"abcdef").await.unwrap();
+    vfs.write(fid, 2, b"ZZ").await.unwrap();
+    let (mid, _) = vfs.read(fid, 0, 64).await.unwrap();
+    assert_eq!(mid, b"abZZef");
+    let mut trunc = empty_sattr();
+    trunc.size = set_size3::size(4);
+    vfs.setattr(fid, trunc).await.unwrap();
+    let (short, _) = vfs.read(fid, 0, 64).await.unwrap();
+    assert_eq!(short, b"abZZ");
+    vfs.remove(skills_id, &b"temp.txt"[..].into()).await.unwrap();
+    assert!(matches!(
+        vfs.getattr(fid).await,
+        Err(nfsstat3::NFS3ERR_STALE)
+    ));
+
+    // 4. Unix socket rejects Content-Length + Transfer-Encoding smuggling
+    let sock_path = tmp.path().join("smuggle.sock");
+    let control = Arc::new(MockControl {
+        refreshes: AtomicUsize::new(0),
+    });
+    let mut srv = ControlSocketServer::start(sock_path.clone(), Arc::new(MockRpc), control)
+        .await
+        .unwrap();
+    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(
+            b"POST /rpc HTTP/1.1\r\nHost: mcpfsd\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp).await;
+    assert!(resp.is_empty(), "smuggled request must be dropped without executing RPC");
+    srv.close();
 }

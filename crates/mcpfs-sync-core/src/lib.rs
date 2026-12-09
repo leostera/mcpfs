@@ -267,6 +267,14 @@ impl<V: Clone> WorkspaceProvisionCoordinator<V> {
         let mut st = self.state.lock().expect("provision lock poisoned");
         st.in_flight.remove(name);
     }
+
+    pub fn is_in_flight(&self, name: &str) -> bool {
+        self.state
+            .lock()
+            .expect("provision lock poisoned")
+            .in_flight
+            .contains(name)
+    }
 }
 
 #[cfg(all(test, loom))]
@@ -533,6 +541,112 @@ mod loom_tests {
             t2.join().unwrap();
             assert_eq!(coord.get("alpha"), Some(1));
             assert_eq!(coord.get("beta"), Some(2));
+        });
+    }
+
+    #[test]
+    fn loom_workspace_in_flight_waiter_recheck_never_loses_wakeup() {
+        loom::model(|| {
+            let coord = Arc::new(WorkspaceProvisionCoordinator::<u32>::new());
+            // Mirror WorkspaceRegistry's waiter protocol:
+            // Winner: finish_success -> set notified=true under waiter lock.
+            // Waiter: register interest -> re-check is_in_flight -> only block if still in_flight.
+            let waiter_state = Arc::new(Mutex::new((false, false))); // (registered, woke)
+
+            assert_eq!(coord.begin_ensure("demo"), ProvisionDecision::MustProvision);
+
+            let c_win = coord.clone();
+            let w_win = waiter_state.clone();
+            let winner = thread::spawn(move || {
+                c_win.finish_success("demo", 7);
+                let mut st = w_win.lock().unwrap();
+                st.1 = true;
+            });
+
+            let c_wait = coord.clone();
+            let w_wait = waiter_state.clone();
+            let waiter = thread::spawn(move || {
+                let mut observed = None;
+                for _ in 0..3 {
+                    match c_wait.begin_ensure("demo") {
+                        ProvisionDecision::Existing(v) => {
+                            observed = Some(v);
+                            break;
+                        }
+                        ProvisionDecision::MustProvision => {
+                            c_wait.finish_success("demo", 8);
+                            observed = Some(8);
+                            break;
+                        }
+                        ProvisionDecision::InFlight => {
+                            {
+                                let mut st = w_wait.lock().unwrap();
+                                st.0 = true;
+                            }
+                            if !c_wait.is_in_flight("demo") {
+                                continue;
+                            }
+                            // Only allowed to wait if winner has not yet signaled; yield until woken.
+                            while !w_wait.lock().unwrap().1 {
+                                thread::yield_now();
+                            }
+                        }
+                    }
+                }
+                observed
+            });
+
+            winner.join().unwrap();
+            let got = waiter.join().unwrap();
+            assert_eq!(got, Some(7));
+        });
+    }
+
+    #[test]
+    fn loom_forced_flush_and_background_flush_with_concurrent_write_drain_all() {
+        loom::model(|| {
+            let coord = Arc::new(DirtyFlushCoordinator::new());
+            let active = Arc::new(AtomicUsize::new(0));
+            coord.mark_dirty();
+
+            let c_bg = coord.clone();
+            let a_bg = active.clone();
+            let bg_flusher = thread::spawn(move || {
+                if let Some(ticket) = c_bg.try_begin_flush() {
+                    assert_eq!(a_bg.fetch_add(1, Ordering::SeqCst), 0);
+                    thread::yield_now();
+                    a_bg.fetch_sub(1, Ordering::SeqCst);
+                    c_bg.finish_flush(ticket, FlushOutcome::Succeeded);
+                }
+            });
+
+            let c_write = coord.clone();
+            let writer = thread::spawn(move || c_write.mark_dirty().is_some());
+
+            let c_force = coord.clone();
+            let a_force = active.clone();
+            let forced_shutdown = thread::spawn(move || {
+                c_force.close();
+                while c_force.has_pending_work() {
+                    if let Some(ticket) = c_force.try_begin_flush_forced() {
+                        assert_eq!(a_force.fetch_add(1, Ordering::SeqCst), 0);
+                        a_force.fetch_sub(1, Ordering::SeqCst);
+                        c_force.finish_flush(ticket, FlushOutcome::Succeeded);
+                    } else {
+                        thread::yield_now();
+                    }
+                }
+            });
+
+            bg_flusher.join().unwrap();
+            let second_write_accepted = writer.join().unwrap();
+            forced_shutdown.join().unwrap();
+
+            let stats = coord.stats();
+            let expected = 1 + u64::from(second_write_accepted);
+            assert_eq!(stats.dirty_gen, expected);
+            assert_eq!(stats.flushed_gen, expected);
+            assert!(!stats.flushing);
         });
     }
 }

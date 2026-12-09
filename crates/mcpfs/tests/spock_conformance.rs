@@ -355,3 +355,121 @@ fn spock_trace_rejects_illegal_secret_commit_and_ro_mutation() {
     );
     spock_trace::assert_diverges(SPEC_PATH, Some("safe"), &bad_secret);
 }
+
+#[tokio::test]
+async fn runtime_trace_utf16_secret_symlink_and_overwrite_rename_conform_to_spec() {
+    let tmp = TempDir::new().unwrap();
+    let servers_bare = tmp.path().join("servers.git");
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&servers_bare);
+    init_bare_repo(&skills_bare);
+
+    let servers_repo = Arc::new(
+        ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+            remote: servers_bare.to_string_lossy().to_string(),
+            token: String::new(),
+            branch: "main".into(),
+            cache_dir: tmp.path().join("cache/servers.git"),
+        })
+        .await
+        .unwrap(),
+    );
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/workspaces"),
+        Duration::from_secs(60),
+        None,
+    ));
+    let vfs = UnifiedVolumeFS::new(servers_repo, skills_repo.clone(), ws_reg);
+
+    let trace = Trace::for_test("daemon_adversarial_secret_and_vfs").unwrap();
+    trace.init(json!({
+        "servers_ver": 0,
+        "servers_mutated": false,
+        "skills_dirty": 0,
+        "skills_flushed": 0,
+        "skills_flushing": false,
+        "skills_tainted": false,
+        "secret_committed": false,
+        "ws_state": "Absent",
+        "ws_provision_count": 0,
+        "ws_dirty": 0,
+        "ws_flushed": 0,
+    }));
+
+    let skills_id = vfs.lookup(vfs.root_dir(), &b"skills"[..].into()).await.unwrap();
+
+    // 1. Write UTF-16LE BOM-encoded secret -> MUST be caught & blocked before commit!
+    let (utf16_fid, _) = vfs
+        .create(skills_id, &b"utf16.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    let secret_str = format!("export const k = \"sk-ant-{}\";\n", "z9y8x7w6v5u4t3s2r1q0p9");
+    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+    for unit in secret_str.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    vfs.write(utf16_fid, 0, &utf16_bytes).await.unwrap();
+    trace.step(
+        "skills_write_secret",
+        (),
+        json!({ "skills_dirty": 1, "skills_tainted": true }),
+    );
+
+    trace.step("skills_begin_flush", (), json!({ "skills_flushing": true }));
+    assert!(skills_repo.flush_now().await.is_err());
+    trace.step(
+        "skills_finish_flush_secret_blocked",
+        (),
+        json!({ "skills_flushing": false, "skills_flushed": 0, "secret_committed": false }),
+    );
+
+    // 2. Replace with clean file, test overwrite-rename stale inode invalidation, and commit cleanly
+    let (clean_fid, _) = vfs
+        .create(skills_id, &b"utf16.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(clean_fid, 0, b"export const k = 'clean';\n").await.unwrap();
+    let (dest_fid, _) = vfs
+        .create(skills_id, &b"final.ts"[..].into(), empty_sattr())
+        .await
+        .unwrap();
+    vfs.write(dest_fid, 0, b"old target\n").await.unwrap();
+    vfs.rename(
+        skills_id,
+        &b"utf16.ts"[..].into(),
+        skills_id,
+        &b"final.ts"[..].into(),
+    )
+    .await
+    .unwrap();
+    // Overwritten destination inode MUST return NFS3ERR_STALE!
+    assert!(matches!(
+        vfs.getattr(dest_fid).await,
+        Err(nfsstat3::NFS3ERR_STALE)
+    ));
+    trace.step(
+        "skills_write_clean",
+        (),
+        json!({ "skills_dirty": 2, "skills_tainted": false }),
+    );
+
+    trace.step("skills_begin_flush", (), json!({ "skills_flushing": true }));
+    skills_repo.flush_now().await.unwrap();
+    trace.step(
+        "skills_finish_flush_clean",
+        (),
+        json!({ "skills_flushing": false, "skills_flushed": 2 }),
+    );
+
+    trace.assert_conforms(SPEC_PATH, Some("safe"));
+}

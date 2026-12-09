@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -18,7 +19,11 @@ pub struct SecretFinding {
 
 impl fmt::Display for SecretFinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{} [{}] ({})", self.file, self.line, self.rule, self.preview)
+        write!(
+            f,
+            "{}:{} [{}] ({})",
+            self.file, self.line, self.rule, self.preview
+        )
     }
 }
 
@@ -82,6 +87,77 @@ fn is_binary_content(data: &[u8]) -> bool {
     data[..check_len].contains(&0)
 }
 
+fn is_printable_ascii_u16(unit: u16) -> bool {
+    matches!(unit, 0x09 | 0x0A | 0x0D | 0x20..=0x7E)
+}
+
+fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
+            if little_endian {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn looks_like_bomless_utf16(bytes: &[u8], little_endian: bool) -> bool {
+    if bytes.len() < 16 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let sample_len = bytes.len().min(512);
+    let sample = &bytes[..sample_len - (sample_len % 2)];
+    let total_units = sample.len() / 2;
+    let mut printable = 0usize;
+    let mut zero_high = 0usize;
+    for &pair in sample.as_chunks::<2>().0 {
+        let (low, high) = if little_endian {
+            (pair[0], pair[1])
+        } else {
+            (pair[1], pair[0])
+        };
+        if high == 0 {
+            zero_high += 1;
+        }
+        let unit = u16::from_le_bytes([low, high]);
+        if is_printable_ascii_u16(unit) {
+            printable += 1;
+        }
+    }
+    zero_high * 5 >= total_units * 4 && printable * 5 >= total_units * 4
+}
+
+fn decode_scannable_text(data: &[u8]) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    if data.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16_bytes(&data[2..], true);
+    }
+    if data.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16_bytes(&data[2..], false);
+    }
+    if looks_like_bomless_utf16(data, true) {
+        return decode_utf16_bytes(data, true);
+    }
+    if looks_like_bomless_utf16(data, false) {
+        return decode_utf16_bytes(data, false);
+    }
+    if is_binary_content(data) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(data).into_owned())
+}
+
 fn redact_preview(matched: &str) -> String {
     if matched.starts_with("-----BEGIN ") {
         return matched.to_string();
@@ -95,12 +171,35 @@ fn redact_preview(matched: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
-/// Scans a single file's bytes for leaked secrets. Skips binary files.
-pub fn scan_content(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
-    if data.is_empty() || is_binary_content(data) {
-        return Vec::new();
+fn is_unsafe_symlink_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.starts_with('/') {
+        return true;
     }
-    let text = String::from_utf8_lossy(data);
+    Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+}
+
+fn scan_symlink_target(rel_path: &str, target: &str) -> Vec<SecretFinding> {
+    let mut findings = scan_content(rel_path, target.as_bytes());
+    if is_unsafe_symlink_target(target) {
+        findings.push(SecretFinding {
+            file: rel_path.to_string(),
+            line: 1,
+            rule: "unsafe-symlink".to_string(),
+            preview: "symlink escapes worktree".to_string(),
+        });
+    }
+    findings
+}
+
+/// Scans a single file's bytes for leaked secrets. Decodes UTF-16LE/BE text
+/// (with or without BOM) and skips genuine binary blobs.
+pub fn scan_content(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
+    let Some(text) = decode_scannable_text(data) else {
+        return Vec::new();
+    };
     let rules = secret_rules();
     let mut findings = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -118,7 +217,7 @@ pub fn scan_content(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
     findings
 }
 
-/// Scans modified and untracked files in a Git working tree before commit.
+/// Scans modified and untracked files in a Git working tree before staging.
 /// Falls back to scanning all non-`.git` files if `git status` is unavailable.
 pub fn scan_worktree(dir: &Path) -> Result<Vec<SecretFinding>> {
     let Some(changed_paths) = changed_worktree_files(dir) else {
@@ -133,6 +232,12 @@ pub fn scan_worktree(dir: &Path) -> Result<Vec<SecretFinding>> {
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::read_link(&abs) {
+                findings.extend(scan_symlink_target(&rel, &target.to_string_lossy()));
+            }
+            continue;
+        }
         if !meta.file_type().is_file() {
             continue;
         }
@@ -140,6 +245,96 @@ pub fn scan_worktree(dir: &Path) -> Result<Vec<SecretFinding>> {
         findings.extend(scan_content(&rel, &data));
     }
     Ok(findings)
+}
+
+/// Scans the exact immutable blobs staged in the Git index (`git diff --cached`
+/// and `git cat-file blob :path`) right before `git commit`, eliminating any
+/// TOCTOU window where a concurrent write happens between `scan_worktree` and
+/// `git add -A`.
+pub fn scan_staged_index(dir: &Path) -> Result<Vec<SecretFinding>> {
+    let staged_paths = staged_index_paths(dir)?;
+    if staged_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let staged_set: HashSet<String> = staged_paths.into_iter().collect();
+    let ls_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .context("spawn git ls-files --stage")?;
+    if !ls_out.status.success() {
+        anyhow::bail!(
+            "git ls-files --stage failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        );
+    }
+
+    let mut findings = Vec::new();
+    for record in ls_out.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let Some((meta, rel_path)) = text.split_once('\t') else {
+            continue;
+        };
+        if !staged_set.contains(rel_path) {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let oid = parts.next().unwrap_or("");
+        if oid.is_empty() {
+            continue;
+        }
+        let blob = read_git_object(dir, oid)?;
+        if mode == "120000" {
+            let target = String::from_utf8_lossy(&blob);
+            findings.extend(scan_symlink_target(rel_path, &target));
+        } else {
+            findings.extend(scan_content(rel_path, &blob));
+        }
+    }
+    Ok(findings)
+}
+
+fn read_git_object(dir: &Path, oid: &str) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "blob", oid])
+        .output()
+        .with_context(|| format!("spawn git cat-file blob {oid}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git cat-file blob {oid} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+fn staged_index_paths(dir: &Path) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--cached", "--name-only", "--diff-filter=AMCR", "-z"])
+        .output()
+        .context("spawn git diff --cached --name-only")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let paths = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Ok(paths)
 }
 
 fn changed_worktree_files(dir: &Path) -> Option<Vec<String>> {
@@ -191,6 +386,15 @@ fn scan_all_files(root: &Path) -> Result<Vec<SecretFinding>> {
                     continue;
                 }
                 stack.push(path);
+            } else if file_type.is_symlink() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Ok(target) = fs::read_link(&path) {
+                    findings.extend(scan_symlink_target(&rel, &target.to_string_lossy()));
+                }
             } else if file_type.is_file() {
                 let rel = path
                     .strip_prefix(root)

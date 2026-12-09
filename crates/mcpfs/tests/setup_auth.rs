@@ -361,6 +361,16 @@ async fn loopback_callback_rejects_bad_state_and_accepts_valid_click() {
         .unwrap();
     assert_eq!(bad.status(), 400);
 
+    // 2b. Duplicate state / code parameter pollution -> 400, listener stays alive
+    let dup = http
+        .get(format!(
+            "{cb_url}?code=123456&code=999999&state={expected_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), 400);
+
     // 3. Valid state + code -> 200 HTML page with exact user message
     let ok = http
         .get(format!("{cb_url}?code=123456&state={expected_state}"))

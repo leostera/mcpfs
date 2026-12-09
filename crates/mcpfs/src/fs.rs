@@ -49,6 +49,10 @@ impl InodeTable {
         }
     }
 
+    fn peek_id(&self, path: &str) -> Option<fileid3> {
+        self.path_to_id.get(path).copied()
+    }
+
     fn id_for_path(&mut self, path: &str) -> fileid3 {
         if let Some(&id) = self.path_to_id.get(path) {
             return id;
@@ -64,7 +68,34 @@ impl InodeTable {
         self.id_to_path.get(&id).cloned()
     }
 
+    fn remove_prefix(&mut self, target: &str) {
+        let prefix = format!("{target}/");
+        let stale: Vec<(fileid3, String)> = self
+            .id_to_path
+            .iter()
+            .filter_map(|(&id, p)| {
+                if id <= WORKSPACE_ID {
+                    return None;
+                }
+                if p == target || p.starts_with(&prefix) {
+                    Some((id, p.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, path) in stale {
+            self.id_to_path.remove(&id);
+            self.path_to_id.remove(&path);
+        }
+    }
+
     fn rename_prefix(&mut self, old_path: &str, new_path: &str) {
+        if old_path == new_path {
+            return;
+        }
+        // Evict any overwritten destination inodes so stale handles return NFS3ERR_STALE.
+        self.remove_prefix(new_path);
         let prefix = format!("{old_path}/");
         let updates: Vec<(fileid3, String, String)> = self
             .id_to_path
@@ -162,6 +193,11 @@ fn safe_worktree_abs(repo: &WritableGitRepo, sub_rel: &str) -> Result<PathBuf, n
                     return Err(nfsstat3::NFS3ERR_NOENT);
                 }
                 abs.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&abs)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(nfsstat3::NFS3ERR_ACCES);
+                }
             }
             Component::Prefix(_)
             | Component::RootDir
@@ -305,8 +341,19 @@ impl UnifiedVolumeFS {
             .ok_or(nfsstat3::NFS3ERR_STALE)
     }
 
+    fn peek_id(&self, path: &str) -> Option<fileid3> {
+        self.inodes.read().expect("inode lock").peek_id(path)
+    }
+
     fn id_for_path(&self, path: &str) -> fileid3 {
         self.inodes.write().expect("inode lock").id_for_path(path)
+    }
+
+    fn invalidate_inode_prefix(&self, path: &str) {
+        self.inodes
+            .write()
+            .expect("inode lock")
+            .remove_prefix(path);
     }
 
     fn resolve_writable_repo(&self, zone: &PathZone) -> Result<Arc<WritableGitRepo>, nfsstat3> {
@@ -578,9 +625,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
         }
 
         let child_path = join_clean(&parent, name)?;
-        let candidate_fid = self.id_for_path(&child_path);
-        self.stat_path(candidate_fid, &child_path).await?;
-        Ok(candidate_fid)
+        let probe_fid = self.peek_id(&child_path).unwrap_or(0);
+        self.stat_path(probe_fid, &child_path).await?;
+        Ok(self.id_for_path(&child_path))
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
@@ -846,6 +893,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 }
                 let abs = safe_worktree_abs(&self.skills_repo, sub_rel)?;
                 remove_file_or_empty_dir(&abs).await?;
+                self.invalidate_inode_prefix(&child_path);
                 self.skills_repo.mark_dirty();
                 Ok(())
             }
@@ -858,11 +906,13 @@ impl NFSFileSystem for UnifiedVolumeFS {
                         .remove_workspace(ws_name)
                         .await
                         .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    self.invalidate_inode_prefix(&child_path);
                     return Ok(());
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
                 remove_file_or_empty_dir(&abs).await?;
+                self.invalidate_inode_prefix(&child_path);
                 repo.mark_dirty();
                 Ok(())
             }
