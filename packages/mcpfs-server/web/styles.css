@@ -347,6 +347,13 @@ body,
 }
 
 .apps-sidebar {
+  position: sticky;
+  top: 52px;
+  align-self: start;
+  height: calc(100vh - 52px);
+  height: calc(100dvh - 52px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px 14px;
   border-right: 1px solid var(--hair);
   background: var(--surface);
@@ -3378,6 +3385,9 @@ button:disabled {
     grid-template-columns: 1fr;
   }
   .apps-sidebar {
+    position: static;
+    height: auto;
+    overflow-y: visible;
     border-right: 0;
     border-bottom: 1px solid var(--hair);
   }
