@@ -112,7 +112,7 @@ ${renderFileExplorer()}
 ${renderFolders()}
   </section>
   <section class="section" aria-labelledby="safety">
-    <h2 id="safety">Schemas for agents, secrets for humans</h2>
+    <h2 id="safety">Your tools on disk, your secrets in the cloud</h2>
     <p>Your agents get full TypeScript autocomplete and Git history without ever handling a credential.</p>
 ${renderSafetyList()}
   </section>

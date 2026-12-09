@@ -1,5 +1,5 @@
 /**
- * /llms.txt (text version of mcpfs.xyz with full product info) and /setup.md
+ * /llms.txt (text version of mcpfs.leostera.dev with full product info) and /setup.md
  * (step-by-step setup instructions read by coding agents via "Onboard your agent").
  */
 import siteConfig from './site.config.json' with { type: 'json' };
@@ -58,7 +58,7 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 - \`/Volumes/mcpfs/skills/\` — read-write folder where agents save reusable scripts and \`SKILL.md\` guides that sync across every machine and sandbox.
 - \`/Volumes/mcpfs/workspace/<name>/\` — every folder you \`mkdir\` becomes its own isolated Git repository with independent history, ready to clone or fork for parallel tasks.
 
-## Schemas for agents, secrets for humans
+## Your tools on disk, your secrets in the cloud
 
 - **Zero credentials on disk:** Upstream OAuth tokens and API keys never live in local config files, env vars, or Git.
 - **Scrubbed responses:** Accidental secrets are stripped from tool responses and errors before they ever reach an agent.
