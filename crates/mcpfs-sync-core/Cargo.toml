@@ -2,7 +2,12 @@
 name = "mcpfs-sync-core"
 version = "0.2.0"
 edition = "2024"
-description = "Loom-verifiable concurrent state primitives for mcpfsd"
+description = "Loom-verifiable concurrent state primitives for mcpfs"
+license = "MIT"
+homepage = "https://mcpfs.xyz"
+repository = "https://github.com/leostera/mcpfs"
+keywords = ["mcp", "concurrency", "loom", "filesystem"]
+categories = ["concurrency"]
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
