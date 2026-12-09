@@ -288,6 +288,31 @@ pub fn remove_daemon_record() {
     }
 }
 
+/// Removes `daemon.json` only when its recorded `pid` matches `expected_pid`
+/// (or when the file is unreadable/corrupt), preventing an exiting old daemon
+/// from clobbering a freshly started replacement daemon's PID record.
+pub fn remove_daemon_record_if_pid(expected_pid: u32) -> bool {
+    let Ok(path) = daemon_record_path() else {
+        return false;
+    };
+    match fs::read(&path) {
+        Ok(data) => match serde_json::from_slice::<DaemonRecord>(&data) {
+            Ok(rec) if rec.pid != expected_pid => return false,
+            Ok(_) | Err(_) => {}
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return false,
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::warn!("failed to remove daemon record {}: {}", path.display(), e);
+            false
+        }
+    }
+}
+
 /// Verifies both that `rec.pid` exists under the current user AND that its command
 /// line matches our `mcpfs daemon` process for this mountpoint, preventing recycled
 /// PIDs from receiving signals.

@@ -14,8 +14,8 @@ use tokio::sync::Notify;
 
 use crate::client::{ApiClient, BootstrapResponse, RpcForwarder, WorkspaceProvisioner};
 use crate::config::{
-    DaemonRecord, default_socket_path, load_config, remove_daemon_record, save_daemon_record,
-    servers_cache_dir, short_sha, worktrees_root_dir,
+    DaemonRecord, default_socket_path, load_config, remove_daemon_record_if_pid,
+    save_daemon_record, servers_cache_dir, short_sha, worktrees_root_dir,
 };
 use crate::fs::UnifiedVolumeFS;
 use crate::gitrepo::{
@@ -27,6 +27,7 @@ use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceS
 
 const PROACTIVE_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const REACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+const SHUTDOWN_REFRESH_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -358,13 +359,7 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     let paths = resolve_daemon_paths(&opts)?;
     // Detach from the caller's shell working directory so git subprocesses
     // never fail if that directory is later removed (e.g. a temp dir or worktree).
-    if let Err(err) = std::env::set_current_dir(&paths.cache_dir) {
-        tracing::warn!(
-            "set_current_dir({}) failed: {err}; falling back to /",
-            paths.cache_dir.display()
-        );
-        let _ = std::env::set_current_dir("/");
-    }
+    let _ = std::env::set_current_dir("/");
     let daemon = bootstrap_daemon_inner(&opts, &paths).await?;
 
     let vfs = UnifiedVolumeFS::new(
@@ -377,7 +372,7 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         .context("bind local mount listener")?;
     let port = nfs_listener.get_listen_port();
 
-    let nfs_task = tokio::spawn(async move { nfs_listener.handle_forever().await });
+    let mut nfs_task = tokio::spawn(async move { nfs_listener.handle_forever().await });
 
     if let Err(err) = mount_loopback_nfs(port, &paths.abs_mount) {
         nfs_task.abort();
@@ -402,21 +397,31 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     daemon.announce_ready(port);
 
     let stop_refresh = Arc::new(Notify::new());
-    let refresh_handle =
+    let mut refresh_handle =
         spawn_refresh_loop(daemon.clone(), opts.refresh_interval, stop_refresh.clone());
 
-    wait_for_shutdown(&paths.abs_mount, nfs_task).await;
+    let nfs_still_running = wait_for_shutdown(&paths.abs_mount, &mut nfs_task).await;
 
     stop_refresh.notify_waiters();
-    refresh_handle.abort();
+    if tokio::time::timeout(SHUTDOWN_REFRESH_GRACE, &mut refresh_handle)
+        .await
+        .is_err()
+    {
+        refresh_handle.abort();
+    }
+
+    // Unmount before killing the NFS listener so kernel dirty writebacks flush cleanly.
+    unmount_volume(&paths.abs_mount);
+    if nfs_still_running {
+        nfs_task.abort();
+    }
 
     if let Err(e) = daemon.skills_repo.close().await {
         tracing::warn!("flush skills on shutdown failed: {e}");
     }
     daemon.workspaces.close_all().await;
     sock_server.close();
-    unmount_volume(&paths.abs_mount);
-    remove_daemon_record();
+    remove_daemon_record_if_pid(std::process::id());
     Ok(())
 }
 
@@ -482,14 +487,16 @@ fn spawn_refresh_loop(
     })
 }
 
+/// Returns `true` if `nfs_task` is still running and should be aborted after unmount.
 async fn wait_for_shutdown(
     abs_mount: &Path,
-    mut nfs_task: tokio::task::JoinHandle<std::io::Result<()>>,
-) {
+    nfs_task: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+) -> bool {
     let mut sigterm = signal(SignalKind::terminate()).ok();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("received SIGINT, flushing and unmounting {}", abs_mount.display());
+            true
         }
         _ = async {
             match &mut sigterm {
@@ -498,13 +505,13 @@ async fn wait_for_shutdown(
             }
         } => {
             tracing::info!("received SIGTERM, flushing and unmounting {}", abs_mount.display());
+            true
         }
-        res = &mut nfs_task => {
+        res = nfs_task => {
             tracing::warn!("NFS server exited unexpectedly: {:?}", res);
-            return;
+            false
         }
     }
-    nfs_task.abort();
 }
 
 pub fn mount_loopback_nfs(port: u16, mount_point: &Path) -> Result<()> {

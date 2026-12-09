@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 use mcpfs::config::{
     CliConfig, DaemonRecord, daemon_log_path, dashboard_url_for_config, default_mount_point,
     default_socket_path, is_daemon_alive, launch_agent_path, load_config, load_daemon_record,
-    remove_daemon_record, render_launch_agent_plist, save_config, servers_cache_dir,
+    remove_daemon_record_if_pid, render_launch_agent_plist, save_config, servers_cache_dir,
     worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
@@ -180,6 +180,7 @@ pub(crate) async fn cmd_daemon_stop() -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs stop");
     let Ok(rec) = load_daemon_record() else {
+        cleanup_orphan_stale_socket().await;
         ui.info("Mount service is not running.");
         ui.outro("Stopped");
         return Ok(());
@@ -188,6 +189,18 @@ pub(crate) async fn cmd_daemon_stop() -> Result<()> {
     ui.success(&format!("Unmounted {}", rec.mount_point));
     ui.outro("Stopped");
     Ok(())
+}
+
+async fn cleanup_orphan_stale_socket() {
+    let Ok(sock_path) = default_socket_path() else {
+        return;
+    };
+    if !sock_path.exists() {
+        return;
+    }
+    if SocketClient::new(sock_path.clone()).status().await.is_err() {
+        let _ = fs::remove_file(&sock_path);
+    }
 }
 
 pub(crate) async fn cmd_daemon_restart(mountpoint: Option<PathBuf>) -> Result<()> {
@@ -349,19 +362,25 @@ pub(crate) async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or(default_mount_point()?);
 
-    if let Ok(existing) = load_daemon_record()
-        && is_daemon_alive(&existing)
-    {
-        if existing.mount_point == target_mount.to_string_lossy()
-            && existing.worker_url == cfg.worker_url
-            && existing.user_id == cfg.user_id
-        {
-            let sc = SocketClient::new(PathBuf::from(&existing.socket_path));
-            if sc.refresh().await.is_ok() {
-                return Ok(());
+    if let Ok(existing) = load_daemon_record() {
+        if is_daemon_alive(&existing) {
+            if existing.mount_point == target_mount.to_string_lossy()
+                && existing.worker_url == cfg.worker_url
+                && existing.user_id == cfg.user_id
+            {
+                let sc = SocketClient::new(PathBuf::from(&existing.socket_path));
+                if sc.refresh().await.is_ok() {
+                    return Ok(());
+                }
             }
+            let _ = stop_running_daemon_quiet(&existing).await;
+        } else {
+            // Stale daemon record left by a crashed/killed daemon: clean up stale
+            // mount, socket, and PID record before spawning a replacement.
+            let _ = stop_running_daemon_quiet(&existing).await;
         }
-        let _ = stop_running_daemon_quiet(&existing).await;
+    } else {
+        cleanup_orphan_stale_socket().await;
     }
 
     let opts = daemon_options_for_config(cfg, target_mount)?;
@@ -383,6 +402,10 @@ pub(crate) async fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> 
             unsafe {
                 libc::kill(rec.pid as libc::pid_t, libc::SIGKILL);
             }
+            let kill_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < kill_deadline && is_daemon_alive(rec) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
     }
     if !rec.mount_point.is_empty() {
@@ -391,7 +414,7 @@ pub(crate) async fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> 
     if !rec.socket_path.is_empty() {
         let _ = fs::remove_file(&rec.socket_path);
     }
-    remove_daemon_record();
+    remove_daemon_record_if_pid(rec.pid);
     Ok(())
 }
 

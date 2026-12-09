@@ -678,7 +678,10 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
-                let mut file = tokio::fs::File::open(&abs)
+                let mut file = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&abs)
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
                 let total_len = file
@@ -695,18 +698,20 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 let to_read = (count as u64).min(total_len - offset) as usize;
                 let mut buf = vec![0u8; to_read];
                 let mut read_so_far = 0;
+                let mut hit_eof = false;
                 while read_so_far < to_read {
                     let n = file
                         .read(&mut buf[read_so_far..])
                         .await
                         .map_err(|e| io_err_to_nfs(&e))?;
                     if n == 0 {
+                        hit_eof = true;
                         break;
                     }
                     read_so_far += n;
                 }
                 buf.truncate(read_so_far);
-                let eof = offset + (read_so_far as u64) >= total_len;
+                let eof = hit_eof || offset + (read_so_far as u64) >= total_len;
                 Ok((buf, eof))
             }
             PathZone::Root | PathZone::WorkspaceRoot => Err(nfsstat3::NFS3ERR_ISDIR),
@@ -726,6 +731,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 let mut file = tokio::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&abs)
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
@@ -772,6 +778,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     .create(true)
                     .truncate(true)
                     .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&abs)
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
@@ -812,6 +819,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 let _file = tokio::fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&abs)
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
@@ -902,6 +910,9 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 sub_rel,
             } => {
                 if sub_rel.is_empty() {
+                    if self.workspaces.get(ws_name).is_none() {
+                        return Err(nfsstat3::NFS3ERR_NOENT);
+                    }
                     self.workspaces
                         .remove_workspace(ws_name)
                         .await

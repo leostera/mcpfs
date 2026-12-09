@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,8 +65,15 @@ pub trait DaemonControl: Send + Sync {
     async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
 pub struct ControlSocketServer {
     socket_path: PathBuf,
+    socket_id: Option<SocketIdentity>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -98,6 +105,12 @@ impl ControlSocketServer {
             .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 0600 {}", socket_path.display()))?;
+        let socket_id = fs::symlink_metadata(&socket_path)
+            .ok()
+            .map(|m| SocketIdentity {
+                dev: m.dev(),
+                ino: m.ino(),
+            });
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -122,6 +135,7 @@ impl ControlSocketServer {
 
         Ok(Self {
             socket_path,
+            socket_id,
             shutdown_tx: Some(shutdown_tx),
         })
     }
@@ -134,7 +148,21 @@ impl ControlSocketServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = fs::remove_file(&self.socket_path);
+        // Only unlink the socket path if it still refers to the exact inode we bound,
+        // so an exiting old daemon never deletes a newer daemon's live socket.
+        let should_unlink = match (self.socket_id, fs::symlink_metadata(&self.socket_path).ok()) {
+            (Some(expected), Some(meta)) => {
+                SocketIdentity {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                } == expected
+            }
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        if should_unlink {
+            let _ = fs::remove_file(&self.socket_path);
+        }
     }
 }
 

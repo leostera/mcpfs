@@ -20,7 +20,6 @@ use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 const MAX_CALLBACK_REQUEST_BYTES: usize = 8 * 1024;
-const INVALID_CONN_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 const HANDOFF_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -197,22 +196,27 @@ impl LoopbackAuthListener {
     }
 
     /// Waits for `GET /callback?code=...&state=...` with a matching state nonce.
-    /// Non-callback paths (like `/favicon.ico`) and mismatched states receive an
-    /// immediate HTTP error response and the listener continues waiting.
-    /// On a valid callback, returns `CapturedCallback` while keeping the browser
-    /// connection open until `CapturedCallback::handoff` sends the final reply.
+    /// Each accepted connection is handled concurrently so speculative idle
+    /// browser sockets, `/favicon.ico`, and mismatched states never block the
+    /// valid callback connection.
     pub async fn wait_for_callback(self) -> Result<CapturedCallback> {
         let expected_state = Arc::new(self.expected_state);
+        let (capture_tx, mut capture_rx) = oneshot::channel::<CapturedCallback>();
+        let shared_tx = Arc::new(Mutex::new(Some(capture_tx)));
+
         loop {
-            let (stream, _) = self
-                .listener
-                .accept()
-                .await
-                .context("accept local sign-in callback")?;
-            if let Some(captured) =
-                accept_callback_connection(stream, Arc::clone(&expected_state)).await
-            {
-                return Ok(captured);
+            tokio::select! {
+                res = &mut capture_rx => {
+                    return res.context("local sign-in callback listener closed");
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _) = accepted.context("accept local sign-in callback")?;
+                    spawn_callback_connection(
+                        stream,
+                        Arc::clone(&expected_state),
+                        Arc::clone(&shared_tx),
+                    );
+                }
             }
         }
     }
@@ -260,10 +264,26 @@ fn html_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>
         .expect("valid HTML response")
 }
 
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn redirect_response(target_url: &str) -> Response<Full<Bytes>> {
+    let safe_href = escape_html_attr(target_url);
     let fallback_body = format!(
         "<!doctype html><meta charset=\"utf-8\"><title>Redirecting — mcpfs</title>\
-         <p>Signed in! Redirecting to <a href=\"{target_url}\">mcpfs</a>…</p>"
+         <p>Signed in! Redirecting to <a href=\"{safe_href}\">mcpfs</a>…</p>"
     );
     Response::builder()
         .status(StatusCode::FOUND)
@@ -298,33 +318,34 @@ fn validate_callback_request(
     Ok(params.code)
 }
 
-async fn accept_callback_connection(
+fn spawn_callback_connection(
     stream: TcpStream,
     expected_state: Arc<String>,
-) -> Option<CapturedCallback> {
-    let (capture_tx, capture_rx) = oneshot::channel::<CapturedCallback>();
+    shared_tx: Arc<Mutex<Option<oneshot::Sender<CapturedCallback>>>>,
+) {
     let (done_tx, done_rx) = oneshot::channel::<()>();
-    let capture_slot = Arc::new(Mutex::new(Some((capture_tx, done_rx))));
+    let conn_done_slot = Arc::new(Mutex::new(Some(done_rx)));
 
     tokio::spawn(async move {
         let service = service_fn(move |req: Request<Incoming>| {
             let expected = Arc::clone(&expected_state);
-            let slot = Arc::clone(&capture_slot);
+            let tx_slot = Arc::clone(&shared_tx);
+            let done_slot = Arc::clone(&conn_done_slot);
             async move {
                 let code = match validate_callback_request(&req, &expected) {
                     Ok(c) => c,
                     Err(resp) => return Ok::<_, Infallible>(resp),
                 };
-                let pending = slot.lock().expect("callback slot lock").take();
-                let Some((tx, conn_done)) = pending else {
+                let Some(tx) = tx_slot.lock().expect("callback slot lock").take() else {
                     return Ok(html_response(StatusCode::OK, SUCCESS_HTML));
                 };
+                let conn_done = done_slot.lock().expect("conn done lock").take();
                 let (reply_tx, reply_rx) = oneshot::channel::<CallbackReply>();
                 let captured = CapturedCallback {
                     code,
                     handoff: CallbackHandoff {
                         reply_tx: Some(reply_tx),
-                        conn_done: Some(conn_done),
+                        conn_done,
                     },
                 };
                 if tx.send(captured).is_err() {
@@ -340,18 +361,16 @@ async fn accept_callback_connection(
             }
         });
 
-        let _ = server_http1::Builder::new()
-            .keep_alive(false)
-            .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
-            .serve_connection(TokioIo::new(stream), service)
-            .await;
+        let _ = tokio::time::timeout(
+            HANDOFF_WAIT_TIMEOUT + HANDOFF_FLUSH_TIMEOUT,
+            server_http1::Builder::new()
+                .keep_alive(false)
+                .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
+                .serve_connection(TokioIo::new(stream), service),
+        )
+        .await;
         let _ = done_tx.send(());
     });
-
-    match tokio::time::timeout(INVALID_CONN_TIMEOUT, capture_rx).await {
-        Ok(Ok(captured)) => Some(captured),
-        Ok(Err(_)) | Err(_) => None,
-    }
 }
 
 /// Persistent single-thread stdin line reader so racing a loopback callback

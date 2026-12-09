@@ -1,0 +1,396 @@
+// Formal specification of `mcpfsd` daemon lifecycle, PID/socket ownership,
+// graceful shutdown drain, background fetch + token refresh, and local dirty-write
+// protection against `pull_if_clean` races.
+
+const MAX_GEN: Int;
+const CHECK_OWNERSHIP_ON_CLEANUP: Bool;
+const RECHECK_DIRTY_AFTER_FETCH: Bool;
+const DRAIN_ON_SHUTDOWN: Bool;
+
+fn bounds_non_negative() -> Bool {
+    MAX_GEN >= 0
+}
+
+type Gen = 0..=MAX_GEN;
+
+type DaemonPhase =
+    | Stopped
+    | Running
+    | Draining
+    | Crashed
+
+type Owner =
+    | Nobody
+    | DaemonA
+    | DaemonB
+
+type PullPhase =
+    | PullIdle
+    | Fetching
+    | AuthRefreshing
+
+struct State {
+    // Primary daemon (A) and replacement daemon (B) lifecycle & shared resources
+    daemon_a: DaemonPhase,
+    daemon_b: DaemonPhase,
+    pid_owner: Owner,
+    socket_owner: Owner,
+
+    // Background pull + token refresh + local dirty-write state
+    token_valid: Bool,
+    pull_phase: PullPhase,
+    dirty_gen: Gen,
+    flushed_gen: Gen,
+    tainted: Bool,
+
+    // Violation latches (must remain false in all safe models)
+    live_daemon_clobbered: Bool,
+    dirty_write_clobbered: Bool,
+    secret_pushed: Bool,
+    dropped_clean_write_on_shutdown: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            daemon_a: Stopped,
+            daemon_b: Stopped,
+            pid_owner: Nobody,
+            socket_owner: Nobody,
+            token_valid: true,
+            pull_phase: PullIdle,
+            dirty_gen: 0,
+            flushed_gen: 0,
+            tainted: false,
+            live_daemon_clobbered: false,
+            dirty_write_clobbered: false,
+            secret_pushed: false,
+            dropped_clean_write_on_shutdown: false,
+        }
+    }
+
+    // Daemon A starts and claims PID record + Unix socket.
+    action start_a(self) -> State {
+        require self.daemon_a == Stopped;
+        require self.daemon_b == Stopped;
+        Self {
+            ..self,
+            daemon_a: Running,
+            pid_owner: DaemonA,
+            socket_owner: DaemonA,
+        }
+    }
+
+    // Daemon A crashes (SIGKILL) leaving stale PID record & socket behind.
+    action crash_a(self) -> State {
+        require self.daemon_a == Running;
+        Self {
+            ..self,
+            daemon_a: Crashed,
+            pull_phase: PullIdle,
+        }
+    }
+
+    // Daemon A begins graceful shutdown (SIGTERM / SIGINT).
+    action begin_shutdown_a(self) -> State {
+        require self.daemon_a == Running;
+        Self {
+            ..self,
+            daemon_a: Draining,
+            pull_phase: PullIdle,
+        }
+    }
+
+    // Replacement Daemon B starts (e.g. `mcpfs start` after crash or `mcpfs restart`
+    // while Daemon A is still finishing its shutdown drain) and takes over PID + socket.
+    action start_b(self) -> State {
+        require self.daemon_a == Crashed || self.daemon_a == Draining;
+        require self.daemon_b == Stopped;
+        Self {
+            ..self,
+            daemon_b: Running,
+            pid_owner: DaemonB,
+            socket_owner: DaemonB,
+        }
+    }
+
+    // Daemon A finishes draining dirty writes and runs cleanup of PID record & socket.
+    action finish_shutdown_a(self) -> State {
+        require self.daemon_a == Draining;
+        let drained_flushed = if DRAIN_ON_SHUTDOWN && !self.tainted {
+            self.dirty_gen
+        } else {
+            self.flushed_gen
+        };
+        let dropped = !self.tainted && drained_flushed < self.dirty_gen;
+        let clobbers_b = !CHECK_OWNERSHIP_ON_CLEANUP
+            && self.daemon_b == Running
+            && (self.pid_owner == DaemonB || self.socket_owner == DaemonB);
+        let next_pid_owner = if CHECK_OWNERSHIP_ON_CLEANUP {
+            if self.pid_owner == DaemonA { Nobody } else { self.pid_owner }
+        } else {
+            Nobody
+        };
+        let next_socket_owner = if CHECK_OWNERSHIP_ON_CLEANUP {
+            if self.socket_owner == DaemonA { Nobody } else { self.socket_owner }
+        } else {
+            Nobody
+        };
+        Self {
+            ..self,
+            daemon_a: Stopped,
+            pid_owner: next_pid_owner,
+            socket_owner: next_socket_owner,
+            flushed_gen: drained_flushed,
+            live_daemon_clobbered: self.live_daemon_clobbered || clobbers_b,
+            dropped_clean_write_on_shutdown: self.dropped_clean_write_on_shutdown || dropped,
+        }
+    }
+
+    // Clean up stale PID/socket left by crashed Daemon A before Daemon B starts.
+    action recover_stale_a(self) -> State {
+        require self.daemon_a == Crashed;
+        require self.daemon_b == Stopped;
+        Self {
+            ..self,
+            daemon_a: Stopped,
+            pid_owner: Nobody,
+            socket_owner: Nobody,
+        }
+    }
+
+    // NFS client writes clean bytes into skills/ or workspace/ while a daemon is active.
+    action write_clean(self) -> State {
+        require self.daemon_a == Running || self.daemon_b == Running;
+        require self.dirty_gen < MAX_GEN;
+        Self {
+            ..self,
+            dirty_gen: self.dirty_gen + 1,
+            tainted: false,
+        }
+    }
+
+    // NFS client writes a secret pattern into the worktree.
+    action write_secret(self) -> State {
+        require self.daemon_a == Running || self.daemon_b == Running;
+        require self.dirty_gen < MAX_GEN;
+        Self {
+            ..self,
+            dirty_gen: self.dirty_gen + 1,
+            tainted: true,
+        }
+    }
+
+    // Debounced flush commits and pushes when worktree passes secret scan.
+    action flush_clean(self) -> State {
+        require self.daemon_a == Running || self.daemon_b == Running || self.daemon_a == Draining;
+        require self.dirty_gen > self.flushed_gen;
+        require !self.tainted;
+        require self.token_valid;
+        Self {
+            ..self,
+            flushed_gen: self.dirty_gen,
+        }
+    }
+
+    // Debounced flush refuses commit when secret scan detects tainted files.
+    action flush_secret_blocked(self) -> State {
+        require self.daemon_a == Running || self.daemon_b == Running || self.daemon_a == Draining;
+        require self.dirty_gen > self.flushed_gen;
+        require self.tainted;
+        self
+    }
+
+    // Artifacts Git token expires while running.
+    action token_expire(self) -> State {
+        require self.token_valid;
+        Self {
+            ..self,
+            token_valid: false,
+        }
+    }
+
+    // Background `pull_if_clean` checks worktree is clean and starts `git fetch`.
+    action pull_begin_fetch(self) -> State {
+        require self.daemon_a == Running || self.daemon_b == Running;
+        require self.pull_phase == PullIdle;
+        require self.dirty_gen == self.flushed_gen;
+        Self {
+            ..self,
+            pull_phase: Fetching,
+        }
+    }
+
+    // `git fetch` hits 401/403 -> enters reactive token refresh.
+    action pull_auth_error(self) -> State {
+        require self.pull_phase == Fetching;
+        require !self.token_valid;
+        Self {
+            ..self,
+            pull_phase: AuthRefreshing,
+        }
+    }
+
+    // Reactive or proactive token refresh succeeds -> retries fetch.
+    action refresh_token_ok(self) -> State {
+        require !self.token_valid;
+        let next_pull = if self.pull_phase == AuthRefreshing {
+            Fetching
+        } else {
+            self.pull_phase
+        };
+        Self {
+            ..self,
+            token_valid: true,
+            pull_phase: next_pull,
+        }
+    }
+
+    // Reactive token refresh returns empty token -> aborts pull without merging stale FETCH_HEAD.
+    action refresh_token_empty_abort(self) -> State {
+        require self.pull_phase == AuthRefreshing;
+        Self {
+            ..self,
+            pull_phase: PullIdle,
+        }
+    }
+
+    // `git fetch` completes; `pull_if_clean` re-checks dirty state before merge/checkout!
+    action pull_finish_merge(self) -> State {
+        require self.pull_phase == Fetching;
+        require self.token_valid;
+        let has_dirty = self.dirty_gen > self.flushed_gen;
+        if RECHECK_DIRTY_AFTER_FETCH {
+            // Post-fetch dirty recheck skips merge if any NFS write arrived during fetch.
+            Self {
+                ..self,
+                pull_phase: PullIdle,
+            }
+        } else {
+            Self {
+                ..self,
+                pull_phase: PullIdle,
+                dirty_write_clobbered: self.dirty_write_clobbered || has_dirty,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_a(),
+            self.crash_a(),
+            self.begin_shutdown_a(),
+            self.start_b(),
+            self.finish_shutdown_a(),
+            self.recover_stale_a(),
+            self.write_clean(),
+            self.write_secret(),
+            self.flush_clean(),
+            self.flush_secret_blocked(),
+            self.token_expire(),
+            self.pull_begin_fetch(),
+            self.pull_auth_error(),
+            self.refresh_token_ok(),
+            self.refresh_token_empty_abort(),
+            self.pull_finish_merge(),
+        }
+    }
+
+    fn no_live_daemon_clobbered(self) -> Bool {
+        !self.live_daemon_clobbered
+    }
+
+    fn live_b_retains_ownership(self) -> Bool {
+        self.daemon_b != Running
+        || (self.pid_owner == DaemonB && self.socket_owner == DaemonB)
+    }
+
+    fn no_dirty_write_clobbered_by_pull(self) -> Bool {
+        !self.dirty_write_clobbered
+    }
+
+    fn no_secret_pushed(self) -> Bool {
+        !self.secret_pushed
+    }
+
+    fn shutdown_drains_clean_writes(self) -> Bool {
+        !self.dropped_clean_write_on_shutdown
+    }
+
+    fn flushed_never_exceeds_dirty(self) -> Bool {
+        self.flushed_gen <= self.dirty_gen
+    }
+}
+
+model safe {
+    const MAX_GEN = 3;
+    const CHECK_OWNERSHIP_ON_CLEANUP = true;
+    const RECHECK_DIRTY_AFTER_FETCH = true;
+    const DRAIN_ON_SHUTDOWN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_live_daemon_clobbered,
+        State::live_b_retains_ownership,
+        State::no_dirty_write_clobbered_by_pull,
+        State::no_secret_pushed,
+        State::shutdown_drains_clean_writes,
+        State::flushed_never_exceeds_dirty,
+    ];
+    inductive = [
+        State::no_live_daemon_clobbered,
+        State::live_b_retains_ownership,
+        State::no_dirty_write_clobbered_by_pull,
+        State::no_secret_pushed,
+        State::shutdown_drains_clean_writes,
+        State::flushed_never_exceeds_dirty,
+    ];
+    deadlock = false;
+}
+
+model safe_unbounded {
+    const CHECK_OWNERSHIP_ON_CLEANUP = true;
+    const RECHECK_DIRTY_AFTER_FETCH = true;
+    const DRAIN_ON_SHUTDOWN = true;
+    assumptions = [bounds_non_negative];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_live_daemon_clobbered,
+        State::live_b_retains_ownership,
+        State::no_dirty_write_clobbered_by_pull,
+        State::no_secret_pushed,
+        State::shutdown_drains_clean_writes,
+        State::flushed_never_exceeds_dirty,
+    ];
+    inductive = [
+        State::no_live_daemon_clobbered,
+        State::live_b_retains_ownership,
+        State::no_dirty_write_clobbered_by_pull,
+        State::no_secret_pushed,
+        State::shutdown_drains_clean_writes,
+        State::flushed_never_exceeds_dirty,
+    ];
+    deadlock = false;
+}
+
+model bug_unconditional_cleanup_clobbers_new_daemon {
+    ..safe;
+    const CHECK_OWNERSHIP_ON_CLEANUP = false;
+    inductive = [];
+    expect = invariant(State::no_live_daemon_clobbered);
+}
+
+model bug_pull_without_post_fetch_dirty_check {
+    ..safe;
+    const RECHECK_DIRTY_AFTER_FETCH = false;
+    inductive = [];
+    expect = invariant(State::no_dirty_write_clobbered_by_pull);
+}
+
+model bug_skip_shutdown_drain {
+    ..safe;
+    const DRAIN_ON_SHUTDOWN = false;
+    inductive = [];
+    expect = invariant(State::shutdown_drains_clean_writes);
+}

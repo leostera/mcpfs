@@ -42,6 +42,10 @@ fn secret_rules() -> &'static [SecretRule] {
                     .expect("valid regex"),
             },
             SecretRule {
+                name: "artifacts-token",
+                pattern: Regex::new(r"\bart_v2_[A-Za-z0-9_-]{16,}\b").expect("valid regex"),
+            },
+            SecretRule {
                 name: "github-token",
                 pattern: Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{36}\b").expect("valid regex"),
             },
@@ -92,10 +96,12 @@ fn is_printable_ascii_u16(unit: u16) -> bool {
 }
 
 fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Option<String> {
-    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+    // Ignore a stray trailing odd byte so UTF-16LE/BE files with BOM cannot bypass scanning.
+    let even_len = bytes.len() - (bytes.len() % 2);
+    if even_len < 2 {
         return None;
     }
-    let units: Vec<u16> = bytes
+    let units: Vec<u16> = bytes[..even_len]
         .as_chunks::<2>()
         .0
         .iter()
@@ -107,7 +113,7 @@ fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Option<String> {
             }
         })
         .collect();
-    String::from_utf16(&units).ok()
+    Some(String::from_utf16_lossy(&units))
 }
 
 fn looks_like_bomless_utf16(bytes: &[u8], little_endian: bool) -> bool {
@@ -241,7 +247,11 @@ pub fn scan_worktree(dir: &Path) -> Result<Vec<SecretFinding>> {
         if !meta.file_type().is_file() {
             continue;
         }
-        let data = fs::read(&abs).with_context(|| format!("read {rel} for secret scan"))?;
+        let data = match fs::read(&abs) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {rel} for secret scan")),
+        };
         findings.extend(scan_content(&rel, &data));
     }
     Ok(findings)

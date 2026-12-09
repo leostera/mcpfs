@@ -276,11 +276,21 @@ impl<V: Clone> WorkspaceProvisionCoordinator<V> {
             .collect()
     }
 
-    pub fn insert_ready(&self, name: String, value: V) {
+    /// Inserts a ready workspace ONLY if no provision or removal is currently in
+    /// flight for `name`. Returns `false` (no-op) if `name` is busy so a stale
+    /// bootstrap snapshot can never resurrect a workspace being removed or
+    /// duplicate an in-flight provision.
+    pub fn try_insert_ready(&self, name: String, value: V) -> bool {
         let mut st = self.state.lock().expect("provision lock poisoned");
-        st.in_flight.remove(&name);
-        st.removing.remove(&name);
+        if st.in_flight.contains_key(&name) || st.removing.contains(&name) {
+            return false;
+        }
         st.ready.insert(name, value);
+        true
+    }
+
+    pub fn insert_ready(&self, name: String, value: V) {
+        let _ = self.try_insert_ready(name, value);
     }
 
     pub fn begin_ensure(&self, name: &str) -> ProvisionDecision<V> {
@@ -645,6 +655,61 @@ mod loom_tests {
                 }),
             );
         }
+
+        fn bootstrap_sync_traced(
+            &self,
+            name: &str,
+            trace: &Trace,
+            active_ops: &AtomicUsize,
+        ) -> ProvisionDecision<V> {
+            let mut st = self.state.lock().expect("provision lock poisoned");
+            if st.in_flight.contains_key(name) || st.removing.contains(name) {
+                let phase = if st.removing.contains(name) {
+                    "Removing"
+                } else {
+                    "Provisioning"
+                };
+                trace.step(
+                    "bootstrap_sync_busy",
+                    (),
+                    json!({
+                        "phase": phase,
+                        "active_ops": active_ops.load(Ordering::SeqCst),
+                        "epoch": st.next_epoch,
+                        "zombie_resurrected": false,
+                    }),
+                );
+                return ProvisionDecision::InFlight;
+            }
+            if let Some(existing) = st.ready.get(name) {
+                trace.step(
+                    "observe_ready",
+                    (),
+                    json!({
+                        "phase": "Ready",
+                        "active_ops": active_ops.load(Ordering::SeqCst),
+                        "epoch": st.next_epoch,
+                        "zombie_resurrected": false,
+                    }),
+                );
+                return ProvisionDecision::Existing(existing.clone());
+            }
+            st.next_epoch += 1;
+            let epoch = st.next_epoch;
+            st.in_flight.insert(name.to_string(), epoch);
+            let ops = active_ops.fetch_add(1, Ordering::SeqCst) + 1;
+            trace.step(
+                "begin_provision",
+                (),
+                json!({
+                    "phase": "Provisioning",
+                    "active_ops": ops,
+                    "epoch": epoch,
+                    "zombie_resurrected": false,
+                }),
+            );
+            ProvisionDecision::MustProvision(ProvisionTicket { epoch })
+        }
     }
 
     // Closed-loop Loom -> spock_trace tests (every distinct schedule verified)
@@ -835,7 +900,7 @@ mod loom_tests {
             let t3_trace = trace.clone();
             let t3 = thread::spawn(move || {
                 for _ in 0..2 {
-                    match c3.begin_ensure_traced("demo", &t3_trace, &o3) {
+                    match c3.bootstrap_sync_traced("demo", &t3_trace, &o3) {
                         ProvisionDecision::Existing(_) => break,
                         ProvisionDecision::MustProvision(ticket) => {
                             thread::yield_now();
@@ -928,6 +993,30 @@ mod loom_tests {
             SYNC_CORE_WORKSPACE.path,
             SYNC_CORE_WORKSPACE.model,
             &bad_trace,
+        );
+
+        // Negative control 2: verify Spock catches stale bootstrap resurrecting Removing!
+        let bad_bootstrap_trace = Trace::new();
+        bad_bootstrap_trace.init(json!({
+            "phase": "Absent",
+            "active_ops": 0,
+            "epoch": 0,
+            "zombie_resurrected": false,
+        }));
+        bad_bootstrap_trace.step(
+            "begin_remove",
+            (),
+            json!({ "phase": "Removing", "active_ops": 1, "epoch": 0 }),
+        );
+        bad_bootstrap_trace.step(
+            "bootstrap_sync_busy",
+            (),
+            json!({ "phase": "Ready", "active_ops": 0, "zombie_resurrected": true }),
+        );
+        spock_trace::assert_diverges(
+            SYNC_CORE_WORKSPACE.path,
+            SYNC_CORE_WORKSPACE.model,
+            &bad_bootstrap_trace,
         );
     }
 
@@ -1291,6 +1380,90 @@ mod loom_tests {
             winner.join().unwrap();
             let got = waiter.join().unwrap();
             assert_eq!(got, Some(7));
+        });
+    }
+
+    #[test]
+    fn loom_bootstrap_sync_never_resurrects_removing_or_duplicates_inflight() {
+        loom::model(|| {
+            let coord = Arc::new(WorkspaceProvisionCoordinator::<u32>::new());
+            assert!(coord.try_insert_ready("demo".to_string(), 1));
+
+            let c_rm = coord.clone();
+            let remover = thread::spawn(move || {
+                if let RemoveDecision::Proceed(existing) = c_rm.begin_remove("demo") {
+                    assert_eq!(existing, Some(1));
+                    thread::yield_now();
+                    // While removal is active, try_insert_ready must reject resurrection.
+                    assert!(!c_rm.try_insert_ready("demo".to_string(), 99));
+                    c_rm.finish_remove("demo");
+                }
+            });
+
+            let c_boot = coord.clone();
+            let bootstrapper = thread::spawn(move || match c_boot.begin_ensure("demo") {
+                ProvisionDecision::Existing(v) => assert_eq!(v, 1),
+                ProvisionDecision::InFlight => {}
+                ProvisionDecision::MustProvision(ticket) => {
+                    // Only possible after remover finished cleanly.
+                    c_boot.finish_success("demo", ticket, 2);
+                }
+            });
+
+            remover.join().unwrap();
+            bootstrapper.join().unwrap();
+            assert!(!coord.is_busy("demo"));
+        });
+    }
+
+    #[test]
+    fn loom_dirty_flush_shutdown_drain_under_concurrent_writers_and_failures() {
+        loom::model(|| {
+            let coord = Arc::new(DirtyFlushCoordinator::new());
+            coord.mark_dirty();
+
+            let c_bg = coord.clone();
+            let bg = thread::spawn(move || {
+                if let Some(ticket) = c_bg.try_begin_flush() {
+                    thread::yield_now();
+                    // First background flush fails (e.g. transient network/auth error).
+                    c_bg.finish_flush(ticket, FlushOutcome::Failed);
+                }
+            });
+
+            let c_writer = coord.clone();
+            let writer = thread::spawn(move || c_writer.mark_dirty().is_some());
+
+            let c_shutdown = coord.clone();
+            let shutdown = thread::spawn(move || {
+                c_shutdown.close();
+                // Drain until no pending work or no active flush.
+                for _ in 0..4 {
+                    if let Some(ticket) = c_shutdown.try_begin_flush_forced() {
+                        c_shutdown.finish_flush(ticket, FlushOutcome::Succeeded);
+                        if !c_shutdown.has_pending_work() {
+                            break;
+                        }
+                    } else {
+                        thread::yield_now();
+                    }
+                }
+            });
+
+            bg.join().unwrap();
+            let accepted = writer.join().unwrap();
+            shutdown.join().unwrap();
+
+            // Final post-join drain guarantees durability for every accepted write.
+            while let Some(ticket) = coord.try_begin_flush() {
+                coord.finish_flush(ticket, FlushOutcome::Succeeded);
+            }
+            let stats = coord.stats();
+            let expected = 1 + u64::from(accepted);
+            assert_eq!(stats.dirty_gen, expected);
+            assert_eq!(stats.flushed_gen, expected);
+            assert!(!stats.flushing);
+            assert!(coord.is_closed());
         });
     }
 }

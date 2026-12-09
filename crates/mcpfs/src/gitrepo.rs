@@ -317,7 +317,9 @@ impl ReadOnlyGitRepo {
             return Ok(());
         }
 
-        let tree_out = self.git_output(&["ls-tree", "-r", "-l", &head]).await?;
+        let tree_out = self
+            .git_output(&["-c", "core.quotepath=false", "ls-tree", "-r", "-l", &head])
+            .await?;
         let snap = build_tree_snapshot(TreeListing {
             head: &head,
             output: &String::from_utf8_lossy(&tree_out),
@@ -338,7 +340,14 @@ impl ReadOnlyGitRepo {
         if let Some(cached) = self.blob_cache.read().expect("blob cache lock").get(oid) {
             return Ok(cached.clone());
         }
-        let data = self.git_output(&["cat-file", "blob", oid]).await?;
+        let first = {
+            let _guard = self.git_lock.lock().await;
+            self.git_output(&["cat-file", "blob", oid]).await
+        };
+        let data = match first {
+            Ok(bytes) => bytes,
+            Err(err) => self.retry_read_blob_with_refresh(oid, err).await?,
+        };
         // Only cache the blob if this OID is still referenced by the current snapshot,
         // preventing a concurrent snapshot swap from having evicted OIDs re-inserted.
         let mut cache = self.blob_cache.write().expect("blob cache lock");
@@ -346,6 +355,22 @@ impl ReadOnlyGitRepo {
             cache.insert(oid.to_string(), data.clone());
         }
         Ok(data)
+    }
+
+    async fn retry_read_blob_with_refresh(&self, oid: &str, err: anyhow::Error) -> Result<Vec<u8>> {
+        if !is_git_auth_error(&err) {
+            return Err(err);
+        }
+        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
+            return Err(err);
+        };
+        let new_tok = refresher().await?;
+        if new_tok.is_empty() {
+            return Err(err);
+        }
+        self.update_token(&new_tok).await?;
+        let _guard = self.git_lock.lock().await;
+        self.git_output(&["cat-file", "blob", oid]).await
     }
 
     pub fn blob_cache_len(&self) -> usize {
@@ -474,12 +499,18 @@ impl WritableGitRepo {
             if !auth_remote.is_empty() {
                 run_git(Some(&self.dir), &["remote", "add", "origin", &auth_remote]).await?;
             }
-        } else if !auth_remote.is_empty()
-            && run_git(Some(&self.dir), &["remote", "set-url", "origin", &auth_remote])
+        } else {
+            cleanup_stale_git_locks(&self.dir.join(".git")).await;
+            if !auth_remote.is_empty()
+                && run_git(
+                    Some(&self.dir),
+                    &["remote", "set-url", "origin", &auth_remote],
+                )
                 .await
                 .is_err()
-        {
-            let _ = run_git(Some(&self.dir), &["remote", "add", "origin", &auth_remote]).await;
+            {
+                let _ = run_git(Some(&self.dir), &["remote", "add", "origin", &auth_remote]).await;
+            }
         }
 
         if !auth_remote.is_empty() {
@@ -653,6 +684,7 @@ impl WritableGitRepo {
     async fn stage_and_commit_locked(&self) -> Result<bool> {
         run_git(Some(&self.dir), &["add", "-A"]).await?;
         let staged_clean = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(&self.dir)
             .arg("-C")
             .arg(&self.dir)
@@ -746,32 +778,36 @@ impl WritableGitRepo {
             return self.retry_push_with_fresh_token(&push_ref, push_err).await;
         }
         if is_non_fast_forward_error(&push_err) {
-            if let Err(rebase_err) = run_git(
-                Some(&self.dir),
-                &[
-                    "-c",
-                    "user.name=mcpfs",
-                    "-c",
-                    "user.email=mcpfs@local",
-                    "pull",
-                    "--rebase",
-                    "--autostash",
-                    "origin",
-                    &self.branch,
-                ],
-            )
-            .await
-            {
-                // Never leave the worktree stuck in detached-HEAD rebase state
-                // with conflict markers written into user files.
-                let _ = run_git(Some(&self.dir), &["rebase", "--abort"]).await;
-                return Err(rebase_err);
-            }
-            self.refresh_head_locked().await;
-            run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await?;
-            return Ok(());
+            return self.rebase_and_push_locked(&push_ref).await;
         }
         Err(push_err)
+    }
+
+    async fn rebase_and_push_locked(&self, push_ref: &str) -> Result<()> {
+        if let Err(rebase_err) = run_git(
+            Some(&self.dir),
+            &[
+                "-c",
+                "user.name=mcpfs",
+                "-c",
+                "user.email=mcpfs@local",
+                "pull",
+                "--rebase",
+                "--autostash",
+                "origin",
+                &self.branch,
+            ],
+        )
+        .await
+        {
+            // Never leave the worktree stuck in detached-HEAD rebase state
+            // with conflict markers written into user files.
+            let _ = run_git(Some(&self.dir), &["rebase", "--abort"]).await;
+            return Err(rebase_err);
+        }
+        self.refresh_head_locked().await;
+        run_git(Some(&self.dir), &["push", "-u", "origin", push_ref]).await?;
+        Ok(())
     }
 
     async fn retry_push_with_fresh_token(
@@ -796,8 +832,13 @@ impl WritableGitRepo {
             &["remote", "set-url", "origin", &next_remote],
         )
         .await;
-        run_git(Some(&self.dir), &["push", "-u", "origin", push_ref]).await?;
-        Ok(())
+        match run_git(Some(&self.dir), &["push", "-u", "origin", push_ref]).await {
+            Ok(_) => Ok(()),
+            Err(retry_err) if is_non_fast_forward_error(&retry_err) => {
+                self.rebase_and_push_locked(push_ref).await
+            }
+            Err(retry_err) => Err(retry_err),
+        }
     }
 
     pub async fn pull_if_clean(&self) -> Result<()> {
@@ -858,7 +899,8 @@ impl WritableGitRepo {
         };
         let new_tok = refresher().await?;
         if new_tok.is_empty() {
-            return Ok(true);
+            // Do not merge stale FETCH_HEAD when fetch failed and no fresh token was returned.
+            return Ok(false);
         }
         let next_remote = inject_basic_auth(RemoteAuth {
             raw_url: &self.raw_remote,
@@ -870,8 +912,11 @@ impl WritableGitRepo {
             &["remote", "set-url", "origin", &next_remote],
         )
         .await;
-        run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await?;
-        Ok(true)
+        match run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
+            Ok(_) => Ok(true),
+            Err(retry_err) if is_unborn_branch_error(&retry_err) => Ok(false),
+            Err(retry_err) => Err(retry_err),
+        }
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -942,22 +987,37 @@ impl WorkspaceRegistry {
             if validate_name(ResourceKind::Workspace, &ws.name).is_err() {
                 continue;
             }
-            if let Some(existing) = self.coordinator.get(&ws.name) {
-                if !ws.token.is_empty()
-                    && let Err(e) = existing.update_token(&ws.token).await
-                {
-                    tracing::warn!("update workspace {} token failed: {}", ws.name, e);
+            match self.coordinator.begin_ensure(&ws.name) {
+                ProvisionDecision::Existing(existing) => {
+                    if !ws.token.is_empty()
+                        && let Err(e) = existing.update_token(&ws.token).await
+                    {
+                        tracing::warn!("update workspace {} token failed: {}", ws.name, e);
+                    }
                 }
-                continue;
-            }
-            if let Err(e) = self.mount_workspace_repo(ws).await {
-                tracing::warn!("mount workspace {} failed: {}", ws.name, e);
+                ProvisionDecision::InFlight => {
+                    // Never resurrect a workspace currently being removed or duplicate
+                    // an in-flight provision.
+                    continue;
+                }
+                ProvisionDecision::MustProvision(ticket) => {
+                    match self.open_workspace_repo(ws).await {
+                        Ok(repo) => {
+                            self.coordinator.finish_success(&ws.name, ticket, repo);
+                        }
+                        Err(e) => {
+                            self.coordinator.finish_failure(&ws.name, ticket);
+                            tracing::warn!("mount workspace {} failed: {}", ws.name, e);
+                        }
+                    }
+                    self.wake_waiters(&ws.name);
+                }
             }
         }
         Ok(())
     }
 
-    async fn mount_workspace_repo(&self, ws: &WorkspaceBootstrap) -> Result<Arc<WritableGitRepo>> {
+    async fn open_workspace_repo(&self, ws: &WorkspaceBootstrap) -> Result<Arc<WritableGitRepo>> {
         let dir = self.root_dir.join(&ws.name);
         let repo = WritableGitRepo::open(WritableRepoSpec {
             label: format!("workspace/{}", ws.name),
@@ -973,7 +1033,6 @@ impl WorkspaceRegistry {
             let ws_name = ws.name.clone();
             repo.set_token_refresher(Arc::new(move || refresher(ws_name.clone())));
         }
-        self.coordinator.insert_ready(ws.name.clone(), repo.clone());
         Ok(repo)
     }
 
@@ -1168,27 +1227,51 @@ pub fn redact_url_credentials(input: &str) -> String {
 fn redact_token_prefixes(input: &str) -> String {
     let mut out = input.to_string();
     for prefix in ["art_v2_", "mcpfs_dev_"] {
-        let mut next = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(pos) = rest.find(prefix) {
-            next.push_str(&rest[..pos]);
-            let tail = &rest[pos..];
-            let tok_end = tail
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '\'' | '"' | '@' | '/' | '?' | '#' | ')' | '>' | ']' | ','
-                        )
-                })
-                .unwrap_or(tail.len());
-            next.push_str("[REDACTED]");
-            rest = &tail[tok_end..];
-        }
-        next.push_str(rest);
-        out = next;
+        out = redact_after_marker(&out, prefix, false);
+    }
+    for header_prefix in ["Bearer ", "Basic ", "bearer ", "basic "] {
+        out = redact_after_marker(&out, header_prefix, true);
     }
     out
+}
+
+fn redact_after_marker(input: &str, marker: &str, keep_marker: bool) -> String {
+    let mut next = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(marker) {
+        next.push_str(&rest[..pos]);
+        let after_marker = if keep_marker {
+            next.push_str(marker);
+            &rest[pos + marker.len()..]
+        } else {
+            &rest[pos..]
+        };
+        let tok_end = after_marker
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '@' | '/' | '?' | '#' | ')' | '>' | ']' | ',' | ';'
+                    )
+            })
+            .unwrap_or(after_marker.len());
+        if tok_end > 0 {
+            next.push_str("[REDACTED]");
+        }
+        rest = &after_marker[tok_end..];
+    }
+    next.push_str(rest);
+    next
+}
+
+async fn cleanup_stale_git_locks(git_dir: &Path) {
+    for rel in ["index.lock", "HEAD.lock", "config.lock", "shallow.lock"] {
+        let lock_path = git_dir.join(rel);
+        if tokio::fs::try_exists(&lock_path).await.unwrap_or(false) {
+            tracing::warn!("removing stale git lockfile {}", lock_path.display());
+            let _ = tokio::fs::remove_file(&lock_path).await;
+        }
+    }
 }
 
 pub fn inject_basic_auth(auth: RemoteAuth<'_>) -> Result<String> {
@@ -1223,7 +1306,12 @@ pub async fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
         .with_context(|| format!("spawn git {}", safe_args()))?;
     if !out.status.success() {
         let stderr = redact_url_credentials(String::from_utf8_lossy(&out.stderr).trim());
-        bail!("git {} failed: {}", safe_args(), stderr);
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else {
+            redact_url_credentials(String::from_utf8_lossy(&out.stdout).trim())
+        };
+        bail!("git {} failed: {}", safe_args(), detail);
     }
     Ok(out.stdout)
 }
@@ -1310,9 +1398,44 @@ fn register_ancestors(dir_sets: &mut BTreeMap<String, BTreeSet<String>>, rel_pat
 }
 
 fn unquote_git_path(raw: &str) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string())
-    } else {
-        raw.to_string()
+    if !(raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"')) {
+        return raw.to_string();
     }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            decoded.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let next = bytes[i + 1];
+        if (b'0'..=b'3').contains(&next) && i + 3 < bytes.len() {
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&d1) && (b'0'..=b'7').contains(&d2) {
+                let val = ((next - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                decoded.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        let unescaped = match next {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0C,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0B,
+            b'\\' => b'\\',
+            b'"' => b'"',
+            other => other,
+        };
+        decoded.push(unescaped);
+        i += 2;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }

@@ -1587,3 +1587,56 @@ async fn cli_setup_reuses_valid_session_unless_reauth_and_daemon_lifecycle_subco
         );
     }
 }
+
+#[tokio::test]
+async fn loopback_callback_not_blocked_by_idle_preconnect_and_escapes_redirect_html() {
+    let listener = LoopbackAuthListener::bind().await.unwrap();
+    let callback_url = listener.callback_url().to_string();
+    let state = listener.state().to_string();
+    let addr = url::Url::parse(&callback_url)
+        .unwrap()
+        .socket_addrs(|| None)
+        .unwrap()[0];
+
+    let wait_task = tokio::spawn(async move { listener.wait_for_callback().await });
+
+    // Open an idle speculative TCP preconnect socket (like Chrome/Safari) and send NOTHING.
+    let _idle_preconnect = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Send the real magic-link callback on a second connection; must complete immediately
+    // without blocking on the idle connection!
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let req_url = format!("{callback_url}?code=778899&state={state}");
+    let http_task = tokio::spawn(async move { client.get(&req_url).send().await.unwrap() });
+
+    let captured = tokio::time::timeout(Duration::from_millis(1000), wait_task)
+        .await
+        .expect("idle preconnect socket must not head-of-line block valid callback")
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.code, "778899");
+
+    // Redirect target with query params `&` and special characters must be HTML-escaped in body.
+    captured
+        .handoff
+        .redirect("https://alice.mcpfs.xyz/auth/session?t=abc&next=/mcp_servers")
+        .await;
+
+    let resp = http_task.await.unwrap();
+    assert_eq!(resp.status(), 302);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://alice.mcpfs.xyz/auth/session?t=abc&next=/mcp_servers")
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("t=abc&amp;next=/mcp_servers"),
+        "expected HTML-escaped href in fallback body: {body}"
+    );
+}

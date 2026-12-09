@@ -1013,3 +1013,135 @@ async fn socket_refresh_surfaces_redacted_error_on_failure() {
         .expect_err("missing socket must fail");
     assert!(is_daemon_unavailable(&missing_err));
 }
+
+#[tokio::test]
+async fn gitrepo_utf8_paths_and_extended_credential_redaction() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("servers.git");
+    init_bare_repo(&bare);
+
+    let work = tmp.path().join("work");
+    run_git_sync(
+        tmp.path(),
+        &["clone", &bare.to_string_lossy(), &work.to_string_lossy()],
+    );
+    run_git_sync(&work, &["config", "user.email", "t@local"]);
+    run_git_sync(&work, &["config", "user.name", "t"]);
+    std::fs::create_dir_all(work.join("servers/demo")).unwrap();
+    std::fs::write(work.join("servers/demo/café.ts"), "export const ok = 1;\n").unwrap();
+    run_git_sync(&work, &["add", "-A"]);
+    run_git_sync(&work, &["commit", "-m", "utf8 filename"]);
+    run_git_sync(&work, &["push", "origin", "main"]);
+
+    let repo = ReadOnlyGitRepo::open(ReadOnlyRepoSpec {
+        remote: bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        cache_dir: tmp.path().join("cache/servers.git"),
+    })
+    .await
+    .unwrap();
+    let snap = repo.snapshot();
+    assert!(
+        snap.files.contains_key("servers/demo/café.ts"),
+        "expected unquoted UTF-8 path in snapshot, got keys: {:?}",
+        snap.files.keys().collect::<Vec<_>>()
+    );
+
+    // Also verify build_tree_snapshot decodes C-style octal escapes when quotepath is enabled.
+    let quoted = "100644 blob deadbeef1234567890deadbeef1234567890dead     21\t\"servers/demo/caf\\303\\251.ts\"\n";
+    let parsed = mcpfs::gitrepo::build_tree_snapshot(mcpfs::gitrepo::TreeListing {
+        head: "deadbeef",
+        output: quoted,
+    });
+    assert!(parsed.files.contains_key("servers/demo/café.ts"));
+
+    let redacted = redact_url_credentials(
+        "Authorization: Bearer super_secret_jwt_12345 Basic dXNlcjpwYXNz https://x:art_v2_abc1234567890xyz@git.example.com/r.git",
+    );
+    assert!(!redacted.contains("super_secret_jwt_12345"), "{redacted}");
+    assert!(!redacted.contains("dXNlcjpwYXNz"), "{redacted}");
+    assert!(!redacted.contains("art_v2_abc1234567890xyz"), "{redacted}");
+}
+
+#[tokio::test]
+async fn socket_inode_ownership_and_vfs_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("daemon.sock");
+
+    // 1. Replacement ControlSocketServer inode is never unlinked by old server close().
+    let mut old_srv = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(MockRpc),
+        Arc::new(MockControl {
+            refreshes: AtomicUsize::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+    let mut new_srv = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(MockRpc),
+        Arc::new(MockControl {
+            refreshes: AtomicUsize::new(0),
+        }),
+    )
+    .await
+    .unwrap();
+    old_srv.close();
+    assert!(sock_path.exists());
+    let status = SocketClient::new(sock_path.clone()).status().await.unwrap();
+    assert!(status.ok);
+    new_srv.close();
+    assert!(!sock_path.exists());
+
+    // 2. Non-existent workspace rmdir returns NFS3ERR_NOENT, and UTF-16 odd-byte BOM + art_v2_ are caught.
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: tmp.path().join("wt/skills"),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+    let servers_repo = Arc::new(ReadOnlyGitRepo::from_snapshot_for_test(
+        TreeSnapshot::empty(),
+        Default::default(),
+    ));
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(60),
+        None,
+    ));
+    let vfs = UnifiedVolumeFS::new(servers_repo, skills_repo, ws_reg);
+    let ws_root = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
+    let err = vfs
+        .remove(ws_root, &b"does-not-exist"[..].into())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, nfsstat3::NFS3ERR_NOENT));
+
+    // UTF-16LE with BOM + odd trailing byte must still catch embedded secrets!
+    let secret_str = format!("const k = \"sk-ant-{}\";", "0123456789abcdefghijkl");
+    let mut utf16_odd = vec![0xFFu8, 0xFEu8];
+    for u in secret_str.encode_utf16() {
+        utf16_odd.extend_from_slice(&u.to_le_bytes());
+    }
+    utf16_odd.push(0x00); // stray odd trailing byte
+    let findings = scan_content("odd-utf16.ts", &utf16_odd);
+    assert!(
+        findings.iter().any(|f| f.rule == "openai-anthropic-key"),
+        "UTF-16LE with odd trailing byte bypassed secret scan: {findings:?}"
+    );
+
+    // Artifacts token rule detection
+    let art_findings = scan_content("tok.ts", b"const t = \"art_v2_abcdef0123456789xyz\";\n");
+    assert!(
+        art_findings.iter().any(|f| f.rule == "artifacts-token"),
+        "expected art_v2_ token detection, got {art_findings:?}"
+    );
+}

@@ -17,13 +17,15 @@ use serde_json::json;
 use spock_trace::Trace;
 use tempfile::TempDir;
 
-use mcpfs::client::{WorkspaceBootstrap, WorkspaceProvisioner};
+use mcpfs::client::{RpcForwarder, RpcRequest, RpcResponse, WorkspaceBootstrap, WorkspaceProvisioner};
 use mcpfs::fs::UnifiedVolumeFS;
 use mcpfs::gitrepo::{
     ReadOnlyGitRepo, ReadOnlyRepoSpec, WorkspaceRegistry, WritableGitRepo, WritableRepoSpec,
 };
+use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
 
 const SPEC_PATH: &str = "../../specs/volume_mount.spock";
+const DAEMON_SPEC_PATH: &str = "../../specs/daemon_lifecycle.spock";
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -472,4 +474,158 @@ async fn runtime_trace_utf16_secret_symlink_and_overwrite_rename_conform_to_spec
     );
 
     trace.assert_conforms(SPEC_PATH, Some("safe"));
+}
+
+struct StubRpc;
+
+#[async_trait]
+impl RpcForwarder for StubRpc {
+    async fn call_rpc(&self, _req: &RpcRequest) -> anyhow::Result<RpcResponse> {
+        Ok(RpcResponse {
+            status: 200,
+            body: br#"{"ok":true}"#.to_vec(),
+        })
+    }
+}
+
+struct StubControl;
+
+#[async_trait]
+impl DaemonControl for StubControl {
+    async fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            ok: true,
+            pid: std::process::id(),
+            user_id: Some("spock".into()),
+            worker_url: "http://127.0.0.1:8787".into(),
+            mount_point: "/tmp/spock".into(),
+            socket_path: "/tmp/spock.sock".into(),
+            servers_commit: String::new(),
+            skills_commit: String::new(),
+            workspaces: Vec::new(),
+            last_refresh: String::new(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    async fn refresh(&self) -> anyhow::Result<DaemonStatus> {
+        Ok(self.status().await)
+    }
+
+    async fn ensure_workspace(&self, name: &str) -> anyhow::Result<WorkspaceStatus> {
+        Ok(WorkspaceStatus {
+            name: name.to_string(),
+            dir: format!("/tmp/spock/workspace/{name}"),
+            commit: String::new(),
+        })
+    }
+}
+
+#[test]
+fn spock_model_check_daemon_lifecycle_safe_in_process() {
+    spock_trace::assert_model_ok(DAEMON_SPEC_PATH, Some("safe"));
+}
+
+#[tokio::test]
+async fn runtime_trace_daemon_lifecycle_ownership_pull_and_drain_conforms_to_spec() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let wt_dir = tmp.path().join("wt/skills");
+    let sock_path = tmp.path().join("mcpfsd.sock");
+
+    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+
+    let trace = init_daemon_lifecycle_trace();
+
+    let mut sock_a = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(StubRpc),
+        Arc::new(StubControl),
+    )
+    .await
+    .unwrap();
+    trace.step(
+        "start_a",
+        (),
+        json!({ "daemon_a": "Running", "pid_owner": "DaemonA", "socket_owner": "DaemonA" }),
+    );
+
+    std::fs::write(wt_dir.join("ok.ts"), "export const v = 1;\n").unwrap();
+    skills_repo.mark_dirty();
+    trace.step("write_clean", (), json!({ "dirty_gen": 1, "tainted": false }));
+    skills_repo.pull_if_clean().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("ok.ts")).unwrap(),
+        "export const v = 1;\n"
+    );
+
+    trace.step("begin_shutdown_a", (), json!({ "daemon_a": "Draining" }));
+    let mut sock_b = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(StubRpc),
+        Arc::new(StubControl),
+    )
+    .await
+    .unwrap();
+    trace.step(
+        "start_b",
+        (),
+        json!({ "daemon_b": "Running", "pid_owner": "DaemonB", "socket_owner": "DaemonB" }),
+    );
+
+    skills_repo.close().await.unwrap();
+    sock_a.close();
+    assert!(
+        sock_path.exists(),
+        "old daemon close must not unlink replacement daemon socket"
+    );
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:ok.ts"]),
+        "export const v = 1;\n"
+    );
+    trace.step(
+        "finish_shutdown_a",
+        (),
+        json!({
+            "daemon_a": "Stopped",
+            "pid_owner": "DaemonB",
+            "socket_owner": "DaemonB",
+            "flushed_gen": 1,
+            "live_daemon_clobbered": false,
+            "dropped_clean_write_on_shutdown": false,
+        }),
+    );
+
+    sock_b.close();
+    trace.assert_conforms(DAEMON_SPEC_PATH, Some("safe"));
+}
+
+fn init_daemon_lifecycle_trace() -> Trace {
+    let trace = Trace::for_test("daemon_lifecycle_runtime").unwrap();
+    trace.init(json!({
+        "daemon_a": "Stopped",
+        "daemon_b": "Stopped",
+        "pid_owner": "Nobody",
+        "socket_owner": "Nobody",
+        "token_valid": true,
+        "pull_phase": "PullIdle",
+        "dirty_gen": 0,
+        "flushed_gen": 0,
+        "tainted": false,
+        "live_daemon_clobbered": false,
+        "dirty_write_clobbered": false,
+        "secret_pushed": false,
+        "dropped_clean_write_on_shutdown": false,
+    }));
+    trace
 }

@@ -576,3 +576,165 @@ async fn dst_concurrent_workspace_ensure_and_remove_never_resurrect_or_race() {
     assert!(repo.dir().exists());
     assert_eq!(provisioner.total_calls.load(Ordering::SeqCst), 2);
 }
+
+struct DelayedDeleteProvisioner {
+    remotes_root: PathBuf,
+    delete_delay: Duration,
+}
+
+#[async_trait]
+impl WorkspaceProvisioner for DelayedDeleteProvisioner {
+    async fn create_workspace(&self, name: &str) -> anyhow::Result<WorkspaceBootstrap> {
+        let bare = self.remotes_root.join(format!("ws-{name}.git"));
+        if !bare.exists() {
+            init_bare_repo(&bare);
+        }
+        Ok(WorkspaceBootstrap {
+            name: name.to_string(),
+            repo: format!("u-dst-ws-{name}"),
+            remote: bare.to_string_lossy().to_string(),
+            token: String::new(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            created_at: None,
+            created: Some(true),
+        })
+    }
+
+    async fn delete_workspace(&self, _name: &str) -> anyhow::Result<()> {
+        tokio::time::sleep(self.delete_delay).await;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dst_bootstrap_sync_vs_concurrent_workspace_remove_never_resurrects() {
+    let tmp = TempDir::new().unwrap();
+    let remotes_root = tmp.path().join("remotes");
+    let demo_bare = remotes_root.join("ws-demo.git");
+    init_bare_repo(&demo_bare);
+
+    let provisioner = Arc::new(DelayedDeleteProvisioner {
+        remotes_root,
+        delete_delay: Duration::from_millis(300),
+    });
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("wt/ws"),
+        Duration::from_secs(1),
+        Some(provisioner),
+    ));
+
+    let stale_bootstrap = vec![WorkspaceBootstrap {
+        name: "demo".into(),
+        repo: "u-dst-ws-demo".into(),
+        remote: demo_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        expires_at: "2099-01-01T00:00:00Z".into(),
+        created_at: None,
+        created: Some(false),
+    }];
+
+    // Initial bootstrap mounts "demo".
+    ws_reg.sync_from_bootstrap(&stale_bootstrap).await.unwrap();
+    assert!(ws_reg.get("demo").is_some());
+
+    // Start removing "demo" (holds `removing` across a 300ms virtual sleep).
+    let reg_rm = ws_reg.clone();
+    let remove_task = tokio::spawn(async move { reg_rm.remove_workspace("demo").await.unwrap() });
+    tokio::task::yield_now().await;
+
+    // While removal is in flight, a stale bootstrap snapshot arrives still listing "demo".
+    ws_reg.sync_from_bootstrap(&stale_bootstrap).await.unwrap();
+    assert!(
+        ws_reg.get("demo").is_none(),
+        "stale bootstrap must never resurrect a workspace while removal is in flight"
+    );
+
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    remove_task.await.unwrap();
+    assert!(ws_reg.get("demo").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dst_background_pull_never_clobbers_dirty_writes_and_recovers_stale_lock() {
+    let tmp = TempDir::new().unwrap();
+    let skills_bare = tmp.path().join("skills.git");
+    init_bare_repo(&skills_bare);
+    let wt_dir = tmp.path().join("wt/skills");
+
+    let repo = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_secs(10),
+    })
+    .await
+    .unwrap();
+
+    // Commit an initial file and push it.
+    std::fs::write(wt_dir.join("note.txt"), "v1\n").unwrap();
+    repo.mark_dirty();
+    repo.flush_now().await.unwrap();
+
+    // Another machine pushes v2 to the remote.
+    let peer = tmp.path().join("peer");
+    run_git_sync(
+        tmp.path(),
+        &[
+            "clone",
+            &skills_bare.to_string_lossy(),
+            &peer.to_string_lossy(),
+        ],
+    );
+    run_git_sync(&peer, &["config", "user.email", "peer@local"]);
+    run_git_sync(&peer, &["config", "user.name", "peer"]);
+    std::fs::write(peer.join("remote.txt"), "from-peer\n").unwrap();
+    run_git_sync(&peer, &["add", "-A"]);
+    run_git_sync(&peer, &["commit", "-m", "peer update"]);
+    run_git_sync(&peer, &["push", "origin", "main"]);
+
+    // Local dirty write arrives before pull_if_clean: pull MUST preserve local edits.
+    std::fs::write(wt_dir.join("note.txt"), "local-unflushed\n").unwrap();
+    repo.mark_dirty();
+    repo.pull_if_clean().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("note.txt")).unwrap(),
+        "local-unflushed\n"
+    );
+
+    // Flush merges/rebases cleanly with remote peer commit and pushes both files.
+    repo.close().await.unwrap();
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:note.txt"]),
+        "local-unflushed\n"
+    );
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:remote.txt"]),
+        "from-peer\n"
+    );
+
+    // Simulate a prior SIGKILL leaving a stale `.git/index.lock`; reopen must recover cleanly.
+    std::fs::write(wt_dir.join(".git/index.lock"), "stale lock").unwrap();
+    let reopened = WritableGitRepo::open(WritableRepoSpec {
+        label: "skills".into(),
+        remote: skills_bare.to_string_lossy().to_string(),
+        token: String::new(),
+        branch: "main".into(),
+        dir: wt_dir.clone(),
+        debounce: Duration::from_secs(10),
+    })
+    .await
+    .unwrap();
+    assert!(!wt_dir.join(".git/index.lock").exists());
+    std::fs::write(wt_dir.join("after-crash.txt"), "recovered\n").unwrap();
+    reopened.mark_dirty();
+    reopened.close().await.unwrap();
+    assert_eq!(
+        run_git_sync(&skills_bare, &["show", "refs/heads/main:after-crash.txt"]),
+        "recovered\n"
+    );
+}
