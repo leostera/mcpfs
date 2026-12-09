@@ -15,7 +15,7 @@ npx mcpfs-cli setup
 During setup:
 1. Enter your email and confirm via the 1-click link or 6-digit code.
 2. Claim your username (`https://<username>.mcpfs.xyz`) on first sign-in.
-3. `mcpfs` automatically installs its bundled agent skill (`mcpfs skill`), mounts `/Volumes/mcpfs/`, and opens **`https://<username>.mcpfs.xyz/apps`** so you can connect MCP apps (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or any custom MCP) in one click.
+3. `mcpfs` automatically installs its bundled agent skill (`mcpfs skill`), mounts `/Volumes/mcpfs/`, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect MCP servers (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or any custom MCP) in one click.
 
 You can also connect any MCP server directly from your terminal:
 
@@ -72,14 +72,14 @@ return urgent.slice(0, 5);
 - **Runtime response redaction:** Accidental secrets are automatically scrubbed from tool responses and errors before they ever reach an agent.
 - **Device token in macOS Keychain:** Local device credentials stay in macOS Keychain — never plaintext on disk.
 - **Pre-commit secret scanning:** Edits in `skills/` and `workspace/` are scanned for leaked keys before anything syncs.
-- **1-click revocation & activity log:** Review metadata-only tool activity and revoke any device immediately from **`https://<username>.mcpfs.xyz/apps`**.
+- **1-click revocation & activity log:** Review metadata-only tool activity on **`/activity`** and revoke any device immediately on **`/devices`** (at `https://<username>.mcpfs.xyz`).
 - **No secrets in shell history:** `mcpfs add` supports automatic OAuth browser sign-in with polling, hidden prompts, `--header`, 1Password `op://` references, and `--cf-access`.
 
 ## CLI reference
 
 | Command | What it does |
 | --- | --- |
-| `npx mcpfs-cli setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, and open `/apps` |
+| `npx mcpfs-cli setup` | Sign in by email (link or 6-digit code), install the bundled skill, mount `/Volumes/mcpfs/`, and open `/mcp_servers` |
 | `mcpfs add <name> <url>` | Connect an MCP server (OAuth auto-open/poll, `--header`, `op://`, `--cf-access`) |
 | `mcpfs rm <name>` | Disconnect an MCP server and delete its stored credentials |
 | `mcpfs ls` | List connected MCP servers and sync status |

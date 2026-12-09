@@ -271,9 +271,9 @@ export const RUNTIMES: readonly RuntimeSpec[] = [
       'Managed Agents, Grokbot, Claude Desktop/iOS, and ChatGPT connect one personal MCP URL — https://<username>.mcpfs.xyz/mcp — with search_tools, describe_tool, call_tool, server management, workspaces, and audit_log.',
   },
   {
-    title: '1-click /apps dashboard',
+    title: '1-click /mcp_servers dashboard',
     detail:
-      'Open https://<username>.mcpfs.xyz/apps to connect Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs in one click.',
+      'Open https://<username>.mcpfs.xyz/mcp_servers to connect Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs in one click.',
   },
 ];
 
@@ -292,7 +292,7 @@ export const SAFETY_ITEMS: readonly SafetyItem[] = [
   },
   {
     title: '1-click revocation & activity log',
-    detail: 'Inspect metadata-only tool activity and revoke any device immediately from your /apps page.',
+    detail: 'Inspect metadata-only tool activity on /activity and revoke any device immediately on /devices.',
   },
 ];
 

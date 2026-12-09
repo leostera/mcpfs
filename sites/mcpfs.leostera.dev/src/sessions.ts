@@ -1,5 +1,5 @@
 /**
- * Interactive walkthrough grounded in mcpfs: 1-command setup -> /apps, executing tools via
+ * Interactive walkthrough grounded in mcpfs: 1-command setup -> /mcp_servers, executing tools via
  * codemode, one personal /mcp URL for hosted agents, shared skills & workspaces, and revocation.
  */
 import { esc } from './html.ts';
@@ -18,8 +18,8 @@ export const SESSIONS: readonly Session[] = [
     id: 'setup',
     title: 'npx mcpfs-cli setup',
     look: 'terminal',
-    name: 'Sign in & open /apps',
-    caption: 'email sign-in installs the agent skill, mounts /Volumes/mcpfs/, and opens /apps to connect MCPs in 1 click.',
+    name: 'Sign in & open /mcp_servers',
+    caption: 'email sign-in installs the agent skill, mounts /Volumes/mcpfs/, and opens /mcp_servers to connect MCPs in 1 click.',
     text: `$ npx mcpfs-cli setup
 Email: leo@example.com
 ✓ Sent sign-in link and code to leo@example.com
@@ -30,7 +30,7 @@ Choose your username: leostera
 ✓ Claimed https://leostera.mcpfs.xyz
 ✓ Installed agent skill (mcpfs skill)
 ✓ Mounted /Volumes/mcpfs — ready for your agents
-✓ Opened https://leostera.mcpfs.xyz/apps
+✓ Opened https://leostera.mcpfs.xyz/mcp_servers
 
 $ mcpfs add linear https://mcp.linear.app/mcp
 ✓ Connected linear (18 tools ready in /Volumes/mcpfs/servers/linear/)`,
@@ -84,10 +84,10 @@ $ mkdir /Volumes/mcpfs/workspace/eng-sprint-42
     title: 'mcpfs status',
     look: 'terminal',
     name: 'Zero secrets on disk',
-    caption: 'inspect connected servers, audit activity, or revoke any device in 1 click on /apps.',
+    caption: 'inspect connected servers, review /activity, or revoke any device in 1 click on /devices.',
     text: `$ mcpfs status
   account  https://leostera.mcpfs.xyz
-  apps     https://leostera.mcpfs.xyz/apps
+  web      https://leostera.mcpfs.xyz/mcp_servers
   mcp      https://leostera.mcpfs.xyz/mcp
   volume   /Volumes/mcpfs (mounted)
   servers  linear (18 tools)
@@ -155,7 +155,7 @@ export function paint(text: string): string {
         return `<span class="c">${escaped}</span>`;
       }
       if (
-        /^\s{2}(Click the link|account\s|apps\s|mcp\s|volume\s|servers\s|skills\s|secrets\s|\(0 matches)/.test(line)
+        /^\s{2}(Click the link|account\s|web\s|mcp\s|volume\s|servers\s|skills\s|secrets\s|\(0 matches)/.test(line)
       ) {
         return `<span class="d">${escaped}</span>`;
       }

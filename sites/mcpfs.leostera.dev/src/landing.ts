@@ -117,7 +117,7 @@ export function landing(): string {
       </ui-segmented-control>
     </div>
     <div class="runtime-panel" data-runtime-panel="local">
-      <p>Sign in with your email, auto-install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/apps</code> to connect apps in one click — or run <code>mcpfs add</code>:</p>
+      <p>Sign in with your email, auto-install the agent skill, mount <code>/Volumes/mcpfs/</code>, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect servers in one click — or run <code>mcpfs add</code>:</p>
       ${renderCopyBlock(renderQuickstartCommands(), QUICKSTART_COMMANDS.join('\n'), 'Copy setup commands')}
       <p>Then any coding agent executes typed modules straight from <code>/Volumes/mcpfs/servers/</code> via <code>codemode</code>:</p>
       ${renderCopyBlock(renderQuickstartTs(), QUICKSTART_TS, 'Copy TypeScript example')}

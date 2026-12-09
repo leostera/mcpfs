@@ -41,8 +41,8 @@ npx mcpfs-cli setup
 \`\`\`
 
 Sign in with your email (1-click link or 6-digit code), auto-install the bundled agent skill
-(\`mcpfs skill\`), mount \`/Volumes/mcpfs/\`, and open \`https://<username>.mcpfs.xyz/apps\` to connect
-MCP apps (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs)
+(\`mcpfs skill\`), mount \`/Volumes/mcpfs/\`, and open \`https://<username>.mcpfs.xyz/mcp_servers\` to connect
+MCP servers (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs)
 in one click — or run \`mcpfs add <name> <url>\`.
 
 Execute typed modules from \`/Volumes/mcpfs/servers/\` using \`codemode\`:
@@ -73,11 +73,11 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 - **Encrypted in the cloud:** Upstream OAuth tokens and API keys stay encrypted in the cloud and never live in local config files, env vars, or Git.
 - **Runtime response redaction:** Accidental secrets are scrubbed from tool responses and errors before they ever reach an agent.
 - **macOS Keychain & pre-commit checks:** Your local device token lives in macOS Keychain, and edits in \`skills/\` and \`workspace/\` are scanned for leaked keys before anything syncs.
-- **1-click revocation & activity log:** Inspect metadata-only activity and revoke any device instantly on \`https://<username>.mcpfs.xyz/apps\`.
+- **1-click revocation & activity log:** Inspect metadata-only activity on \`/activity\` and revoke any device instantly on \`/devices\` (at \`https://<username>.mcpfs.xyz\`).
 
 ## CLI commands
 
-- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/apps\`
+- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/mcp_servers\`
 - \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
 - \`mcpfs ls\` — list connected MCP servers and sync status
@@ -116,8 +116,9 @@ Guide the user through the interactive flow:
 2. Click the 1-click sign-in link sent to their email, or paste the 6-digit code.
 3. On first sign-in, claim their username to get \`https://<username>.mcpfs.xyz\`.
 4. Setup automatically installs the bundled agent skill (\`mcpfs skill\`), mounts \`/Volumes/mcpfs/\`,
-   and opens \`https://<username>.mcpfs.xyz/apps\` so the user can connect apps (Cloudflare, Linear,
-   GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs) in one click.
+   and opens \`https://<username>.mcpfs.xyz/mcp_servers\` so the user can connect MCP servers
+   (Cloudflare, Linear, GitHub, Sentry, Stripe, Notion, Figma, Hugging Face, or custom MCPs) in one
+   click. Manage devices at \`/devices\` and inspect tool activity at \`/activity\`.
 
 ## 2. Connect an MCP server from the CLI (optional)
 
@@ -161,7 +162,7 @@ Desktop/iOS, ChatGPT), configure one single personal MCP URL:
 
 ## CLI commands
 
-- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/apps\`
+- \`mcpfs setup\` — sign in by email, install the bundled skill, mount \`/Volumes/mcpfs/\`, and open \`/mcp_servers\`
 - \`mcpfs add <name> <url>\` — connect an MCP server (OAuth auto-open/poll, \`--header\`, \`op://\`, \`--cf-access\`)
 - \`mcpfs rm <name>\` — disconnect an MCP server and delete its stored credentials
 - \`mcpfs ls\` — list connected MCP servers and sync status
