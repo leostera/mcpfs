@@ -359,8 +359,24 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(loginRes.headers.get("Content-Type")).toContain("text/html");
     expect(loginRes.headers.get("Cache-Control")).toBe("no-store");
     const loginHtml = await loginRes.text();
-    expect(loginHtml).toContain("Sign in to mcpfs");
+    expect(loginHtml).toContain("Sign in / Get started");
     expect(loginHtml).toContain("/oauth/authorize?client_id=c1");
+
+    // Brand-new user magic link /auth/login?claim=...&suggested=... opens inline username chooser
+    const claimLoginRes = await handleWorkerRequest(
+      new Request(
+        "https://mcpfs.xyz/auth/login?claim=claim-tok-1&suggested=alice&next=%2Fapps%3Ftab%3Ddevices",
+      ),
+      {},
+      () => stub,
+    );
+    expect(claimLoginRes.status).toBe(200);
+    const claimHtml = await claimLoginRes.text();
+    expect(claimHtml).toContain('"claimToken":"claim-tok-1"');
+    expect(claimHtml).toContain('"suggestedUsername":"alice"');
+    expect(claimHtml).toContain('"returnTo":"/apps?tab=devices"');
+    expect(claimHtml).toContain("Choose your username");
+    expect(claimHtml).toContain(".mcpfs.xyz");
 
     // Open redirect attempt on /auth/login?next=https://evil.com falls back to /apps
     const evilNextRes = await handleWorkerRequest(
@@ -558,6 +574,96 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(clickRes.status).toBe(302);
     expect(clickRes.headers.get("Location")).toBe("/apps");
     expect(clickRes.headers.get("Set-Cookie") ?? "").toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
+  });
+
+  it("handles brand-new user magic-link -> /auth/login inline username claim -> <username>.mcpfs.xyz/apps", async () => {
+    const handoffToken = generateWebHandoffToken("newuser");
+    const webToken = generateDeviceToken("newuser");
+    const dirStub = makeDirectoryStub({
+      verifyChallenge: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          status: "needs_username" as const,
+          email: "new@example.com",
+          claimToken: "claim-new-123",
+          suggestedUsername: "newuser",
+        },
+      })),
+      claimUsername: vi.fn(async (claimToken, username) => {
+        expect(claimToken).toBe("claim-new-123");
+        expect(username).toBe("newuser");
+        return { ok: true as const, value: { email: "new@example.com", username: "newuser" } };
+      }),
+    });
+    const acctStub = makeStub({
+      webHandoff: vi.fn(async (userId, action) => {
+        if (action.mode === "create") {
+          return {
+            ok: true as const,
+            value: {
+              webLoginUrl: `https://${userId}.mcpfs.xyz/auth/session?t=${encodeURIComponent(handoffToken)}`,
+              expiresAt: "2026-06-01T00:01:00.000Z",
+            },
+          };
+        }
+        return {
+          ok: true as const,
+          value: {
+            userId,
+            deviceId: "web-new-1",
+            deviceName: "Web browser",
+            token: webToken,
+            expiresAt: "2026-07-01T00:00:00.000Z",
+          },
+        };
+      }),
+    });
+
+    // 1. Clicking email link on apex redirects to /auth/login?claim=...&suggested=...
+    const clickRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/auth/click?email=new%40example.com&code=112233"),
+      {},
+      () => acctStub,
+      { resolveDirectoryStub: () => dirStub },
+    );
+    expect(clickRes.status).toBe(302);
+    expect(clickRes.headers.get("Location")).toBe(
+      "/auth/login?claim=claim-new-123&suggested=newuser",
+    );
+
+    // 2. Submitting username claim from /auth/login returns handoff redirect to https://newuser.mcpfs.xyz/auth/session?t=...
+    const claimRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/auth/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          claimToken: "claim-new-123",
+          username: "newuser",
+          web: true,
+          returnTo: "/apps",
+        }),
+      }),
+      {},
+      () => acctStub,
+      { resolveDirectoryStub: () => dirStub },
+    );
+    expect(claimRes.status).toBe(200);
+    const claimBody = await claimRes.json();
+    expect(claimBody).toMatchObject({
+      status: "authenticated",
+      username: "newuser",
+      redirectUrl: `https://newuser.mcpfs.xyz/auth/session?t=${encodeURIComponent(handoffToken)}`,
+    });
+
+    // 3. Redeeming handoff on newuser.mcpfs.xyz sets HttpOnly cookie and lands on /apps
+    const redeemRes = await handleWorkerRequest(
+      new Request(`https://newuser.mcpfs.xyz/auth/session?t=${encodeURIComponent(handoffToken)}`),
+      {},
+      () => acctStub,
+    );
+    expect(redeemRes.status).toBe(302);
+    expect(redeemRes.headers.get("Location")).toBe("/apps");
+    expect(redeemRes.headers.get("Set-Cookie") ?? "").toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
   });
 
   it("redirects /auth/mcp/callback back to /apps?connected=<name> when returnTo is /apps", async () => {

@@ -802,10 +802,13 @@ async function handleAuthClick(
         claim: verified.claimToken,
         suggested: verified.suggestedUsername,
       });
+      if (safeReturnTo && safeReturnTo !== "/apps") {
+        qs.set("next", safeReturnTo);
+      }
       return new Response(null, {
         status: 302,
         headers: {
-          Location: `/apps?${qs.toString()}`,
+          Location: `/auth/login?${qs.toString()}`,
           "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer",
         },
@@ -994,6 +997,8 @@ async function handleAuthLoginPage(
   const html = renderWebSignInHtml({
     returnTo: safeNext,
     tenantSubdomain: tenant,
+    initialClaimToken: url.searchParams.get("claim"),
+    initialSuggestedUsername: url.searchParams.get("suggested"),
   });
   return renderOAuthPage(200, html);
 }
@@ -1076,10 +1081,14 @@ async function redirectOrSetWebSession(
       }),
     );
     if ("webLoginUrl" in handoff) {
+      const target = new URL(handoff.webLoginUrl);
+      if (safeReturnTo !== "/apps") {
+        target.searchParams.set("next", safeReturnTo);
+      }
       return new Response(null, {
         status: 302,
         headers: {
-          Location: handoff.webLoginUrl,
+          Location: target.toString(),
           "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer",
         },
@@ -1127,10 +1136,14 @@ async function finishWebAuthComplete(
       }),
     );
     if ("webLoginUrl" in handoff) {
+      const target = new URL(handoff.webLoginUrl);
+      if (safeReturnTo !== "/apps") {
+        target.searchParams.set("next", safeReturnTo);
+      }
       return Response.json({
         status: "authenticated",
         username,
-        redirectUrl: handoff.webLoginUrl,
+        redirectUrl: target.toString(),
       });
     }
   }

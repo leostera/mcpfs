@@ -651,11 +651,15 @@ export function renderOAuthConsentHtml(opts: {
 export function renderWebSignInHtml(opts: {
   readonly returnTo: string;
   readonly tenantSubdomain: string | null;
+  readonly initialClaimToken?: string | null;
+  readonly initialSuggestedUsername?: string | null;
 }): string {
   return renderOAuthSignInHtml({
     client: null,
     returnTo: opts.returnTo,
     tenantSubdomain: opts.tenantSubdomain,
+    initialClaimToken: opts.initialClaimToken ?? null,
+    initialSuggestedUsername: opts.initialSuggestedUsername ?? null,
   });
 }
 
@@ -663,6 +667,8 @@ export function renderOAuthSignInHtml(opts: {
   readonly client: RegisteredOAuthClient | null;
   readonly returnTo: string;
   readonly tenantSubdomain: string | null;
+  readonly initialClaimToken?: string | null;
+  readonly initialSuggestedUsername?: string | null;
 }): string {
   const safeReturn = sanitizeWebReturnTo(opts.returnTo) ?? "/apps";
   const clientName = opts.client?.clientName ?? null;
@@ -673,6 +679,8 @@ export function renderOAuthSignInHtml(opts: {
     clientName,
     returnTo: safeReturn,
     tenant: opts.tenantSubdomain,
+    claimToken: opts.initialClaimToken?.trim() || null,
+    suggestedUsername: opts.initialSuggestedUsername?.trim() || "",
   })
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
@@ -695,7 +703,24 @@ export function renderOAuthSignInHtml(opts: {
 (function(){
   var boot = JSON.parse(document.getElementById("oauth-signin-boot").textContent || "{}");
   var root = document.getElementById("signin-root");
-  var st = { step: "email", email: "", code: "", claimToken: "", username: "", devCode: null, err: null, busy: false };
+  var st = {
+    step: boot.claimToken ? "claim" : "email",
+    email: "",
+    code: "",
+    claimToken: boot.claimToken || "",
+    username: boot.suggestedUsername || "",
+    devCode: null,
+    err: null,
+    busy: false
+  };
+  if (boot.claimToken && window.history && window.history.replaceState) {
+    try {
+      var cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete("claim");
+      cleanUrl.searchParams.delete("suggested");
+      window.history.replaceState(null, "", cleanUrl.pathname + cleanUrl.search);
+    } catch {}
+  }
   function esc(v){ return String(v||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
   async function post(path, body){
     var res = await fetch(path, {
@@ -713,10 +738,10 @@ export function renderOAuthSignInHtml(opts: {
     var errHtml = st.err ? '<div class="alert err">' + esc(st.err) + '</div>' : '';
     var header = '<div class="brand"><span class="brand-mark">m</span><span>mcpfs</span></div>';
     if (st.step === "email") {
-      var heading = boot.clientName ? ('Sign in to authorize ' + esc(boot.clientName)) : 'Sign in to mcpfs';
+      var heading = boot.clientName ? ('Sign in to authorize ' + esc(boot.clientName)) : 'Sign in / Get started';
       var subtitle = boot.clientName
         ? ('Sign in to your mcpfs account' + (boot.tenant ? ' (<strong>@' + esc(boot.tenant) + '</strong>)' : '') + ' to review and approve this connection.')
-        : ('Enter your email' + (boot.tenant ? ' for <strong>@' + esc(boot.tenant) + '</strong>' : '') + ' to get a sign-in link and 6-digit code.');
+        : ('Enter your email' + (boot.tenant ? ' for <strong>@' + esc(boot.tenant) + '</strong>' : '') + ' to sign in or create an account — we&#39;ll send a one-click link and 6-digit code.');
       root.innerHTML = header
         + '<h1>' + heading + '</h1>'
         + '<p class="desc">' + subtitle + '</p>'
@@ -762,16 +787,24 @@ export function renderOAuthSignInHtml(opts: {
         st.busy = false; render();
       });
     } else {
+      var previewName = (st.username || "you").toLowerCase();
       var claimDesc = boot.clientName
-        ? ('Finish creating your mcpfs account to authorize <strong>' + esc(boot.clientName) + '</strong>.')
-        : 'Pick a username to finish creating your mcpfs account.';
+        ? ('Choose your username (<strong class="mono" id="u-preview">' + esc(previewName) + '.mcpfs.xyz</strong>) to authorize <strong>' + esc(boot.clientName) + '</strong>.')
+        : ('Your personal mcpfs space will live at <strong class="mono" id="u-preview">' + esc(previewName) + '.mcpfs.xyz</strong>.');
       root.innerHTML = header
-        + '<h1>Pick your username</h1>'
+        + '<h1>Choose your username</h1>'
         + '<p class="desc">' + claimDesc + '</p>'
         + errHtml
         + '<form id="f-claim"><div class="field"><label for="i-user">Username</label>'
-        + '<input id="i-user" type="text" required minlength="2" maxlength="32" value="' + esc(st.username) + '" /></div>'
+        + '<div class="domain-input"><input id="i-user" type="text" required minlength="2" maxlength="32" pattern="[a-z0-9][a-z0-9-]{1,31}" autocomplete="username" placeholder="alice" value="' + esc(st.username) + '" /><span class="domain-suffix mono">.mcpfs.xyz</span></div></div>'
         + '<button class="btn btn-primary full" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Creating…" : "Create account &amp; continue") + '</button></form>';
+      var uInput = document.getElementById("i-user");
+      var uPrev = document.getElementById("u-preview");
+      if (uInput && uPrev) {
+        uInput.addEventListener("input", function(){
+          uPrev.textContent = (uInput.value.trim().toLowerCase() || "you") + ".mcpfs.xyz";
+        });
+      }
       document.getElementById("f-claim").addEventListener("submit", async function(ev){
         ev.preventDefault();
         st.username = document.getElementById("i-user").value.trim();
@@ -847,6 +880,9 @@ h1 { margin: 14px 0 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.0
 .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
 .field label { font-size: 12px; font-weight: 500; color: var(--ink-2); }
 .field input { height: 36px; padding: 0 10px; border: 1px solid var(--hair); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13.5px; }
+.domain-input { display: flex; align-items: center; border: 1px solid var(--hair); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.domain-input input { flex: 1 1 auto; min-width: 0; border: 0; border-radius: 0; background: transparent; outline: none; }
+.domain-suffix { padding: 0 10px 0 4px; color: var(--ink-3); font-size: 12.5px; user-select: none; white-space: nowrap; }
 .scope-box { border: 1px solid var(--hair); border-radius: 10px; padding: 12px; margin: 0 0 16px; }
 .scope-box legend { font-size: 12px; font-weight: 600; color: var(--ink-2); padding: 0 4px; }
 .radio-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 4px 0; cursor: pointer; }
