@@ -1,7 +1,7 @@
-% Administrative server and session route handlers in src/ must reject scoped device tokens.
+% Administrative server, session, skills, and workspace mutation route handlers in src/ must reject scoped device tokens.
 %
-% Route handlers invoking server/session mutations must call assertUnscopedDeviceSession.
+% Route handlers invoking server/session/skills/workspace mutations must call assertUnscopedDeviceSession.
 ts:expr(_, Scope, "call", Method, File, Line),
 matchesRegex(File, "^packages/mcpfs-server/src/routes/"),
-matchesRegex(Method, "^(upsertServer|deleteServer|setServerOAuthClient|prepareServerSignIn|revokeSession|revokeAllSessions)$"),
+matchesRegex(Method, "^(upsertServer|deleteServer|setServerOAuthClient|prepareServerSignIn|revokeSession|revokeAllSessions|ensureWorkspace|deleteWorkspace)$"),
 !ts:expr(_, Scope, "call", "assertUnscopedDeviceSession", File, _)

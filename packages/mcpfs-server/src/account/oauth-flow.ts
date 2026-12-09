@@ -15,6 +15,7 @@ import {
   type OAuthGrant,
 } from "../mcp-oauth";
 import {
+  collectRedactionPatterns,
   decryptHeaders,
   encryptJsonEnvelope,
   resolveMasterKeyMaterial,
@@ -37,12 +38,67 @@ import {
   pruneExpiredPendingOAuthRows,
   queryEarliestPendingOAuthExpiry,
   readServerRow,
+  readServerRows,
   type ServerRow,
 } from "./store";
 
 export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
 
-export function extractAuthEnv(env: Env): ControlPlaneAuthEnv {
+/**
+ * Decrypt all stored server headers and OAuth tokens for an account without
+ * making upstream network calls, returning redaction/secret-scan patterns.
+ */
+export async function collectStoredAccountSecretPatterns(
+  sql: SqlStorage,
+  env: Env,
+  userId: string,
+  selfOrigin: string,
+): Promise<readonly string[]> {
+  const rows = readServerRows(sql);
+  if (rows.length === 0) return [];
+  const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
+
+  const perRow = await Promise.all(
+    rows.map(async (row) => {
+      let headers: Readonly<Record<string, string>> | undefined;
+      const extras: string[] = [];
+      if (row.headers_enc) {
+        try {
+          headers = await decryptHeaders({
+            envelopeJson: row.headers_enc,
+            accountId: userId,
+            serverName: row.name,
+            masterKeyMaterial: masterKey,
+          });
+        } catch {
+          // Ignore undecryptable legacy rows rather than failing unrelated repo writes.
+        }
+      }
+      if (row.oauth_grant_enc) {
+        try {
+          const grant = await decryptStoredOAuthGrant(
+            userId,
+            row.name,
+            row.oauth_grant_enc,
+            masterKey,
+          );
+          if (grant?.accessToken) extras.push(grant.accessToken);
+          if (grant?.refreshToken) extras.push(grant.refreshToken);
+        } catch {
+          // Ignore undecryptable legacy rows.
+        }
+      }
+      return { headers, extras };
+    }),
+  );
+
+  return collectRedactionPatterns(
+    perRow.map((r) => r.headers),
+    perRow.flatMap((r) => r.extras),
+  );
+}
+
+export function extractAuthEnv(env: unknown): ControlPlaneAuthEnv {
   const raw: unknown = env;
   if (!isRecord(raw)) return {};
   return {
@@ -399,10 +455,17 @@ export async function decryptServerRowsWithOAuth(params: {
   return { servers, extraSecrets };
 }
 
+export interface SqlExecLike {
+  exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+    query: string,
+    ...bindings: unknown[]
+  ): { toArray(): T[] };
+}
+
 export async function executeSingleOAuthRefresh(params: {
-  readonly sql: SqlStorage;
+  readonly sql: SqlExecLike;
   readonly rescheduleOAuthAlarm: () => Promise<void>;
-  readonly env: Env;
+  readonly env: unknown;
   readonly userId: string;
   readonly serverName: string;
   readonly generation: number;

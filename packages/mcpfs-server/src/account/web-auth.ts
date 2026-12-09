@@ -193,6 +193,12 @@ export function sanitizeWebReturnTo(raw: unknown): string | null {
   if (
     trimmed === "/mcp_servers" ||
     trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/skills" ||
+    trimmed.startsWith("/skills/") ||
+    trimmed.startsWith("/skills?") ||
+    trimmed === "/workspaces" ||
+    trimmed.startsWith("/workspaces/") ||
+    trimmed.startsWith("/workspaces?") ||
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||

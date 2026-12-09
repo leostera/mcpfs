@@ -8,6 +8,7 @@ import { handleFixtureMcp, handleFixtureOAuth } from "./fixture-mcp";
 import { McpRpcError } from "./mcp-client";
 import { createApiRoutes } from "./routes/api";
 import { createAuthRoutes } from "./routes/auth";
+import { createFilesRoutes } from "./routes/files";
 import {
   buildLoginRedirectUrl,
   DEFAULT_APP_PATH,
@@ -57,6 +58,10 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/apps/": ["GET"],
   "/mcp_servers": ["GET"],
   "/mcp_servers/": ["GET"],
+  "/skills": ["GET"],
+  "/skills/": ["GET"],
+  "/workspaces": ["GET"],
+  "/workspaces/": ["GET"],
   "/devices": ["GET"],
   "/devices/": ["GET"],
   "/activity": ["GET"],
@@ -80,16 +85,22 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/rpc": ["POST"],
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],
+  "/api/skills": ["GET"],
+  "/api/skills/file": ["GET", "PUT", "DELETE"],
   "/api/workspaces": ["GET"],
   "/api/sessions": ["GET", "DELETE"],
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^\/skills\/.+$/, ["GET"]],
+  [/^\/workspaces\/.+$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],
   [/^\/api\/servers\/[^/]+\/sign-in$/, ["POST"]],
   [/^\/api\/servers\/[^/]+$/, ["POST", "DELETE"]],
   [/^\/api\/sync\/[^/]+$/, ["GET"]],
+  [/^\/api\/workspaces\/[^/]+\/tree$/, ["GET"]],
+  [/^\/api\/workspaces\/[^/]+\/file$/, ["GET", "PUT", "DELETE"]],
   [/^\/api\/workspaces\/[^/]+$/, ["POST", "DELETE"]],
   [/^\/api\/sessions\/[^/]+$/, ["DELETE"]],
 ];
@@ -259,6 +270,12 @@ function buildHonoApp(
   for (const spaPath of [
     "/mcp_servers",
     "/mcp_servers/",
+    "/skills",
+    "/skills/",
+    "/skills/*",
+    "/workspaces",
+    "/workspaces/",
+    "/workspaces/*",
     "/devices",
     "/devices/",
     "/activity",
@@ -283,6 +300,7 @@ function buildHonoApp(
   app.route("/", createMcpRoutes());
   app.route("/", createAuthRoutes());
   app.route("/", createApiRoutes());
+  app.route("/", createFilesRoutes());
 
   app.notFound((c) => {
     const url = c.get("reqUrl") ?? new URL(c.req.raw.url);

@@ -559,6 +559,129 @@ export function parseAuditQuery(params: URLSearchParams): AuditQueryOptions {
   };
 }
 
+export interface RepoFileEntry {
+  readonly path: string;
+  readonly size: number;
+  readonly isBinary: boolean;
+}
+
+export interface RepoCommitEntry {
+  readonly oid: string;
+  readonly shortOid: string;
+  readonly message: string;
+  readonly author: string;
+  readonly timestamp: number;
+}
+
+export interface SkillSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly entryPath: string;
+  readonly dir: string;
+  readonly tags: readonly string[];
+  readonly files: readonly RepoFileEntry[];
+}
+
+export interface SkillsListResult {
+  readonly repo: string;
+  readonly commit: string | null;
+  readonly skills: readonly SkillSummary[];
+  readonly files: readonly RepoFileEntry[];
+  readonly commits: readonly RepoCommitEntry[];
+}
+
+export interface WorkspaceTreeResult {
+  readonly workspace: string;
+  readonly repo: string;
+  readonly commit: string | null;
+  readonly files: readonly RepoFileEntry[];
+  readonly commits: readonly RepoCommitEntry[];
+}
+
+export interface RepoFileReadResult {
+  readonly path: string;
+  readonly size: number;
+  readonly isBinary: boolean;
+  readonly content: string | null;
+  readonly commit: string | null;
+}
+
+export interface RepoFileWriteInput {
+  readonly path: string;
+  readonly content: string;
+  readonly message?: string;
+}
+
+export interface RepoFileWriteResult {
+  readonly path: string;
+  readonly size: number;
+  readonly commit: string;
+  readonly changed: boolean;
+}
+
+export interface RepoFileDeleteResult {
+  readonly path: string;
+  readonly deletedFiles: readonly string[];
+  readonly commit: string;
+  readonly changed: boolean;
+}
+
+export type RepoFileAction =
+  | { readonly scope: "skills"; readonly op: "list" }
+  | { readonly scope: "skills"; readonly op: "read"; readonly path: string }
+  | { readonly scope: "skills"; readonly op: "write"; readonly input: RepoFileWriteInput }
+  | { readonly scope: "skills"; readonly op: "delete"; readonly path: string; readonly message?: string }
+  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "tree" }
+  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "read"; readonly path: string }
+  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "write"; readonly input: RepoFileWriteInput }
+  | {
+      readonly scope: "workspace";
+      readonly workspace: string;
+      readonly op: "delete";
+      readonly path: string;
+      readonly message?: string;
+    };
+
+export type RepoFileActionResult =
+  | SkillsListResult
+  | WorkspaceTreeResult
+  | RepoFileReadResult
+  | RepoFileWriteResult
+  | RepoFileDeleteResult;
+
+const RepoFileWriteBodySchema = z.object({
+  path: z.string().min(1).max(512),
+  content: z.string().max(524_288),
+  message: z.string().max(240).optional(),
+});
+
+export function parseRepoFileWriteInput(rawBody: unknown): RepoFileWriteInput {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = RepoFileWriteBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const field = checked.error.issues[0]?.path[0];
+    if (field === "path") {
+      throw new HttpError(400, "Field 'path' must be a non-empty relative path string", undefined, "invalid_path");
+    }
+    if (field === "content") {
+      throw new HttpError(400, "Field 'content' must be a string up to 512 KiB");
+    }
+    if (field === "message") {
+      throw new HttpError(400, "Field 'message' must be a string up to 240 characters");
+    }
+    throw new HttpError(400, "Invalid file write payload");
+  }
+  const trimmedMessage = checked.data.message?.trim();
+  return {
+    path: checked.data.path,
+    content: checked.data.content,
+    ...(trimmedMessage ? { message: trimmedMessage } : {}),
+  };
+}
+
 export class HttpError extends Error {
   constructor(
     public readonly status: number,

@@ -15,6 +15,8 @@ interface NavbarProps {
 
 const NAV_ITEMS = [
   { path: "/mcp_servers", label: "MCP Servers" },
+  { path: "/skills", label: "Skills" },
+  { path: "/workspaces", label: "Workspaces" },
   { path: "/devices", label: "Devices" },
   { path: "/activity", label: "Activity" },
 ] as const;
@@ -47,7 +49,7 @@ export function Navbar({
 
         <nav className="topbar-nav" aria-label="Primary">
           {NAV_ITEMS.map((item) => {
-            const active = pathname === item.path;
+            const active = pathname === item.path || pathname.startsWith(`${item.path}/`);
             return (
               <a
                 key={item.path}

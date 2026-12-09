@@ -21,6 +21,7 @@ import {
   resolveMasterKeyForEnv,
   stagePendingOAuthServer,
 } from "./account/oauth-flow";
+import { executeAccountRepoFileAction } from "./account/repo-files";
 import {
   generateOAuthAuthCode,
   hashOAuthAuthCode,
@@ -160,6 +161,8 @@ import {
   type OAuthFlowStatusResponse,
   type PublicServerInfo,
   type PublicSessionInfo,
+  type RepoFileAction,
+  type RepoFileActionResult,
   type RpcCallInput,
   type ServerConnectionStatus,
   type ServerUpsertInput,
@@ -223,10 +226,12 @@ type MaintenanceAlarmChannel =
  */
 export class AccountDO extends DurableObject<Env> {
   private readonly scheduler: DurabilityScheduler;
-  private readonly syncLock = new AsyncMutex();
-  private readonly repoInitLock = new AsyncMutex();
-  private readonly sessionLock = new AsyncMutex();
-  private readonly auditLock = new AsyncMutex();
+  private readonly locks = {
+    sync: new AsyncMutex(),
+    repoInit: new AsyncMutex(),
+    session: new AsyncMutex(),
+    audit: new AsyncMutex(),
+  };
   private readonly rpcLimiter = new DeviceConcurrencyLimiter(MAX_CONCURRENT_RPC_PER_DEVICE);
   private readonly refreshing = new Map<string, Promise<OAuthGrant | null>>();
   private readonly ops: InstanceType<
@@ -253,7 +258,7 @@ export class AccountDO extends DurableObject<Env> {
       },
       handlers: {
         syncServers: async (call: DurableCall<SyncServersPayload>): Promise<SyncRecord> => {
-          return this.syncLock.runExclusive(() =>
+          return this.locks.sync.runExclusive(() =>
             this.executeSyncSerialized(call.payload.userId, call.payload.selfOrigin),
           );
         },
@@ -266,7 +271,7 @@ export class AccountDO extends DurableObject<Env> {
       retries: { maxAttempts: 50 },
       handlers: {
         pruneExpiredSessions: async () => {
-          await this.sessionLock.runExclusive(async () => {
+          await this.locks.session.runExclusive(async () => {
             this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", Date.now());
             await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
           });
@@ -332,13 +337,13 @@ export class AccountDO extends DurableObject<Env> {
     return captureDoResult(async () => {
       const validTtl = validateSessionTtlSeconds(ttlSeconds);
       const normalizedAllowed = normalizeAllowedServers(allowedServers);
-      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
+      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
 
       const deviceId = crypto.randomUUID();
       const token = generateDeviceToken(userId);
       const tokenHash = await sha256Hex(token);
 
-      return this.sessionLock.runExclusive(async () => {
+      return this.locks.session.runExclusive(async () => {
         const now = Date.now();
         const expiresAtMs = now + validTtl * 1000;
         const expiresAt = new Date(expiresAtMs).toISOString();
@@ -406,12 +411,12 @@ export class AccountDO extends DurableObject<Env> {
   > {
     const armPending = (atMs: number) => this.alarms.prunePendingOAuth(atMs);
     return captureDoResult(async () => {
-      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
+      await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
       if (action.mode === "create") {
         const normalizedAllowed = normalizeAllowedServers(action.allowedServers);
         const rawCode = generateOAuthAuthCode(userId);
         const codeHash = await hashOAuthAuthCode(rawCode);
-        return this.sessionLock.runExclusive(async () => {
+        return this.locks.session.runExclusive(async () => {
           const now = Date.now();
           const expiresAtMs = now + OAUTH_CODE_TTL_MS;
           await armPendingOAuthPruneAlarm(this.ctx.storage.sql, armPending, expiresAtMs, now);
@@ -432,7 +437,7 @@ export class AccountDO extends DurableObject<Env> {
       const newDeviceId = crypto.randomUUID();
       const accessToken = generateDeviceToken(userId);
       const newTokenHash = await sha256Hex(accessToken);
-      return this.sessionLock.runExclusive(async () => {
+      return this.locks.session.runExclusive(async () => {
         const now = Date.now();
         const expiresIn = DEFAULT_SESSION_TTL_SECONDS;
         const newExpiresAtMs = now + expiresIn * 1000;
@@ -560,7 +565,7 @@ export class AccountDO extends DurableObject<Env> {
 
   async revokeSession(deviceId: string): Promise<DoResult<{ revoked: true; deviceId: string }>> {
     return captureDoResult(() =>
-      this.sessionLock.runExclusive(async () => {
+      this.locks.session.runExclusive(async () => {
         const rows = this.ctx.storage.sql
           .exec<{ [key: string]: SqlStorageValue; device_id: string }>(
             "DELETE FROM device_sessions WHERE device_id = ? RETURNING device_id",
@@ -581,7 +586,7 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   async revokeAllSessions(): Promise<{ revoked: number }> {
-    return this.sessionLock.runExclusive(async () => {
+    return this.locks.session.runExclusive(async () => {
       const countRows = this.ctx.storage.sql
         .exec<CountRow>("SELECT COUNT(*) AS count FROM device_sessions")
         .toArray();
@@ -594,7 +599,7 @@ export class AccountDO extends DurableObject<Env> {
 
   async bootstrap(userId: string): Promise<DoResult<BootstrapPayload>> {
     return captureDoResult(async () => {
-      const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
+      const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
       const lastSync = readSyncStateRow(this.ctx.storage.sql);
       const servers = readPublicServers(this.ctx.storage.sql);
       const workspaceRows = readWorkspaceRows(this.ctx.storage.sql);
@@ -736,7 +741,7 @@ export class AccountDO extends DurableObject<Env> {
       }
 
       try {
-        const sync = await this.syncLock.runExclusive(() =>
+        const sync = await this.locks.sync.runExclusive(() =>
           this.executeSyncSerialized(userId, selfOrigin),
         );
         return { server: requirePublicServerInfo(this.ctx.storage.sql, name), sync };
@@ -785,7 +790,7 @@ export class AccountDO extends DurableObject<Env> {
         // Previously armed earlier alarm still fires and self-cleans safely.
       }
 
-      const sync = await this.syncLock.runExclusive(() =>
+      const sync = await this.locks.sync.runExclusive(() =>
         this.executeSyncSerialized(userId, selfOrigin),
       );
       return { deleted: true as const, sync };
@@ -1197,7 +1202,7 @@ export class AccountDO extends DurableObject<Env> {
         toolsCount = findServerToolCount(discovered, flow.server_name);
       };
       try {
-        await this.syncLock.runExclusive(() =>
+        await this.locks.sync.runExclusive(() =>
           this.executeSyncSerialized(userId, params.selfOrigin, 0, captureToolCount),
         );
       } catch {
@@ -1239,7 +1244,7 @@ export class AccountDO extends DurableObject<Env> {
 
   async syncNow(userId: string, selfOrigin: string): Promise<DoResult<SyncRecord>> {
     return captureDoResult(() =>
-      this.syncLock.runExclusive(() => this.executeSyncSerialized(userId, selfOrigin)),
+      this.locks.sync.runExclusive(() => this.executeSyncSerialized(userId, selfOrigin)),
     );
   }
 
@@ -1388,6 +1393,24 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
+  async repoFiles(
+    userId: string,
+    action: RepoFileAction,
+    selfOrigin: string,
+  ): Promise<DoResult<RepoFileActionResult>> {
+    return captureDoResult(() =>
+      executeAccountRepoFileAction({
+        storage: this.ctx.storage,
+        env: this.env,
+        repoInitLock: this.locks.repoInit,
+        repoWriteLock: this.locks.sync,
+        userId,
+        action,
+        selfOrigin,
+      }),
+    );
+  }
+
   async invokeTool(
     userId: string,
     input: RpcCallInput,
@@ -1401,7 +1424,7 @@ export class AccountDO extends DurableObject<Env> {
       this.rpcLimiter.run(deviceId, () =>
         runAuditedRpcCall({
           sql: this.ctx.storage.sql,
-          auditLock: this.auditLock,
+          auditLock: this.locks.audit,
           armPruneCallLog,
           input,
           deviceId,
@@ -1709,7 +1732,7 @@ export class AccountDO extends DurableObject<Env> {
     chase = 0,
     onDiscovered?: (servers: readonly DiscoveredServer[]) => void,
   ): Promise<SyncRecord> {
-    const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.repoInitLock, userId, ensureAccountMetaRow);
+    const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.locks.repoInit, userId, ensureAccountMetaRow);
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
     const version = metaBefore?.config_version ?? 0;
 

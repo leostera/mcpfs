@@ -248,12 +248,12 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
         executedSql503.push(query);
         return { toArray: () => [] };
       }),
-    } as unknown as SqlStorage;
+    };
     await expect(
       executeSingleOAuthRefresh({
         sql: sql503,
         rescheduleOAuthAlarm: vi.fn(async () => {}),
-        env: {} as Env,
+        env: {},
         userId: "alice",
         serverName: "demo",
         generation: 1,
@@ -274,12 +274,12 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
         executedSqlStorageErr.push(query);
         throw new Error("transient storage failure");
       }),
-    } as unknown as SqlStorage;
+    };
     await expect(
       executeSingleOAuthRefresh({
         sql: sqlStorageErr,
         rescheduleOAuthAlarm: vi.fn(async () => {}),
-        env: {} as Env,
+        env: {},
         userId: "alice",
         serverName: "demo",
         generation: 1,
@@ -302,11 +302,11 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
         executedSql400.push(query);
         return { toArray: () => [] };
       }),
-    } as unknown as SqlStorage;
+    };
     const refused = await executeSingleOAuthRefresh({
       sql: sql400,
       rescheduleOAuthAlarm: reschedule400,
-      env: {} as Env,
+      env: {},
       userId: "alice",
       serverName: "demo",
       generation: 1,

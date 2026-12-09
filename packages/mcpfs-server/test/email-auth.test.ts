@@ -51,6 +51,7 @@ function makeAccountStub(overrides: Partial<AccountStub>): AccountStub {
     listWorkspaces: unimplemented,
     ensureWorkspace: unimplemented,
     deleteWorkspace: unimplemented,
+    repoFiles: unimplemented,
     invokeTool: unimplemented,
     listAuditCalls: unimplemented,
     queryToolCatalog: unimplemented,

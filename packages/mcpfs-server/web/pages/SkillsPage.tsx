@@ -1,0 +1,640 @@
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import {
+  BookOpenIcon,
+  ChevronRightIcon,
+  FilePlus2Icon,
+  FileTextIcon,
+  PlusIcon,
+  SearchIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  ApiError,
+  apiRequest,
+  type RepoFileDeleteResponse,
+  type RepoFileReadResponse,
+  type RepoFileWriteResponse,
+  type SkillsListResponse,
+  type SkillSummary,
+} from "../api";
+import { RepoFileEditor } from "../components/RepoFileEditor";
+
+interface SkillsPageProps {
+  readonly onSignedOut: () => void;
+  readonly onNotify: (message: string) => void;
+}
+
+function buildSkillTemplate(slug: string, description: string): string {
+  const safeDesc = description.trim() || `Instructions and reusable workflows for ${slug}.`;
+  return [
+    "---",
+    `name: ${slug}`,
+    `description: ${safeDesc}`,
+    "---",
+    "",
+    `# ${slug}`,
+    "",
+    safeDesc,
+    "",
+    "## When to use",
+    "",
+    "- Describe when an agent should load this skill.",
+    "",
+    "## Instructions",
+    "",
+    "1. Add step-by-step conventions or commands here.",
+    "",
+  ].join("\n");
+}
+
+function slugifySkillName(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function resolveInitialSkillPath(
+  res: SkillsListResponse,
+  current: string | null,
+  selectIfEmpty?: string,
+): string | null {
+  if (selectIfEmpty) return selectIfEmpty;
+  if (current && res.files.some((f) => f.path === current)) return current;
+  return res.skills[0]?.entryPath ?? res.files[0]?.path ?? null;
+}
+
+function skillMatchesQuery(skill: SkillSummary, q: string): boolean {
+  return (
+    skill.name.toLowerCase().includes(q) ||
+    skill.description.toLowerCase().includes(q) ||
+    skill.dir.toLowerCase().includes(q) ||
+    skill.files.some((f) => f.path.toLowerCase().includes(q))
+  );
+}
+
+interface SkillTreeGroupProps {
+  readonly skill: SkillSummary;
+  readonly isExpanded: boolean;
+  readonly selectedPath: string | null;
+  readonly deleting: boolean;
+  readonly onToggle: (skill: SkillSummary) => void;
+  readonly onSelectSkill: (skill: SkillSummary) => void;
+  readonly onSelectFile: (path: string) => void;
+  readonly onAddFile: (dir: string) => void;
+  readonly onDeleteSkill: (skill: SkillSummary) => void;
+}
+
+function SkillTreeGroup({
+  skill,
+  isExpanded,
+  selectedPath,
+  deleting,
+  onToggle,
+  onSelectSkill,
+  onSelectFile,
+  onAddFile,
+  onDeleteSkill,
+}: SkillTreeGroupProps) {
+  const isSkillActive = selectedPath === skill.entryPath;
+  return (
+    <div className="repo-skill-group">
+      <div className="repo-skill-row" data-active={isSkillActive ? "true" : undefined}>
+        <button
+          type="button"
+          className="repo-chevron-btn"
+          aria-label={isExpanded ? `Collapse ${skill.name}` : `Expand ${skill.name}`}
+          aria-expanded={isExpanded}
+          onClick={() => onToggle(skill)}
+        >
+          <ChevronRightIcon
+            size={13}
+            aria-hidden="true"
+            className={isExpanded ? "repo-chevron-open" : undefined}
+          />
+        </button>
+        <button
+          type="button"
+          className="repo-skill-select"
+          onClick={() => onSelectSkill(skill)}
+        >
+          <span className="repo-skill-name">
+            <BookOpenIcon size={13} aria-hidden="true" />
+            <span>{skill.name}</span>
+          </span>
+          {skill.description ? <span className="repo-skill-desc">{skill.description}</span> : null}
+        </button>
+      </div>
+
+      {isExpanded ? (
+        <div className="repo-skill-files">
+          {skill.files.map((f) => {
+            const relLabel = skill.dir ? f.path.slice(skill.dir.length + 1) : f.path;
+            return (
+              <button
+                key={f.path}
+                type="button"
+                className="repo-file-btn"
+                data-active={selectedPath === f.path ? "true" : undefined}
+                onClick={() => onSelectFile(f.path)}
+              >
+                <FileTextIcon size={12} aria-hidden="true" />
+                <span className="repo-file-label">{relLabel}</span>
+              </button>
+            );
+          })}
+          <div className="repo-skill-footer-actions">
+            <button
+              type="button"
+              className="repo-inline-action"
+              onClick={() => onAddFile(skill.dir)}
+            >
+              <FilePlus2Icon size={12} aria-hidden="true" />
+              <span>Add file</span>
+            </button>
+            {skill.dir ? (
+              <button
+                type="button"
+                className="repo-inline-action repo-inline-danger"
+                disabled={deleting}
+                onClick={() => onDeleteSkill(skill)}
+              >
+                <Trash2Icon size={12} aria-hidden="true" />
+                <span>Delete skill</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
+  const [data, setData] = useState<SkillsListResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
+  const [expandedSkills, setExpandedSkills] = useState<Readonly<Record<string, boolean>>>({});
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [activeFile, setActiveFile] = useState<RepoFileReadResponse | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [editorError, setEditorError] = useState<{ message: string; code?: string } | null>(null);
+
+  const [newSkillOpen, setNewSkillOpen] = useState(false);
+  const [newSkillName, setNewSkillName] = useState("");
+  const [newSkillDesc, setNewSkillDesc] = useState("");
+  const [creatingSkill, setCreatingSkill] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const [newFileOpen, setNewFileOpen] = useState(false);
+  const [newFilePath, setNewFilePath] = useState("");
+  const [creatingFile, setCreatingFile] = useState(false);
+
+  const loadSkills = useCallback(
+    async (selectIfEmpty?: string) => {
+      setLoading(true);
+      try {
+        const res = await apiRequest<SkillsListResponse>("GET", "/api/skills");
+        setData(res);
+        setSelectedPath((current) => resolveInitialSkillPath(res, current, selectIfEmpty));
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onSignedOut();
+          return;
+        }
+        setEditorError({
+          message: err instanceof Error ? err.message : "Failed to load skills",
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onSignedOut],
+  );
+
+  useEffect(() => {
+    void loadSkills();
+  }, [loadSkills]);
+
+  const loadFile = useCallback(
+    async (path: string) => {
+      setFileLoading(true);
+      setEditorError(null);
+      try {
+        const res = await apiRequest<RepoFileReadResponse>(
+          "GET",
+          `/api/skills/file?path=${encodeURIComponent(path)}`,
+        );
+        setActiveFile(res);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onSignedOut();
+          return;
+        }
+        setActiveFile(null);
+        setEditorError({
+          message: err instanceof Error ? err.message : `Failed to load ${path}`,
+          code: err instanceof ApiError ? err.code : undefined,
+        });
+      } finally {
+        setFileLoading(false);
+      }
+    },
+    [onSignedOut],
+  );
+
+  useEffect(() => {
+    if (!selectedPath) {
+      setActiveFile(null);
+      return;
+    }
+    void loadFile(selectedPath);
+  }, [selectedPath, loadFile]);
+
+  const filteredSkills = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = data?.skills ?? [];
+    if (!q) return list;
+    return list.filter((s) => skillMatchesQuery(s, q));
+  }, [data, query]);
+
+  const otherFiles = useMemo(() => {
+    if (!data) return [];
+    const skillFileSet = new Set<string>();
+    for (const s of data.skills) {
+      for (const f of s.files) skillFileSet.add(f.path);
+    }
+    const q = query.trim().toLowerCase();
+    return data.files.filter(
+      (f) => !skillFileSet.has(f.path) && (!q || f.path.toLowerCase().includes(q)),
+    );
+  }, [data, query]);
+
+  const handleSaveFile = async (path: string, content: string, message?: string) => {
+    setSaving(true);
+    setEditorError(null);
+    try {
+      const res = await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
+        path,
+        content,
+        ...(message ? { message } : {}),
+      });
+      await loadSkills(path);
+      await loadFile(path);
+      onNotify(res.changed ? `Saved ${path}` : "No changes to commit");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setEditorError({
+        message: err instanceof Error ? err.message : "Failed to save file",
+        code: err instanceof ApiError ? err.code : undefined,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeletePath = async (path: string) => {
+    setDeleting(true);
+    setEditorError(null);
+    try {
+      const res = await apiRequest<RepoFileDeleteResponse>(
+        "DELETE",
+        `/api/skills/file?path=${encodeURIComponent(path)}`,
+      );
+      if (selectedPath === path || selectedPath?.startsWith(`${path}/`)) {
+        setSelectedPath(null);
+      }
+      await loadSkills();
+      onNotify(
+        res.deletedFiles.length > 1
+          ? `Deleted ${path} (${res.deletedFiles.length} files)`
+          : `Deleted ${path}`,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setEditorError({
+        message: err instanceof Error ? err.message : "Failed to delete",
+        code: err instanceof ApiError ? err.code : undefined,
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleCreateSkill = async (e: FormEvent) => {
+    e.preventDefault();
+    const slug = slugifySkillName(newSkillName);
+    if (!slug) {
+      setModalError("Enter a valid skill name (letters, numbers, hyphens).");
+      return;
+    }
+    setCreatingSkill(true);
+    setModalError(null);
+    const entryPath = `${slug}/SKILL.md`;
+    try {
+      await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
+        path: entryPath,
+        content: buildSkillTemplate(slug, newSkillDesc),
+        message: `Add skill ${slug}`,
+      });
+      setNewSkillOpen(false);
+      setNewSkillName("");
+      setNewSkillDesc("");
+      setExpandedSkills((prev) => ({ ...prev, [slug]: true }));
+      await loadSkills(entryPath);
+      onNotify(`Created skill ${slug}`);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : "Failed to create skill");
+    } finally {
+      setCreatingSkill(false);
+    }
+  };
+
+  const handleCreateFile = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = newFilePath.trim();
+    if (!cleaned) {
+      setModalError("Enter a relative file path (e.g. my-skill/notes.md).");
+      return;
+    }
+    setCreatingFile(true);
+    setModalError(null);
+    try {
+      await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
+        path: cleaned,
+        content: cleaned.endsWith(".md") ? `# ${cleaned.split("/").pop()?.replace(/\.md$/i, "") ?? "Note"}\n\n` : "",
+        message: `Create ${cleaned}`,
+      });
+      setNewFileOpen(false);
+      setNewFilePath("");
+      await loadSkills(cleaned);
+      onNotify(`Created ${cleaned}`);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : "Failed to create file");
+    } finally {
+      setCreatingFile(false);
+    }
+  };
+
+  const toggleSkillExpanded = (skill: SkillSummary) => {
+    setExpandedSkills((prev) => ({ ...prev, [skill.id]: !prev[skill.id] }));
+  };
+
+  const handleSelectSkill = (skill: SkillSummary) => {
+    setSelectedPath(skill.entryPath);
+    setExpandedSkills((prev) => ({ ...prev, [skill.id]: true }));
+  };
+
+  const handleOpenAddFileInDir = (dir: string) => {
+    setModalError(null);
+    setNewFilePath(dir ? `${dir}/` : "");
+    setNewFileOpen(true);
+  };
+
+  const handleConfirmDeleteSkill = (skill: SkillSummary) => {
+    if (window.confirm(`Delete skill "${skill.name}" and all ${skill.files.length} file(s)?`)) {
+      void handleDeletePath(skill.dir);
+    }
+  };
+
+  return (
+    <div className="apps-layout">
+      <aside className="apps-sidebar repo-sidebar" aria-label="Skills explorer">
+        <div className="repo-rail-head">
+          <div>
+            <h1 className="repo-rail-title">Skills</h1>
+            <p className="repo-rail-sub">
+              {data ? `${data.skills.length} skills · ${data.files.length} files` : "Loading…"}
+            </p>
+          </div>
+          <div className="repo-rail-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                setModalError(null);
+                setNewSkillOpen(true);
+              }}
+            >
+              <PlusIcon size={13} aria-hidden="true" />
+              <span>New skill</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="search-wrap">
+          <SearchIcon size={14} className="search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            className="search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter skills & files…"
+            aria-label="Filter skills and files"
+          />
+        </div>
+
+        <div className="repo-tree-scroll">
+          {loading && !data ? (
+            <div className="repo-tree-skeleton" aria-busy="true">
+              <div className="skeleton-line skeleton-title" />
+              <div className="skeleton-line skeleton-desc" />
+              <div className="skeleton-line skeleton-title" />
+            </div>
+          ) : filteredSkills.length === 0 && otherFiles.length === 0 ? (
+            <div className="repo-tree-empty">
+              <p>No skills yet.</p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setModalError(null);
+                  setNewSkillOpen(true);
+                }}
+              >
+                Create your first skill
+              </button>
+            </div>
+          ) : (
+            <>
+              {filteredSkills.length > 0 ? (
+                <div className="repo-section">
+                  <div className="repo-section-label">SKILL PACKAGES</div>
+                  <div className="repo-list">
+                    {filteredSkills.map((skill) => (
+                      <SkillTreeGroup
+                        key={skill.id}
+                        skill={skill}
+                        isExpanded={Boolean(expandedSkills[skill.id])}
+                        selectedPath={selectedPath}
+                        deleting={deleting}
+                        onToggle={toggleSkillExpanded}
+                        onSelectSkill={handleSelectSkill}
+                        onSelectFile={setSelectedPath}
+                        onAddFile={handleOpenAddFileInDir}
+                        onDeleteSkill={handleConfirmDeleteSkill}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {otherFiles.length > 0 ? (
+                <div className="repo-section">
+                  <div className="repo-section-head">
+                    <span className="repo-section-label">OTHER FILES</span>
+                    <button
+                      type="button"
+                      className="repo-inline-action"
+                      onClick={() => {
+                        setModalError(null);
+                        setNewFilePath("");
+                        setNewFileOpen(true);
+                      }}
+                    >
+                      <FilePlus2Icon size={12} aria-hidden="true" />
+                      <span>New file</span>
+                    </button>
+                  </div>
+                  <div className="repo-list">
+                    {otherFiles.map((f) => (
+                      <button
+                        key={f.path}
+                        type="button"
+                        className="repo-file-btn"
+                        data-active={selectedPath === f.path ? "true" : undefined}
+                        onClick={() => setSelectedPath(f.path)}
+                      >
+                        <FileTextIcon size={12} aria-hidden="true" />
+                        <span className="repo-file-label">{f.path}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      </aside>
+
+      <section className="apps-main repo-main">
+        <RepoFileEditor
+          file={activeFile}
+          loading={fileLoading}
+          syncHint="/Volumes/mcpfs/skills/"
+          commits={data?.commits ?? []}
+          saving={saving}
+          deleting={deleting}
+          error={editorError}
+          onClearError={() => setEditorError(null)}
+          onSave={handleSaveFile}
+          onDelete={handleDeletePath}
+        />
+      </section>
+
+      <Dialog open={newSkillOpen} onOpenChange={setNewSkillOpen}>
+        <DialogBackdrop className="backdrop" />
+        <DialogContent className="dialog-content">
+          <div className="dialog-header">
+            <div>
+              <DialogTitle className="dialog-title">New skill</DialogTitle>
+              <DialogDescription className="dialog-desc">
+                Creates <code>&lt;name&gt;/SKILL.md</code> in your synced skills repository.
+              </DialogDescription>
+            </div>
+            <DialogClose className="icon-btn" aria-label="Close">
+              <XIcon size={16} />
+            </DialogClose>
+          </div>
+          <form className="form-stack" onSubmit={(e) => void handleCreateSkill(e)}>
+            <label className="field">
+              <span className="field-label">Skill name</span>
+              <input
+                type="text"
+                className="field-input"
+                value={newSkillName}
+                onChange={(e) => setNewSkillName(e.target.value)}
+                placeholder="code-review"
+                required
+                autoFocus
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">Description</span>
+              <input
+                type="text"
+                className="field-input"
+                value={newSkillDesc}
+                onChange={(e) => setNewSkillDesc(e.target.value)}
+                placeholder="Checklist for reviewing pull requests"
+              />
+            </label>
+            {modalError ? <p className="field-error">{modalError}</p> : null}
+            <div className="dialog-actions">
+              <DialogClose className="btn">Cancel</DialogClose>
+              <button type="submit" className="btn btn-primary" disabled={creatingSkill}>
+                {creatingSkill ? "Creating…" : "Create skill"}
+              </button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={newFileOpen} onOpenChange={setNewFileOpen}>
+        <DialogBackdrop className="backdrop" />
+        <DialogContent className="dialog-content">
+          <div className="dialog-header">
+            <div>
+              <DialogTitle className="dialog-title">New file in skills</DialogTitle>
+              <DialogDescription className="dialog-desc">
+                Specify a relative path inside your skills repo.
+              </DialogDescription>
+            </div>
+            <DialogClose className="icon-btn" aria-label="Close">
+              <XIcon size={16} />
+            </DialogClose>
+          </div>
+          <form className="form-stack" onSubmit={(e) => void handleCreateFile(e)}>
+            <label className="field">
+              <span className="field-label">Relative path</span>
+              <input
+                type="text"
+                className="field-input mono"
+                value={newFilePath}
+                onChange={(e) => setNewFilePath(e.target.value)}
+                placeholder="my-skill/reference.md"
+                required
+                autoFocus
+              />
+            </label>
+            {modalError ? <p className="field-error">{modalError}</p> : null}
+            <div className="dialog-actions">
+              <DialogClose className="btn">Cancel</DialogClose>
+              <button type="submit" className="btn btn-primary" disabled={creatingFile}>
+                {creatingFile ? "Creating…" : "Create file"}
+              </button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

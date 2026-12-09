@@ -11,6 +11,12 @@ import { Navbar } from "./components/Navbar";
 const McpServersPage = lazy(() =>
   import("./pages/McpServersPage").then((m) => ({ default: m.McpServersPage })),
 );
+const SkillsPage = lazy(() =>
+  import("./pages/SkillsPage").then((m) => ({ default: m.SkillsPage })),
+);
+const WorkspacesPage = lazy(() =>
+  import("./pages/WorkspacesPage").then((m) => ({ default: m.WorkspacesPage })),
+);
 const DevicesPage = lazy(() =>
   import("./pages/DevicesPage").then((m) => ({ default: m.DevicesPage })),
 );
@@ -117,7 +123,14 @@ export function AuthenticatedShell({
 
       <main className="app-content">
         <Suspense fallback={<div className="boot-screen" aria-busy="true" />}>
-          {pathname === "/devices" ? (
+          {pathname === "/skills" || pathname.startsWith("/skills/") ? (
+            <SkillsPage onSignedOut={() => onSignedOut(`${pathname}${search}`)} onNotify={showToast} />
+          ) : pathname === "/workspaces" || pathname.startsWith("/workspaces/") ? (
+            <WorkspacesPage
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNotify={showToast}
+            />
+          ) : pathname === "/devices" ? (
             <DevicesPage onSignedOut={() => onSignedOut()} onNotify={showToast} />
           ) : pathname === "/activity" ? (
             <ActivityPage />

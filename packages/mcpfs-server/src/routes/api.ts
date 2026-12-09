@@ -13,7 +13,6 @@ import {
   parseOAuthClientInput,
   parseRpcCallInput,
   parseServerUpsertInput,
-  parseWorkspaceName,
 } from "../types";
 import {
   assertSubdomainMatchesUser,
@@ -336,30 +335,6 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       resolveAccountStub,
     );
     return Response.json(await auth.stub.getSyncOperation(opId));
-  });
-
-  app.get("/api/workspaces", async (c) => {
-    const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
-    const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
-    return Response.json({ workspaces });
-  });
-
-  app.post("/api/workspaces/:name", async (c) => {
-    const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
-    return Response.json(unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName)));
-  });
-
-  app.delete("/api/workspaces/:name", async (c) => {
-    const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
-    return Response.json(unwrapDoResult(await auth.stub.deleteWorkspace(wsName)));
   });
 
   app.get("/api/sessions", async (c) => {

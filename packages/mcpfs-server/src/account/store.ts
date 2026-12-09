@@ -1390,7 +1390,7 @@ export function readPublicServers(sql: SqlStorage): PublicServerInfo[] {
 }
 
 export function markServerNeedsSignInRow(
-  sql: SqlStorage,
+  sql: { exec(query: string, ...bindings: unknown[]): unknown },
   serverName: string,
   generation: number,
   reason: string,

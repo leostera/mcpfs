@@ -48,6 +48,7 @@ export type AccountStub = Pick<
   | "listWorkspaces"
   | "ensureWorkspace"
   | "deleteWorkspace"
+  | "repoFiles"
   | "invokeTool"
   | "listAuditCalls"
   | "queryToolCatalog"
@@ -171,6 +172,22 @@ export async function authenticateWebCookie(
     ...(verified.allowedServers !== undefined ? { allowedServers: verified.allowedServers } : {}),
     stub,
   };
+}
+
+export async function authenticateDeviceOrWebCookie(
+  request: Request,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+): Promise<AuthenticatedContext> {
+  const bearer = extractBearerToken(request);
+  if (bearer && isDeviceTokenFormat(bearer)) {
+    return authenticateDeviceToken(request, url, resolveAccountStub);
+  }
+  const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
+    return authenticateWebCookie(request, cookieToken, url, resolveAccountStub);
+  }
+  throw new HttpError(401, "Missing mcpfs device token or web session");
 }
 
 export async function authenticateDeviceOrControlPlane(

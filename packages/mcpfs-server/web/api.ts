@@ -81,6 +81,79 @@ export interface UpsertServerResponse {
   readonly flowId?: string;
 }
 
+export interface RepoFileEntry {
+  readonly path: string;
+  readonly size: number;
+  readonly isBinary: boolean;
+}
+
+export interface RepoCommitEntry {
+  readonly oid: string;
+  readonly shortOid: string;
+  readonly message: string;
+  readonly author: string;
+  readonly timestamp: number;
+}
+
+export interface SkillSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly entryPath: string;
+  readonly dir: string;
+  readonly tags: readonly string[];
+  readonly files: readonly RepoFileEntry[];
+}
+
+export interface SkillsListResponse {
+  readonly repo: string;
+  readonly commit: string | null;
+  readonly skills: readonly SkillSummary[];
+  readonly files: readonly RepoFileEntry[];
+  readonly commits: readonly RepoCommitEntry[];
+}
+
+export interface WorkspaceSummary {
+  readonly name: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly createdAt: string;
+}
+
+export interface WorkspacesListResponse {
+  readonly workspaces: readonly WorkspaceSummary[];
+}
+
+export interface WorkspaceTreeResponse {
+  readonly workspace: string;
+  readonly repo: string;
+  readonly commit: string | null;
+  readonly files: readonly RepoFileEntry[];
+  readonly commits: readonly RepoCommitEntry[];
+}
+
+export interface RepoFileReadResponse {
+  readonly path: string;
+  readonly size: number;
+  readonly isBinary: boolean;
+  readonly content: string | null;
+  readonly commit: string | null;
+}
+
+export interface RepoFileWriteResponse {
+  readonly path: string;
+  readonly size: number;
+  readonly commit: string;
+  readonly changed: boolean;
+}
+
+export interface RepoFileDeleteResponse {
+  readonly path: string;
+  readonly deletedFiles: readonly string[];
+  readonly commit: string;
+  readonly changed: boolean;
+}
+
 export interface AuthStartResponse {
   readonly ok: boolean;
   readonly expiresInSeconds: number;
@@ -111,7 +184,7 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export async function apiRequest<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
   body?: unknown,
 ): Promise<T> {
@@ -193,6 +266,12 @@ export function summarizeUserAgent(ua: string | undefined): string | null {
   return ua.length > 48 ? `${ua.slice(0, 48)}…` : ua;
 }
 
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function sanitizeNextPath(raw: string | null): string {
   if (!raw) return "/mcp_servers";
   const trimmed = raw.trim();
@@ -207,6 +286,12 @@ export function sanitizeNextPath(raw: string | null): string {
   if (
     trimmed === "/mcp_servers" ||
     trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/skills" ||
+    trimmed.startsWith("/skills/") ||
+    trimmed.startsWith("/skills?") ||
+    trimmed === "/workspaces" ||
+    trimmed.startsWith("/workspaces/") ||
+    trimmed.startsWith("/workspaces?") ||
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||

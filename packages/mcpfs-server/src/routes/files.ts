@@ -1,0 +1,198 @@
+import { Hono } from "hono";
+import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types";
+import {
+  assertUnscopedDeviceSession,
+  authenticateDeviceOrWebCookie,
+  decodePathParam,
+  readJsonBody,
+  unwrapDoResult,
+  type McpfsAppEnv,
+} from "./context";
+
+function requireQueryPath(url: URL): string {
+  const path = url.searchParams.get("path");
+  if (!path || !path.trim()) {
+    throw new HttpError(400, "Missing required query param 'path'", undefined, "invalid_path");
+  }
+  return path;
+}
+
+export function createFilesRoutes(): Hono<McpfsAppEnv> {
+  const app = new Hono<McpfsAppEnv>();
+
+  app.get("/api/skills", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    return Response.json(
+      unwrapDoResult(await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "list" }, url.origin)),
+    );
+  });
+
+  app.get("/api/skills/file", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const relPath = requireQueryPath(url);
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "read", path: relPath }, url.origin),
+      ),
+    );
+  });
+
+  app.put("/api/skills/file", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    const input = parseRepoFileWriteInput(await readJsonBody(c.req.raw));
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "write", input }, url.origin),
+      ),
+    );
+  });
+
+  app.delete("/api/skills/file", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    const relPath = requireQueryPath(url);
+    const message = url.searchParams.get("message") ?? undefined;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          { scope: "skills", op: "delete", path: relPath, ...(message ? { message } : {}) },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/workspaces", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
+    if (auth.authMode === "web-cookie") {
+      return Response.json({
+        workspaces: workspaces.map((ws) => ({
+          name: ws.name,
+          repo: ws.repo,
+          remote: ws.remote,
+          createdAt: ws.createdAt,
+        })),
+      });
+    }
+    return Response.json({ workspaces });
+  });
+
+  app.post("/api/workspaces/:name", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    const created = unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName));
+    if (auth.authMode === "web-cookie") {
+      return Response.json({
+        name: created.name,
+        repo: created.repo,
+        remote: created.remote,
+        createdAt: created.createdAt,
+        created: created.created,
+      });
+    }
+    return Response.json(created);
+  });
+
+  app.delete("/api/workspaces/:name", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    return Response.json(unwrapDoResult(await auth.stub.deleteWorkspace(wsName)));
+  });
+
+  app.get("/api/workspaces/:name/tree", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          { scope: "workspace", workspace: wsName, op: "tree" },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/workspaces/:name/file", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const relPath = requireQueryPath(url);
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          { scope: "workspace", workspace: wsName, op: "read", path: relPath },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.put("/api/workspaces/:name/file", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    const input = parseRepoFileWriteInput(await readJsonBody(c.req.raw));
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          { scope: "workspace", workspace: wsName, op: "write", input },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.delete("/api/workspaces/:name/file", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    assertUnscopedDeviceSession(auth);
+    const relPath = requireQueryPath(url);
+    const message = url.searchParams.get("message") ?? undefined;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "workspace",
+            workspace: wsName,
+            op: "delete",
+            path: relPath,
+            ...(message ? { message } : {}),
+          },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  return app;
+}
