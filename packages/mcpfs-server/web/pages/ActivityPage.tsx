@@ -43,12 +43,22 @@ function readInitialQuery(search: string): string {
   const params = new URLSearchParams(search);
   const direct = params.get("q");
   if (direct !== null) return direct;
-  const legacyParts: string[] = [];
   const legacyDevice = params.get("device")?.trim();
-  const legacyServer = params.get("server")?.trim();
-  if (legacyDevice) legacyParts.push(`device:${legacyDevice}`);
-  if (legacyServer) legacyParts.push(`server:${legacyServer}`);
-  return legacyParts.join(" ");
+  return legacyDevice ? `device:${legacyDevice}` : "";
+}
+
+function readInitialServer(search: string): string {
+  return new URLSearchParams(search).get("server")?.trim() ?? "";
+}
+
+function buildActivityUrl(query: string, server: string): string {
+  const params = new URLSearchParams();
+  const trimmedQ = query.trim();
+  const trimmedSrv = server.trim();
+  if (trimmedQ) params.set("q", trimmedQ);
+  if (trimmedSrv) params.set("server", trimmedSrv);
+  const qs = params.toString();
+  return qs ? `/activity?${qs}` : "/activity";
 }
 
 function parseSearchQuery(raw: string): ParsedSearchTerm[] {
@@ -146,18 +156,21 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState<string>(() => readInitialQuery(search));
+  const [serverFilter, setServerFilter] = useState<string>(() => readInitialServer(search));
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    const next = readInitialQuery(search);
-    setQuery((prev) => (prev === next ? prev : next));
+    const nextQ = readInitialQuery(search);
+    const nextSrv = readInitialServer(search);
+    setQuery((prev) => (prev === nextQ ? prev : nextQ));
+    setServerFilter((prev) => (prev === nextSrv ? prev : nextSrv));
   }, [search]);
 
-  const updateQuery = useCallback(
-    (next: string) => {
-      setQuery(next);
-      const trimmed = next.trim();
-      const target = trimmed ? `/activity?q=${encodeURIComponent(trimmed)}` : "/activity";
+  const updateFilters = useCallback(
+    (nextQuery: string, nextServer: string) => {
+      setQuery(nextQuery);
+      setServerFilter(nextServer);
+      const target = buildActivityUrl(nextQuery, nextServer);
       if (`${window.location.pathname}${window.location.search}` !== target) {
         onNavigate(target, { replace: true });
       }
@@ -200,41 +213,29 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const serverOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const c of calls) names.add(c.server);
+    if (serverFilter) names.add(serverFilter);
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }, [calls, serverFilter]);
+
   const parsedTerms = useMemo(() => parseSearchQuery(query), [query]);
 
   const filteredCalls = useMemo(() => {
-    if (parsedTerms.length === 0) return calls;
-    return calls.filter((entry) => matchesAllSearchTerms(entry, parsedTerms));
-  }, [calls, parsedTerms]);
+    return calls.filter((entry) => {
+      if (serverFilter && entry.server !== serverFilter) return false;
+      if (parsedTerms.length === 0) return true;
+      return matchesAllSearchTerms(entry, parsedTerms);
+    });
+  }, [calls, serverFilter, parsedTerms]);
 
-  const hasErrorFilter = useMemo(
-    () => parsedTerms.some((t) => t.field === "status" && (t.value === "error" || t.value === "failed")),
-    [parsedTerms],
-  );
-
-  function toggleErrorsFilter() {
-    if (hasErrorFilter) {
-      const next = query.replace(/\bstatus:(?:error|failed|err)\b/gi, "").replace(/\s+/g, " ").trim();
-      updateQuery(next);
-    } else {
-      const next = query.trim() ? `${query.trim()} status:error` : "status:error";
-      updateQuery(next);
-    }
-  }
+  const hasActiveFilter = query.trim().length > 0 || serverFilter.length > 0;
 
   return (
     <section className="page-container" aria-label="Activity">
       <div className="page-head">
         <h1 className="page-title">Activity</h1>
-        <button
-          type="button"
-          className="btn-secondary"
-          disabled={loading}
-          onClick={() => void loadCalls()}
-        >
-          <RefreshCwIcon size={13} aria-hidden="true" className={loading ? "spin" : undefined} />
-          <span>Refresh</span>
-        </button>
       </div>
 
       <div className="activity-toolbar">
@@ -245,8 +246,8 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
             type="search"
             className="activity-search-input"
             value={query}
-            onChange={(e) => updateQuery(e.target.value)}
-            placeholder="Search tool, device, server, agent, or status:error…"
+            onChange={(e) => updateFilters(e.target.value, serverFilter)}
+            placeholder="Search…"
             aria-label="Filter activity"
             autoComplete="off"
             spellCheck={false}
@@ -256,7 +257,7 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
               type="button"
               className="activity-search-clear"
               onClick={() => {
-                updateQuery("");
+                updateFilters("", serverFilter);
                 inputRef.current?.focus();
               }}
               aria-label="Clear search"
@@ -266,20 +267,30 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
           ) : null}
         </div>
 
-        <div className="activity-quick-filters">
+        <div className="activity-toolbar-controls">
+          <select
+            className="activity-server-select"
+            aria-label="Filter by server"
+            value={serverFilter}
+            onChange={(e) => updateFilters(query, e.target.value)}
+          >
+            <option value="">All servers</option>
+            {serverOptions.map((srv) => (
+              <option key={srv} value={srv}>
+                {srv}
+              </option>
+            ))}
+          </select>
+
           <button
             type="button"
-            className={`activity-filter-pill ${hasErrorFilter ? "active" : ""}`}
-            aria-pressed={hasErrorFilter}
-            onClick={toggleErrorsFilter}
+            className="btn-secondary activity-refresh-btn"
+            disabled={loading}
+            onClick={() => void loadCalls()}
           >
-            Errors only
+            <RefreshCwIcon size={13} aria-hidden="true" className={loading ? "spin" : undefined} />
+            <span>Refresh</span>
           </button>
-          {query.trim() ? (
-            <span className="activity-count-badge">
-              {filteredCalls.length} of {calls.length}
-            </span>
-          ) : null}
         </div>
       </div>
 
@@ -300,9 +311,13 @@ export function ActivityPage({ search, onNavigate }: ActivityPageProps) {
           <h2 className="empty-title">
             {calls.length === 0 ? "No activity yet" : "No matching activity"}
           </h2>
-          {query.trim() ? (
+          {hasActiveFilter ? (
             <div style={{ marginTop: 12 }}>
-              <button type="button" className="btn-secondary" onClick={() => updateQuery("")}>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => updateFilters("", "")}
+              >
                 Clear filter
               </button>
             </div>
