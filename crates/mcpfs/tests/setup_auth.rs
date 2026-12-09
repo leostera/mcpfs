@@ -338,6 +338,13 @@ async fn handle_mock_request(
                 )
             }
         }
+        ("POST", "/api/sync") => {
+            if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
+                (401, json!({ "error": "unauthorized" }))
+            } else {
+                (200, json!({ "changed": true, "commit": "abc123" }))
+            }
+        }
         ("POST", "/api/rpc") => {
             if auth_header != "Bearer mcpfs_dev_YWxpY2U.secret123456" {
                 (401, json!({ "error": "unauthorized" }))
@@ -1022,6 +1029,32 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
     assert!(ls_stdout.contains(&format!("sign in: {}/api/oauth/linear/start", srv.base_url)));
     assert!(ls_stdout.contains("github"));
     assert!(ls_stdout.contains("[auth]"));
+
+    // 6. `mcpfs refresh` is removed cleanly and `mcpfs sync` works end-to-end
+    let refresh_out = Command::new(bin).arg("refresh").output().unwrap();
+    assert!(
+        !refresh_out.status.success(),
+        "`mcpfs refresh` must be removed"
+    );
+
+    let xdg_path = xdg.path().to_path_buf();
+    let sync_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .arg("sync")
+            .env("XDG_CONFIG_HOME", &xdg_path)
+            .env("MCPFS_TOKEN", "mcpfs_dev_YWxpY2U.secret123456")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let sync_stdout = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(
+        sync_out.status.success(),
+        "mcpfs sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    assert!(sync_stdout.contains("updated"));
 
     // Verify ZERO infrastructure jargon in add/ls output
     let combined = format!("{add_linear_out}\n{add_notion_out}\n{ls_stdout}").to_ascii_lowercase();

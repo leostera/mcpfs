@@ -137,7 +137,7 @@ enum Commands {
     /// List connected MCP servers
     #[command(alias = "list")]
     Ls,
-    /// Refresh tool definitions from all connected MCP servers
+    /// Sync connected MCP servers and update the mounted folder
     Sync {
         #[arg(long = "async")]
         async_mode: bool,
@@ -158,8 +158,6 @@ enum Commands {
     /// Unmount and stop the background service
     #[command(alias = "unmount", alias = "umount")]
     Stop,
-    /// Refresh the mounted folder immediately
-    Refresh,
     /// Manage workspaces under /Volumes/mcpfs/workspace/
     #[command(alias = "ws")]
     Workspace {
@@ -233,7 +231,6 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Logout { all } => cmd_logout(all).await,
         Commands::Daemon(args) => cmd_daemon(args).await,
         Commands::Stop => cmd_stop().await,
-        Commands::Refresh => cmd_refresh().await,
         Commands::Workspace { action } => cmd_workspace(action).await,
         Commands::Logs => cmd_logs(),
     }
@@ -1162,10 +1159,10 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
     };
     let spinner = tty_spinner("Syncing tools...");
     let sync_res = client.sync(mode).await;
-    spinner.finish_and_clear();
     let res = match sync_res {
         Ok(r) => r,
         Err(err) => {
+            spinner.finish_and_clear();
             if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
                 && http_err.needs_sign_in()
             {
@@ -1182,14 +1179,18 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
     if let Some(op_id) = &res.operation_id
         && !op_id.is_empty()
     {
+        spinner.finish_and_clear();
         println!("Sync started in the background.");
         return Ok(());
     }
-    let _ = notify_daemon_refresh().await;
-    if res.changed.unwrap_or(false) {
-        println!("✓ Tools updated.");
-    } else {
-        println!("✓ Tools are already up to date.");
+    let mount_point = notify_daemon_refresh().await;
+    spinner.finish_and_clear();
+    let changed = res.changed.unwrap_or(false);
+    match (mount_point, changed) {
+        (Some(mp), true) => println!("{} Synced {mp} — tools updated.", check_mark()),
+        (Some(mp), false) => println!("{} Synced {mp} — already up to date.", check_mark()),
+        (None, true) => println!("{} Tools updated.", check_mark()),
+        (None, false) => println!("{} Tools are already up to date.", check_mark()),
     }
     Ok(())
 }
@@ -1327,16 +1328,6 @@ async fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> {
         let _ = fs::remove_file(&rec.socket_path);
     }
     remove_daemon_record();
-    Ok(())
-}
-
-async fn cmd_refresh() -> Result<()> {
-    let sock_path = default_socket_path()?;
-    let st = SocketClient::new(sock_path)
-        .refresh()
-        .await
-        .context("refresh failed — is mcpfs mounted? Run `mcpfs setup` to start")?;
-    println!("✓ Refreshed {}", st.mount_point);
     Ok(())
 }
 
