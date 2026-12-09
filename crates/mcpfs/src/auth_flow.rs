@@ -1,12 +1,20 @@
+use std::convert::Infallible;
 use std::fmt::{self, Write as _};
-use std::io::{self, BufRead, Read};
-use std::sync::Arc;
+use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use url::Url;
@@ -51,27 +59,12 @@ const INVALID_HTML: &str = r#"<!doctype html>
 /// Generates a 192-bit CSPRNG state nonce (48 lowercase hex characters).
 pub fn generate_state_nonce() -> Result<String> {
     let mut bytes = [0u8; 24];
-    let mut urandom =
-        std::fs::File::open("/dev/urandom").context("open /dev/urandom for state nonce")?;
-    urandom
-        .read_exact(&mut bytes)
-        .context("read random bytes for state nonce")?;
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generate random state nonce: {e}"))?;
     let mut hex = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok(hex)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Normalizes a manually pasted verification code (trims whitespace; strips
@@ -135,15 +128,16 @@ impl LoopbackAuthListener {
     /// Non-callback paths (like `/favicon.ico`) and mismatched states receive an
     /// HTTP response and the listener continues waiting.
     pub async fn wait_for_code(self) -> Result<String> {
+        let expected_state = Arc::new(self.expected_state);
         loop {
-            let (mut stream, _) = self
+            let (stream, _) = self
                 .listener
                 .accept()
                 .await
                 .context("accept local sign-in callback")?;
             let handled = tokio::time::timeout(
                 CALLBACK_CONN_TIMEOUT,
-                handle_callback_connection(&mut stream, &self.expected_state),
+                handle_callback_connection(stream, Arc::clone(&expected_state)),
             )
             .await;
 
@@ -186,86 +180,64 @@ fn extract_callback_params(parsed: &Url) -> Option<CallbackParams> {
     })
 }
 
-async fn handle_callback_connection(
-    stream: &mut TcpStream,
-    expected_state: &str,
-) -> Result<Option<String>> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = (&mut reader)
-        .take(MAX_CALLBACK_REQUEST_BYTES as u64)
-        .read_line(&mut request_line)
-        .await?;
-    if n == 0 || (n >= MAX_CALLBACK_REQUEST_BYTES && !request_line.ends_with('\n')) {
-        return Ok(None);
-    }
-
-    // Drain headers up to the blank line so browsers don't see a connection reset.
-    let mut total = n;
-    loop {
-        let remaining = MAX_CALLBACK_REQUEST_BYTES.saturating_sub(total);
-        if remaining == 0 {
-            break;
-        }
-        let mut line = String::new();
-        let read = (&mut reader)
-            .take(remaining as u64)
-            .read_line(&mut line)
-            .await?;
-        total += read;
-        if read == 0 || line == "\r\n" || line == "\n" || !line.ends_with('\n') {
-            break;
-        }
-    }
-
-    let stream = reader.into_inner();
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
-        return Ok(None);
-    }
-    if parts[0] != "GET" {
-        write_http_html(stream, 405, "Method Not Allowed", INVALID_HTML).await?;
-        return Ok(None);
-    }
-
-    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{}", parts[1])) else {
-        write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
-        return Ok(None);
-    };
-    if parsed.path() != "/callback" {
-        write_http_html(stream, 404, "Not Found", "Not found").await?;
-        return Ok(None);
-    }
-
-    let Some(params) = extract_callback_params(&parsed) else {
-        write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
-        return Ok(None);
-    };
-    if !constant_time_eq(params.nonce.as_bytes(), expected_state.as_bytes()) {
-        write_http_html(stream, 400, "Bad Request", INVALID_HTML).await?;
-        return Ok(None);
-    }
-
-    write_http_html(stream, 200, "OK", SUCCESS_HTML).await?;
-    Ok(Some(params.code))
+fn html_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .expect("valid HTML response")
 }
 
-async fn write_http_html(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    body: &str,
-) -> Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+async fn handle_callback_connection(
+    stream: TcpStream,
+    expected_state: Arc<String>,
+) -> Result<Option<String>> {
+    let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_svc = Arc::clone(&captured);
+
+    let service = service_fn(move |req: Request<Incoming>| {
+        let expected = Arc::clone(&expected_state);
+        let slot = Arc::clone(&captured_svc);
+        async move {
+            let resp = evaluate_callback_request(&req, &expected, &slot);
+            Ok::<_, Infallible>(resp)
+        }
+    });
+
+    let _ = server_http1::Builder::new()
+        .keep_alive(false)
+        .max_buf_size(MAX_CALLBACK_REQUEST_BYTES)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+
+    Ok(captured.lock().expect("callback slot lock").take())
+}
+
+fn evaluate_callback_request(
+    req: &Request<Incoming>,
+    expected_state: &str,
+    captured: &Mutex<Option<String>>,
+) -> Response<Full<Bytes>> {
+    if *req.method() != Method::GET {
+        return html_response(StatusCode::METHOD_NOT_ALLOWED, INVALID_HTML);
+    }
+    let target = req.uri().to_string();
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        return html_response(StatusCode::BAD_REQUEST, INVALID_HTML);
+    };
+    if parsed.path() != "/callback" {
+        return html_response(StatusCode::NOT_FOUND, "Not found");
+    }
+    let Some(params) = extract_callback_params(&parsed) else {
+        return html_response(StatusCode::BAD_REQUEST, INVALID_HTML);
+    };
+    if !bool::from(params.nonce.as_bytes().ct_eq(expected_state.as_bytes())) {
+        return html_response(StatusCode::BAD_REQUEST, INVALID_HTML);
+    }
+    *captured.lock().expect("callback slot lock") = Some(params.code);
+    html_response(StatusCode::OK, SUCCESS_HTML)
 }
 
 /// Persistent single-thread stdin line reader so racing a loopback callback
@@ -395,22 +367,6 @@ impl StdinLineReader {
             Some(Err(e)) => Err(e).context("read input"),
         }
     }
-
-    /// Waits for a non-empty verification code line. If stdin hits EOF (e.g.
-    /// non-interactive stdin), stays pending so the loopback callback can win.
-    pub async fn wait_non_empty_code(&mut self) -> Result<String> {
-        loop {
-            match self.next_line().await? {
-                Some(line) => {
-                    let cleaned = normalize_pasted_code(&line);
-                    if !cleaned.is_empty() {
-                        return Ok(cleaned);
-                    }
-                }
-                None => return std::future::pending().await,
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,22 +387,49 @@ impl CodeSource {
     }
 }
 
-/// Races receiving the verification code from either the 1-click loopback
-/// callback or manual paste on stdin.
+/// Races the local loopback magic-link callback against manual code entry on
+/// stdin, returning whichever produces a valid non-empty code first.
 pub async fn wait_for_auth_code(
     listener: LoopbackAuthListener,
     stdin: &mut StdinLineReader,
     timeout: Duration,
 ) -> Result<CodeSource> {
-    tokio::select! {
-        res = listener.wait_for_code() => {
-            res.map(CodeSource::Callback)
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let callback_fut = listener.wait_for_code();
+    tokio::pin!(callback_fut);
+
+    let mut stdin_closed = false;
+
+    loop {
+        if stdin_closed {
+            tokio::select! {
+                res = &mut callback_fut => return Ok(CodeSource::Callback(res?)),
+                () = &mut deadline => bail!("sign-in timed out — please run `mcpfs setup` again"),
+            }
         }
-        res = stdin.wait_non_empty_code() => {
-            res.map(CodeSource::ManualInput)
-        }
-        _ = tokio::time::sleep(timeout) => {
-            bail!("sign-in timed out — run `mcpfs setup` to try again")
+
+        tokio::select! {
+            res = &mut callback_fut => {
+                return Ok(CodeSource::Callback(res?));
+            }
+            line = stdin.next_line() => {
+                match line? {
+                    Some(raw) => {
+                        let cleaned = normalize_pasted_code(&raw);
+                        if !cleaned.is_empty() {
+                            return Ok(CodeSource::ManualInput(cleaned));
+                        }
+                    }
+                    None => {
+                        stdin_closed = true;
+                    }
+                }
+            }
+            () = &mut deadline => {
+                bail!("sign-in timed out — please run `mcpfs setup` again");
+            }
         }
     }
 }

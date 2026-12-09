@@ -105,11 +105,16 @@ pub fn is_sensitive_header_name(key: &str) -> bool {
 }
 
 pub fn prompt_hidden_tty(prompt: &str) -> Result<String> {
-    rpassword::prompt_password(prompt).map_err(|e| {
-        anyhow::anyhow!(
-            "interactive hidden prompt requires a TTY (use --header-stdin or op://... in scripts): {e}"
-        )
-    })
+    let clean_prompt = prompt.trim_end().trim_end_matches(':');
+    dialoguer::Password::new()
+        .with_prompt(clean_prompt)
+        .allow_empty_password(true)
+        .interact()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "interactive hidden prompt requires a TTY (use --header-stdin or op://... in scripts): {e}"
+            )
+        })
 }
 
 pub fn collect_server_headers<R, P, O>(

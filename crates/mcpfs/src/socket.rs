@@ -1,20 +1,27 @@
+use std::convert::Infallible;
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::client::conn::http1 as client_http1;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
 use crate::config::{ResourceKind, validate_name};
-
-use std::time::Duration;
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;
@@ -136,141 +143,14 @@ impl Drop for ControlSocketServer {
     }
 }
 
-struct ParsedHttpRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
-}
-
-async fn read_http_request(stream: &mut UnixStream) -> Result<Option<ParsedHttpRequest>> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = (&mut reader)
-        .take(MAX_SOCKET_HEADER_BYTES as u64)
-        .read_line(&mut request_line)
-        .await?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if n >= MAX_SOCKET_HEADER_BYTES && !request_line.ends_with('\n') {
-        bail!("HTTP request line exceeds limit");
-    }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        bail!("malformed HTTP request line");
-    }
-    let method = parts[0].to_string();
-    let raw_target = parts[1];
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut total_header_bytes = n;
-    loop {
-        let remaining = MAX_SOCKET_HEADER_BYTES.saturating_sub(total_header_bytes);
-        if remaining == 0 {
-            bail!("HTTP headers exceed limit");
-        }
-        let mut line = String::new();
-        let read = (&mut reader)
-            .take(remaining as u64)
-            .read_line(&mut line)
-            .await?;
-        total_header_bytes += read;
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if !line.ends_with('\n') {
-            bail!("HTTP headers exceed limit");
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| anyhow::anyhow!("invalid Content-Length header"))?;
-                if content_length.is_some() {
-                    bail!("duplicate Content-Length header");
-                }
-                content_length = Some(parsed);
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-        }
-    }
-
-    if chunked && content_length.is_some() {
-        bail!("conflicting Transfer-Encoding and Content-Length headers");
-    }
-
-    let body = if chunked {
-        read_chunked_body(&mut reader).await?
-    } else if let Some(len) = content_length
-        && len > 0
-    {
-        if len > MAX_SOCKET_BODY_BYTES {
-            bail!("request body exceeds limit");
-        }
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await?;
-        buf
-    } else {
-        Vec::new()
-    };
-
-    Ok(Some(ParsedHttpRequest { method, path, body }))
-}
-
-async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        reader.read_line(&mut size_line).await?;
-        let hex = size_line.trim().split(';').next().unwrap_or("0");
-        let chunk_len = usize::from_str_radix(hex, 16).unwrap_or(0);
-        if chunk_len == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer).await;
-            break;
-        }
-        if out.len() + chunk_len > MAX_SOCKET_BODY_BYTES {
-            bail!("chunked body exceeds limit");
-        }
-        let mut chunk = vec![0u8; chunk_len];
-        reader.read_exact(&mut chunk).await?;
-        out.extend_from_slice(&chunk);
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf).await;
-    }
-    Ok(out)
-}
-
-async fn write_http_response(stream: &mut UnixStream, resp: &RpcResponse) -> Result<()> {
-    let reason = match resp.status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        _ => "Response",
-    };
-    let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp.status,
-        resp.body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&resp.body).await?;
-    stream.flush().await?;
-    Ok(())
+fn rpc_to_http_response(resp: RpcResponse) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::from(resp.body)))
+        .expect("valid HTTP response")
 }
 
 fn json_error_response(status: u16, msg: &str) -> RpcResponse {
@@ -297,18 +177,17 @@ async fn handle_workspace_post(raw_name: &str, control: &dyn DaemonControl) -> R
 }
 
 async fn route_socket_request(
-    req: &ParsedHttpRequest,
+    method: &Method,
+    path: &str,
+    body: &[u8],
     rpc: &dyn RpcForwarder,
     control: &dyn DaemonControl,
 ) -> RpcResponse {
-    let method = req.method.as_str();
-    let path = req.path.as_str();
-
     if path == "/rpc" {
-        if method != "POST" {
+        if *method != Method::POST {
             return json_error_response(405, "method not allowed");
         }
-        return match serde_json::from_slice::<RpcRequest>(&req.body) {
+        return match serde_json::from_slice::<RpcRequest>(body) {
             Ok(rpc_req) if !rpc_req.server.is_empty() && !rpc_req.tool.is_empty() => {
                 match rpc.call_rpc(&rpc_req).await {
                     Ok(resp) => resp,
@@ -321,7 +200,7 @@ async fn route_socket_request(
     }
 
     if path == "/status" {
-        if method != "GET" {
+        if *method != Method::GET {
             return json_error_response(405, "method not allowed");
         }
         let st = control.status().await;
@@ -332,7 +211,7 @@ async fn route_socket_request(
     }
 
     if path == "/refresh" {
-        if method != "POST" {
+        if *method != Method::POST {
             return json_error_response(405, "method not allowed");
         }
         return match control.refresh().await {
@@ -345,7 +224,7 @@ async fn route_socket_request(
     }
 
     if let Some(raw_name) = path.strip_prefix("/workspaces/") {
-        if method != "POST" {
+        if *method != Method::POST {
             return json_error_response(405, "method not allowed");
         }
         return handle_workspace_post(raw_name, control).await;
@@ -354,19 +233,51 @@ async fn route_socket_request(
     json_error_response(404, "not found")
 }
 
+async fn handle_hyper_request(
+    req: Request<Incoming>,
+    rpc: Arc<dyn RpcForwarder>,
+    control: Arc<dyn DaemonControl>,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let collected = match Limited::new(req.into_body(), MAX_SOCKET_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(body) => body.to_bytes(),
+        Err(_) => {
+            return Ok(rpc_to_http_response(json_error_response(
+                413,
+                "request body exceeds limit",
+            )));
+        }
+    };
+    let resp = route_socket_request(&method, &path, &collected, rpc.as_ref(), control.as_ref())
+        .await;
+    Ok(rpc_to_http_response(resp))
+}
+
 async fn handle_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     rpc: Arc<dyn RpcForwarder>,
     control: Arc<dyn DaemonControl>,
 ) -> Result<()> {
-    let req = tokio::time::timeout(SOCKET_READ_TIMEOUT, read_http_request(&mut stream))
-        .await
-        .context("unix socket read timeout")??;
-    let Some(req) = req else {
-        return Ok(());
-    };
-    let resp = route_socket_request(&req, rpc.as_ref(), control.as_ref()).await;
-    write_http_response(&mut stream, &resp).await
+    let io = TokioIo::new(stream);
+    let service = service_fn(move |req| {
+        let rpc = rpc.clone();
+        let control = control.clone();
+        handle_hyper_request(req, rpc, control)
+    });
+    tokio::time::timeout(
+        SOCKET_READ_TIMEOUT,
+        server_http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(MAX_SOCKET_HEADER_BYTES)
+            .serve_connection(io, service),
+    )
+    .await
+    .context("unix socket read timeout")?
+    .context("serve unix socket HTTP request")
 }
 
 /// Async HTTP/1.1 client over the local `mcpfsd` Unix domain socket.
@@ -380,62 +291,49 @@ impl SocketClient {
         Self { socket_path }
     }
 
-    async fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<RpcResponse> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+    async fn request(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> Result<RpcResponse> {
+        let stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| format!("connect unix socket {}", self.socket_path.display()))?;
-        let payload = body.unwrap_or(&[]);
-        let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: mcpfsd\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        stream.write_all(head.as_bytes()).await?;
-        if !payload.is_empty() {
-            stream.write_all(payload).await?;
-        }
-        stream.flush().await?;
-
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line).await?;
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| anyhow::anyhow!("malformed HTTP status line: {status_line:?}"))?;
-
-        let mut content_length: Option<usize> = None;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = client_http1::handshake(io)
+            .await
+            .context("unix socket HTTP handshake")?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!("unix socket client connection closed: {err}");
             }
-            if let Some((k, v)) = line.split_once(':')
-                && k.trim().eq_ignore_ascii_case("content-length")
-            {
-                content_length = v.trim().parse::<usize>().ok();
-            }
-        }
+        });
 
-        let resp_body = if let Some(len) = content_length {
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf).await?;
-            buf
-        } else {
-            let mut buf = Vec::new();
-            reader.read_to_end(&mut buf).await?;
-            buf
-        };
+        let payload = Bytes::from(body.unwrap_or_default());
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "mcpfsd")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close")
+            .body(Full::new(payload))
+            .context("build unix socket HTTP request")?;
+
+        let resp = sender
+            .send_request(req)
+            .await
+            .context("send unix socket HTTP request")?;
+        let status = resp.status().as_u16();
+        let bytes = Limited::new(resp.into_body(), MAX_SOCKET_BODY_BYTES)
+            .collect()
+            .await
+            .map_err(|e| anyhow::anyhow!("read unix socket HTTP response body: {e}"))?
+            .to_bytes();
 
         Ok(RpcResponse {
             status,
-            body: resp_body,
+            body: bytes.to_vec(),
         })
     }
 
     pub async fn status(&self) -> Result<DaemonStatus> {
-        let resp = self.request("GET", "/status", None).await?;
+        let resp = self.request(Method::GET, "/status", None).await?;
         if !(200..300).contains(&resp.status) {
             bail!(
                 "socket /status HTTP {}: {}",
@@ -447,7 +345,7 @@ impl SocketClient {
     }
 
     pub async fn refresh(&self) -> Result<DaemonStatus> {
-        let resp = self.request("POST", "/refresh", None).await?;
+        let resp = self.request(Method::POST, "/refresh", None).await?;
         if !(200..300).contains(&resp.status) {
             bail!(
                 "socket /refresh HTTP {}: {}",
@@ -461,7 +359,7 @@ impl SocketClient {
     pub async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus> {
         validate_name(ResourceKind::Workspace, name)?;
         let path = format!("/workspaces/{}", urlencoding::encode(name));
-        let resp = self.request("POST", &path, None).await?;
+        let resp = self.request(Method::POST, &path, None).await?;
         if !(200..300).contains(&resp.status) {
             bail!(
                 "socket /workspaces/{name} HTTP {}: {}",
@@ -474,6 +372,6 @@ impl SocketClient {
 
     pub async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let payload = serde_json::to_vec(req)?;
-        self.request("POST", "/rpc", Some(&payload)).await
+        self.request(Method::POST, "/rpc", Some(payload)).await
     }
 }

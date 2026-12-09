@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use console::{Term, style};
+use dialoguer::Input;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use url::Url;
 
 use mcpfs::auth_flow::{LoopbackAuthListener, StdinLineReader, wait_for_auth_code};
@@ -302,6 +305,208 @@ fn looks_like_email(s: &str) -> bool {
     !local.is_empty() && !domain.is_empty() && !domain.contains('@')
 }
 
+fn tty_spinner(message: impl Into<String>) -> ProgressBar {
+    if !Term::stderr().is_term() {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new_spinner();
+    pb.set_draw_target(ProgressDrawTarget::stderr());
+    if let Ok(pb_style) = ProgressStyle::with_template("{spinner:.cyan} {msg}") {
+        pb.set_style(pb_style.tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]));
+    }
+    pb.set_message(message.into());
+    pb.enable_steady_tick(Duration::from_millis(80));
+    pb
+}
+
+fn check_mark() -> console::StyledObject<&'static str> {
+    style("✓").green().bold()
+}
+
+enum SetupInput {
+    InteractiveTty,
+    Piped(StdinLineReader),
+}
+
+impl SetupInput {
+    fn open() -> Self {
+        if io::stdin().is_terminal() {
+            Self::InteractiveTty
+        } else {
+            Self::Piped(StdinLineReader::spawn_stdin())
+        }
+    }
+
+    fn stop(self) {
+        match self {
+            Self::InteractiveTty => {}
+            Self::Piped(stdin) => stdin.stop(),
+        }
+    }
+
+    async fn resolve_email(&mut self, email_flag: Option<String>) -> Result<String> {
+        if let Some(e) = email_flag {
+            let trimmed = e.trim().to_string();
+            if !looks_like_email(&trimmed) {
+                bail!("please provide a valid email address");
+            }
+            return Ok(trimmed);
+        }
+        match self {
+            Self::InteractiveTty => prompt_tty_email().await,
+            Self::Piped(stdin) => loop {
+                let Some(line) = prompt_line(stdin, "Email: ").await? else {
+                    bail!("sign-in cancelled");
+                };
+                let trimmed = line.trim().to_string();
+                if looks_like_email(&trimmed) {
+                    return Ok(trimmed);
+                }
+                println!("Please enter a valid email address.");
+            },
+        }
+    }
+
+    async fn next_username_candidate(
+        &mut self,
+        username_flag: &mut Option<String>,
+        suggested: &str,
+    ) -> Result<Option<String>> {
+        if let Some(u) = username_flag.take().map(|s| s.trim().to_string())
+            && !u.is_empty()
+        {
+            return Ok(Some(u));
+        }
+        match self {
+            Self::InteractiveTty => {
+                let candidate = prompt_tty_username(suggested.to_string()).await?;
+                Ok(Some(candidate))
+            }
+            Self::Piped(stdin) => {
+                let prompt = if suggested.is_empty() {
+                    "Choose a username: ".to_string()
+                } else {
+                    format!("Choose a username [{suggested}]: ")
+                };
+                let Some(line) = prompt_line(stdin, &prompt).await? else {
+                    bail!("username required (pass --username <name> in non-interactive mode)");
+                };
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed.to_string()));
+                }
+                if suggested.is_empty() {
+                    println!("Please enter a username.");
+                    return Ok(None);
+                }
+                Ok(Some(suggested.to_string()))
+            }
+        }
+    }
+
+    async fn complete_username_claim(
+        &mut self,
+        client: &ApiClient,
+        username_flag: &mut Option<String>,
+        claim_token: &str,
+        suggested_username: &str,
+        dev_name: &str,
+    ) -> Result<AuthCompleteResponse> {
+        loop {
+            let Some(candidate) = self
+                .next_username_candidate(username_flag, suggested_username)
+                .await?
+            else {
+                continue;
+            };
+            let req = UsernameClaimCompletion {
+                claim_token,
+                username: &candidate,
+                device_name: Some(dev_name),
+            };
+            match client.auth_complete_username(req).await {
+                Ok(completed) => return Ok(completed),
+                Err(err) => {
+                    if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
+                        if http_err.status == 409 {
+                            println!(
+                                "Username {:?} is already taken — please choose another.",
+                                candidate
+                            );
+                            continue;
+                        }
+                        if http_err.status == 400 {
+                            println!(
+                                "Invalid username: {} — please try another.",
+                                http_err.message
+                            );
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    async fn wait_for_code(
+        &mut self,
+        client: &ApiClient,
+        listener: LoopbackAuthListener,
+        email: &str,
+    ) -> Result<String> {
+        let start_res = client
+            .auth_start(email, Some(listener.callback_url()), Some(listener.state()))
+            .await?;
+
+        println!("Check your inbox — click the sign-in link or paste the code below.");
+        if let Some(dev_code) = start_res
+            .dev_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            println!("  (local dev code: {dev_code})");
+        }
+
+        print!("Code: ");
+        io::stdout().flush()?;
+        let timeout = Duration::from_secs(if start_res.expires_in_seconds > 0 {
+            start_res.expires_in_seconds
+        } else {
+            600
+        });
+
+        let code_source = match self {
+            Self::InteractiveTty => {
+                // Spawn cancellable stdin poller ONLY for the loopback-vs-paste race
+                // and stop it immediately afterward so TTY is free for dialoguer/sudo.
+                let mut race_stdin = StdinLineReader::spawn_stdin();
+                let res = tokio::select! {
+                    res = wait_for_auth_code(listener, &mut race_stdin, timeout) => res,
+                    _ = tokio::signal::ctrl_c() => {
+                        println!();
+                        Err(anyhow::anyhow!("sign-in cancelled"))
+                    }
+                };
+                race_stdin.stop();
+                res?
+            }
+            Self::Piped(stdin) => tokio::select! {
+                res = wait_for_auth_code(listener, stdin, timeout) => res?,
+                _ = tokio::signal::ctrl_c() => {
+                    println!();
+                    bail!("sign-in cancelled")
+                }
+            },
+        };
+        if code_source.is_callback() {
+            println!();
+        }
+        Ok(code_source.code().to_string())
+    }
+}
+
 async fn prompt_line(stdin: &mut StdinLineReader, prompt: &str) -> Result<Option<String>> {
     print!("{prompt}");
     io::stdout().flush()?;
@@ -314,97 +519,45 @@ async fn prompt_line(stdin: &mut StdinLineReader, prompt: &str) -> Result<Option
     }
 }
 
-async fn resolve_setup_email(
-    stdin: &mut StdinLineReader,
-    email_flag: Option<String>,
-) -> Result<String> {
-    if let Some(e) = email_flag {
-        let trimmed = e.trim().to_string();
-        if !looks_like_email(&trimmed) {
-            bail!("please provide a valid email address");
-        }
-        return Ok(trimmed);
-    }
-    loop {
-        let Some(line) = prompt_line(stdin, "Email: ").await? else {
-            bail!("sign-in cancelled");
-        };
-        let trimmed = line.trim().to_string();
-        if looks_like_email(&trimmed) {
-            return Ok(trimmed);
-        }
-        println!("Please enter a valid email address.");
-    }
-}
-
-async fn next_username_candidate(
-    stdin: &mut StdinLineReader,
-    username_flag: &mut Option<String>,
-    suggested: &str,
-) -> Result<Option<String>> {
-    if let Some(u) = username_flag.take().map(|s| s.trim().to_string())
-        && !u.is_empty()
-    {
-        return Ok(Some(u));
-    }
-    let prompt = if suggested.is_empty() {
-        "Choose a username: ".to_string()
-    } else {
-        format!("Choose a username [{suggested}]: ")
-    };
-    let Some(line) = prompt_line(stdin, &prompt).await? else {
-        bail!("username required (pass --username <name> in non-interactive mode)");
-    };
-    let trimmed = line.trim();
-    if !trimmed.is_empty() {
-        return Ok(Some(trimmed.to_string()));
-    }
-    if suggested.is_empty() {
-        println!("Please enter a username.");
-        return Ok(None);
-    }
-    Ok(Some(suggested.to_string()))
-}
-
-async fn complete_username_claim(
-    client: &ApiClient,
-    stdin: &mut StdinLineReader,
-    username_flag: &mut Option<String>,
-    claim_token: &str,
-    suggested_username: &str,
-    dev_name: &str,
-) -> Result<AuthCompleteResponse> {
-    loop {
-        let Some(candidate) =
-            next_username_candidate(stdin, username_flag, suggested_username).await?
-        else {
-            continue;
-        };
-        let req = UsernameClaimCompletion {
-            claim_token,
-            username: &candidate,
-            device_name: Some(dev_name),
-        };
-        match client.auth_complete_username(req).await {
-            Ok(completed) => return Ok(completed),
-            Err(err) => {
-                if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
-                    if http_err.status == 409 {
-                        println!(
-                            "Username {:?} is already taken — please choose another.",
-                            candidate
-                        );
-                        continue;
-                    }
-                    if http_err.status == 400 {
-                        println!("Invalid username: {} — please try another.", http_err.message);
-                        continue;
-                    }
+async fn prompt_tty_email() -> Result<String> {
+    tokio::task::spawn_blocking(|| {
+        let raw: String = Input::new()
+            .with_prompt("Email")
+            .validate_with(|input: &String| {
+                if looks_like_email(input) {
+                    Ok(())
+                } else {
+                    Err("Please enter a valid email address.")
                 }
-                return Err(err);
-            }
+            })
+            .interact_text()
+            .map_err(|_| anyhow::anyhow!("sign-in cancelled"))?;
+        Ok(raw.trim().to_string())
+    })
+    .await
+    .context("join email prompt task")?
+}
+
+async fn prompt_tty_username(suggested: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut prompt = Input::<String>::new().with_prompt("Choose a username");
+        if !suggested.is_empty() {
+            prompt = prompt.default(suggested);
         }
-    }
+        let raw = prompt
+            .validate_with(|input: &String| {
+                if input.trim().is_empty() {
+                    Err("Please enter a username.")
+                } else {
+                    Ok(())
+                }
+            })
+            .interact_text()
+            .map_err(|_| anyhow::anyhow!("sign-in cancelled"))?;
+        Ok(raw.trim().to_string())
+    })
+    .await
+    .context("join username prompt task")?
 }
 
 async fn finalize_setup_mount(
@@ -421,7 +574,10 @@ async fn finalize_setup_mount(
         tracing::warn!("install launch agent failed: {err:#}");
     }
 
-    if let Err(err) = ensure_daemon_running(cfg).await {
+    let spinner = tty_spinner(format!("Mounting {}...", target_mount.display()));
+    let mount_res = ensure_daemon_running(cfg).await;
+    spinner.finish_and_clear();
+    if let Err(err) = mount_res {
         eprintln!("Could not mount {}: {err:#}", target_mount.display());
         eprintln!("Try again with: mcpfs setup --mountpoint ~/mcpfs");
         return Ok(());
@@ -430,7 +586,8 @@ async fn finalize_setup_mount(
     let server_names: Vec<&str> = servers.iter().map(AuthServerEntry::name).collect();
     if server_names.is_empty() {
         println!(
-            "✓ Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
+            "{} Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
+            check_mark(),
             target_mount.display()
         );
         return Ok(());
@@ -441,7 +598,8 @@ async fn finalize_setup_mount(
         "servers"
     };
     println!(
-        "✓ Mounted {} ({} {} ready: {})",
+        "{} Mounted {} ({} {} ready: {})",
+        check_mark(),
         target_mount.display(),
         server_names.len(),
         noun,
@@ -450,55 +608,14 @@ async fn finalize_setup_mount(
     Ok(())
 }
 
-async fn wait_for_setup_code(
-    client: &ApiClient,
-    listener: LoopbackAuthListener,
-    stdin: &mut StdinLineReader,
-    email: &str,
-) -> Result<String> {
-    let start_res = client
-        .auth_start(email, Some(listener.callback_url()), Some(listener.state()))
-        .await?;
-
-    println!("Check your inbox — click the sign-in link or paste the code below.");
-    if let Some(dev_code) = start_res
-        .dev_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        println!("  (local dev code: {dev_code})");
-    }
-
-    print!("Code: ");
-    io::stdout().flush()?;
-    let timeout = Duration::from_secs(if start_res.expires_in_seconds > 0 {
-        start_res.expires_in_seconds
-    } else {
-        600
-    });
-
-    let code_source = tokio::select! {
-        res = wait_for_auth_code(listener, stdin, timeout) => res?,
-        _ = tokio::signal::ctrl_c() => {
-            println!();
-            bail!("sign-in cancelled")
-        }
-    };
-    if code_source.is_callback() {
-        println!();
-    }
-    Ok(code_source.code().to_string())
-}
-
 async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     let server_origin = validate_server_url(&args.server)?;
     let listener = LoopbackAuthListener::bind().await?;
-    let mut stdin = StdinLineReader::spawn_stdin();
-    let email = resolve_setup_email(&mut stdin, args.email.take()).await?;
+    let mut input = SetupInput::open();
+    let email = input.resolve_email(args.email.take()).await?;
 
     let client = ApiClient::new(&server_origin, "", None)?;
-    let code = wait_for_setup_code(&client, listener, &mut stdin, &email).await?;
+    let code = input.wait_for_code(&client, listener, &email).await?;
 
     let dev_name = default_device_name(args.device_name.take());
     let mut auth_res = client
@@ -515,19 +632,19 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         ..
     } = auth_res
     {
-        auth_res = complete_username_claim(
-            &client,
-            &mut stdin,
-            &mut args.username,
-            &claim_token,
-            &suggested_username,
-            &dev_name,
-        )
-        .await?;
+        auth_res = input
+            .complete_username_claim(
+                &client,
+                &mut args.username,
+                &claim_token,
+                &suggested_username,
+                &dev_name,
+            )
+            .await?;
     }
 
     // Release stdin before spawning sudo or any child process that reads from the TTY.
-    stdin.stop();
+    input.stop();
 
     let AuthCompleteResponse::Authenticated {
         username,
@@ -570,7 +687,12 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
         .context("save sign-in credentials")?;
     save_config(cfg.clone())?;
 
-    println!("✓ Signed in as {} ({})", username, resolved_account_url);
+    println!(
+        "{} Signed in as {} ({})",
+        check_mark(),
+        username,
+        resolved_account_url
+    );
     if args.no_mount {
         return Ok(());
     }
@@ -869,7 +991,10 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
     } else {
         SyncMode::Blocking
     };
-    let res = match client.sync(mode).await {
+    let spinner = tty_spinner("Syncing tools...");
+    let sync_res = client.sync(mode).await;
+    spinner.finish_and_clear();
+    let res = match sync_res {
         Ok(r) => r,
         Err(err) => {
             if let Some(http_err) = err.downcast_ref::<ApiHttpError>()

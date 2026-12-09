@@ -846,6 +846,14 @@ async fn bug_hunt_regressions_vfs_symlinks_inodes_utf16_staged_scan_and_socket_s
         .unwrap();
     let mut resp = Vec::new();
     let _ = stream.read_to_end(&mut resp).await;
-    assert!(resp.is_empty(), "smuggled request must be dropped without executing RPC");
+    let resp_text = String::from_utf8_lossy(&resp);
+    assert!(
+        resp.is_empty() || resp_text.starts_with("HTTP/1.1 400"),
+        "smuggled request must be rejected with 400 or dropped without executing RPC, got: {resp_text:?}"
+    );
+    assert!(
+        !resp_text.contains("\"ok\":true"),
+        "smuggled request must never execute RPC"
+    );
     srv.close();
 }
