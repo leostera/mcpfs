@@ -704,6 +704,22 @@ describe("MCP Filesystems (io.modelcontextprotocol/resource-operations)", () => 
       });
     }
 
+    // directory/read typed error data (not a directory -> invalidUri, missing -> notFound)
+    const dirOnFile = await callMcp(stub, token, "resources/directory/read", {
+      uri: "file:///workspaces/notes/README.md",
+    });
+    expect(dirOnFile.json.error).toMatchObject({
+      code: MCP_INVALID_PARAMS_CODE,
+      data: { uri: "file:///workspaces/notes/README.md", reason: "invalidUri" },
+    });
+    const dirMissing = await callMcp(stub, token, "resources/directory/read", {
+      uri: "file:///workspaces/notes/missing-dir",
+    });
+    expect(dirMissing.json.error).toMatchObject({
+      code: MCP_INVALID_PARAMS_CODE,
+      data: { uri: "file:///workspaces/notes/missing-dir", reason: "notFound" },
+    });
+
     // notFound (-32602, reason: "notFound")
     const missingUri = "file:///workspaces/notes/does-not-exist.md";
     for (const [method, params] of [

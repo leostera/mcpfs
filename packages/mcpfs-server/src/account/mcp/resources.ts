@@ -689,7 +689,19 @@ export async function handleResourcesDirectoryRead(
   pageSize = MCP_RESOURCES_PAGE_SIZE,
 ): Promise<McpDirectoryReadResult> {
   decodePageCursor(params.cursor);
-  const target = parseDirectoryResourceUri(params.uri);
+  let target: ParsedDirectoryResourceUri;
+  try {
+    target = parseDirectoryResourceUri(params.uri);
+  } catch (err) {
+    if (err instanceof McpJsonRpcError && err.code === MCP_INVALID_PARAMS_CODE && err.data === undefined) {
+      const rawUri = typeof params.uri === "string" ? params.uri : "";
+      throw new McpJsonRpcError(MCP_INVALID_PARAMS_CODE, err.message, {
+        uri: rawUri,
+        reason: "invalidUri",
+      });
+    }
+    throw err;
+  }
 
   let entries: McpResource[];
   if (target.kind === "root") {
@@ -739,6 +751,7 @@ export async function handleResourcesDirectoryRead(
         throw new McpJsonRpcError(
           MCP_INVALID_PARAMS_CODE,
           `Directory not found: ${target.canonicalUri}`,
+          { uri: target.canonicalUri, reason: "notFound" },
         );
       }
       throw mapRepoFailure(res.status, res.error);
@@ -887,6 +900,7 @@ function listDirectDirectoryChildren(params: {
       throw new McpJsonRpcError(
         MCP_INVALID_PARAMS_CODE,
         `${params.canonicalDirUri} is not a directory resource`,
+        { uri: params.canonicalDirUri, reason: "invalidUri" },
       );
     }
   }
@@ -911,6 +925,7 @@ function listDirectDirectoryChildren(params: {
     throw new McpJsonRpcError(
       MCP_INVALID_PARAMS_CODE,
       `Directory not found: ${params.canonicalDirUri}`,
+      { uri: params.canonicalDirUri, reason: "notFound" },
     );
   }
 
