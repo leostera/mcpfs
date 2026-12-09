@@ -10,9 +10,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use mcpfs::config::{
-    CliConfig, DaemonRecord, daemon_log_path, default_mount_point, default_socket_path,
-    is_daemon_alive, launch_agent_path, load_config, load_daemon_record, remove_daemon_record,
-    render_launch_agent_plist, save_config, servers_cache_dir, worktrees_root_dir,
+    CliConfig, DaemonRecord, daemon_log_path, dashboard_url_for_config, default_mount_point,
+    default_socket_path, is_daemon_alive, launch_agent_path, load_config, load_daemon_record,
+    remove_daemon_record, render_launch_agent_plist, save_config, servers_cache_dir,
+    worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::DEFAULT_WRITE_DEBOUNCE;
@@ -225,6 +226,9 @@ pub(crate) async fn cmd_status() -> Result<()> {
             println!("account:    {user}");
             println!("server:     {}", st.worker_url);
         }
+        if let Some(cfg_ref) = &cfg {
+            println!("dashboard:  {}", dashboard_url_for_config(cfg_ref));
+        }
         println!("mount:      {}", st.mount_point);
         if st.workspaces.is_empty() {
             println!("workspaces: (none)");
@@ -252,6 +256,7 @@ pub(crate) async fn cmd_status() -> Result<()> {
                 println!("account:    {user}");
                 println!("server:     {}", cfg.worker_url);
             }
+            println!("dashboard:  {}", dashboard_url_for_config(&cfg));
             println!(
                 "mount:      {}",
                 cfg.mount_point.as_deref().unwrap_or("(default)")

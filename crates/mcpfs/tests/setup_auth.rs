@@ -450,6 +450,28 @@ fn state_nonce_and_code_normalization() {
         resolve_server_url(ServerOrigin("https://mcpfs.xyz"), "https://leo.mcpfs.xyz/"),
         "https://leo.mcpfs.xyz"
     );
+    assert_eq!(
+        mcpfs::config::dashboard_url_for_config(&CliConfig {
+            worker_url: "https://mcpfs.xyz".into(),
+            account_url: Some("https://leo.mcpfs.xyz".into()),
+            user_id: Some("leo".into()),
+            device_id: None,
+            device_name: None,
+            mount_point: None,
+        }),
+        "https://leo.mcpfs.xyz/mcp_servers"
+    );
+    assert_eq!(
+        mcpfs::config::dashboard_url_for_config(&CliConfig {
+            worker_url: "http://127.0.0.1:8787/".into(),
+            account_url: None,
+            user_id: Some("leo".into()),
+            device_id: None,
+            device_name: None,
+            mount_point: None,
+        }),
+        "http://127.0.0.1:8787/mcp_servers"
+    );
 }
 
 #[tokio::test]

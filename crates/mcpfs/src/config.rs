@@ -65,6 +65,18 @@ pub fn default_account_url(origin: ServerOrigin<'_>, username: &str) -> String {
     format!("{trimmed}/u/{username}")
 }
 
+/// Builds the web dashboard URL (`/mcp_servers`) for a configured account.
+pub fn dashboard_url_for_config(cfg: &CliConfig) -> String {
+    let base = cfg
+        .account_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.worker_url.as_str())
+        .trim_end_matches('/');
+    format!("{base}/mcp_servers")
+}
+
 /// Metadata tracking the single persistent `mcpfsd` daemon process.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

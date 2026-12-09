@@ -94,7 +94,7 @@ enum CallbackReply {
 
 /// Keeps the browser's loopback `/callback` HTTP response open until `mcpfs setup`
 /// finishes completing sign-in and obtains a one-time `/api/auth/web-handoff` URL
-/// to redirect the waiting tab directly into `/apps`.
+/// to redirect the waiting tab directly into `/mcp_servers`.
 pub struct CallbackHandoff {
     reply_tx: Option<oneshot::Sender<CallbackReply>>,
     conn_done: Option<oneshot::Receiver<()>>,

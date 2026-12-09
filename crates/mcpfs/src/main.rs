@@ -26,9 +26,9 @@ use mcpfs::client::{
     WorkspaceProvisioner, fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
-    CliConfig, DEFAULT_SERVER_URL, ResourceKind, ServerOrigin, default_account_url,
-    default_mount_point, default_socket_path, is_daemon_alive, load_config, load_daemon_record,
-    remove_config, resolve_server_url, save_config, validate_name,
+    CliConfig, DEFAULT_SERVER_URL, ResourceKind, ServerOrigin, dashboard_url_for_config,
+    default_account_url, default_mount_point, default_socket_path, is_daemon_alive, load_config,
+    load_daemon_record, remove_config, resolve_server_url, save_config, validate_name,
 };
 use mcpfs::keychain::{
     MemoryTokenStore, SecretToken, TokenStore, default_token_store, token_account_for_config,
@@ -565,12 +565,14 @@ async fn finalize_setup_mount(
         return Ok(());
     }
 
+    let dashboard_url = dashboard_url_for_config(cfg);
     let server_names: Vec<&str> = servers.iter().map(AuthServerEntry::name).collect();
     if server_names.is_empty() {
         spinner.stop_success(&format!(
             "Mounted {} — run `mcpfs add <name> <url>` to connect your first tool",
             target_mount.display()
         ));
+        ui.remark(&format!("Dashboard: {dashboard_url}"));
         ui.outro("You're all set! Run `mcpfs add <name> <url>` to connect your first server.");
         return Ok(());
     }
@@ -586,6 +588,7 @@ async fn finalize_setup_mount(
         noun,
         server_names.join(", ")
     ));
+    ui.remark(&format!("Dashboard: {dashboard_url}"));
     ui.outro(&format!(
         "You're all set — explore {}/servers",
         target_mount.display()
