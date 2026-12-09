@@ -20,7 +20,7 @@ import {
   type WorkspaceTreeResult,
 } from "../types";
 import { collectStoredAccountSecretPatterns } from "./oauth-flow";
-import { ensureAccountCoreRepos } from "./repos";
+import { ensureAccountCoreRepos, type CoreReposStorageLike } from "./repos";
 import { ensureAccountMetaRow, type WorkspaceRow } from "./store";
 
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
@@ -668,8 +668,8 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export async function executeAccountRepoFileAction(params: {
-  readonly storage: DurableObjectStorage;
-  readonly env: Env;
+  readonly storage: CoreReposStorageLike;
+  readonly env: { readonly ARTIFACTS: Artifacts; readonly MCPFS_MASTER_KEY?: string };
   readonly repoInitLock: AsyncMutex;
   readonly repoWriteLock: AsyncMutex;
   readonly userId: string;
@@ -677,6 +677,31 @@ export async function executeAccountRepoFileAction(params: {
   readonly selfOrigin: string;
 }): Promise<RepoFileActionResult> {
   const { storage, env, repoInitLock, repoWriteLock, userId, action, selfOrigin } = params;
+
+  // Validate workspace name, relative path, size limit, and secret scan STRICTLY BEFORE
+  // touching Cloudflare Artifacts (including lazy core-repo creation) or taking repoWriteLock.
+  const validatedWorkspace =
+    action.scope === "workspace" ? parseWorkspaceName(action.workspace) : null;
+  let accountSecrets: readonly string[] = [];
+  if (action.op === "read") {
+    normalizeRepoRelativePath(action.path);
+  } else if (action.op === "delete") {
+    normalizeRepoRelativePath(action.path, { allowTrailingSlash: true });
+  } else if (action.op === "write") {
+    const relPath = normalizeRepoRelativePath(action.input.path);
+    const bytes = encoder.encode(action.input.content);
+    if (bytes.byteLength > MAX_TEXT_FILE_BYTES) {
+      throw new HttpError(
+        400,
+        `File exceeds maximum size of ${MAX_TEXT_FILE_BYTES} bytes`,
+        undefined,
+        "file_too_large",
+      );
+    }
+    accountSecrets = await collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin);
+    assertNoSecretsInRepoContent(relPath, action.input.content, accountSecrets);
+  }
+
   let repoName: string;
   if (action.scope === "skills") {
     const core = await ensureAccountCoreRepos(
@@ -689,7 +714,7 @@ export async function executeAccountRepoFileAction(params: {
     repoName = core.skillsRepo;
   } else {
     await ensureAccountMetaRow(storage.sql, userId);
-    const wsName = parseWorkspaceName(action.workspace);
+    const wsName = validatedWorkspace ?? parseWorkspaceName(action.workspace);
     const ws = storage.sql
       .exec<WorkspaceRow>(
         "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
@@ -706,18 +731,16 @@ export async function executeAccountRepoFileAction(params: {
     return listSkillsRepo(env.ARTIFACTS, repoName);
   }
   if (action.op === "tree") {
-    return listWorkspaceRepoTree(env.ARTIFACTS, parseWorkspaceName(action.workspace), repoName);
+    return listWorkspaceRepoTree(
+      env.ARTIFACTS,
+      validatedWorkspace ?? parseWorkspaceName(action.workspace),
+      repoName,
+    );
   }
   if (action.op === "read") {
     return readArtifactsRepoFile(env.ARTIFACTS, repoName, action.path);
   }
   if (action.op === "write") {
-    const accountSecrets = await collectStoredAccountSecretPatterns(
-      storage.sql,
-      env,
-      userId,
-      selfOrigin,
-    );
     return repoWriteLock.runExclusive(() =>
       writeArtifactsRepoFile({
         artifacts: env.ARTIFACTS,

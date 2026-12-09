@@ -17,6 +17,7 @@ import {
 import {
   collectRedactionPatterns,
   decryptHeaders,
+  decryptJsonEnvelope,
   encryptJsonEnvelope,
   resolveMasterKeyMaterial,
   sha256Hex,
@@ -49,6 +50,44 @@ export const TERMINAL_PENDING_TTL_MS = 5 * 60 * 1000;
  * Decrypt all stored server headers and OAuth tokens for an account without
  * making upstream network calls, returning redaction/secret-scan patterns.
  */
+async function collectStoredAgentSecretPatterns(
+  sql: SqlExecLike,
+  userId: string,
+  masterKey: string,
+): Promise<readonly string[]> {
+  let agentRows: Array<{ id: string; provider_secret_enc: string | null }> = [];
+  try {
+    agentRows = sql
+      .exec<{ [key: string]: SqlStorageValue; id: string; provider_secret_enc: string | null }>(
+        "SELECT id, provider_secret_enc FROM agents WHERE provider_secret_enc IS NOT NULL",
+      )
+      .toArray();
+  } catch {
+    return [];
+  }
+  if (agentRows.length === 0) return [];
+  const decrypted = await Promise.all(
+    agentRows.map(async (row) => {
+      if (!row.provider_secret_enc) return null;
+      try {
+        const raw = await decryptJsonEnvelope({
+          envelopeJson: row.provider_secret_enc,
+          purpose: "agent-provider-secret",
+          accountId: userId,
+          serverName: `agent:${row.id}`,
+          masterKeyMaterial: masterKey,
+        });
+        return isRecord(raw) && typeof raw.secret === "string" && raw.secret.length > 0
+          ? raw.secret
+          : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return decrypted.filter((s): s is string => s !== null);
+}
+
 export async function collectStoredAccountSecretPatterns(
   sql: SqlExecLike,
   env: unknown,
@@ -56,46 +95,48 @@ export async function collectStoredAccountSecretPatterns(
   selfOrigin: string,
 ): Promise<readonly string[]> {
   const rows = readServerRows(sql);
-  if (rows.length === 0) return [];
   const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
 
-  const perRow = await Promise.all(
-    rows.map(async (row) => {
-      let headers: Readonly<Record<string, string>> | undefined;
-      const extras: string[] = [];
-      if (row.headers_enc) {
-        try {
-          headers = await decryptHeaders({
-            envelopeJson: row.headers_enc,
-            accountId: userId,
-            serverName: row.name,
-            masterKeyMaterial: masterKey,
-          });
-        } catch {
-          // Ignore undecryptable legacy rows rather than failing unrelated repo writes.
+  const [perRow, agentSecrets] = await Promise.all([
+    Promise.all(
+      rows.map(async (row) => {
+        let headers: Readonly<Record<string, string>> | undefined;
+        const extras: string[] = [];
+        if (row.headers_enc) {
+          try {
+            headers = await decryptHeaders({
+              envelopeJson: row.headers_enc,
+              accountId: userId,
+              serverName: row.name,
+              masterKeyMaterial: masterKey,
+            });
+          } catch {
+            // Ignore undecryptable legacy rows rather than failing unrelated repo writes.
+          }
         }
-      }
-      if (row.oauth_grant_enc) {
-        try {
-          const grant = await decryptStoredOAuthGrant(
-            userId,
-            row.name,
-            row.oauth_grant_enc,
-            masterKey,
-          );
-          if (grant?.accessToken) extras.push(grant.accessToken);
-          if (grant?.refreshToken) extras.push(grant.refreshToken);
-        } catch {
-          // Ignore undecryptable legacy rows.
+        if (row.oauth_grant_enc) {
+          try {
+            const grant = await decryptStoredOAuthGrant(
+              userId,
+              row.name,
+              row.oauth_grant_enc,
+              masterKey,
+            );
+            if (grant?.accessToken) extras.push(grant.accessToken);
+            if (grant?.refreshToken) extras.push(grant.refreshToken);
+          } catch {
+            // Ignore undecryptable legacy rows.
+          }
         }
-      }
-      return { headers, extras };
-    }),
-  );
+        return { headers, extras };
+      }),
+    ),
+    collectStoredAgentSecretPatterns(sql, userId, masterKey),
+  ]);
 
   return collectRedactionPatterns(
     perRow.map((r) => r.headers),
-    perRow.flatMap((r) => r.extras),
+    [...perRow.flatMap((r) => r.extras), ...agentSecrets],
   );
 }
 

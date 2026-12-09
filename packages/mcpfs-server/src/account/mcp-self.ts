@@ -372,6 +372,7 @@ async function dispatchManagementOrSearchTool(
       };
     }
     case "create_workspace": {
+      assertUnscopedForSelfTool(auth);
       const name = parseWorkspaceName(requireStringArg(args, "name"));
       const ws = unwrapResult(await auth.stub.ensureWorkspace(auth.userId, name));
       return {

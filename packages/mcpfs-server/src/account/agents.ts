@@ -29,7 +29,12 @@ import {
   type PublicAgentInfo,
 } from "../types";
 import { collectStoredAccountSecretPatterns, resolveMasterKeyForEnv } from "./oauth-flow";
-import { ensureAccountMetaRow, queryEarliestSessionExpiry, type SqlExecLike } from "./store";
+import {
+  ensureAccountMetaRow,
+  normalizeAllowedServers,
+  queryEarliestSessionExpiry,
+  type SqlExecLike,
+} from "./store";
 import { resolveAccountWebOrigin } from "./web-auth";
 
 export interface AgentStorageLike {
@@ -122,6 +127,17 @@ function rowToPublicAgent(row: AgentRow, mcpUrl: string): PublicAgentInfo {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function hasLiveDeviceSession(sql: SqlExecLike, deviceId: string, nowMs: number): boolean {
+  const rows = sql
+    .exec<{ [key: string]: SqlStorageValue; expires_at_ms: number }>(
+      "SELECT expires_at_ms FROM device_sessions WHERE device_id = ? AND expires_at_ms > ?",
+      deviceId,
+      nowMs,
+    )
+    .toArray();
+  return rows.length > 0;
 }
 
 function readAgentRow(sql: SqlExecLike, id: string): AgentRow | null {
@@ -475,7 +491,8 @@ async function createAgent(params: {
     });
   }
 
-  const allowedJson = JSON.stringify(input.allowedServers);
+  const normalizedAllowed = normalizeAllowedServers(input.allowedServers) ?? [];
+  const allowedJson = JSON.stringify(normalizedAllowed);
   const skillsJson = JSON.stringify(input.skills);
   const deviceName = `agent:${input.name}`.slice(0, 128);
 
@@ -544,6 +561,43 @@ async function createAgent(params: {
   };
 }
 
+async function mintFreshAgentSessionMaterial(params: {
+  userId: string;
+  agentId: string;
+  masterKey: string;
+  mcpUrl: string;
+  expiresAtMs: number;
+}): Promise<{
+  deviceId: string;
+  tokenHash: string;
+  tokenEnc: string;
+  connection: AgentMcpConnection;
+}> {
+  const deviceId = crypto.randomUUID();
+  const token = generateDeviceToken(params.userId);
+  const [tokenHash, tokenEnc] = await Promise.all([
+    sha256Hex(token),
+    encryptAgentSecret({
+      secret: token,
+      purpose: "agent-mcp-token",
+      userId: params.userId,
+      agentId: params.agentId,
+      masterKey: params.masterKey,
+    }),
+  ]);
+  return {
+    deviceId,
+    tokenHash,
+    tokenEnc,
+    connection: {
+      url: params.mcpUrl,
+      token,
+      deviceId,
+      expiresAt: new Date(params.expiresAtMs).toISOString(),
+    },
+  };
+}
+
 async function updateAgent(params: {
   storage: AgentStorageLike;
   env: unknown;
@@ -559,83 +613,80 @@ async function updateAgent(params: {
   const { storage, env, sessionLock, userId, id, input, selfOrigin, mcpUrl } = params;
   const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
 
-  const existing = readAgentRow(storage.sql, id);
-  if (!existing) {
-    throw new HttpError(404, `Unknown agent "${id}"`, undefined, "agent_not_found");
-  }
+  const preEncryptedProviderSecret =
+    !input.clearCredentials && input.providerCredential
+      ? await encryptAgentSecret({
+          secret: input.providerCredential,
+          purpose: "agent-provider-secret",
+          userId,
+          agentId: id,
+          masterKey,
+        })
+      : null;
 
-  const nextName = input.name ?? existing.name;
-  const nextModel = input.model ?? existing.model;
-  const nextPrompt = input.systemPrompt ?? existing.system_prompt;
-  const nextEndpoint = input.endpointUrl !== undefined ? input.endpointUrl : existing.endpoint_url;
-  const nextAllowed =
-    input.allowedServers !== undefined
-      ? input.allowedServers
-      : parseStringArrayJson(existing.allowed_servers_json);
-  const nextAllowedJson = JSON.stringify(nextAllowed);
-  const nextSkillsJson =
-    input.skills !== undefined ? JSON.stringify(input.skills) : existing.skills_json;
-  const nextWorkspace = input.workspace !== undefined ? input.workspace : existing.workspace;
-  const nextStatus: AgentStatus = input.status ?? parseStatus(existing.status);
-
-  let nextProviderSecretEnc = existing.provider_secret_enc;
-  let nextHasCreds = existing.has_credentials;
-  if (input.clearCredentials) {
-    nextProviderSecretEnc = null;
-    nextHasCreds = 0;
-  } else if (input.providerCredential) {
-    nextProviderSecretEnc = await encryptAgentSecret({
-      secret: input.providerCredential,
-      purpose: "agent-provider-secret",
-      userId,
-      agentId: id,
-      masterKey,
-    });
-    nextHasCreds = 1;
-  }
-
-  const allowedChanged = nextAllowedJson !== existing.allowed_servers_json;
-  const needsFreshSession =
-    nextStatus === "active" &&
-    (existing.status !== "active" ||
-      !existing.session_device_id ||
-      input.rotateToken === true ||
-      allowedChanged);
-
-  let mintedConnection: AgentMcpConnection | undefined;
-  let freshTokenHash: string | null = null;
-  let freshTokenEnc: string | null = null;
-  let freshDeviceId: string | null = null;
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const expiresAtMs = nowMs + DEFAULT_SESSION_TTL_SECONDS * 1000;
-
-  if (needsFreshSession) {
-    freshDeviceId = crypto.randomUUID();
-    const freshToken = generateDeviceToken(userId);
-    freshTokenHash = await sha256Hex(freshToken);
-    freshTokenEnc = await encryptAgentSecret({
-      secret: freshToken,
-      purpose: "agent-mcp-token",
-      userId,
-      agentId: id,
-      masterKey,
-    });
-    mintedConnection = {
-      url: mcpUrl,
-      token: freshToken,
-      deviceId: freshDeviceId,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    };
-  }
-
-  const updated = await sessionLock.runExclusive(async () => {
+  return sessionLock.runExclusive(async () => {
     const current = readAgentRow(storage.sql, id);
     if (!current) {
       throw new HttpError(404, `Unknown agent "${id}"`, undefined, "agent_not_found");
     }
 
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAtMs = nowMs + DEFAULT_SESSION_TTL_SECONDS * 1000;
+
+    const nextName = input.name ?? current.name;
+    const nextModel = input.model ?? current.model;
+    const nextPrompt = input.systemPrompt ?? current.system_prompt;
+    const nextEndpoint =
+      input.endpointUrl !== undefined ? input.endpointUrl : current.endpoint_url;
+    const nextAllowed =
+      input.allowedServers !== undefined
+        ? (normalizeAllowedServers(input.allowedServers) ?? [])
+        : parseStringArrayJson(current.allowed_servers_json);
+    const nextAllowedJson = JSON.stringify(nextAllowed);
+    const nextSkillsJson =
+      input.skills !== undefined ? JSON.stringify(input.skills) : current.skills_json;
+    const nextWorkspace = input.workspace !== undefined ? input.workspace : current.workspace;
+    const nextStatus: AgentStatus = input.status ?? parseStatus(current.status);
+
+    let nextProviderSecretEnc = current.provider_secret_enc;
+    let nextHasCreds = current.has_credentials;
+    if (input.clearCredentials) {
+      nextProviderSecretEnc = null;
+      nextHasCreds = 0;
+    } else if (preEncryptedProviderSecret) {
+      nextProviderSecretEnc = preEncryptedProviderSecret;
+      nextHasCreds = 1;
+    }
+
+    const currentSessionAlive =
+      current.session_device_id !== null &&
+      hasLiveDeviceSession(storage.sql, current.session_device_id, nowMs);
+    const allowedChanged = nextAllowedJson !== current.allowed_servers_json;
+    const needsFreshSession =
+      nextStatus === "active" &&
+      (current.status !== "active" ||
+        !currentSessionAlive ||
+        input.rotateToken === true ||
+        allowedChanged);
+
+    let minted:
+      | {
+          deviceId: string;
+          tokenHash: string;
+          tokenEnc: string;
+          connection: AgentMcpConnection;
+        }
+      | undefined;
+
     if (needsFreshSession) {
+      minted = await mintFreshAgentSessionMaterial({
+        userId,
+        agentId: id,
+        masterKey,
+        mcpUrl,
+        expiresAtMs,
+      });
       const prevEarliest = queryEarliestSessionExpiry(storage.sql);
       const alarmAt = computeNextPruneAlarmTime(
         computeEarliestPruneTarget(prevEarliest, expiresAtMs),
@@ -659,7 +710,7 @@ async function updateAgent(params: {
         }
         nextSessionDeviceId = null;
         nextMcpTokenEnc = null;
-      } else if (needsFreshSession && freshDeviceId && freshTokenHash && freshTokenEnc) {
+      } else if (minted) {
         if (current.session_device_id) {
           storage.sql.exec(
             "DELETE FROM device_sessions WHERE device_id = ?",
@@ -670,15 +721,15 @@ async function updateAgent(params: {
           `INSERT INTO device_sessions
             (device_id, device_name, kind, token_hash, created_at, expires_at_ms, allowed_servers_json)
            VALUES (?, ?, 'agent', ?, ?, ?, ?)`,
-          freshDeviceId,
+          minted.deviceId,
           `agent:${nextName}`.slice(0, 128),
-          freshTokenHash,
+          minted.tokenHash,
           nowIso,
           expiresAtMs,
           nextAllowedJson,
         );
-        nextSessionDeviceId = freshDeviceId;
-        nextMcpTokenEnc = freshTokenEnc;
+        nextSessionDeviceId = minted.deviceId;
+        nextMcpTokenEnc = minted.tokenEnc;
       } else if (current.session_device_id && nextName !== current.name) {
         storage.sql.exec(
           "UPDATE device_sessions SET device_name = ? WHERE device_id = ?",
@@ -715,17 +766,16 @@ async function updateAgent(params: {
       await params.rescheduleSessionsAlarm();
     }
 
-    return readAgentRow(storage.sql, id);
+    const updated = readAgentRow(storage.sql, id);
+    if (!updated) {
+      throw new HttpError(404, `Unknown agent "${id}"`, undefined, "agent_not_found");
+    }
+
+    return {
+      agent: rowToPublicAgent(updated, mcpUrl),
+      ...(minted ? { mcpConnection: minted.connection } : {}),
+    };
   });
-
-  if (!updated) {
-    throw new HttpError(404, `Unknown agent "${id}"`, undefined, "agent_not_found");
-  }
-
-  return {
-    agent: rowToPublicAgent(updated, mcpUrl),
-    ...(mintedConnection ? { mcpConnection: mintedConnection } : {}),
-  };
 }
 
 async function deleteAgent(params: {
@@ -772,7 +822,12 @@ async function runAgent(params: {
   if (!row) {
     throw new HttpError(404, `Unknown agent "${id}"`, undefined, "agent_not_found");
   }
-  if (row.status !== "active" || !row.session_device_id || !row.mcp_token_enc) {
+  if (
+    row.status !== "active" ||
+    !row.session_device_id ||
+    !row.mcp_token_enc ||
+    !hasLiveDeviceSession(storage.sql, row.session_device_id, startMs)
+  ) {
     throw new HttpError(
       409,
       "Agent is paused or revoked. Resume the agent before dispatching tasks.",

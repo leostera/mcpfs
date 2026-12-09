@@ -109,6 +109,11 @@ function makeFakeAgentStorage() {
         sessions.set(row.device_id, row);
         return wrap([]);
       }
+      if (q.startsWith("SELECT expires_at_ms FROM device_sessions WHERE device_id = ?")) {
+        const row = sessions.get(String(args[0]));
+        const nowMs = Number(args[1]);
+        return wrap(row && row.expires_at_ms > nowMs ? [{ expires_at_ms: row.expires_at_ms }] : []);
+      }
       if (q.startsWith("DELETE FROM device_sessions WHERE device_id = ?")) {
         sessions.delete(String(args[0]));
         return wrap([]);
@@ -174,6 +179,13 @@ function makeFakeAgentStorage() {
       }
       if (q.includes("FROM agents ORDER BY")) {
         return wrap([...agents.values()].map((r) => ({ ...r })));
+      }
+      if (q.includes("FROM agents WHERE provider_secret_enc IS NOT NULL")) {
+        return wrap(
+          [...agents.values()]
+            .filter((r) => r.provider_secret_enc !== null)
+            .map((r) => ({ id: r.id, provider_secret_enc: r.provider_secret_enc })),
+        );
       }
       if (q.includes("FROM servers")) {
         return wrap([]);
@@ -368,6 +380,83 @@ describe("Cloud agents storage, encryption, scoping, run redaction, and atomic r
     });
     expect(sessions.has(resumedDeviceId)).toBe(false);
     expect(agents.has(createdAgent.id)).toBe(false);
+  });
+
+  it("serializes concurrent update narrowing + rename/rotate without resurrecting broader grants and rejects runs with dead sessions", async () => {
+    const { storage, sessions, agents } = makeFakeAgentStorage();
+    const sessionLock = new AsyncMutex();
+    const env = makeFakeEnv();
+
+    const created = await executeAccountAgentAction({
+      storage,
+      env,
+      sessionLock,
+      armPruneSessions: async () => {},
+      rescheduleSessionsAlarm: async () => {},
+      userId: "alice",
+      selfOrigin: "https://alice.mcpfs.xyz",
+      action: {
+        op: "create",
+        input: parseAgentCreateInput({
+          name: "race-bot",
+          provider: "custom",
+          endpointUrl: "https://agent.example.workers.dev/run",
+          allowedServers: ["linear", "github"],
+          providerCredential: "custom-secret-9988776655",
+        }),
+      },
+    });
+    if (!("agent" in created) || !created.mcpConnection) throw new Error("Expected created agent");
+    const agentId = created.agent.id;
+    const origDeviceId = created.mcpConnection.deviceId;
+
+    // Concurrent narrow (["linear"]) + rename/rotateToken must NEVER revert allowedServers back to ["github", "linear"]!
+    const [narrowRes, renameRes] = await Promise.all([
+      executeAccountAgentAction({
+        storage,
+        env,
+        sessionLock,
+        armPruneSessions: async () => {},
+        rescheduleSessionsAlarm: async () => {},
+        userId: "alice",
+        selfOrigin: "https://alice.mcpfs.xyz",
+        action: { op: "update", id: agentId, input: { allowedServers: ["linear"] } },
+      }),
+      executeAccountAgentAction({
+        storage,
+        env,
+        sessionLock,
+        armPruneSessions: async () => {},
+        rescheduleSessionsAlarm: async () => {},
+        userId: "alice",
+        selfOrigin: "https://alice.mcpfs.xyz",
+        action: { op: "update", id: agentId, input: { name: "race-bot-v2", rotateToken: true } },
+      }),
+    ]);
+
+    expect("agent" in narrowRes && "agent" in renameRes).toBe(true);
+    expect(sessions.has(origDeviceId)).toBe(false);
+    const finalAgent = agents.get(agentId);
+    expect(finalAgent?.allowed_servers_json).toBe('["linear"]');
+    const liveSession = finalAgent?.session_device_id ? sessions.get(finalAgent.session_device_id) : undefined;
+    expect(liveSession?.allowed_servers_json).toBe('["linear"]');
+
+    // If the underlying device_session is deleted externally, runAgent rejects with 409 instead of forwarding a dead token
+    if (finalAgent?.session_device_id) {
+      sessions.delete(finalAgent.session_device_id);
+    }
+    await expect(
+      executeAccountAgentAction({
+        storage,
+        env,
+        sessionLock,
+        armPruneSessions: async () => {},
+        rescheduleSessionsAlarm: async () => {},
+        userId: "alice",
+        selfOrigin: "https://alice.mcpfs.xyz",
+        action: { op: "run", id: agentId, input: { prompt: "Should reject dead session" } },
+      }),
+    ).rejects.toThrow(/paused or revoked/i);
   });
 });
 

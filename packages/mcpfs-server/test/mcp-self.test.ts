@@ -238,6 +238,7 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
       ["add_mcp_server", { name: "evil", url: "https://evil.example/mcp" }],
       ["remove_mcp_server", { name: "linear" }],
       ["sync_mcp_servers", {}],
+      ["create_workspace", { name: "scoped-ws" }],
       ["audit_log", { server: "stripe" }],
     ] as const) {
       const res = await handleWorkerRequest(

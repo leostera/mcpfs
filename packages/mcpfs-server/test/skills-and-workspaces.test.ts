@@ -6,9 +6,11 @@ vi.mock("cloudflare:workers", () => ({
 
 import {
   assertNoSecretsInRepoContent,
+  executeAccountRepoFileAction,
   normalizeRepoRelativePath,
   parseSkillFrontmatter,
 } from "../src/account/repo-files";
+import { AsyncMutex } from "../src/sync-lock";
 import { SESSION_COOKIE_NAME } from "../src/account/web-auth";
 import { handleWorkerRequest, type AccountStub } from "../src/index";
 import { generateDeviceToken } from "../src/secrets";
@@ -519,6 +521,20 @@ describe("Skills & Workspaces HTTP API + SPA routes", () => {
     );
     expect(secretWsRes.status).toBe(400);
 
+    // Scoped token GET /api/workspaces strips raw git write token (least privilege)
+    const scopedListWsRes = await handle(
+      new Request("https://alice.mcpfs.xyz/api/workspaces", {
+        headers: { Authorization: `Bearer ${SCOPED_TOKEN}` },
+      }),
+    );
+    expect(scopedListWsRes.status).toBe(200);
+    const scopedListWsJson: { workspaces: Array<{ name: string; token?: string }> } =
+      await scopedListWsRes.json();
+    expect(scopedListWsJson.workspaces.length).toBeGreaterThan(0);
+    for (const ws of scopedListWsJson.workspaces) {
+      expect(ws.token).toBeUndefined();
+    }
+
     // Scoped token blocked from workspace mutations
     const scopedWsRes = await handle(
       new Request("https://alice.mcpfs.xyz/api/workspaces/scratch/file", {
@@ -549,5 +565,87 @@ describe("Skills & Workspaces HTTP API + SPA routes", () => {
     );
     expect(delWsRes.status).toBe(200);
     expect(workspaces.has("scratch")).toBe(false);
+  });
+
+  it("rejects path traversal and secret-tainted writes strictly BEFORE touching Artifacts (even on a fresh account)", async () => {
+    let artifactsCalls = 0;
+    const failTouch = (): never => {
+      artifactsCalls += 1;
+      throw new Error("ARTIFACTS must not be touched before validation!");
+    };
+    const trapArtifacts: Artifacts = {
+      get: failTouch,
+      create: failTouch,
+      list: failTouch,
+      delete: failTouch,
+      import: failTouch,
+    };
+    const fakeStorage = {
+      sql: {
+        exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>() {
+          return { toArray: (): T[] => [] };
+        },
+      },
+      transactionSync<T>(fn: () => T): T {
+        return fn();
+      },
+    };
+    const fakeEnv = {
+      ARTIFACTS: trapArtifacts,
+      MCPFS_MASTER_KEY: "test-master-key-0123456789abcdef0123456789abcdef",
+    };
+
+    const repoInitLock = new AsyncMutex();
+    const repoWriteLock = new AsyncMutex();
+
+    await expect(
+      executeAccountRepoFileAction({
+        storage: fakeStorage,
+        env: fakeEnv,
+        repoInitLock,
+        repoWriteLock,
+        userId: "alice",
+        selfOrigin: "https://alice.mcpfs.xyz",
+        action: {
+          scope: "skills",
+          op: "write",
+          input: { path: "../escape/SKILL.md", content: "# bad" },
+        },
+      }),
+    ).rejects.toThrow(/../);
+
+    await expect(
+      executeAccountRepoFileAction({
+        storage: fakeStorage,
+        env: fakeEnv,
+        repoInitLock,
+        repoWriteLock,
+        userId: "alice",
+        selfOrigin: "https://alice.mcpfs.xyz",
+        action: {
+          scope: "skills",
+          op: "write",
+          input: { path: ".git/config", content: "[core]" },
+        },
+      }),
+    ).rejects.toThrow(/.git/);
+
+    await expect(
+      executeAccountRepoFileAction({
+        storage: fakeStorage,
+        env: fakeEnv,
+        repoInitLock,
+        repoWriteLock,
+        userId: "alice",
+        selfOrigin: "https://alice.mcpfs.xyz",
+        action: {
+          scope: "skills",
+          op: "write",
+          input: { path: "bad/SKILL.md", content: "token=ghp_abcdefghijklmnopqrstuvwxyz1234567890" },
+        },
+      }),
+    ).rejects.toThrow(/Secret scan blocked/);
+
+    expect(artifactsCalls).toBe(0);
   });
 });

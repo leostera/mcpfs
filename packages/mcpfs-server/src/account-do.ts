@@ -49,6 +49,7 @@ import {
   parseStoredAllowedServers,
   promotePendingOAuthServerAtomic,
   pruneExpiredPendingOAuthRows,
+  pruneExpiredSessionsAndPauseAgentsAtomic,
   queryAuditCalls,
   queryCatalogedServerNames,
   queryEarliestCallLogAt,
@@ -71,6 +72,8 @@ import {
   readWorkspaceRows,
   replaceToolCatalogAtomic,
   requirePublicServerInfo,
+  revokeAllSessionsAndPauseAgentsAtomic,
+  revokeSessionAndPauseAgentAtomic,
   searchToolCatalogRows,
   touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
@@ -275,7 +278,7 @@ export class AccountDO extends DurableObject<Env> {
       handlers: {
         pruneExpiredSessions: async () => {
           await this.locks.session.runExclusive(async () => {
-            this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", Date.now());
+            pruneExpiredSessionsAndPauseAgentsAtomic(this.ctx.storage, Date.now());
             await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
           });
         },
@@ -569,13 +572,12 @@ export class AccountDO extends DurableObject<Env> {
   async revokeSession(deviceId: string): Promise<DoResult<{ revoked: true; deviceId: string }>> {
     return captureDoResult(() =>
       this.locks.session.runExclusive(async () => {
-        const rows = this.ctx.storage.sql
-          .exec<{ [key: string]: SqlStorageValue; device_id: string }>(
-            "DELETE FROM device_sessions WHERE device_id = ? RETURNING device_id",
-            deviceId,
-          )
-          .toArray();
-        if (rows.length === 0) {
+        const deleted = revokeSessionAndPauseAgentAtomic(
+          this.ctx.storage,
+          deviceId,
+          new Date().toISOString(),
+        );
+        if (!deleted) {
           throw new HttpError(404, `Unknown device session "${deviceId}"`);
         }
         try {
@@ -590,29 +592,21 @@ export class AccountDO extends DurableObject<Env> {
 
   async revokeAllSessions(exceptDeviceId?: string): Promise<{ revoked: number }> {
     return this.locks.session.runExclusive(async () => {
-      if (exceptDeviceId) {
-        const countRows = this.ctx.storage.sql
-          .exec<CountRow>(
-            "SELECT COUNT(*) AS count FROM device_sessions WHERE device_id != ?",
-            exceptDeviceId,
-          )
-          .toArray();
-        const count = countRows[0]?.count ?? 0;
-        this.ctx.storage.sql.exec("DELETE FROM device_sessions WHERE device_id != ?", exceptDeviceId);
-        try {
+      const revoked = revokeAllSessionsAndPauseAgentsAtomic(
+        this.ctx.storage,
+        new Date().toISOString(),
+        exceptDeviceId,
+      );
+      try {
+        if (exceptDeviceId) {
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.alarms, "sessions");
-        } catch {
-          // Previously armed earlier alarm still fires and self-cleans safely.
+        } else {
+          await this.alarms.pruneExpiredSessions.cancel();
         }
-        return { revoked: count };
+      } catch {
+        // Previously armed alarm still fires and self-cleans safely.
       }
-      const countRows = this.ctx.storage.sql
-        .exec<CountRow>("SELECT COUNT(*) AS count FROM device_sessions")
-        .toArray();
-      const count = countRows[0]?.count ?? 0;
-      this.ctx.storage.sql.exec("DELETE FROM device_sessions");
-      await this.alarms.pruneExpiredSessions.cancel();
-      return { revoked: count };
+      return { revoked };
     });
   }
 

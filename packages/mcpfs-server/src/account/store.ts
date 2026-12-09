@@ -641,6 +641,88 @@ export function insertDeviceSessionAtomic(
   });
 }
 
+export function revokeSessionAndPauseAgentAtomic(
+  storage: DurableObjectStorage,
+  deviceId: string,
+  nowIso: string,
+): boolean {
+  return storage.transactionSync(() => {
+    const rows = storage.sql
+      .exec<{ [key: string]: SqlStorageValue; device_id: string }>(
+        "DELETE FROM device_sessions WHERE device_id = ? RETURNING device_id",
+        deviceId,
+      )
+      .toArray();
+    if (rows.length === 0) return false;
+    storage.sql.exec(
+      `UPDATE agents
+       SET status = 'paused', session_device_id = NULL, mcp_token_enc = NULL, updated_at = ?
+       WHERE session_device_id = ?`,
+      nowIso,
+      deviceId,
+    );
+    return true;
+  });
+}
+
+export function revokeAllSessionsAndPauseAgentsAtomic(
+  storage: DurableObjectStorage,
+  nowIso: string,
+  exceptDeviceId?: string,
+): number {
+  return storage.transactionSync(() => {
+    if (exceptDeviceId) {
+      const countRows = storage.sql
+        .exec<{ [key: string]: SqlStorageValue; count: number }>(
+          "SELECT COUNT(*) AS count FROM device_sessions WHERE device_id != ?",
+          exceptDeviceId,
+        )
+        .toArray();
+      const revoked = countRows[0]?.count ?? 0;
+      storage.sql.exec("DELETE FROM device_sessions WHERE device_id != ?", exceptDeviceId);
+      storage.sql.exec(
+        `UPDATE agents
+         SET status = 'paused', session_device_id = NULL, mcp_token_enc = NULL, updated_at = ?
+         WHERE session_device_id IS NOT NULL AND session_device_id != ?`,
+        nowIso,
+        exceptDeviceId,
+      );
+      return revoked;
+    }
+    const countRows = storage.sql
+      .exec<{ [key: string]: SqlStorageValue; count: number }>(
+        "SELECT COUNT(*) AS count FROM device_sessions",
+      )
+      .toArray();
+    const revoked = countRows[0]?.count ?? 0;
+    storage.sql.exec("DELETE FROM device_sessions");
+    storage.sql.exec(
+      `UPDATE agents
+       SET status = 'paused', session_device_id = NULL, mcp_token_enc = NULL, updated_at = ?
+       WHERE session_device_id IS NOT NULL`,
+      nowIso,
+    );
+    return revoked;
+  });
+}
+
+export function pruneExpiredSessionsAndPauseAgentsAtomic(
+  storage: DurableObjectStorage,
+  nowMs: number,
+): void {
+  const nowIso = new Date(nowMs).toISOString();
+  storage.transactionSync(() => {
+    storage.sql.exec("DELETE FROM device_sessions WHERE expires_at_ms <= ?", nowMs);
+    storage.sql.exec(
+      `UPDATE agents
+       SET status = 'paused', session_device_id = NULL, mcp_token_enc = NULL, updated_at = ?
+       WHERE session_device_id IS NOT NULL
+         AND session_device_id NOT IN (SELECT device_id FROM device_sessions)`,
+      nowIso,
+    );
+  });
+}
+
 export function insertWebHandoffRow(
   sql: SqlStorage,
   tokenHash: string,
@@ -1255,7 +1337,7 @@ export function readWorkspaceRows(sql: SqlStorage): WorkspaceRow[] {
     .toArray();
 }
 
-export function readSyncStateRow(sql: SqlStorage): SyncRecord | null {
+export function readSyncStateRow(sql: SqlExecLike): SyncRecord | null {
   const rows = sql
     .exec<SyncStateRow>(
       `SELECT repo, remote, commit_sha, config_version, changed, synced_at, summary_json
@@ -1275,7 +1357,7 @@ export function readSyncStateRow(sql: SqlStorage): SyncRecord | null {
   };
 }
 
-export function writeSyncStateRow(sql: SqlStorage, record: SyncRecord): void {
+export function writeSyncStateRow(sql: SqlExecLike, record: SyncRecord): void {
   sql.exec(
     `INSERT INTO sync_state (id, repo, remote, commit_sha, config_version, changed, synced_at, summary_json)
      VALUES (1, ?, ?, ?, ?, ?, ?, ?)

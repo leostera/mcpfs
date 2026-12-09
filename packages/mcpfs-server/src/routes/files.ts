@@ -77,7 +77,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
-    if (auth.authMode === "web-cookie") {
+    if (auth.authMode === "web-cookie" || auth.allowedServers !== undefined) {
       return Response.json({
         workspaces: workspaces.map((ws) => ({
           name: ws.name,

@@ -1,0 +1,495 @@
+// Formal specification of mcpfs Cloud Agents, Repo File Mutations (/skills & /workspaces),
+// and Settings Session Revocation (POST /api/sessions/revoke-others):
+//
+// 1. Cloud agents least-privilege & atomic revocation:
+//    - Minted kind="agent" sessions can ONLY invoke servers in allowedServers.
+//    - Pausing or deleting an agent atomically revokes its scoped device_sessions row.
+//    - Updating allowedServers atomically rotates the scoped session without leaving
+//      stale broader grants alive.
+//    - Encrypted provider credentials are stored encrypted at rest and never exposed in
+//      GET /api/agents list or POST /api/agents/:id/run responses.
+// 2. Repo file mutations (/api/skills/file, /api/workspaces/:name/file):
+//    - Path traversal (.., .git, leading /) is rejected BEFORE touching Artifacts.
+//    - Secret-tainted writes are rejected BEFORE committing to Artifacts.
+//    - Scoped OAuth/agent sessions cannot mutate skills/workspaces or revoke other sessions.
+// 3. POST /api/sessions/revoke-others:
+//    - Atomically revokes every other session (including other CLI/OAuth/agent sessions)
+//      while strictly preserving currentSessionId.
+
+const MAX_GENERATIONS: Int;
+const ENFORCE_AGENT_SCOPE: Bool;
+const ENFORCE_ATOMIC_REVOKE_ON_PAUSE_DELETE: Bool;
+const ENFORCE_ROTATE_ON_SCOPE_NARROW: Bool;
+const ENFORCE_CREDENTIAL_PROTECTION: Bool;
+const ENFORCE_PATH_VALIDATION_BEFORE_ARTIFACTS: Bool;
+const ENFORCE_PRE_COMMIT_SECRET_SCAN: Bool;
+const ENFORCE_SCOPED_MUTATION_BLOCK: Bool;
+const ENFORCE_REVOKE_OTHERS_PRESERVES_CURRENT: Bool;
+const ENFORCE_REVOKE_OTHERS_KILLS_OTHERS: Bool;
+
+type Gen = 0..=MAX_GENERATIONS;
+type SessionLife = | SessionAbsent | SessionActive | SessionRevoked
+type AgentLifecycle = | NoAgent | AgentActive | AgentPaused | AgentDeleted
+type Scope = | NoScope | ScopeAB | ScopeAOnly
+struct State {
+    current_web: SessionLife,
+    other_cli: SessionLife,
+    agent_status: AgentLifecycle,
+    agent_scope: Scope,
+    agent_session_gen: Gen,
+    agent_session_scope: Scope,
+    repo_commits: Gen,
+    scope_escalation: Bool,
+    revoked_agent_token_accepted: Bool,
+    credential_exposed: Bool,
+    artifacts_touched_on_bad_path: Bool,
+    secret_committed: Bool,
+    scoped_mutation_bypassed: Bool,
+    revoke_others_violated: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            current_web: SessionAbsent,
+            other_cli: SessionAbsent,
+            agent_status: NoAgent,
+            agent_scope: NoScope,
+            agent_session_gen: 0,
+            agent_session_scope: NoScope,
+            repo_commits: 0,
+            scope_escalation: false,
+            revoked_agent_token_accepted: false,
+            credential_exposed: false,
+            artifacts_touched_on_bad_path: false,
+            secret_committed: false,
+            scoped_mutation_bypassed: false,
+            revoke_others_violated: false,
+        }
+    }
+
+    // Admin signs in on current web/CLI session plus a secondary CLI/OAuth session.
+    action login_sessions(self) -> State {
+        require self.current_web == SessionAbsent;
+        Self {
+            ..self,
+            current_web: SessionActive,
+            other_cli: SessionActive,
+        }
+    }
+
+    // POST /api/agents creates an active cloud agent with encrypted credentials and a
+    // minted kind="agent" session scoped to ScopeAB (servers A & B).
+    action create_agent_scope_ab(self) -> State {
+        require self.current_web == SessionActive;
+        require self.agent_status == NoAgent;
+        require self.agent_session_gen == 0;
+        require MAX_GENERATIONS >= 1;
+        Self {
+            ..self,
+            agent_status: AgentActive,
+            agent_scope: ScopeAB,
+            agent_session_gen: 1,
+            agent_session_scope: ScopeAB,
+            credential_exposed: self.credential_exposed || !ENFORCE_CREDENTIAL_PROTECTION,
+        }
+    }
+
+    // GET /api/agents list or POST /api/agents/:id/run must never expose encrypted credentials.
+    action inspect_or_run_agent(self) -> State {
+        require self.current_web == SessionActive;
+        require self.agent_status == AgentActive || self.agent_status == AgentPaused;
+        Self {
+            ..self,
+            credential_exposed: self.credential_exposed || !ENFORCE_CREDENTIAL_PROTECTION,
+        }
+    }
+
+    // Agent calls an allowed server (server A) via POST /mcp.
+    action agent_call_allowed_server(self) -> State {
+        require self.agent_status == AgentActive;
+        require self.agent_session_gen > 0;
+        require self.agent_session_scope == ScopeAB || self.agent_session_scope == ScopeAOnly;
+        self
+    }
+
+    // Agent attempts to call a disallowed server via POST /mcp.
+    action agent_call_disallowed_server(self) -> State {
+        require self.agent_status == AgentActive;
+        require self.agent_session_gen > 0;
+        if ENFORCE_AGENT_SCOPE {
+            self
+        } else {
+            Self {
+                ..self,
+                scope_escalation: true,
+            }
+        }
+    }
+
+    // PATCH /api/agents/:id narrows allowedServers from ScopeAB -> ScopeAOnly.
+    // Must atomically revoke the broader token and mint a rotated narrowed session.
+    action narrow_agent_scope(self) -> State {
+        require self.current_web == SessionActive;
+        require self.agent_status == AgentActive;
+        require self.agent_scope == ScopeAB;
+        require self.agent_session_gen < MAX_GENERATIONS;
+        if ENFORCE_ROTATE_ON_SCOPE_NARROW {
+            Self {
+                ..self,
+                agent_scope: ScopeAOnly,
+                agent_session_gen: self.agent_session_gen + 1,
+                agent_session_scope: ScopeAOnly,
+            }
+        } else {
+            Self {
+                ..self,
+                agent_scope: ScopeAOnly,
+            }
+        }
+    }
+
+    // Client replays the old broader ScopeAB token after allowedServers was narrowed.
+    action replay_stale_broader_token(self) -> State {
+        require self.agent_status == AgentActive;
+        require self.agent_scope == ScopeAOnly;
+        if self.agent_session_scope == ScopeAB {
+            Self {
+                ..self,
+                scope_escalation: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    // PATCH /api/agents/:id { status: "paused" } atomically revokes the agent's session.
+    action pause_agent(self) -> State {
+        require self.current_web == SessionActive;
+        require self.agent_status == AgentActive;
+        if ENFORCE_ATOMIC_REVOKE_ON_PAUSE_DELETE {
+            Self {
+                ..self,
+                agent_status: AgentPaused,
+                agent_session_gen: 0,
+                agent_session_scope: NoScope,
+            }
+        } else {
+            Self {
+                ..self,
+                agent_status: AgentPaused,
+            }
+        }
+    }
+
+    // PATCH /api/agents/:id { status: "active" } resumes a paused agent with a fresh scoped token.
+    action resume_agent(self) -> State {
+        require self.current_web == SessionActive;
+        require self.agent_status == AgentPaused;
+        require self.agent_session_gen == 0;
+        require self.agent_scope == ScopeAB || self.agent_scope == ScopeAOnly;
+        require MAX_GENERATIONS >= 1;
+        Self {
+            ..self,
+            agent_status: AgentActive,
+            agent_session_gen: 1,
+            agent_session_scope: self.agent_scope,
+        }
+    }
+
+    // DELETE /api/agents/:id atomically revokes the agent's session and removes the agent.
+    action delete_agent(self) -> State {
+        require self.current_web == SessionActive;
+        require self.agent_status == AgentActive || self.agent_status == AgentPaused;
+        if ENFORCE_ATOMIC_REVOKE_ON_PAUSE_DELETE {
+            Self {
+                ..self,
+                agent_status: AgentDeleted,
+                agent_scope: NoScope,
+                agent_session_gen: 0,
+                agent_session_scope: NoScope,
+            }
+        } else {
+            Self {
+                ..self,
+                agent_status: AgentDeleted,
+                agent_scope: NoScope,
+            }
+        }
+    }
+
+    // Presenting an agent token after pause, delete, or revoke-others must fail (401).
+    action use_revoked_agent_token(self) -> State {
+        require self.agent_status == AgentPaused || self.agent_status == AgentDeleted;
+        if self.agent_session_gen > 0 {
+            Self {
+                ..self,
+                revoked_agent_token_accepted: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    // PUT /api/skills/file or /api/workspaces/:name/file with a clean relative path & content.
+    action write_clean_repo_file(self) -> State {
+        require self.current_web == SessionActive;
+        require self.repo_commits < MAX_GENERATIONS;
+        Self {
+            ..self,
+            repo_commits: self.repo_commits + 1,
+        }
+    }
+
+    // Path traversal (.. or .git) must reject with 400 strictly BEFORE touching Artifacts.
+    action attempt_path_traversal(self) -> State {
+        require self.current_web == SessionActive;
+        if ENFORCE_PATH_VALIDATION_BEFORE_ARTIFACTS {
+            self
+        } else {
+            Self {
+                ..self,
+                artifacts_touched_on_bad_path: true,
+            }
+        }
+    }
+
+    // Secret-tainted writes must reject with 400 secret_detected BEFORE committing to Artifacts.
+    action attempt_secret_write(self) -> State {
+        require self.current_web == SessionActive;
+        if ENFORCE_PRE_COMMIT_SECRET_SCAN {
+            self
+        } else {
+            Self {
+                ..self,
+                secret_committed: true,
+            }
+        }
+    }
+
+    // Scoped agent/OAuth session attempts to mutate skills/workspaces or call revoke-others.
+    action scoped_session_attempt_mutation(self) -> State {
+        require self.agent_status == AgentActive;
+        require self.agent_session_gen > 0;
+        if ENFORCE_SCOPED_MUTATION_BLOCK {
+            self
+        } else {
+            Self {
+                ..self,
+                scoped_mutation_bypassed: true,
+            }
+        }
+    }
+
+    // POST /api/sessions/revoke-others atomically revokes every other session
+    // (including active agent sessions) while strictly preserving current_web.
+    action revoke_other_sessions(self) -> State {
+        require self.current_web == SessionActive;
+        let next_current = if ENFORCE_REVOKE_OTHERS_PRESERVES_CURRENT { SessionActive } else { SessionRevoked };
+        let lost_current = !ENFORCE_REVOKE_OTHERS_PRESERVES_CURRENT;
+        let next_other = if ENFORCE_REVOKE_OTHERS_KILLS_OTHERS {
+            match self.other_cli {
+                SessionActive => SessionRevoked,
+                other => other,
+            }
+        } else {
+            self.other_cli
+        };
+        let other_survived = !ENFORCE_REVOKE_OTHERS_KILLS_OTHERS && self.other_cli == SessionActive;
+        let next_agent_status = if ENFORCE_REVOKE_OTHERS_KILLS_OTHERS && self.agent_status == AgentActive {
+            AgentPaused
+        } else {
+            self.agent_status
+        };
+        let next_agent_gen = if ENFORCE_REVOKE_OTHERS_KILLS_OTHERS && self.agent_status == AgentActive {
+            0
+        } else {
+            self.agent_session_gen
+        };
+        let next_agent_sess_scope = if ENFORCE_REVOKE_OTHERS_KILLS_OTHERS && self.agent_status == AgentActive {
+            NoScope
+        } else {
+            self.agent_session_scope
+        };
+        let agent_survived = !ENFORCE_REVOKE_OTHERS_KILLS_OTHERS && self.agent_status == AgentActive;
+        Self {
+            ..self,
+            current_web: next_current,
+            other_cli: next_other,
+            agent_status: next_agent_status,
+            agent_session_gen: next_agent_gen,
+            agent_session_scope: next_agent_sess_scope,
+            revoke_others_violated: self.revoke_others_violated || lost_current || other_survived || agent_survived,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.login_sessions(),
+            self.create_agent_scope_ab(),
+            self.inspect_or_run_agent(),
+            self.agent_call_allowed_server(),
+            self.agent_call_disallowed_server(),
+            self.narrow_agent_scope(),
+            self.replay_stale_broader_token(),
+            self.pause_agent(),
+            self.resume_agent(),
+            self.delete_agent(),
+            self.use_revoked_agent_token(),
+            self.write_clean_repo_file(),
+            self.attempt_path_traversal(),
+            self.attempt_secret_write(),
+            self.scoped_session_attempt_mutation(),
+            self.revoke_other_sessions(),
+        }
+    }
+
+    fn no_scope_escalation(self) -> Bool {
+        !self.scope_escalation
+    }
+
+    fn no_revoked_agent_token_accepted(self) -> Bool {
+        !self.revoked_agent_token_accepted
+    }
+
+    fn active_agent_session_in_sync(self) -> Bool {
+        if self.agent_status == AgentActive {
+            self.agent_session_gen > 0 && self.agent_session_scope == self.agent_scope
+        } else {
+            self.agent_session_gen == 0 && self.agent_session_scope == NoScope
+        }
+    }
+
+    fn credentials_never_exposed(self) -> Bool {
+        !self.credential_exposed
+    }
+
+    fn path_traversal_rejected_before_artifacts(self) -> Bool {
+        !self.artifacts_touched_on_bad_path
+    }
+
+    fn no_secret_committed(self) -> Bool {
+        !self.secret_committed
+    }
+
+    fn scoped_sessions_cannot_mutate(self) -> Bool {
+        !self.scoped_mutation_bypassed
+    }
+
+    fn revoke_others_preserves_current_only(self) -> Bool {
+        !self.revoke_others_violated
+    }
+}
+
+model safe {
+    const MAX_GENERATIONS = 3;
+    const ENFORCE_AGENT_SCOPE = true;
+    const ENFORCE_ATOMIC_REVOKE_ON_PAUSE_DELETE = true;
+    const ENFORCE_ROTATE_ON_SCOPE_NARROW = true;
+    const ENFORCE_CREDENTIAL_PROTECTION = true;
+    const ENFORCE_PATH_VALIDATION_BEFORE_ARTIFACTS = true;
+    const ENFORCE_PRE_COMMIT_SECRET_SCAN = true;
+    const ENFORCE_SCOPED_MUTATION_BLOCK = true;
+    const ENFORCE_REVOKE_OTHERS_PRESERVES_CURRENT = true;
+    const ENFORCE_REVOKE_OTHERS_KILLS_OTHERS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_scope_escalation,
+        State::no_revoked_agent_token_accepted,
+        State::active_agent_session_in_sync,
+        State::credentials_never_exposed,
+        State::path_traversal_rejected_before_artifacts,
+        State::no_secret_committed,
+        State::scoped_sessions_cannot_mutate,
+        State::revoke_others_preserves_current_only,
+    ];
+    deadlock = false;
+}
+
+fn valid_max_generations() -> Bool {
+    MAX_GENERATIONS >= 2
+}
+
+// Unbounded inductive Z3 proof across arbitrary generation counts.
+model safe_unbounded {
+    const ENFORCE_AGENT_SCOPE = true;
+    const ENFORCE_ATOMIC_REVOKE_ON_PAUSE_DELETE = true;
+    const ENFORCE_ROTATE_ON_SCOPE_NARROW = true;
+    const ENFORCE_CREDENTIAL_PROTECTION = true;
+    const ENFORCE_PATH_VALIDATION_BEFORE_ARTIFACTS = true;
+    const ENFORCE_PRE_COMMIT_SECRET_SCAN = true;
+    const ENFORCE_SCOPED_MUTATION_BLOCK = true;
+    const ENFORCE_REVOKE_OTHERS_PRESERVES_CURRENT = true;
+    const ENFORCE_REVOKE_OTHERS_KILLS_OTHERS = true;
+    assumptions = [valid_max_generations];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_scope_escalation,
+        State::no_revoked_agent_token_accepted,
+        State::active_agent_session_in_sync,
+        State::credentials_never_exposed,
+        State::path_traversal_rejected_before_artifacts,
+        State::no_secret_committed,
+        State::scoped_sessions_cannot_mutate,
+        State::revoke_others_preserves_current_only,
+    ];
+    deadlock = false;
+}
+
+model bug_agent_scope_bypass {
+    ..safe;
+    const ENFORCE_AGENT_SCOPE = false;
+    expect = invariant(State::no_scope_escalation);
+}
+
+model bug_pause_leaves_agent_session_alive {
+    ..safe;
+    const ENFORCE_ATOMIC_REVOKE_ON_PAUSE_DELETE = false;
+    invariants = [State::no_revoked_agent_token_accepted];
+    expect = invariant(State::no_revoked_agent_token_accepted);
+}
+
+model bug_narrow_scope_leaves_stale_broader_grant {
+    ..safe;
+    const ENFORCE_ROTATE_ON_SCOPE_NARROW = false;
+    invariants = [State::no_scope_escalation];
+    expect = invariant(State::no_scope_escalation);
+}
+
+model bug_credential_exposed {
+    ..safe;
+    const ENFORCE_CREDENTIAL_PROTECTION = false;
+    expect = invariant(State::credentials_never_exposed);
+}
+
+model bug_path_traversal_touches_artifacts {
+    ..safe;
+    const ENFORCE_PATH_VALIDATION_BEFORE_ARTIFACTS = false;
+    expect = invariant(State::path_traversal_rejected_before_artifacts);
+}
+
+model bug_secret_committed_to_repo {
+    ..safe;
+    const ENFORCE_PRE_COMMIT_SECRET_SCAN = false;
+    expect = invariant(State::no_secret_committed);
+}
+
+model bug_scoped_session_mutates_files {
+    ..safe;
+    const ENFORCE_SCOPED_MUTATION_BLOCK = false;
+    expect = invariant(State::scoped_sessions_cannot_mutate);
+}
+
+model bug_revoke_others_kills_current_session {
+    ..safe;
+    const ENFORCE_REVOKE_OTHERS_PRESERVES_CURRENT = false;
+    expect = invariant(State::revoke_others_preserves_current_only);
+}
+
+model bug_revoke_others_leaves_other_sessions_alive {
+    ..safe;
+    const ENFORCE_REVOKE_OTHERS_KILLS_OTHERS = false;
+    expect = invariant(State::revoke_others_preserves_current_only);
+}

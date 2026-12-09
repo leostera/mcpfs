@@ -1972,4 +1972,286 @@ traceDescribe("AccountDO runtime trace conformance (vitest-spock + cf dev + Arti
       headers: bearerHeaders(cliToken),
     });
   });
+
+  test("real cloud agents, repo file mutations, and revoke-others conform to specs/agents_and_files.spock", async () => {
+    const trace = createTrace({
+      current_web: "SessionAbsent",
+      other_cli: "SessionAbsent",
+      agent_status: "NoAgent",
+      agent_scope: "NoScope",
+      agent_session_gen: 0,
+      agent_session_scope: "NoScope",
+      repo_commits: 0,
+      scope_escalation: false,
+      revoked_agent_token_accepted: false,
+      credential_exposed: false,
+      artifacts_touched_on_bad_path: false,
+      secret_committed: false,
+      scoped_mutation_bypassed: false,
+      revoke_others_violated: false,
+    });
+
+    const providerSecret = "custom-spock-agent-secret-9988776655";
+
+    // 1. Login current web/admin session + another CLI session
+    const primaryCli = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "spock-primary", ttlSeconds: 600 }),
+    });
+    const primaryToken = requireString(primaryCli, "token");
+    const primaryDeviceId = requireString(primaryCli, "deviceId");
+
+    const otherCli = await jsonFetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceName: "spock-other-cli", ttlSeconds: 600 }),
+    });
+    const otherCliToken = requireString(otherCli, "token");
+    trace.step("login_sessions", {
+      current_web: "SessionActive",
+      other_cli: "SessionActive",
+    });
+
+    // Seed two fixture MCP servers (srv-a and srv-b)
+    await jsonFetch("/api/servers/srv-a", {
+      method: "POST",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp`,
+        headers: { Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}` },
+        sync: false,
+      }),
+    });
+    await jsonFetch("/api/servers/srv-b", {
+      method: "POST",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        url: `${BASE_URL}/_fixture/mcp`,
+        headers: { Authorization: `Bearer ${FIXTURE_EXPECTED_SECRET}` },
+        sync: false,
+      }),
+    });
+
+    // 2. Create cloud agent scoped to ["srv-a", "srv-b"] with encrypted providerCredential
+    const createAgRes = await fetch(`${BASE_URL}/api/agents`, {
+      method: "POST",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        name: "spock-agent",
+        provider: "custom",
+        endpointUrl: "https://agent.example.workers.dev/run",
+        allowedServers: ["srv-a", "srv-b"],
+        providerCredential: providerSecret,
+      }),
+    });
+    expect(createAgRes.status).toBe(201);
+    const createAgBody = requireObject(await createAgRes.json(), "create agent");
+    const agentObj = requireObject(createAgBody.agent, "agent");
+    const connV1 = requireObject(createAgBody.mcpConnection, "mcpConnection");
+    const agentId = requireString(agentObj, "id");
+    const tokenV1 = requireString(connV1, "token");
+    trace.step("create_agent_scope_ab", {
+      agent_status: "AgentActive",
+      agent_scope: "ScopeAB",
+      agent_session_gen: 1,
+      agent_session_scope: "ScopeAB",
+      credential_exposed: false,
+    });
+
+    // 3. List agents -> encrypted provider credentials and raw MCP token must NEVER appear
+    const listAgents = await jsonFetch("/api/agents", { headers: bearerHeaders(primaryToken) });
+    expect(JSON.stringify(listAgents)).not.toContain(providerSecret);
+    expect(JSON.stringify(listAgents)).not.toContain(tokenV1);
+    trace.step("inspect_or_run_agent", { credential_exposed: false });
+
+    // 4. Agent calls allowed server srv-a via POST /mcp -> succeeds
+    const okMcp = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: bearerHeaders(tokenV1, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "call_tool", arguments: { server: "srv-a", tool: "echo", arguments: { message: "hi" } } },
+      }),
+    });
+    expect(okMcp.status).toBe(200);
+    const okMcpBody = requireObject(await okMcp.json(), "ok mcp");
+    const okMcpResult = requireObject(okMcpBody.result, "ok mcp result");
+    expect(okMcpResult.isError).not.toBe(true);
+    trace.step("agent_call_allowed_server", {});
+
+    // 5. Agent calls disallowed server srv-c via POST /mcp -> blocked (isError: true)
+    const badMcp = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: bearerHeaders(tokenV1, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "call_tool", arguments: { server: "srv-c", tool: "echo", arguments: {} } },
+      }),
+    });
+    expect(badMcp.status).toBe(200);
+    const badMcpBody = requireObject(await badMcp.json(), "bad mcp");
+    expect(requireObject(badMcpBody.result, "bad mcp result").isError).toBe(true);
+    trace.step("agent_call_disallowed_server", { scope_escalation: false });
+
+    // 6. Narrow allowedServers from ["srv-a", "srv-b"] -> ["srv-a"]: rotates token & revokes tokenV1
+    const narrowBody = await jsonFetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: "PATCH",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ allowedServers: ["srv-a"] }),
+    });
+    const tokenV2 = requireString(requireObject(narrowBody.mcpConnection, "rotated conn"), "token");
+    expect(tokenV2).not.toBe(tokenV1);
+    trace.step("narrow_agent_scope", {
+      agent_scope: "ScopeAOnly",
+      agent_session_gen: 2,
+      agent_session_scope: "ScopeAOnly",
+    });
+
+    // 7. Replaying old broader tokenV1 fails with 401!
+    const staleReplay = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: bearerHeaders(tokenV1, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "call_tool", arguments: { server: "srv-b", tool: "echo", arguments: {} } },
+      }),
+    });
+    expect(staleReplay.status).toBe(401);
+    trace.step("replay_stale_broader_token", { scope_escalation: false });
+
+    // 8. Scoped agent tokenV2 cannot mutate skills/workspaces or call revoke-others (403)
+    const scopedSkillWrite = await rawFetch("/api/skills/file", {
+      method: "PUT",
+      headers: bearerHeaders(tokenV2, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ path: "scoped/SKILL.md", content: "# blocked" }),
+    });
+    expect(scopedSkillWrite.status).toBe(403);
+    const scopedRevoke = await rawFetch("/api/sessions/revoke-others", {
+      method: "POST",
+      headers: bearerHeaders(tokenV2),
+    });
+    expect(scopedRevoke.status).toBe(403);
+    trace.step("scoped_session_attempt_mutation", { scoped_mutation_bypassed: false });
+
+    // 9. Repo file mutations: clean write succeeds, path traversal & secret writes rejected (400)
+    const cleanWrite = await rawFetch("/api/skills/file", {
+      method: "PUT",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ path: "spock-skill/SKILL.md", content: "---\nname: spock-skill\n---\n# Clean\n" }),
+    });
+    expect(cleanWrite.status).toBe(200);
+    trace.step("write_clean_repo_file", { repo_commits: 1 });
+
+    const traversalRes = await rawFetch("/api/skills/file", {
+      method: "PUT",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ path: "../escape/SKILL.md", content: "# bad" }),
+    });
+    expect(traversalRes.status).toBe(400);
+    const gitInternalRes = await rawFetch("/api/skills/file", {
+      method: "PUT",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ path: ".git/config", content: "[core]" }),
+    });
+    expect(gitInternalRes.status).toBe(400);
+    trace.step("attempt_path_traversal", { artifacts_touched_on_bad_path: false });
+
+    const secretWrite = await rawFetch("/api/skills/file", {
+      method: "PUT",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ path: "leak/SKILL.md", content: `leaked=${providerSecret}` }),
+    });
+    expect(secretWrite.status).toBe(400);
+    trace.step("attempt_secret_write", { secret_committed: false });
+
+    // 10. Pause agent -> atomically revokes tokenV2
+    await jsonFetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: "PATCH",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ status: "paused" }),
+    });
+    trace.step("pause_agent", {
+      agent_status: "AgentPaused",
+      agent_session_gen: 0,
+      agent_session_scope: "NoScope",
+    });
+
+    const pausedUse = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: bearerHeaders(tokenV2, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+    });
+    expect(pausedUse.status).toBe(401);
+    trace.step("use_revoked_agent_token", { revoked_agent_token_accepted: false });
+
+    // 11. Resume agent -> mints tokenV3
+    const resumeBody = await jsonFetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: "PATCH",
+      headers: bearerHeaders(primaryToken, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ status: "active" }),
+    });
+    const tokenV3 = requireString(requireObject(resumeBody.mcpConnection, "resumed conn"), "token");
+    trace.step("resume_agent", {
+      agent_status: "AgentActive",
+      agent_session_gen: 1,
+      agent_session_scope: "ScopeAOnly",
+    });
+
+    // 12. POST /api/sessions/revoke-others -> strictly preserves primaryDeviceId, revokes otherCli AND agent tokenV3 (pausing agent!)
+    const revokeOthers = await jsonFetch("/api/sessions/revoke-others", {
+      method: "POST",
+      headers: bearerHeaders(primaryToken),
+    });
+    expect(revokeOthers.keptDeviceId).toBe(primaryDeviceId);
+    const primaryStillValid = await rawFetch("/api/whoami", { headers: bearerHeaders(primaryToken) });
+    expect(primaryStillValid.status).toBe(200);
+    const otherCliDead = await rawFetch("/api/whoami", { headers: bearerHeaders(otherCliToken) });
+    expect(otherCliDead.status).toBe(401);
+    trace.step("revoke_other_sessions", {
+      current_web: "SessionActive",
+      other_cli: "SessionRevoked",
+      agent_status: "AgentPaused",
+      agent_session_gen: 0,
+      agent_session_scope: "NoScope",
+      revoke_others_violated: false,
+    });
+
+    // 13. Agent tokenV3 is immediately rejected (401)
+    const afterRevokeOthersAgent = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: bearerHeaders(tokenV3, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" }),
+    });
+    expect(afterRevokeOthersAgent.status).toBe(401);
+    trace.step("use_revoked_agent_token", { revoked_agent_token_accepted: false });
+
+    // 14. Delete agent cleanly
+    await jsonFetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(primaryToken),
+    });
+    trace.step("delete_agent", {
+      agent_status: "AgentDeleted",
+      agent_scope: "NoScope",
+      agent_session_gen: 0,
+      agent_session_scope: "NoScope",
+    });
+
+    await expect(trace).toConformTo("specs/agents_and_files.spock", { model: "safe" });
+
+    // Cleanup
+    await rawFetch(`/api/servers/srv-a`, { method: "DELETE", headers: bearerHeaders(primaryToken) });
+    await rawFetch(`/api/servers/srv-b`, { method: "DELETE", headers: bearerHeaders(primaryToken) });
+    await rawFetch(`/api/sessions/${encodeURIComponent(primaryDeviceId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(primaryToken),
+    });
+  });
 });

@@ -13,6 +13,7 @@ import {
   readSyncStateRow,
   writeSyncStateRow,
   type AccountMetaRow,
+  type SqlExecLike,
 } from "./store";
 
 export type DoResult<T> =
@@ -130,12 +131,17 @@ export async function runAuditedRpcCall(params: {
   }
 }
 
+export interface CoreReposStorageLike {
+  readonly sql: SqlExecLike;
+  transactionSync<T>(fn: () => T): T;
+}
+
 export async function ensureAccountCoreRepos(
-  storage: DurableObjectStorage,
-  env: Env,
+  storage: CoreReposStorageLike,
+  env: { readonly ARTIFACTS: Artifacts },
   repoInitLock: AsyncMutex,
   userId: string,
-  ensureMeta: (sql: SqlStorage, userId: string) => Promise<AccountMetaRow>,
+  ensureMeta: (sql: SqlExecLike, userId: string) => Promise<AccountMetaRow>,
 ): Promise<{
   serversRepo: string;
   serversRemote: string;
