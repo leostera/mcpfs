@@ -66,6 +66,26 @@ function matchesAgentFilter(agent: AgentInfo, filter: ProviderFilter, q: string)
   );
 }
 
+async function fetchAgentCreateDeps(): Promise<{
+  readonly skills: readonly SkillSummary[];
+  readonly workspaces: readonly WorkspaceSummary[];
+}> {
+  const emptySkills: SkillsListResponse = {
+    repo: "",
+    commit: null,
+    skills: [],
+    files: [],
+    commits: [],
+  };
+  const [skillsRes, workspacesRes] = await Promise.all([
+    apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => emptySkills),
+    apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({
+      workspaces: [],
+    })),
+  ]);
+  return { skills: skillsRes.skills, workspaces: workspacesRes.workspaces };
+}
+
 export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   const [agents, setAgents] = useState<readonly AgentInfo[]>([]);
   const [servers, setServers] = useState<readonly ServerInfo[]>([]);
@@ -111,26 +131,14 @@ export function AgentsPage({ onSignedOut, onNotify }: AgentsPageProps) {
   useEffect(() => {
     if (!createOpen || createDepsLoaded) return;
     let active = true;
-    const emptySkills: SkillsListResponse = {
-      repo: "",
-      commit: null,
-      skills: [],
-      files: [],
-      commits: [],
-    };
-    const loadCreateDeps = async (): Promise<void> => {
-      const [skillsRes, workspacesRes] = await Promise.all([
-        apiRequest<SkillsListResponse>("GET", "/api/skills").catch(() => emptySkills),
-        apiRequest<WorkspacesListResponse>("GET", "/api/workspaces").catch(() => ({
-          workspaces: [],
-        })),
-      ]);
+    const load = async (): Promise<void> => {
+      const deps = await fetchAgentCreateDeps();
       if (!active) return;
-      setSkills(skillsRes.skills);
-      setWorkspaces(workspacesRes.workspaces);
+      setSkills(deps.skills);
+      setWorkspaces(deps.workspaces);
       setCreateDepsLoaded(true);
     };
-    void loadCreateDeps();
+    void load();
     return () => {
       active = false;
     };
