@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => {
       compatibilityFlags: ["nodejs_compat"],
       workersDev: false,
       previewUrls: false,
+      domains: local ? [] : ["mcpfs.xyz"],
       triggers: local ? [] : [triggers.fetch({ pattern: "*.mcpfs.xyz/*", zone: "mcpfs.xyz" })],
       env: {
         ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
