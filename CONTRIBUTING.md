@@ -8,7 +8,7 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 - **pnpm** (workspace package manager; `cf` CLI is installed as a project devDependency — use `pnpm exec cf`)
 - **Rust (stable)** with **`cargo gc`** (builds `mount/` → `bin/mcpfs`)
 - **git** with **`git twig`** for linked worktrees
-- **`spock`** (`~/.local/bin/spock`) — formal model checker for `specs/*.spock`
+- **Spock 0.15.0** (pinned project devDependency `spock-cli`) — formal model checker for `specs/*.spock`; use `pnpm exec spock`
 - **`semguard`** (`~/.local/bin/semguard`) — static invariant checker (`semguard.toml`)
 
 ## Repository Layout
@@ -69,8 +69,8 @@ RUSTFLAGS='--cfg loom' cargo gc test -p mcpfs-sync-core --lib
 cargo gc clippy --workspace --all-targets
 
 # 3. Formal specs (finite checks + Z3 unbounded inductive proofs) & static invariants (must be 0 violations)
-~/.local/bin/spock check specs
-~/.local/bin/spock prove specs --filter safe
+pnpm spock:check
+pnpm spock:prove
 ~/.local/bin/semguard check
 
 # 4. End-to-end live Worker + volume smoke tests

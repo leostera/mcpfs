@@ -56,6 +56,6 @@
     "typescript": "^5.8.2",
     "vite": "^7.3.8",
     "vitest": "^4.1.12",
-    "vitest-spock": "^0.13.0"
+    "vitest-spock": "^0.15.0"
   }
 }

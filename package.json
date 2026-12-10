@@ -12,9 +12,12 @@
     "deploy": "pnpm --dir packages/mcpfs-server deploy",
     "typecheck": "pnpm --dir packages/mcpfs-server typecheck",
     "test": "pnpm --dir packages/mcpfs-server test",
-    "spock:check": "PATH=\"$HOME/.local/bin:$PATH\" spock check specs",
-    "spock:prove": "PATH=\"$HOME/.local/bin:$PATH\" spock prove specs --filter safe",
+    "spock:check": "spock check specs",
+    "spock:prove": "spock prove specs --filter safe",
     "smoke:e2e": "node scripts/smoke-e2e.ts",
     "smoke:volume": "node scripts/smoke-volume.ts"
+  },
+  "devDependencies": {
+    "spock-cli": "0.15.0"
   }
 }

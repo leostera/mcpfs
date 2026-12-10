@@ -4,8 +4,8 @@
 // `createTrace`, and verifies every run step-for-step against `specs/*.spock`.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
@@ -18,11 +18,9 @@ const PORT = 8793;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, "g");
 
-const localSpock = join(homedir(), ".local", "bin", "spock");
-const resolvedSpockBin = findSpockBinary({
-  spockBin: process.env.SPOCK_BIN ?? (existsSync(localSpock) ? localSpock : undefined),
-});
-const traceDescribe = resolvedSpockBin === null ? describe.skip : describe;
+if (findSpockBinary() === null) {
+  throw new Error("Spock binary not found. Run pnpm install before running conformance tests.");
+}
 
 function waitForExit(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -133,7 +131,7 @@ function authedRemote(remote: string, token: string): string {
   return parsed.toString();
 }
 
-traceDescribe("McpfsAccount runtime trace conformance (vitest-spock + cf dev + Artifacts)", () => {
+describe("McpfsAccount runtime trace conformance (vitest-spock + cf dev + Artifacts)", () => {
   let workDir = "";
   let server: { stop: () => Promise<void>; getLogs: () => string } | null = null;
 
