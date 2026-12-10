@@ -25,6 +25,7 @@ import {
   parseRpcCallInput,
   parseServerUpsertInput,
 } from "../types.js";
+import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
@@ -175,8 +176,14 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
   app.get("/api/bootstrap", async (c) => {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
     const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
     const payload = unwrapDoResult(await auth.stub.bootstrap(auth.userId));
+    trackEvent(options?.analytics, {
+      event: "device_event",
+      action: "bootstrap",
+      clientKind: "cli",
+    });
     if (auth.allowedServers !== undefined) {
       const allowed = new Set(auth.allowedServers);
       return Response.json({
@@ -228,17 +235,45 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
   app.post("/api/rpc", async (c) => {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
     const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
     const rpcInput = parseRpcCallInput(await readJsonBody(c.req.raw));
     const requestMeta = extractSessionRequestMeta(c.req.raw);
-    const result = unwrapDoResult(
-      await auth.stub.invokeTool(auth.userId, rpcInput, url.origin, {
-        deviceId: auth.deviceId ?? "unknown",
-        ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
-        requestMeta,
-      }),
-    );
-    return Response.json(result);
+    const startedAt = Date.now();
+    try {
+      const result = unwrapDoResult(
+        await auth.stub.invokeTool(auth.userId, rpcInput, url.origin, {
+          deviceId: auth.deviceId ?? "unknown",
+          ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+          requestMeta,
+        }),
+      );
+      trackEvent(options?.analytics, {
+        event: "tool_call",
+        server: rpcInput.server,
+        tool: rpcInput.tool,
+        transport: "cli",
+        status: "ok",
+        durationMs: Date.now() - startedAt,
+      });
+      return Response.json(result);
+    } catch (err) {
+      const status =
+        err instanceof HttpError && err.status === 401
+          ? "needs_sign_in"
+          : err instanceof HttpError && err.status === 403
+            ? "forbidden"
+            : "error";
+      trackEvent(options?.analytics, {
+        event: "tool_call",
+        server: rpcInput.server,
+        tool: rpcInput.tool,
+        transport: "cli",
+        status,
+        durationMs: Date.now() - startedAt,
+      });
+      throw err;
+    }
   });
 
   app.post("/api/run", async (c) => {
@@ -248,12 +283,23 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     const input = parseCodeRunInput(await readJsonBody(c.req.raw));
     const requestMeta = extractSessionRequestMeta(c.req.raw);
+    const startedAt = Date.now();
     const outcome = await runAccountCodemode({
       loader: runtimeOptions?.loader,
       auth,
       input,
       selfOrigin: url.origin,
       requestMeta,
+    });
+    trackEvent(runtimeOptions?.analytics, {
+      event: "run_code",
+      status: outcome.ok
+        ? "ok"
+        : outcome.code === "max_tool_calls_exceeded"
+          ? "cap_exceeded"
+          : "error",
+      durationMs: Date.now() - startedAt,
+      subToolCalls: outcome.toolCalls,
     });
     const status = !outcome.ok && outcome.code === "loader_unavailable" ? 503 : 200;
     return Response.json(outcome, {
@@ -393,9 +439,15 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     );
     assertUnscopedDeviceSession(auth);
     const input = parseServerUpsertInput(serverName, await readJsonBody(c.req.raw));
-    return Response.json(
-      unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin)),
-    );
+    const res = unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin));
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "server_lifecycle",
+      action: "added",
+      kind: input.kind ?? "mcp",
+      server: serverName,
+      source: auth.authMode === "web-cookie" ? "web" : "cli",
+    });
+    return Response.json(res);
   });
 
   app.delete("/api/servers/:name", async (c) => {
@@ -410,15 +462,22 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       resolveAccountStub,
     );
     assertUnscopedDeviceSession(auth);
-    return Response.json(
-      unwrapDoResult(await auth.stub.deleteServer(auth.userId, serverName, url.origin)),
-    );
+    const res = unwrapDoResult(await auth.stub.deleteServer(auth.userId, serverName, url.origin));
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "server_lifecycle",
+      action: "removed",
+      kind: "mcp",
+      server: serverName,
+      source: auth.authMode === "web-cookie" ? "web" : "cli",
+    });
+    return Response.json(res);
   });
 
   app.post("/api/sync", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
     const auth = await authenticateDeviceOrControlPlane(
       c.req.raw,
       authEnv,
@@ -433,7 +492,17 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       );
       return Response.json(enqueued, { status: 202 });
     }
-    return Response.json(unwrapDoResult(await auth.stub.syncNow(auth.userId, url.origin)));
+    const startedAt = Date.now();
+    const synced = unwrapDoResult(await auth.stub.syncNow(auth.userId, url.origin));
+    const failedCount = synced.failedServers?.length ?? 0;
+    trackEvent(options?.analytics, {
+      event: "sync_run",
+      status: failedCount > 0 ? "partial" : "ok",
+      durationMs: Date.now() - startedAt,
+      serversOk: synced.summary.servers,
+      serversFailed: failedCount,
+    });
+    return Response.json(synced);
   });
 
   app.get("/api/sync/:opId", async (c) => {

@@ -21,6 +21,7 @@ import {
   RESOURCE_OPS_EXTENSION_ID,
 } from "./mcp/resources.js";
 import { extractSessionRequestMeta } from "./web-auth.js";
+import { trackEvent, type AnalyticsDatasetLike } from "./identity/analytics.js";
 import {
   HttpError,
   isRecord,
@@ -293,6 +294,7 @@ export async function handleSelfMcpRequest(
   url: URL,
   auth: McpSelfAuthContext,
   loader?: CodemodeLoader,
+  analytics?: AnalyticsDatasetLike,
 ): Promise<Response> {
   const parsed = await parseJsonRpcRequest(request);
   if (!parsed.ok) {
@@ -354,6 +356,7 @@ export async function handleSelfMcpRequest(
       auth,
       extractSessionRequestMeta(request),
       loader,
+      analytics,
     );
     return jsonRpcResult(id, result);
   }
@@ -444,19 +447,31 @@ async function executeSelfTool(
   auth: McpSelfAuthContext,
   requestMeta?: SessionRequestMeta,
   loader?: CodemodeLoader,
+  analytics?: AnalyticsDatasetLike,
 ): Promise<McpToolCallResult> {
   try {
     if (toolName === "call_tool") {
-      return await runProxyCallTool(args, url, auth, requestMeta);
+      return await runProxyCallTool(args, url, auth, requestMeta, analytics);
     }
     if (toolName === "run_code") {
       const input = parseCodeRunInput(args);
+      const startedAt = Date.now();
       const outcome = await runAccountCodemode({
         loader,
         auth,
         input,
         selfOrigin: url.origin,
         requestMeta,
+      });
+      trackEvent(analytics, {
+        event: "run_code",
+        status: outcome.ok
+          ? "ok"
+          : outcome.code === "max_tool_calls_exceeded"
+            ? "cap_exceeded"
+            : "error",
+        durationMs: Date.now() - startedAt,
+        subToolCalls: outcome.toolCalls,
       });
       return toJsonToolResult(outcome, !outcome.ok);
     }
@@ -472,6 +487,7 @@ async function runProxyCallTool(
   url: URL,
   auth: McpSelfAuthContext,
   requestMeta?: SessionRequestMeta,
+  analytics?: AnalyticsDatasetLike,
 ): Promise<McpToolCallResult> {
   const server = parseValidName(requireStringArg(args, "server"), "server name");
   const tool = requireStringArg(args, "tool");
@@ -484,18 +500,46 @@ async function runProxyCallTool(
     (requestMeta.ip !== undefined ||
       requestMeta.location !== undefined ||
       requestMeta.userAgent !== undefined);
-  return unwrapResult(
-    await auth.stub.invokeTool(
-      auth.userId,
-      { server, tool, arguments: rawToolArgs ?? {} },
-      url.origin,
-      {
-        deviceId: auth.deviceId ?? "unknown",
-        ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
-        ...(hasRequestMeta ? { requestMeta } : {}),
-      },
-    ),
-  );
+  const startedAt = Date.now();
+  try {
+    const out = unwrapResult(
+      await auth.stub.invokeTool(
+        auth.userId,
+        { server, tool, arguments: rawToolArgs ?? {} },
+        url.origin,
+        {
+          deviceId: auth.deviceId ?? "unknown",
+          ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+          ...(hasRequestMeta ? { requestMeta } : {}),
+        },
+      ),
+    );
+    trackEvent(analytics, {
+      event: "tool_call",
+      server,
+      tool,
+      transport: "mcp-http",
+      status: "ok",
+      durationMs: Date.now() - startedAt,
+    });
+    return out;
+  } catch (err) {
+    const status =
+      err instanceof HttpError && err.status === 401
+        ? "needs_sign_in"
+        : err instanceof HttpError && err.status === 403
+          ? "forbidden"
+          : "error";
+    trackEvent(analytics, {
+      event: "tool_call",
+      server,
+      tool,
+      transport: "mcp-http",
+      status,
+      durationMs: Date.now() - startedAt,
+    });
+    throw err;
+  }
 }
 
 async function dispatchManagementOrSearchTool(

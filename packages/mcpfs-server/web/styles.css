@@ -1988,6 +1988,52 @@ body,
   outline-offset: 1px;
 }
 
+.claimed-handle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--surface-subtle);
+  font-size: 13px;
+}
+
+.login-alt {
+  margin-top: 14px;
+  text-align: center;
+}
+
+.btn-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.btn-link:hover {
+  color: var(--ink);
+}
+
+.field-hint {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.field-hint-ok {
+  color: var(--ok, #16a34a);
+}
+
+.field-hint-err {
+  color: var(--err, #dc2626);
+}
+
 .domain-input {
   flex: 1 1 auto;
   min-width: 0;

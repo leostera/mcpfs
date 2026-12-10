@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types.js";
+import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
   authenticateDeviceOrWebCookie,
@@ -47,11 +48,16 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     assertUnscopedDeviceSession(auth);
     const input = parseRepoFileWriteInput(await readJsonBody(c.req.raw));
-    return Response.json(
-      unwrapDoResult(
-        await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "write", input }, url.origin),
-      ),
+    const res = unwrapDoResult(
+      await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "write", input }, url.origin),
     );
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "feature_use",
+      feature: "skill_save",
+      kind: "skills",
+      status: "ok",
+    });
+    return Response.json(res);
   });
 
   app.delete("/api/skills/file", async (c) => {
@@ -99,6 +105,14 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     assertUnscopedDeviceSession(auth);
     const created = unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName));
+    if (created.created) {
+      trackEvent(c.get("runtimeOptions")?.analytics, {
+        event: "feature_use",
+        feature: "workspace_create",
+        kind: "workspace",
+        status: "ok",
+      });
+    }
     if (auth.authMode === "web-cookie") {
       return Response.json({
         name: created.name,

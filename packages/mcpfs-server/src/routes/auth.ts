@@ -1,11 +1,17 @@
 import { Hono } from "hono";
 import {
   claimUsernameSharded,
+  resolveAccountProfileSharded,
   startChallengeSharded,
   verifyChallengeSharded,
   type AccountOwnershipStub,
   type ShardedAuthDeps,
 } from "../account/identity/sharded-auth.js";
+import {
+  resolveSignupPolicyLimits,
+  type SignupLeadStatus,
+} from "../account/identity/signup-gate.js";
+import { trackEvent } from "../account/identity/analytics.js";
 import {
   appendClearWebSessionCookies,
   appendWebSessionCookies,
@@ -17,10 +23,11 @@ import {
   THEME_COOKIE_NAME,
   WEB_SESSION_TTL_SECONDS,
 } from "../account/web-auth.js";
-import { isLoopbackHost } from "../auth.js";
+import { authenticateControlPlane, isLoopbackHost } from "../auth.js";
 import {
   buildMagicLinkUrl,
   buildSignInEmail,
+  buildWaitlistEmail,
   buildWebMagicLinkUrl,
   DEFAULT_EMAIL_FROM,
   extractTenantSubdomain,
@@ -31,6 +38,7 @@ import {
   parseAuthState,
   parseLoopbackCallbackUrl,
   parseNormalizedEmail,
+  parseUsername,
   renderAuthClickHtml,
   resolveAccountUrl,
   type AuthEmailMessage,
@@ -297,8 +305,165 @@ function buildShardedAuthDeps(
   };
 }
 
+function resolveUsernameCheckCorsOrigin(request: Request, url: URL): string | null {
+  const origin = request.headers.get("Origin");
+  if (!origin) return null;
+  if (origin === url.origin) return origin;
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      (parsed.protocol === "https:" &&
+        (host === "mcpfs.leostera.dev" || host === "mcpfs.xyz" || host.endsWith(".mcpfs.xyz"))) ||
+      isLoopbackHost(host)
+    ) {
+      return origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function buildUsernameCheckHeaders(request: Request, url: URL): Headers {
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  const allowed = resolveUsernameCheckCorsOrigin(request, url);
+  if (allowed) {
+    headers.set("Access-Control-Allow-Origin", allowed);
+    headers.set("Access-Control-Allow-Methods", "GET, OPTIONS");
+    headers.set("Vary", "Origin");
+  }
+  return headers;
+}
+
+async function assertControlPlaneAdmin(
+  request: Request,
+  authEnv: McpfsAppEnv["Variables"]["authEnv"],
+  url: URL,
+): Promise<void> {
+  await authenticateControlPlane(request, authEnv, url);
+}
+
 export function createAuthRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
+
+  app.options("/api/usernames/check", (c) => {
+    const url = c.get("reqUrl");
+    return new Response(null, { status: 204, headers: buildUsernameCheckHeaders(c.req.raw, url) });
+  });
+
+  app.get("/api/usernames/check", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
+    const headers = buildUsernameCheckHeaders(c.req.raw, url);
+    const raw = (url.searchParams.get("username") ?? "").trim().toLowerCase();
+    let normalized: string;
+    try {
+      normalized = parseUsername(raw);
+    } catch (err) {
+      trackEvent(options?.analytics, { event: "username_check", outcome: "invalid" });
+      return Response.json(
+        {
+          available: false,
+          reason: err instanceof HttpError ? err.message : "Invalid username",
+        },
+        { headers },
+      );
+    }
+
+    const accountStub = resolveAccountStub(normalized);
+    let taken = false;
+    if (accountStub.ownership) {
+      const profile = await resolveAccountProfileSharded(normalized, {
+        ownership: (action) => {
+          if (!accountStub.ownership) {
+            throw new HttpError(500, "Account stub does not support sharded ownership");
+          }
+          return accountStub.ownership(action);
+        },
+      });
+      taken = profile !== null;
+    }
+
+    trackEvent(options?.analytics, {
+      event: "username_check",
+      outcome: taken ? "taken" : "available",
+    });
+    return Response.json(
+      {
+        available: !taken,
+        normalized,
+        ...(taken ? { reason: `Username "${normalized}" is already taken` } : {}),
+      },
+      { headers },
+    );
+  });
+
+  app.get("/api/admin/signups", async (c) => {
+    const authEnv = c.get("authEnv");
+    const url = c.get("reqUrl");
+    const options = c.get("runtimeOptions");
+    await assertControlPlaneAdmin(c.req.raw, authEnv, url);
+    if (!options?.resolveSignupGateStub) {
+      throw new HttpError(503, "Signup gate is not configured");
+    }
+    const gate = options.resolveSignupGateStub();
+    const rawStatus = url.searchParams.get("status");
+    const status: SignupLeadStatus | undefined =
+      rawStatus === "admitted" || rawStatus === "waitlisted" ? rawStatus : undefined;
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isInteger(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : undefined;
+    const [stats, leads, limits] = await Promise.all([
+      gate.getStats().then(unwrapDoResult),
+      gate
+        .listLeads({
+          ...(status ? { status } : {}),
+          ...(limit ? { limit } : {}),
+        })
+        .then(unwrapDoResult),
+      resolveSignupPolicyLimits(options.flags),
+    ]);
+    return Response.json({ stats, limits, leads }, { headers: { "Cache-Control": "no-store" } });
+  });
+
+  app.post("/api/admin/signups/admit", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const options = c.get("runtimeOptions");
+    await assertControlPlaneAdmin(c.req.raw, authEnv, url);
+    if (!options?.resolveSignupGateStub) {
+      throw new HttpError(503, "Signup gate is not configured");
+    }
+    const body = await readJsonBody(c.req.raw);
+    const rawEmails =
+      typeof body === "object" && body !== null && "emails" in body && Array.isArray(body.emails)
+        ? body.emails.filter((entry): entry is string => typeof entry === "string")
+        : null;
+    if (!rawEmails || rawEmails.length === 0 || rawEmails.length > 500) {
+      throw new HttpError(400, "Field 'emails' must be a non-empty array of up to 500 emails");
+    }
+    const result = unwrapDoResult(await options.resolveSignupGateStub().admitEmails(rawEmails));
+    return Response.json({ ok: true, admitted: result.admitted });
+  });
+
+  app.delete("/api/admin/signups/:email", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const options = c.get("runtimeOptions");
+    await assertControlPlaneAdmin(c.req.raw, authEnv, url);
+    if (!options?.resolveSignupGateStub) {
+      throw new HttpError(503, "Signup gate is not configured");
+    }
+    const rawEmail = decodeURIComponent(c.req.param("email") ?? "");
+    const email = parseNormalizedEmail(rawEmail);
+    const result = unwrapDoResult(await options.resolveSignupGateStub().deleteLead(email));
+    return Response.json({ ok: true, deleted: result.deleted });
+  });
 
   app.post("/api/auth/start", async (c) => {
     const url = c.get("reqUrl");
@@ -308,6 +473,70 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const body = await readJsonBody(c.req.raw);
     const input = parseAuthStartInput(body);
     const sharded = buildShardedAuthDeps(options, resolveAccountStub);
+    const source: "cli" | "web" = input.web ? "web" : "cli";
+    const fromAddr = authEnv.MCPFS_EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
+    const isLoopback = isLoopbackHost(url.hostname);
+
+    let isReturningUser = false;
+    if (sharded) {
+      const existingUsername = await sharded.resolveIdentity(input.email).getLinkedUsername();
+      isReturningUser = existingUsername !== null;
+    }
+
+    let effectiveDesiredUsername = input.username;
+    if (!isReturningUser && options?.resolveSignupGateStub) {
+      const limits = await resolveSignupPolicyLimits(options.flags);
+      const gateResult = unwrapDoResult(
+        await options.resolveSignupGateStub().evaluateSignup({
+          email: input.email,
+          ...(input.username ? { desiredUsername: input.username } : {}),
+          source,
+          limits,
+        }),
+      );
+      if (!gateResult.admitted) {
+        trackEvent(options.analytics, {
+          event: "signup_attempt",
+          source,
+          outcome: "waitlisted",
+        });
+        if (gateResult.sendWaitlistEmail) {
+          const waitlistMsg = buildWaitlistEmail({
+            to: input.email,
+            from: fromAddr,
+            ...(gateResult.desiredUsername ? { desiredUsername: gateResult.desiredUsername } : {}),
+          });
+          await deliverAuthEmail(waitlistMsg, options.emailSender, isLoopback);
+        }
+        return Response.json(
+          {
+            ok: false,
+            waitlisted: true,
+            code: "signup_waitlisted",
+            reason: gateResult.reason,
+            error:
+              "Signups are currently closed. We saved your spot and will email you when new spots open up.",
+            ...(gateResult.desiredUsername
+              ? { desiredUsername: gateResult.desiredUsername }
+              : {}),
+          },
+          { status: 429, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      effectiveDesiredUsername = gateResult.desiredUsername ?? effectiveDesiredUsername;
+      trackEvent(options.analytics, {
+        event: "signup_attempt",
+        source,
+        outcome: "admitted",
+      });
+    } else {
+      trackEvent(options?.analytics, {
+        event: "signup_attempt",
+        source,
+        outcome: isReturningUser ? "returning" : "admitted",
+      });
+    }
+
     const challenge = sharded
       ? await startChallengeSharded(input.email, sharded)
       : unwrapDoResult(await requireDirectoryStub(options).createChallenge(input.email));
@@ -316,9 +545,14 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const magicLink = input.callbackUrl
       ? buildMagicLinkUrl(url.origin, challenge.code, input.callbackUrl, input.state)
       : input.web
-        ? buildWebMagicLinkUrl(url.origin, challenge.email, challenge.code, safeReturnTo)
+        ? buildWebMagicLinkUrl(
+            url.origin,
+            challenge.email,
+            challenge.code,
+            safeReturnTo,
+            effectiveDesiredUsername,
+          )
         : undefined;
-    const fromAddr = authEnv.MCPFS_EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
     const message = buildSignInEmail({
       to: challenge.email,
       from: fromAddr,
@@ -326,7 +560,6 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       ...(magicLink ? { magicLink } : {}),
     });
 
-    const isLoopback = isLoopbackHost(url.hostname);
     await deliverAuthEmail(message, options?.emailSender, isLoopback);
 
     if (isLoopback) {
@@ -380,9 +613,30 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         : unwrapDoResult(await requireDirectoryStub(options).verifyChallenge(email, code));
       const safeReturnTo = normalizeAppReturnTo(url.searchParams.get("return_to"));
       if (verified.status === "needs_username") {
+        const rawDesired = url.searchParams.get("username")?.trim().toLowerCase() ?? "";
+        if (rawDesired.length > 0) {
+          try {
+            const desired = parseUsername(rawDesired);
+            const claimed = sharded
+              ? await claimUsernameSharded(verified.claimToken, desired, sharded)
+              : unwrapDoResult(
+                  await requireDirectoryStub(options).claimUsername(verified.claimToken, desired),
+                );
+            trackEvent(options?.analytics, { event: "account_created", source: "web" });
+            return redirectOrSetWebSession(
+              c.req.raw,
+              url,
+              resolveAccountStub,
+              claimed.username,
+              safeReturnTo,
+            );
+          } catch {
+            // Desired username was taken or invalid; fall back cleanly to inline username picker.
+          }
+        }
         const qs = new URLSearchParams({
           claim: verified.claimToken,
-          suggested: verified.suggestedUsername,
+          suggested: rawDesired || verified.suggestedUsername,
         });
         if (safeReturnTo && safeReturnTo !== DEFAULT_APP_PATH) {
           qs.set("next", safeReturnTo);
@@ -574,6 +828,10 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       : unwrapDoResult(
           await requireDirectoryStub(options).claimUsername(input.claimToken, input.username),
         );
+    trackEvent(options?.analytics, {
+      event: "account_created",
+      source: input.web ? "web" : "cli",
+    });
     if (input.web) {
       return finishWebAuthComplete(
         c.req.raw,

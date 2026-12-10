@@ -4,6 +4,7 @@ import {
   parseAgentRunInput,
   parseAgentUpdateInput,
 } from "../types.js";
+import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
   authenticateDeviceOrWebCookie,
@@ -35,6 +36,12 @@ export function createAgentsRoutes(): Hono<McpfsAppEnv> {
     const created = unwrapDoResult(
       await auth.stub.agents(auth.userId, { op: "create", input }, url.origin),
     );
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "feature_use",
+      feature: "agent_create",
+      kind: input.provider,
+      status: "ok",
+    });
     return Response.json(created, { status: 201 });
   });
 

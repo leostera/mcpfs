@@ -7,6 +7,8 @@ import type {
 } from "../account/identity/identity-do.js";
 import type { AccountOwnerProfile } from "../account/identity/ownership.js";
 import type { IdentityStub } from "../account/identity/sharded-auth.js";
+import type { FlagshipEvaluator, SignupGateStub } from "../account/identity/signup-gate.js";
+import type { AnalyticsDatasetLike } from "../account/identity/analytics.js";
 import type { RegisteredOAuthClient } from "../account/mcp-oauth-as.js";
 import {
   applyThemeCookieToHtml,
@@ -83,6 +85,7 @@ export interface DirectoryStub {
 export type AccountStubResolver = (userId: string) => AccountStub;
 export type DirectoryStubResolver = () => DirectoryStub;
 export type IdentityStubResolver = (normalizedEmail: string) => IdentityStub;
+export type SignupGateStubResolver = () => SignupGateStub;
 
 export interface AssetsFetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -91,6 +94,9 @@ export interface AssetsFetcher {
 export interface WorkerRuntimeOptions {
   readonly resolveIdentityStub?: IdentityStubResolver;
   readonly resolveDirectoryStub?: DirectoryStubResolver;
+  readonly resolveSignupGateStub?: SignupGateStubResolver;
+  readonly flags?: FlagshipEvaluator;
+  readonly analytics?: AnalyticsDatasetLike;
   readonly masterKey?: string;
   readonly emailSender?: EmailSender;
   readonly assets?: AssetsFetcher;

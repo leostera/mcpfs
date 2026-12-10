@@ -23,6 +23,7 @@ export default defineConfig(({ mode }) => {
       previewUrls: false,
       env: {
         ASSETS: bindings.assets(),
+        ANALYTICS: bindings.analyticsEngineDataset({ name: 'mcpfs_events' }),
       },
       observability: {
         enabled: true,

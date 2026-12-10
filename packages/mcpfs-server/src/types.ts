@@ -404,6 +404,7 @@ export const OAuthClientBodySchema = z.object({
 
 export const AuthStartBodySchema = z.object({
   email: z.string(),
+  username: z.string().nullable().optional(),
   callbackUrl: z.string().optional(),
   state: z.string().nullable().optional(),
   web: z.boolean().optional(),

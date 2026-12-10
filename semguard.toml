@@ -69,5 +69,6 @@ deny = [
   "require-global-outbound-null-in-codemode",
   "require-allowed-servers-in-codemode-bridge",
   "require-ephemeral-isolate-id-in-codemode",
+  "no-raw-analytics-write-outside-helper",
 ]
 off = []

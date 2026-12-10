@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
+  ApiError,
   apiRequest,
   sanitizeNextPath,
   type AuthCompleteResponse,
@@ -11,7 +12,15 @@ interface LoginPageProps {
   readonly search: string;
 }
 
-type LoginStep = "email" | "code" | "claim";
+interface UsernameCheckResponse {
+  readonly available: boolean;
+  readonly normalized?: string;
+  readonly reason?: string;
+}
+
+type LoginStep = "claim_start" | "email" | "code" | "claim" | "waitlisted";
+
+const USERNAME_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 
 export function LoginPage({ search }: LoginPageProps) {
   const initialParams = useMemo(() => new URLSearchParams(search), [search]);
@@ -20,14 +29,38 @@ export function LoginPage({ search }: LoginPageProps) {
     [initialParams],
   );
   const initialClaim = initialParams.get("claim")?.trim() ?? "";
-  const initialSuggested = initialParams.get("suggested")?.trim() ?? "";
+  const initialSuggested = initialParams.get("suggested")?.trim().toLowerCase() ?? "";
+  const initialDesired = initialParams.get("username")?.trim().toLowerCase() ?? "";
 
-  const [step, setStep] = useState<LoginStep>(initialClaim ? "claim" : "email");
+  const tenantSubdomain = useMemo(() => {
+    const host = window.location.hostname.toLowerCase();
+    if (host.endsWith(".mcpfs.xyz")) {
+      const sub = host.slice(0, -".mcpfs.xyz".length);
+      if (sub && sub !== "api" && sub !== "www" && !sub.includes(".")) {
+        return sub;
+      }
+    }
+    return null;
+  }, []);
+
+  const initialStep: LoginStep = initialClaim
+    ? "claim"
+    : initialDesired || tenantSubdomain
+      ? "email"
+      : "claim_start";
+
+  const [step, setStep] = useState<LoginStep>(initialStep);
+  const [desiredUsername, setDesiredUsername] = useState(initialDesired);
+  const [availability, setAvailability] = useState<{
+    readonly state: "idle" | "checking" | "available" | "unavailable";
+    readonly message?: string;
+  }>({ state: "idle" });
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [claimToken, setClaimToken] = useState(initialClaim);
-  const [username, setUsername] = useState(initialSuggested);
+  const [username, setUsername] = useState(initialSuggested || initialDesired);
   const [devCode, setDevCode] = useState<string | null>(null);
+  const [waitlistMessage, setWaitlistMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -43,31 +76,100 @@ export function LoginPage({ search }: LoginPageProps) {
     }
   }, [initialClaim]);
 
-  const tenantSubdomain = useMemo(() => {
-    const host = window.location.hostname.toLowerCase();
-    if (host.endsWith(".mcpfs.xyz")) {
-      const sub = host.slice(0, -".mcpfs.xyz".length);
-      if (sub && sub !== "api" && sub !== "www" && !sub.includes(".")) {
-        return sub;
+  useEffect(() => {
+    if (step !== "claim_start") return;
+    const candidate = desiredUsername.trim().toLowerCase();
+    if (candidate.length === 0) {
+      setAvailability({ state: "idle" });
+      return;
+    }
+    if (!USERNAME_RE.test(candidate)) {
+      setAvailability({
+        state: "unavailable",
+        message: "3-32 lowercase letters, digits, or hyphens",
+      });
+      return;
+    }
+    let cancelled = false;
+    setAvailability({ state: "checking" });
+    async function runCheck() {
+      try {
+        const res = await apiRequest<UsernameCheckResponse>(
+          "GET",
+          `/api/usernames/check?username=${encodeURIComponent(candidate)}`,
+        );
+        if (cancelled) return;
+        if (res.available) {
+          setAvailability({ state: "available", message: `${candidate}.mcpfs.xyz is available` });
+        } else {
+          setAvailability({
+            state: "unavailable",
+            message: res.reason ?? `${candidate}.mcpfs.xyz is taken`,
+          });
+        }
+      } catch {
+        if (!cancelled) setAvailability({ state: "idle" });
       }
     }
-    return null;
-  }, []);
+    const timer = window.setTimeout(() => {
+      void runCheck();
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [desiredUsername, step]);
+
+  async function handleClaimStartSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const candidate = desiredUsername.trim().toLowerCase();
+    if (!USERNAME_RE.test(candidate)) {
+      setError("Username must be 3-32 lowercase letters, digits, or hyphens.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const check = await apiRequest<UsernameCheckResponse>(
+        "GET",
+        `/api/usernames/check?username=${encodeURIComponent(candidate)}`,
+      );
+      if (!check.available) {
+        setError(check.reason ?? `Username "${candidate}" is already taken`);
+        setBusy(false);
+        return;
+      }
+      setDesiredUsername(candidate);
+      setUsername(candidate);
+      setStep("email");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not check username availability");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleEmailSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setBusy(true);
+    const candidate = desiredUsername.trim().toLowerCase();
     try {
       const res = await apiRequest<AuthStartResponse>("POST", "/api/auth/start", {
         email: email.trim(),
+        ...(candidate ? { username: candidate } : {}),
         web: true,
         returnTo,
       });
       setDevCode(res.devCode ?? null);
       setStep("code");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to send sign-in email");
+      if (err instanceof ApiError && err.code === "signup_waitlisted") {
+        setWaitlistMessage(err.message);
+        setStep("waitlisted");
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to send sign-in email");
+      }
     } finally {
       setBusy(false);
     }
@@ -85,8 +187,26 @@ export function LoginPage({ search }: LoginPageProps) {
         returnTo,
       });
       if (res.status === "needs_username") {
-        setClaimToken(res.claimToken ?? "");
-        setUsername(res.suggestedUsername ?? "");
+        const token = res.claimToken ?? "";
+        const preselected = desiredUsername.trim().toLowerCase();
+        if (token && USERNAME_RE.test(preselected)) {
+          try {
+            const claimed = await apiRequest<AuthCompleteResponse>("POST", "/api/auth/complete", {
+              claimToken: token,
+              username: preselected,
+              web: true,
+              returnTo,
+            });
+            window.location.assign(claimed.redirectUrl || returnTo);
+            return;
+          } catch (claimErr) {
+            setError(
+              claimErr instanceof Error ? claimErr.message : "That username is no longer available",
+            );
+          }
+        }
+        setClaimToken(token);
+        setUsername(preselected || res.suggestedUsername || "");
         setStep("claim");
         setBusy(false);
         return;
@@ -130,9 +250,78 @@ export function LoginPage({ search }: LoginPageProps) {
           </div>
         ) : null}
 
-        {step === "email" ? (
+        {step === "claim_start" ? (
           <>
-            <h1 className="login-title">Sign in{tenantSubdomain ? ` to @${tenantSubdomain}` : ""}</h1>
+            <h1 className="login-title">Claim your username</h1>
+            <form className="form-stack" onSubmit={handleClaimStartSubmit}>
+              <label className="field-group">
+                <span className="field-label">Username</span>
+                <div className="domain-input-wrap">
+                  <input
+                    className="domain-input mono"
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={32}
+                    pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]"
+                    autoComplete="username"
+                    autoFocus
+                    placeholder="your-name"
+                    value={desiredUsername}
+                    onChange={(e) => setDesiredUsername(e.target.value.toLowerCase())}
+                  />
+                  <span className="domain-suffix mono">.mcpfs.xyz</span>
+                </div>
+                {availability.state === "available" ? (
+                  <span className="field-hint field-hint-ok">{availability.message}</span>
+                ) : availability.state === "unavailable" ? (
+                  <span className="field-hint field-hint-err">{availability.message}</span>
+                ) : null}
+              </label>
+              <button
+                type="submit"
+                className="btn-primary btn-full"
+                disabled={busy || availability.state === "unavailable"}
+              >
+                {busy ? "Checking…" : "Claim username"}
+              </button>
+            </form>
+            <div className="login-alt">
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => {
+                  setDesiredUsername("");
+                  setError(null);
+                  setStep("email");
+                }}
+              >
+                Already have an account? Sign in
+              </button>
+            </div>
+          </>
+        ) : step === "email" ? (
+          <>
+            <h1 className="login-title">
+              {desiredUsername
+                ? `Claim @${desiredUsername}`
+                : `Sign in${tenantSubdomain ? ` to @${tenantSubdomain}` : ""}`}
+            </h1>
+            {desiredUsername ? (
+              <div className="claimed-handle-row">
+                <code className="mono">{desiredUsername}.mcpfs.xyz</code>
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => {
+                    setError(null);
+                    setStep("claim_start");
+                  }}
+                >
+                  Change
+                </button>
+              </div>
+            ) : null}
             <form className="form-stack" onSubmit={handleEmailSubmit}>
               <label className="field-group">
                 <span className="field-label">Email address</span>
@@ -148,13 +337,58 @@ export function LoginPage({ search }: LoginPageProps) {
                 />
               </label>
               <button type="submit" className="btn-primary btn-full" disabled={busy}>
-                {busy ? "Sending code…" : "Continue with email"}
+                {busy
+                  ? "Sending…"
+                  : desiredUsername
+                    ? "Continue with email"
+                    : "Sign in with email"}
               </button>
             </form>
+            {!desiredUsername && !tenantSubdomain ? (
+              <div className="login-alt">
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => {
+                    setError(null);
+                    setStep("claim_start");
+                  }}
+                >
+                  New to mcpfs? Claim a username
+                </button>
+              </div>
+            ) : null}
+          </>
+        ) : step === "waitlisted" ? (
+          <>
+            <h1 className="login-title">You're on the waitlist</h1>
+            <p className="login-desc">
+              {waitlistMessage ??
+                "Signups are currently closed. We saved your spot and will email you when new spots open up."}
+            </p>
+            {desiredUsername ? (
+              <div className="claimed-handle-row">
+                <code className="mono">{desiredUsername}.mcpfs.xyz</code>
+                <span className="field-hint">Saved</span>
+              </div>
+            ) : null}
+            <div className="login-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-full"
+                onClick={() => {
+                  setStep(tenantSubdomain ? "email" : "claim_start");
+                  setWaitlistMessage(null);
+                  setError(null);
+                }}
+              >
+                Back
+              </button>
+            </div>
           </>
         ) : step === "code" ? (
           <>
-            <h1 className="login-title">Enter code</h1>
+            <h1 className="login-title">Check your email</h1>
             <p className="login-desc">
               Sent to <strong>{email}</strong>
             </p>
@@ -223,7 +457,7 @@ export function LoginPage({ search }: LoginPageProps) {
                 </div>
               </label>
               <button type="submit" className="btn-primary btn-full" disabled={busy}>
-                {busy ? "Creating account…" : "Create account & continue"}
+                {busy ? "Creating account…" : "Claim username"}
               </button>
             </form>
           </>

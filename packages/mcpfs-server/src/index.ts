@@ -9,6 +9,13 @@ import {
 } from "./codemode-runner.js";
 import { Identity } from "./account/identity/identity-do.js";
 import { identityKeyForEmail } from "./account/identity/sharded-auth.js";
+import { SignupGate } from "./account/identity/signup-gate-do.js";
+import {
+  SIGNUP_GATE_KEY,
+  type FlagshipEvaluator,
+  type SignupGateStub,
+} from "./account/identity/signup-gate.js";
+import { trackEvent, type AnalyticsDatasetLike } from "./account/identity/analytics.js";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
   parseAccountHintCookie,
@@ -70,9 +77,12 @@ import { HttpError, isRecord, type McpfsDurableEnv } from "./types.js";
 export interface McpfsEnv extends McpfsDurableEnv {
   readonly ACCOUNTS: DurableObjectNamespace<Account>;
   readonly IDENTITIES: DurableObjectNamespace<Identity>;
+  readonly SIGNUP_GATE?: DurableObjectNamespace<SignupGate>;
+  readonly FLAGS?: FlagshipEvaluator;
+  readonly ANALYTICS?: AnalyticsDatasetLike;
 }
 
-export { Account, Identity, McpfsToolBridge, executeCodemode, runAccountCodemode };
+export { Account, Identity, SignupGate, McpfsToolBridge, executeCodemode, runAccountCodemode };
 export type {
   AccountStub,
   AccountStubResolver,
@@ -122,6 +132,9 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/auth/login": ["GET"],
   "/auth/login/": ["GET"],
   "/api/me": ["GET"],
+  "/api/usernames/check": ["GET", "OPTIONS"],
+  "/api/admin/signups": ["GET"],
+  "/api/admin/signups/admit": ["POST"],
   "/api/auth/start": ["POST"],
   "/auth/click": ["GET"],
   "/auth/session": ["GET"],
@@ -176,6 +189,7 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/workspaces\/[^/]+\/file$/, ["GET", "PUT", "DELETE"]],
   [/^\/api\/workspaces\/[^/]+$/, ["POST", "DELETE"]],
   [/^\/api\/sessions\/[^/]+$/, ["DELETE"]],
+  [/^\/api\/admin\/signups\/[^/]+$/, ["DELETE"]],
 ];
 
 function resolveAllowedMethodsForPath(pathname: string): readonly string[] | null {
@@ -335,6 +349,9 @@ function buildHonoApp(
 
   app.on(["GET", "HEAD"], "/setup.md", (c) => {
     const url = c.get("reqUrl");
+    if (c.req.method === "GET") {
+      trackEvent(options?.analytics, { event: "site_view", route: "/setup.md" });
+    }
     return servePublicCachedResponse({
       request: c.req.raw,
       cacheKeyUrl: `${url.origin}/setup.md`,
@@ -447,6 +464,7 @@ function buildHonoApp(
       if (apexRedirect) {
         return buildApexHintRedirectResponse(apexRedirect);
       }
+      trackEvent(options?.analytics, { event: "app_page_view", routeTemplate: url.pathname });
       return serveSpaIndex(c.req.raw, url, options?.assets, "private, no-cache");
     });
   }
@@ -455,6 +473,7 @@ function buildHonoApp(
     app.get(authSpaPath, async (c) => {
       const url = c.get("reqUrl");
       extractTenantSubdomain(url.hostname);
+      trackEvent(options?.analytics, { event: "app_page_view", routeTemplate: "/auth/login" });
       const nextTarget =
         normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
       const apexRedirect = resolveApexAccountRedirectUrl(c.req.raw, url, nextTarget);
@@ -539,6 +558,9 @@ export function createMcpfsWorker<TEnv extends McpfsEnv = McpfsEnv>(
       const assets = extractAssetsFetcher(env);
       const cdn = extractCdnBucket(env);
       const loader = extractWorkerLoader(env);
+      const flags = extractFlagship(env);
+      const analytics = extractAnalytics(env);
+      const signupGateNs = extractSignupGateNamespace(env);
       const cache = resolveDefaultEdgeCache();
       const masterKey = extractMasterKey(env);
 
@@ -549,6 +571,11 @@ export function createMcpfsWorker<TEnv extends McpfsEnv = McpfsEnv>(
         {
           resolveIdentityStub: (email) =>
             env.IDENTITIES.getByName(identityKeyForEmail(email)),
+          ...(signupGateNs
+            ? { resolveSignupGateStub: () => signupGateNs.getByName(SIGNUP_GATE_KEY) }
+            : {}),
+          ...(flags ? { flags } : {}),
+          ...(analytics ? { analytics } : {}),
           ...(masterKey ? { masterKey } : {}),
           emailSender: workerOptions?.emailSender ?? extractEmailSender(env),
           connectorEnv: extractConnectorEnv(env),
@@ -614,6 +641,39 @@ function extractWorkerLoader(env: McpfsEnv): CodemodeLoader | undefined {
   return {
     get: (name, getCode) => loaderBinding.get(name, getCode),
   };
+}
+
+function extractSignupGateNamespace(
+  env: McpfsEnv,
+): { getByName(name: string): SignupGateStub } | undefined {
+  const ns = env.SIGNUP_GATE;
+  if (!ns || typeof ns.getByName !== "function") {
+    return undefined;
+  }
+  return ns;
+}
+
+function extractFlagship(env: McpfsEnv): FlagshipEvaluator | undefined {
+  const binding = env.FLAGS;
+  if (
+    !binding ||
+    typeof binding.getBooleanValue !== "function" ||
+    typeof binding.getNumberValue !== "function"
+  ) {
+    return undefined;
+  }
+  return {
+    getBooleanValue: (key, fallback) => binding.getBooleanValue(key, fallback),
+    getNumberValue: (key, fallback) => binding.getNumberValue(key, fallback),
+  };
+}
+
+function extractAnalytics(env: McpfsEnv): AnalyticsDatasetLike | undefined {
+  const binding = env.ANALYTICS;
+  if (!binding || typeof binding.writeDataPoint !== "function") {
+    return undefined;
+  }
+  return binding;
 }
 
 function extractEmailSender(env: McpfsEnv): EmailSender | undefined {

@@ -1,0 +1,6 @@
+% Only the typed GDPR analytics helpers may call Analytics Engine writeDataPoint.
+%
+% Direct writeDataPoint calls outside analytics.ts risk accidentally logging PII or tool payloads.
+ts:expr(_, _, "call", "writeDataPoint", File, Line),
+matchesRegex(File, "^(packages/mcpfs-server/(src|web)|sites/mcpfs\.leostera\.dev/src)/"),
+!matchesRegex(File, "(^|/)analytics\.ts$")

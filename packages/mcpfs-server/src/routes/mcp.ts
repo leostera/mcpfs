@@ -60,7 +60,15 @@ async function handleMcpEndpoint(
         },
       );
     }
-    return withMcpCors(await handleSelfMcpRequest(request, url, auth, runtimeOptions?.loader));
+    return withMcpCors(
+      await handleSelfMcpRequest(
+        request,
+        url,
+        auth,
+        runtimeOptions?.loader,
+        runtimeOptions?.analytics,
+      ),
+    );
   } catch (err) {
     if (err instanceof HttpError && err.status === 401) {
       return Response.json(

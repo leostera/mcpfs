@@ -40,12 +40,16 @@ export default defineConfig(({ mode }) => {
         ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
         ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "Account" }),
         IDENTITIES: bindings.durableObject({ worker: "mcpfs", exportName: "Identity" }),
+        SIGNUP_GATE: bindings.durableObject({ worker: "mcpfs", exportName: "SignupGate" }),
+        FLAGS: bindings.flagship({ id: "9049259c-4ee1-4cf3-b33f-57a415b7dfb0" }),
+        ANALYTICS: bindings.analyticsEngineDataset({ name: "mcpfs_events" }),
         EMAIL: bindings.sendEmail(),
         LOADER: bindings.workerLoader(),
       },
       exports: {
         Account: exports.durableObject({ storage: "sqlite" }),
         Identity: exports.durableObject({ storage: "sqlite" }),
+        SignupGate: exports.durableObject({ storage: "sqlite" }),
       },
     },
   };

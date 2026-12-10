@@ -41,6 +41,7 @@ const SAFE_CALLBACK_PATH_RE = /^\/[A-Za-z0-9._/-]*$/;
 
 export interface AuthStartInput {
   readonly email: string;
+  readonly username?: string;
   readonly callbackUrl?: string;
   readonly state?: string;
   readonly web?: boolean;
@@ -328,6 +329,9 @@ export function parseAuthStartInput(rawBody: unknown): AuthStartInput {
     throw new HttpError(400, "Invalid auth start payload");
   }
   const email = parseNormalizedEmail(checked.data.email);
+  const rawUsername =
+    typeof checked.data.username === "string" ? checked.data.username.trim().toLowerCase() : "";
+  const username = rawUsername.length > 0 ? parseUsername(rawUsername) : undefined;
   const callbackUrl =
     checked.data.callbackUrl !== undefined
       ? parseLoopbackCallbackUrl(checked.data.callbackUrl, { requireCallbackPath: true })
@@ -338,6 +342,7 @@ export function parseAuthStartInput(rawBody: unknown): AuthStartInput {
 
   return {
     email,
+    ...(username !== undefined ? { username } : {}),
     ...(callbackUrl !== undefined ? { callbackUrl } : {}),
     ...(state !== undefined ? { state } : {}),
     ...(web ? { web: true } : {}),
@@ -546,6 +551,7 @@ export function buildWebMagicLinkUrl(
   email: string,
   code: string,
   returnTo?: string | null,
+  desiredUsername?: string,
 ): string {
   const params = new URLSearchParams();
   params.set("email", email);
@@ -553,7 +559,56 @@ export function buildWebMagicLinkUrl(
   if (returnTo) {
     params.set("return_to", returnTo);
   }
+  if (desiredUsername) {
+    params.set("username", desiredUsername);
+  }
   return `${origin}/auth/click?${params.toString()}`;
+}
+
+export function buildWaitlistEmail(params: {
+  readonly to: string;
+  readonly from: string;
+  readonly desiredUsername?: string;
+}): AuthEmailMessage {
+  const subject = "You're on the mcpfs waitlist";
+  const handleLine = params.desiredUsername
+    ? `We saved your spot (${params.desiredUsername}.${DEFAULT_PUBLIC_DOMAIN}) and will email you as soon as new spots open up.`
+    : "We saved your spot and will email you as soon as new spots open up.";
+  const safeHandleHtml = params.desiredUsername
+    ? `<p style="margin:0 0 14px;color:#09090b;font-size:14px;">Saved username: <code style="padding:3px 7px;background:#f4f4f5;border:1px solid #e4e4e7;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;">${escapeHtml(params.desiredUsername)}.${DEFAULT_PUBLIC_DOMAIN}</code></p>`
+    : "";
+
+  const text = [
+    "Signups for mcpfs are currently closed.",
+    "",
+    handleLine,
+    "",
+    "Thanks for your interest in mcpfs.",
+  ].join("\n");
+
+  const html = `<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:32px 16px;background:#fafafa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#09090b;">
+    <span style="display:none;max-height:0;overflow:hidden;opacity:0;">Signups for mcpfs are currently closed. We saved your spot.</span>
+    <div style="max-width:440px;margin:0 auto;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px;padding:28px;">
+      <div style="margin:0 0 18px;font-size:14px;font-weight:600;letter-spacing:-0.02em;color:#09090b;">
+        <span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#188c7b;margin-right:8px;vertical-align:middle;"></span><span style="vertical-align:middle;">mcpfs</span>
+      </div>
+      <h1 style="margin:0 0 8px;font-size:19px;font-weight:600;letter-spacing:-0.02em;color:#09090b;">You're on the waitlist</h1>
+      <p style="margin:0 0 14px;color:#52525b;font-size:14px;line-height:1.5;">Signups for mcpfs are currently closed. We'll email you as soon as new spots open up.</p>
+      ${safeHandleHtml}
+      <p style="margin:20px 0 0;color:#71717a;font-size:12.5px;line-height:1.5;">If you didn't request access, you can safely ignore this email.</p>
+    </div>
+  </body>
+</html>`;
+
+  return {
+    from: { email: params.from, name: "mcpfs" },
+    to: params.to,
+    subject,
+    text,
+    html,
+  };
 }
 
 export function buildSignInEmail(params: {

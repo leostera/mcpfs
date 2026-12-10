@@ -2,14 +2,15 @@
  * The mcpfs website at mcpfs.leostera.dev: the landing page, /llms.txt (text version of the
  * site), /setup.md (agent setup instructions), and static assets.
  */
+import { trackSiteView, type SiteAnalyticsDataset } from './analytics.ts';
 import { landing } from './landing.ts';
-import { llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
+import { APP_ORIGIN, llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
 
 const HTML_HEADERS: Record<string, string> = {
   'content-type': 'text/html; charset=utf-8',
   'cache-control': 'public, max-age=300',
   'content-security-policy':
-    "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    `default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action ${APP_ORIGIN}; frame-ancestors 'none'`,
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'strict-origin-when-cross-origin',
 };
@@ -53,8 +54,36 @@ export function handle(request: Request): Response | null {
   return new Response(request.method === 'HEAD' ? null : page.body(), { headers: page.headers });
 }
 
+function extractSiteAnalytics(env: unknown): SiteAnalyticsDataset | undefined {
+  if (typeof env !== 'object' || env === null || !('ANALYTICS' in env)) {
+    return undefined;
+  }
+  const candidate = env.ANALYTICS;
+  if (
+    typeof candidate === 'object' &&
+    candidate !== null &&
+    'writeDataPoint' in candidate &&
+    typeof candidate.writeDataPoint === 'function'
+  ) {
+    const writeFn = candidate.writeDataPoint;
+    return {
+      writeDataPoint(event) {
+        Reflect.apply(writeFn, candidate, [event]);
+      },
+    };
+  }
+  return undefined;
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
+    const { pathname } = new URL(request.url);
+    if (
+      request.method === 'GET' &&
+      (pathname === '/' || pathname === '/llms.txt' || pathname === '/setup.md' || pathname === '/install.sh')
+    ) {
+      trackSiteView(extractSiteAnalytics(env), pathname);
+    }
     return handle(request) ?? env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

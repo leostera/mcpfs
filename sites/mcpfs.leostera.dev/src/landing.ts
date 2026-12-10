@@ -1,6 +1,6 @@
 import { comparisonTable, renderFileExplorer, renderFolders, renderRuntimes, renderSafetyList } from './comparison.ts';
 import { esc } from './html.ts';
-import { AUTHOR_URL, NPM_PACKAGE, NPM_URL, onboardPrompt, ORG_URL, ORIGIN, REPO_URL, SETUP_GUIDE_URL } from './onboarding.ts';
+import { APP_ORIGIN, AUTHOR_URL, NPM_PACKAGE, NPM_URL, onboardPrompt, ORG_URL, ORIGIN, REPO_URL, SETUP_GUIDE_URL } from './onboarding.ts';
 import { paint, SESSIONS } from './sessions.ts';
 
 const AGENTS = ['pi', 'claude', 'codex', 'opencode'] as const;
@@ -93,6 +93,14 @@ export function landing(): string {
   <h1 id="title">mcpfs</h1>
   <p class="tagline">self-hostable mcpfs for all your agents</p>
   <p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>
+  <form class="claim-form" action="${APP_ORIGIN}/auth/login" method="GET">
+    <label class="claim-field" for="claim-username">
+      <span class="sr-only">Claim your username</span>
+      <input id="claim-username" name="username" type="text" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="your-name">
+      <span class="claim-suffix" aria-hidden="true">.mcpfs.xyz</span>
+    </label>
+    <button class="claim-submit" type="submit">Claim username</button>
+  </form>
   <div class="onboard-action">
     <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Setup prompt copied">
       <span>Onboard your agent</span><span class="marks">${marks}</span>
