@@ -347,7 +347,10 @@ describe("McpHttpClient", () => {
               : String(b),
         );
         if (upper.startsWith("SELECT") || upper.includes("RETURNING")) {
-          const rows: T[] = JSON.parse(JSON.stringify(stmt.all(...params)));
+          const rows: T[] = [];
+          for (const r of stmt.all(...params)) {
+            rows.push(Object.assign(Object.create(null), r));
+          }
           return { toArray: () => rows };
         }
         stmt.run(...params);
