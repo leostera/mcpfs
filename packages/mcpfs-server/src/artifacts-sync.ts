@@ -22,7 +22,7 @@ export interface MintedRepoToken {
   readonly expiresAt: string;
 }
 
-const MAX_PUSH_ATTEMPTS = 2;
+const MAX_PUSH_ATTEMPTS = 6;
 const GIT_AUTHOR = {
   name: "mcpfs",
   email: "mcpfs@cloudflare.local",
@@ -169,6 +169,8 @@ async function runPushAttempt(params: {
     });
   } catch (err) {
     if (attempt < MAX_PUSH_ATTEMPTS && isNonFastForwardError(err)) {
+      const backoffMs = Math.min(250, 20 * attempt + Math.floor(Math.random() * 25));
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
       return runPushAttempt({
         ...params,
         isFresh: false,
@@ -304,8 +306,16 @@ export async function hasStagedTreeDiff(fs: MemoryFS, dir: string): Promise<bool
 }
 
 function isNonFastForwardError(err: unknown): boolean {
+  if (
+    isRecord(err) &&
+    (err.code === "PushRejectedError" || err.code === "UpdateBranchError")
+  ) {
+    return true;
+  }
   const msg = formatGitError(err);
-  return /PushRejectedError|non-fast-forward|fetch first|rejected|cannot lock ref|not-fast-forward/i.test(msg);
+  return /PushRejectedError|UpdateBranchError|non-fast-forward|fetch first|rejected|cannot lock ref|not-fast-forward|incorrect old value|one or more branches were not updated/i.test(
+    msg,
+  );
 }
 
 function isRepoNotFoundError(err: unknown): boolean {
@@ -320,11 +330,12 @@ function isRepoAlreadyExistsError(err: unknown): boolean {
 
 function formatGitError(err: unknown): string {
   const base = err instanceof Error ? err.message : String(err);
+  const code = isRecord(err) && typeof err.code === "string" && err.code ? `${err.code}: ` : "";
   if (isRecord(err) && isRecord(err.data) && Array.isArray(err.data.errors)) {
     const inner = err.data.errors.map((e) => String(e)).join("; ");
-    return `${base} [${inner}]`;
+    return `${code}${base} [${inner}]`;
   }
-  return base;
+  return `${code}${base}`;
 }
 
 export async function ensureArtifactsRepo(

@@ -237,6 +237,7 @@ export interface RepoFileReadResponse {
   readonly isBinary: boolean;
   readonly content: string | null;
   readonly commit: string | null;
+  readonly sha256?: string;
 }
 
 export interface RepoFileWriteResponse {
@@ -244,6 +245,7 @@ export interface RepoFileWriteResponse {
   readonly size: number;
   readonly commit: string;
   readonly changed: boolean;
+  readonly sha256?: string;
 }
 
 export interface RepoFileDeleteResponse {

@@ -26,6 +26,7 @@ import {
   parseServerUpsertInput,
 } from "../types.js";
 import {
+  isSessionScoped,
   isWorkspaceAllowed,
   parseUpdateSessionScopeInput,
 } from "../auth.js";
@@ -190,11 +191,26 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       action: "bootstrap",
       clientKind: "cli",
     });
-    if (auth.allowedServers !== undefined || auth.allowedWorkspaces !== undefined) {
+    if (
+      isSessionScoped(auth) ||
+      auth.allowedServers !== undefined ||
+      auth.allowedSkills !== undefined ||
+      auth.allowedWorkspaces !== undefined
+    ) {
       const allowedServers =
         auth.allowedServers !== undefined ? new Set(auth.allowedServers) : null;
       return Response.json({
         ...payload,
+        ...(auth.allowedSkills !== undefined
+          ? {
+              // Git tokens grant repo-wide write access to u-*-skills; never hand out
+              // an unscoped skills Git token when allowedSkills restricts this session.
+              skillsRepo: {
+                ...payload.skillsRepo,
+                token: "",
+              },
+            }
+          : {}),
         ...(allowedServers
           ? { servers: payload.servers.filter((srv) => allowedServers.has(srv.name)) }
           : {}),

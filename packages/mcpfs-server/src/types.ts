@@ -900,6 +900,8 @@ const RepoFileWriteBodySchema = z.object({
   path: z.string().min(1).max(512),
   content: z.string().max(524_288),
   message: z.string().max(240).optional(),
+  ifMatch: z.string().min(1).max(128).optional(),
+  ifNoneMatch: z.literal("*").optional(),
 });
 
 const MAX_REPO_PATH_LENGTH = 512;
@@ -992,10 +994,20 @@ export function parseRepoFileWriteInput(rawBody: unknown): RepoFileWriteInput {
     throw new HttpError(400, "Invalid file write payload");
   }
   const trimmedMessage = checked.data.message?.trim();
+  const trimmedIfMatch = checked.data.ifMatch?.trim();
+  if (trimmedIfMatch && checked.data.ifNoneMatch) {
+    throw new HttpError(400, "Cannot specify both 'ifMatch' and 'ifNoneMatch'");
+  }
+  const precondition: RepoWritePrecondition | undefined = trimmedIfMatch
+    ? { mode: "if_match", expectedRevision: trimmedIfMatch }
+    : checked.data.ifNoneMatch
+      ? { mode: "if_none_match" }
+      : undefined;
   return {
     path: checked.data.path,
     content: checked.data.content,
     ...(trimmedMessage ? { message: trimmedMessage } : {}),
+    ...(precondition ? { precondition } : {}),
   };
 }
 

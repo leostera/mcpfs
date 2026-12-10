@@ -49,6 +49,7 @@ interface EditorBuffer {
   readonly loading: boolean;
   readonly isBinary: boolean;
   readonly size: number;
+  readonly sha256?: string;
 }
 
 type CreateModalKind = "file" | "folder";
@@ -147,6 +148,7 @@ export function WorkspaceIdePage({
             loading: false,
             isBinary: res.isBinary,
             size: res.size,
+            ...(res.sha256 ? { sha256: res.sha256 } : {}),
           },
         }));
       } catch (err) {
@@ -257,6 +259,7 @@ export function WorkspaceIdePage({
           path: activePath,
           content: savedContent,
           ...(msg ? { message: msg } : {}),
+          ...(activeBuffer.sha256 ? { ifMatch: `sha256:${activeBuffer.sha256}` } : {}),
         },
       );
       setBuffers((prev) => {
@@ -264,7 +267,11 @@ export function WorkspaceIdePage({
         if (!cur) return prev;
         return {
           ...prev,
-          [activePath]: { ...cur, saved: savedContent },
+          [activePath]: {
+            ...cur,
+            saved: savedContent,
+            ...(res.sha256 ? { sha256: res.sha256 } : {}),
+          },
         };
       });
       setCommitMessage("");

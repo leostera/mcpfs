@@ -266,6 +266,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     readonly locks: {
       readonly sync: AsyncMutex;
       readonly repoInit: AsyncMutex;
+      readonly workspace: AsyncMutex;
+      readonly repoWrites: Map<string, AsyncMutex>;
       readonly session: AsyncMutex;
       readonly audit: AsyncMutex;
     };
@@ -366,6 +368,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       locks: {
         sync: new AsyncMutex(),
         repoInit: new AsyncMutex(),
+        workspace: new AsyncMutex(),
+        repoWrites: new Map<string, AsyncMutex>(),
         session: new AsyncMutex(),
         audit: new AsyncMutex(),
       },
@@ -1520,6 +1524,15 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     });
   }
 
+  private getRepoWriteLock(key: string): AsyncMutex {
+    let lock = this.runtime.locks.repoWrites.get(key);
+    if (!lock) {
+      lock = new AsyncMutex();
+      this.runtime.locks.repoWrites.set(key, lock);
+    }
+    return lock;
+  }
+
   async ensureWorkspace(
     userId: string,
     rawName: string,
@@ -1532,6 +1545,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         rawName,
         tokenTtlSeconds: ARTIFACTS_TOKEN_TTL_SECONDS,
         ensureMeta: ensureAccountMetaRow,
+        workspaceLock: this.runtime.locks.workspace,
       });
       if (result.created) {
         emitAccountEventNow(this.ctx, { type: "workspace.changed", topic: "workspaces", at: new Date().toISOString(), workspace: result.name, effect: "created" });
@@ -1542,7 +1556,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
   async deleteWorkspace(rawName: string): Promise<DoResult<{ deleted: true }>> {
     return captureDoResult(async () => {
-      const { name, repo } = await deleteWorkspaceRepo({ sql: this.ctx.storage.sql, artifacts: this.env.ARTIFACTS, rawName });
+      const { name, repo } = await deleteWorkspaceRepo({
+        sql: this.ctx.storage.sql,
+        artifacts: this.env.ARTIFACTS,
+        rawName,
+        workspaceLock: this.runtime.locks.workspace,
+      });
+      this.runtime.locks.repoWrites.delete(`ws:${name}`);
       getDoReadTokenCache(this.ctx).invalidate(repo);
       deleteRepoSummaryFromSql(this.ctx.storage.sql, repo);
       emitAccountEventNow(this.ctx, { type: "workspace.changed", topic: "workspaces", at: new Date().toISOString(), workspace: name, effect: "deleted" });
@@ -1550,13 +1570,18 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     });
   }
 
-  async repoFiles(userId: string, action: RepoFileAction, selfOrigin: string): Promise<DoResult<RepoFileActionResult>> {
+  async repoFiles(
+    userId: string,
+    action: RepoFileAction,
+    selfOrigin: string,
+  ): Promise<DoResult<RepoFileActionResult>> {
+    const repoLockKey = action.scope === "skills" ? "skills" : `ws:${action.workspace}`;
     const res = await captureDoResult(() =>
       executeAccountRepoFileAction({
         storage: this.ctx.storage,
         env: this.env,
         repoInitLock: this.runtime.locks.repoInit,
-        repoWriteLock: this.runtime.locks.sync,
+        repoWriteLock: this.getRepoWriteLock(repoLockKey),
         userId,
         action,
         selfOrigin,

@@ -291,10 +291,12 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     setSaving(true);
     setEditorError(null);
     try {
+      const expectedSha = activeFile?.path === path ? activeFile.sha256 : undefined;
       const res = await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
         path,
         content,
         ...(message ? { message } : {}),
+        ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
       });
       await loadSkills(path);
       await loadFile(path);

@@ -49,7 +49,7 @@ const MAX_TEXT_FILE_BYTES = 512 * 1024;
 const MAX_BINARY_WRITE_BYTES = 1024 * 1024;
 const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
 const MAX_COMMIT_LOG = 15;
-const MAX_PUSH_ATTEMPTS = 2;
+const MAX_PUSH_ATTEMPTS = 6;
 
 const GIT_AUTHOR = {
   name: "mcpfs",
@@ -328,16 +328,23 @@ function isBinaryBytes(bytes: Uint8Array): boolean {
 
 function formatGitError(err: unknown): string {
   const base = err instanceof Error ? err.message : String(err);
+  const code = isRecord(err) && typeof err.code === "string" && err.code ? `${err.code}: ` : "";
   if (isRecord(err) && isRecord(err.data) && Array.isArray(err.data.errors)) {
     const inner = err.data.errors.map((e) => String(e)).join("; ");
-    return `${base} [${inner}]`;
+    return `${code}${base} [${inner}]`;
   }
-  return base;
+  return `${code}${base}`;
 }
 
 function isNonFastForwardError(err: unknown): boolean {
+  if (
+    isRecord(err) &&
+    (err.code === "PushRejectedError" || err.code === "UpdateBranchError")
+  ) {
+    return true;
+  }
   const msg = formatGitError(err);
-  return /PushRejectedError|non-fast-forward|fetch first|rejected|cannot lock ref|not-fast-forward/i.test(
+  return /PushRejectedError|UpdateBranchError|non-fast-forward|fetch first|rejected|cannot lock ref|not-fast-forward|incorrect old value|one or more branches were not updated/i.test(
     msg,
   );
 }
@@ -859,6 +866,7 @@ async function runWriteAttempt(params: {
     artifacts: params.artifacts,
     repoName: params.repoName,
     scope: "write",
+    depth: 1,
   });
 
   const allFiles = fs.listWorkingFiles(dir);
@@ -869,10 +877,16 @@ async function runWriteAttempt(params: {
 
   let existingBytes: Uint8Array | null = null;
   let existingSha256: string | null = null;
+  let existingMode = 0o100644;
   if (headCommit && allFiles.includes(params.relPath)) {
     try {
-      existingBytes = await readBinaryFile(fs, `${dir}/${params.relPath}`);
+      const [readBytes, st] = await Promise.all([
+        readBinaryFile(fs, `${dir}/${params.relPath}`),
+        fs.stat(`${dir}/${params.relPath}`),
+      ]);
+      existingBytes = readBytes;
       existingSha256 = await sha256HexBytes(existingBytes);
+      existingMode = (st.mode & 0o111) !== 0 ? 0o100755 : 0o100644;
     } catch {
       existingBytes = null;
       existingSha256 = null;
@@ -922,7 +936,7 @@ async function runWriteAttempt(params: {
     };
   }
 
-  await fs.writeFile(`${dir}/${params.relPath}`, params.bytes, { mode: 0o100644 });
+  await fs.writeFile(`${dir}/${params.relPath}`, params.bytes, { mode: existingMode });
   await git.add({ fs, dir, filepath: params.relPath });
   const nowIso = new Date().toISOString();
   const commit = await git.commit({
@@ -943,6 +957,8 @@ async function runWriteAttempt(params: {
     });
   } catch (err) {
     if (params.attempt < MAX_PUSH_ATTEMPTS && isNonFastForwardError(err)) {
+      const backoffMs = Math.min(250, 20 * params.attempt + Math.floor(Math.random() * 25));
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
       return runWriteAttempt({ ...params, attempt: params.attempt + 1 });
     }
     throw new HttpError(502, `Failed to push ${params.repoName}: ${formatGitError(err)}`);
@@ -981,6 +997,7 @@ export async function deleteArtifactsRepoPath(params: {
   precondition?: RepoDeletePrecondition;
   cache?: ArtifactsCacheContext;
 }): Promise<RepoFileDeleteResult> {
+  const isExplicitDir = params.rawPath.trim().endsWith("/");
   const relPath = normalizeRepoRelativePath(params.rawPath, {
     allowTrailingSlash: params.precondition === undefined,
   });
@@ -988,6 +1005,7 @@ export async function deleteArtifactsRepoPath(params: {
     artifacts: params.artifacts,
     repoName: params.repoName,
     relPath,
+    isExplicitDir,
     message: params.message?.trim() || `Delete ${relPath}`,
     ...(params.precondition ? { precondition: params.precondition } : {}),
     ...(params.cache ? { cache: params.cache } : {}),
@@ -999,6 +1017,7 @@ async function runDeleteAttempt(params: {
   artifacts: Artifacts;
   repoName: string;
   relPath: string;
+  isExplicitDir: boolean;
   message: string;
   precondition?: RepoDeletePrecondition;
   cache?: ArtifactsCacheContext;
@@ -1008,6 +1027,7 @@ async function runDeleteAttempt(params: {
     artifacts: params.artifacts,
     repoName: params.repoName,
     scope: "write",
+    depth: 1,
   });
 
   const allFiles = fs.listWorkingFiles(dir);
@@ -1042,7 +1062,9 @@ async function runDeleteAttempt(params: {
     }
     targets = [params.relPath];
   } else {
-    targets = allFiles.filter((p) => p === params.relPath || p.startsWith(folderPrefix));
+    targets = params.isExplicitDir
+      ? allFiles.filter((p) => p.startsWith(folderPrefix))
+      : allFiles.filter((p) => p === params.relPath || p.startsWith(folderPrefix));
     if (targets.length === 0) {
       throw new HttpError(404, `Path "${params.relPath}" not found`, undefined, "file_not_found");
     }
@@ -1076,6 +1098,8 @@ async function runDeleteAttempt(params: {
     });
   } catch (err) {
     if (params.attempt < MAX_PUSH_ATTEMPTS && isNonFastForwardError(err)) {
+      const backoffMs = Math.min(250, 20 * params.attempt + Math.floor(Math.random() * 25));
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
       return runDeleteAttempt({ ...params, attempt: params.attempt + 1 });
     }
     throw new HttpError(502, `Failed to push ${params.repoName}: ${formatGitError(err)}`);
