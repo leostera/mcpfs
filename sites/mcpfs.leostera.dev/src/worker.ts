@@ -5,6 +5,7 @@
 import { trackSiteView, type SiteAnalyticsDataset } from './analytics.ts';
 import { landing } from './landing.ts';
 import { APP_ORIGIN, llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
+import { privacyPage } from './privacy.ts';
 
 const HTML_HEADERS: Record<string, string> = {
   'content-type': 'text/html; charset=utf-8',
@@ -34,6 +35,7 @@ interface PageSpec {
 
 const PAGES: Record<string, PageSpec> = {
   '/': { body: landing, headers: HTML_HEADERS },
+  '/privacy': { body: privacyPage, headers: HTML_HEADERS },
   '/llms.txt': { body: () => llmsTxt, headers: TEXT_HEADERS },
 };
 
@@ -80,7 +82,7 @@ export default {
     const { pathname } = new URL(request.url);
     if (
       request.method === 'GET' &&
-      (pathname === '/' || pathname === '/llms.txt' || pathname === '/setup.md' || pathname === '/install.sh')
+      (pathname === '/' || pathname === '/privacy' || pathname === '/llms.txt' || pathname === '/setup.md' || pathname === '/install.sh')
     ) {
       trackSiteView(extractSiteAnalytics(env), pathname);
     }

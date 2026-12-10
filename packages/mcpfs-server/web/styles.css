@@ -1937,7 +1937,7 @@ body,
 
 .login-card {
   width: 100%;
-  max-width: 400px;
+  max-width: 460px;
   padding: 26px;
   border-radius: 12px;
   border: 1px solid var(--hair);
@@ -2034,24 +2034,88 @@ body,
   color: var(--err, #dc2626);
 }
 
+.claim-inline-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.claim-inline-row .domain-input-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.claim-inline-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 0 16px;
+  height: 40px;
+}
+
 .domain-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 36px;
-  padding: 0 10px;
+  height: 40px;
+  padding: 0 2px 0 12px;
   border: 0;
   background: transparent;
   color: var(--ink);
   font-size: 13.5px;
+  text-align: right;
   outline: none;
 }
 
 .domain-suffix {
-  padding: 0 10px 0 2px;
+  padding: 0 12px 0 0;
   color: var(--ink-3);
-  font-size: 12.5px;
+  font-size: 13.5px;
   white-space: nowrap;
   user-select: none;
+}
+
+.login-footer-privacy {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hair);
+  text-align: center;
+  font-size: 12px;
+}
+
+.login-footer-privacy a {
+  color: var(--ink-3);
+  text-decoration: none;
+}
+
+.login-footer-privacy a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.settings-row-delete {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.settings-delete-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-delete-input {
+  width: 170px;
+  height: 30px;
+  font-size: 12.5px;
+}
+
+@media (max-width: 480px) {
+  .claim-inline-row {
+    flex-direction: column;
+  }
+  .claim-inline-btn {
+    width: 100%;
+  }
 }
 
 .login-actions {

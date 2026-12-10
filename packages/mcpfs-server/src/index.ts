@@ -18,8 +18,10 @@ import {
 import { trackEvent, type AnalyticsDatasetLike } from "./account/identity/analytics.js";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
+  applyThemeCookieToHtml,
   parseAccountHintCookie,
   resolveAccountWebOrigin,
+  THEME_COOKIE_NAME,
 } from "./account/web-auth.js";
 import {
   DEFAULT_PUBLIC_DOMAIN,
@@ -29,6 +31,7 @@ import {
   type EmailSender,
 } from "./email-auth.js";
 import { FAVICON_SVG } from "./routes/favicon.js";
+import { renderPrivacyHtml } from "./routes/privacy.js";
 import { SETUP_GUIDE_MD } from "./routes/setup-guide.js";
 import { handleFixtureMcp, handleFixtureOAuth } from "./account/mcp/fixture-mcp.js";
 import { McpRpcError } from "./mcp-client.js";
@@ -104,6 +107,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/health": ["GET"],
   "/favicon.svg": ["GET"],
   "/setup.md": ["GET", "HEAD"],
+  "/privacy": ["GET", "HEAD"],
+  "/privacy/": ["GET", "HEAD"],
   "/mcp": ["GET", "POST", "DELETE", "OPTIONS"],
   "/.well-known/oauth-protected-resource": ["GET", "OPTIONS"],
   "/.well-known/oauth-protected-resource/mcp": ["GET", "OPTIONS"],
@@ -168,6 +173,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/workspaces": ["GET"],
   "/api/sessions": ["GET", "DELETE"],
   "/api/sessions/revoke-others": ["POST"],
+  "/api/account": ["DELETE"],
+  "/api/account/export": ["GET"],
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
@@ -365,6 +372,27 @@ function buildHonoApp(
       }),
     });
   });
+
+  const handlePrivacyPage = (c: { req: { method: string; raw: Request } }) => {
+    if (c.req.method === "GET") {
+      trackEvent(options?.analytics, { event: "site_view", route: "/privacy" });
+    }
+    const html = applyThemeCookieToHtml(
+      renderPrivacyHtml(),
+      readCookieValue(c.req.raw.headers.get("Cookie"), THEME_COOKIE_NAME),
+    );
+    return new Response(c.req.method === "HEAD" ? null : html, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "public, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
+      },
+    });
+  };
+  app.on(["GET", "HEAD"], "/privacy", handlePrivacyPage);
+  app.on(["GET", "HEAD"], "/privacy/", handlePrivacyPage);
 
   app.get("/", async (c) => {
     const url = c.get("reqUrl");

@@ -471,6 +471,18 @@ export class Identity extends DurableObject<McpfsDurableEnv> {
     return this.readState()?.username ?? null;
   }
 
+  async deleteIdentity(): Promise<DoResult<{ readonly deleted: true }>> {
+    return this.authLock.runExclusive(async () => {
+      try {
+        await this.ctx.storage.deleteAlarm();
+        await this.ctx.storage.deleteAll();
+        return { ok: true, value: { deleted: true } };
+      } catch (err) {
+        return toDoError(err);
+      }
+    });
+  }
+
   private earliestPendingExpiry(): number | null {
     const ch = this.ctx.storage.sql
       .exec<{ expires_at_ms: number }>("SELECT expires_at_ms FROM auth_challenge WHERE id = 1")

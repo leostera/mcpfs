@@ -599,5 +599,115 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     return Response.json(result, { headers });
   });
 
+  app.get("/api/account/export", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    if (!auth.stub.ownership) {
+      throw new HttpError(501, "Account data export is unavailable");
+    }
+    const privacyRes = unwrapDoResult(
+      await auth.stub.ownership({ type: "export_data", username: auth.userId }),
+    );
+    if (privacyRes.type !== "export_data") {
+      throw new HttpError(500, "Unexpected account export result");
+    }
+    const exported = privacyRes.data;
+    trackEvent(options?.analytics, {
+      event: "feature_use",
+      feature: "account_export",
+      kind: auth.authMode,
+      status: "ok",
+    });
+    const filename = `mcpfs-account-${auth.userId}-export.json`;
+    return new Response(JSON.stringify(exported, null, 2), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
+
+  app.delete("/api/account", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const options = c.get("runtimeOptions");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    const body = await readJsonBody(c.req.raw);
+    const confirmRaw =
+      typeof body === "object" &&
+      body !== null &&
+      "confirmUsername" in body &&
+      typeof body.confirmUsername === "string"
+        ? body.confirmUsername.trim().replace(/^@/, "").toLowerCase()
+        : "";
+    if (confirmRaw !== auth.userId.toLowerCase()) {
+      throw new HttpError(
+        400,
+        `Confirmation required: pass confirmUsername matching "${auth.userId}"`,
+      );
+    }
+    if (!auth.stub.ownership) {
+      throw new HttpError(501, "Account deletion is unavailable");
+    }
+    const deleteRes = unwrapDoResult(
+      await auth.stub.ownership({ type: "delete_account", username: auth.userId }),
+    );
+    if (deleteRes.type !== "delete_account") {
+      throw new HttpError(500, "Unexpected account delete result");
+    }
+    const deleted = deleteRes.result;
+    if (deleted.email) {
+      if (options?.resolveIdentityStub) {
+        const identityStub = options.resolveIdentityStub(deleted.email);
+        if (identityStub.deleteIdentity) {
+          await identityStub.deleteIdentity().catch(() => undefined);
+        }
+      }
+      if (options?.resolveSignupGateStub) {
+        await options.resolveSignupGateStub().deleteLead(deleted.email).catch(() => undefined);
+      }
+    }
+    trackEvent(options?.analytics, {
+      event: "feature_use",
+      feature: "account_delete",
+      kind: auth.authMode,
+      status: "ok",
+    });
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    if (auth.authMode === "web-cookie") {
+      appendClearWebSessionCookies(headers, {
+        hostname: url.hostname,
+        isHttps: url.protocol === "https:",
+      });
+    }
+    return Response.json(
+      {
+        deleted: true,
+        username: deleted.username,
+        reposDeleted: deleted.reposDeleted,
+      },
+      { headers },
+    );
+  });
+
   return app;
 }

@@ -583,7 +583,8 @@ export function buildWaitlistEmail(params: {
     "",
     handleLine,
     "",
-    "Thanks for your interest in mcpfs.",
+    "To remove your email from the waitlist at any time, reply to this email or write to leandro@ostera.io.",
+    `Privacy policy: https://${DEFAULT_PUBLIC_DOMAIN}/privacy`,
   ].join("\n");
 
   const html = `<!doctype html>
@@ -597,7 +598,7 @@ export function buildWaitlistEmail(params: {
       <h1 style="margin:0 0 8px;font-size:19px;font-weight:600;letter-spacing:-0.02em;color:#09090b;">You're on the waitlist</h1>
       <p style="margin:0 0 14px;color:#52525b;font-size:14px;line-height:1.5;">Signups for mcpfs are currently closed. We'll email you as soon as new spots open up.</p>
       ${safeHandleHtml}
-      <p style="margin:20px 0 0;color:#71717a;font-size:12.5px;line-height:1.5;">If you didn't request access, you can safely ignore this email.</p>
+      <p style="margin:20px 0 0;color:#71717a;font-size:12.5px;line-height:1.5;">To remove your email from the waitlist at any time, reply to this email or write to leandro@ostera.io. <a href="https://${DEFAULT_PUBLIC_DOMAIN}/privacy" style="color:#52525b;">Privacy policy</a>.</p>
     </div>
   </body>
 </html>`;

@@ -147,20 +147,21 @@ code { font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace; 
   flex: 1 1 auto;
   min-width: 0;
   height: 44px;
-  padding: 0 10px 0 14px;
+  padding: 0 2px 0 14px;
   border: 0;
   background: transparent;
   color: var(--ink);
   font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
   font-size: 14px;
+  text-align: right;
   outline: none;
 }
 .claim-field input::placeholder { color: var(--ink-3); }
 .claim-suffix {
   flex: 0 0 auto;
-  padding: 0 12px 0 2px;
+  padding: 0 14px 0 0;
   font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
-  font-size: 13.5px;
+  font-size: 14px;
   color: var(--ink-3);
   user-select: none;
 }
@@ -970,6 +971,41 @@ footer a {
   text-decoration: none;
 }
 footer a:hover { text-decoration: underline; }
+
+.privacy-page { max-width: 720px; }
+.privacy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 28px 0 18px;
+  border-bottom: 1px solid var(--hair);
+  margin-bottom: 28px;
+}
+.privacy-brand {
+  font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
+  font-weight: 700;
+  font-size: 16px;
+  color: var(--ink);
+  text-decoration: none;
+}
+.privacy-nav { display: flex; gap: 16px; font-size: 14px; }
+.privacy-nav a { color: var(--ink-2); text-decoration: none; }
+.privacy-nav a:hover { color: var(--ink); text-decoration: underline; }
+.privacy-body h1 { font-size: 32px; line-height: 1.18; margin: 0 0 8px; }
+.privacy-meta { color: var(--ink-3); font-size: 13px; margin: 0 0 22px; }
+.privacy-callout {
+  background: var(--card);
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin: 0 0 22px;
+  font-size: 14px;
+}
+.privacy-body h2 { font-size: 17px; margin: 26px 0 8px; }
+.privacy-body p { margin: 0 0 12px; color: var(--ink-2); }
+.privacy-body ul { margin: 0 0 14px; padding-left: 20px; color: var(--ink-2); }
+.privacy-body li { margin: 6px 0; }
 
 @media (pointer: coarse) {
   .finder-jump,

@@ -3,11 +3,15 @@ import {
   ArrowRightIcon,
   CheckIcon,
   CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  FileTextIcon,
   KeyRoundIcon,
   LogOutIcon,
   PaletteIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
+  Trash2Icon,
   UserIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -47,6 +51,10 @@ export function SettingsPage({
   const [revokingOthers, setRevokingOthers] = useState(false);
   const [confirmSignOutAll, setConfirmSignOutAll] = useState(false);
   const [signingOutAll, setSigningOutAll] = useState(false);
+  const [exportingData, setExportingData] = useState(false);
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadProviders = useCallback(async () => {
@@ -143,6 +151,52 @@ export function SettingsPage({
       }
       setError(err instanceof Error ? err.message : "Failed to revoke all sessions");
       setSigningOutAll(false);
+    }
+  };
+
+  const handleExportData = async () => {
+    setExportingData(true);
+    setError(null);
+    try {
+      const data = await apiRequest<unknown>("GET", "/api/account/export");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const href = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = `mcpfs-account-${me.username}-export.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+      onNotify("Account data exported");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to export account data");
+    } finally {
+      setExportingData(false);
+    }
+  };
+
+  const deleteMatchesUsername =
+    deleteConfirmText.trim().replace(/^@/, "").toLowerCase() === me.username.toLowerCase();
+
+  const handleDeleteAccount = async () => {
+    if (!deleteMatchesUsername) return;
+    setDeletingAccount(true);
+    setError(null);
+    try {
+      await apiRequest("DELETE", "/api/account", { confirmUsername: me.username });
+      onSignedOut();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to delete account");
+      setDeletingAccount(false);
     }
   };
 
@@ -399,6 +453,42 @@ export function SettingsPage({
         </div>
       </section>
 
+      <section className="settings-card" aria-labelledby="settings-privacy-heading">
+        <div className="settings-card-head">
+          <FileTextIcon size={15} aria-hidden="true" />
+          <h2 id="settings-privacy-heading" className="settings-card-title">
+            Data &amp; privacy
+          </h2>
+        </div>
+
+        <div className="settings-rows">
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">Export my data</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={exportingData}
+              onClick={() => void handleExportData()}
+            >
+              <DownloadIcon size={13} aria-hidden="true" />
+              <span>{exportingData ? "Exporting…" : "Download JSON"}</span>
+            </button>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">Privacy policy</span>
+            </div>
+            <a href="/privacy" className="btn btn-sm">
+              <span>View /privacy</span>
+              <ExternalLinkIcon size={13} aria-hidden="true" />
+            </a>
+          </div>
+        </div>
+      </section>
+
       <section
         className="settings-card settings-danger-card"
         aria-labelledby="settings-danger-heading"
@@ -442,6 +532,55 @@ export function SettingsPage({
               >
                 <LogOutIcon size={13} aria-hidden="true" />
                 <span>Sign out everywhere</span>
+              </button>
+            )}
+          </div>
+
+          <div className="settings-row settings-row-delete">
+            <div className="settings-row-info">
+              <span className="settings-label">Delete my account</span>
+            </div>
+            {confirmDeleteAccount ? (
+              <div className="settings-delete-confirm">
+                <input
+                  type="text"
+                  className="field-input mono settings-delete-input"
+                  aria-label={`Type ${me.username} to confirm account deletion`}
+                  placeholder={`Type ${me.username}`}
+                  value={deleteConfirmText}
+                  disabled={deletingAccount}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                />
+                <div className="repo-delete-confirm">
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={!deleteMatchesUsername || deletingAccount}
+                    onClick={() => void handleDeleteAccount()}
+                  >
+                    {deletingAccount ? "Deleting…" : "Confirm delete"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={deletingAccount}
+                    onClick={() => {
+                      setConfirmDeleteAccount(false);
+                      setDeleteConfirmText("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => setConfirmDeleteAccount(true)}
+              >
+                <Trash2Icon size={13} aria-hidden="true" />
+                <span>Delete my account</span>
               </button>
             )}
           </div>

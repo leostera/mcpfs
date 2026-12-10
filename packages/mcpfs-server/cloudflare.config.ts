@@ -31,6 +31,7 @@ export default defineConfig(({ mode }) => {
           "/health",
           "/favicon.svg",
           "/setup.md",
+          "/privacy",
           "/_fixture/*",
         ],
       },

@@ -14,8 +14,8 @@ import type {
 import type {
   AccountOwnerProfile,
   AccountOwnershipAction,
-  AccountOwnershipActionResult,
 } from "./ownership.js";
+import type { AccountLifecycleActionResult } from "./privacy-data.js";
 
 export type IdentityStub = Pick<
   Identity,
@@ -25,10 +25,12 @@ export type IdentityStub = Pick<
   | "finishUsernameClaim"
   | "clearPendingUsername"
   | "getLinkedUsername"
->;
+> & {
+  readonly deleteIdentity?: Identity["deleteIdentity"];
+};
 
 export interface AccountOwnershipStub {
-  ownership(action: AccountOwnershipAction): Promise<DoResult<AccountOwnershipActionResult>>;
+  ownership(action: AccountOwnershipAction): Promise<DoResult<AccountLifecycleActionResult>>;
 }
 
 export const IDENTITY_EMAIL_KEY_PREFIX = "mcpfs:email:";

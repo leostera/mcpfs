@@ -65,7 +65,7 @@ import {
   WS_PING_TEXT,
   WS_PONG_TEXT,
 } from "./account/mcp/ws-events-hub.js";
-import { ensureAccountOwnerSchema, executeAccountOwnershipAction, type AccountOwnershipAction, type AccountOwnershipActionResult } from "./account/identity/ownership.js";
+import { ensureAccountOwnerSchema } from "./account/identity/ownership.js";
 import { executeAccountProviderAction } from "./account/providers.js";
 import { enrichWorkspacesWithSummaries, executeAccountRepoFileAction } from "./account/repo-files.js";
 import { generateOAuthAuthCode, hashOAuthAuthCode, OAUTH_CODE_TTL_MS } from "./account/mcp-oauth-as.js";
@@ -138,6 +138,11 @@ import {
   WEB_HANDOFF_TTL_MS,
   WEB_SESSION_TTL_SECONDS,
 } from "./account/web-auth.js";
+import {
+  dispatchAccountLifecycleAction,
+  type AccountLifecycleAction,
+  type AccountLifecycleActionResult,
+} from "./account/identity/privacy-data.js";
 import {
   mintRepoToken,
   pushProjectionToArtifacts,
@@ -1971,8 +1976,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     return record;
   }
 
-  async ownership(action: AccountOwnershipAction): Promise<DoResult<AccountOwnershipActionResult>> {
-    return captureDoResult(async () => executeAccountOwnershipAction(this.ctx.storage.sql, action));
+  async ownership(action: AccountLifecycleAction): Promise<DoResult<AccountLifecycleActionResult>> {
+    return dispatchAccountLifecycleAction({
+      ctx: this.ctx,
+      artifacts: this.env.ARTIFACTS,
+      syncLock: this.runtime.locks.sync,
+      action,
+    });
   }
 }
 

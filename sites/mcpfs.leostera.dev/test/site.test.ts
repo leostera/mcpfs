@@ -129,6 +129,7 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
     expect(page).toContain(esc(row.capability));
   }
 
+  expect(page).toContain('href="/privacy"');
   expect(page).toContain('Your tools on disk, your secrets in the cloud');
   expect(page).not.toContain('Schemas for agents, secrets for humans');
   expect(page).not.toContain('mcpfs refresh');
@@ -151,7 +152,21 @@ test('site.css declares @layer ui-sdk, transitions-polish motion tokens, prefers
   expect(css).toContain('--blur-small: 2px');
   expect(css).toContain('prefers-reduced-motion: reduce');
   expect(css).toContain('.table-wrap { position: relative; max-width: 100%; overflow-x: auto; }');
+  expect(css).toContain('text-align: right;');
   expect(css).toContain('@media (pointer: coarse)');
+});
+
+test('/privacy serves the GDPR privacy notice with export and account deletion links and zero infra jargon', async () => {
+  const res = handle(new Request('https://mcpfs.leostera.dev/privacy'));
+  expect(res).not.toBeNull();
+  if (!res) return;
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  expect(html).toContain('Privacy Policy');
+  expect(html).toContain('https://mcpfs.xyz/settings');
+  expect(html).toContain('Export my data');
+  expect(html).toContain('Delete my account');
+  expect(html).not.toMatch(INTERNAL_INFRA_JARGON);
 });
 
 test('user-facing CLI walkthrough outputs show setup, codemode, Cloud Code Mode run_code, and zero infra jargon', () => {

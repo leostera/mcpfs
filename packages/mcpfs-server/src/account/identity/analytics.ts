@@ -22,7 +22,7 @@ export interface AnalyticsDatasetLike {
 export type AnalyticsEvent =
   | {
       readonly event: "site_view";
-      readonly route: "/" | "/llms.txt" | "/setup.md" | "/install.sh";
+      readonly route: "/" | "/privacy" | "/llms.txt" | "/setup.md" | "/install.sh";
     }
   | {
       readonly event: "app_page_view";
@@ -82,7 +82,9 @@ export type AnalyticsEvent =
         | "workspace_create"
         | "workspace_save"
         | "agent_create"
-        | "agent_run";
+        | "agent_run"
+        | "account_export"
+        | "account_delete";
       readonly kind: string;
       readonly status: "ok" | "error";
       readonly durationMs?: number;
@@ -121,6 +123,7 @@ export function normalizeAppRouteTemplate(pathname: string): string {
   if (clean === "/settings") return "/settings";
   if (clean === "/auth/login") return "/auth/login";
   if (clean === "/setup.md") return "/setup.md";
+  if (clean === "/privacy") return "/privacy";
   return "/other";
 }
 

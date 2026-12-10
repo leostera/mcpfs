@@ -77,6 +77,41 @@ export function LoginPage({ search }: LoginPageProps) {
   }, [initialClaim]);
 
   useEffect(() => {
+    if (!initialDesired || initialClaim || tenantSubdomain) return;
+    let cancelled = false;
+    async function verifyIncomingUsername() {
+      if (!USERNAME_RE.test(initialDesired)) {
+        setStep("claim_start");
+        setAvailability({
+          state: "unavailable",
+          message: "3-32 lowercase letters, digits, or hyphens",
+        });
+        return;
+      }
+      try {
+        const res = await apiRequest<UsernameCheckResponse>(
+          "GET",
+          `/api/usernames/check?username=${encodeURIComponent(initialDesired)}`,
+        );
+        if (cancelled) return;
+        if (!res.available) {
+          setStep("claim_start");
+          setAvailability({
+            state: "unavailable",
+            message: res.reason ?? `${initialDesired}.mcpfs.xyz is already taken`,
+          });
+        }
+      } catch {
+        // Leave user on email step if availability probe fails transiently.
+      }
+    }
+    void verifyIncomingUsername();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialClaim, initialDesired, tenantSubdomain]);
+
+  useEffect(() => {
     if (step !== "claim_start") return;
     const candidate = desiredUsername.trim().toLowerCase();
     if (candidate.length === 0) {
@@ -254,12 +289,12 @@ export function LoginPage({ search }: LoginPageProps) {
           <>
             <h1 className="login-title">Claim your username</h1>
             <form className="form-stack" onSubmit={handleClaimStartSubmit}>
-              <label className="field-group">
-                <span className="field-label">Username</span>
+              <div className="claim-inline-row">
                 <div className="domain-input-wrap">
                   <input
                     className="domain-input mono"
                     type="text"
+                    aria-label="Choose a username"
                     required
                     minLength={3}
                     maxLength={32}
@@ -272,19 +307,19 @@ export function LoginPage({ search }: LoginPageProps) {
                   />
                   <span className="domain-suffix mono">.mcpfs.xyz</span>
                 </div>
-                {availability.state === "available" ? (
-                  <span className="field-hint field-hint-ok">{availability.message}</span>
-                ) : availability.state === "unavailable" ? (
-                  <span className="field-hint field-hint-err">{availability.message}</span>
-                ) : null}
-              </label>
-              <button
-                type="submit"
-                className="btn-primary btn-full"
-                disabled={busy || availability.state === "unavailable"}
-              >
-                {busy ? "Checking…" : "Claim username"}
-              </button>
+                <button
+                  type="submit"
+                  className="btn-primary claim-inline-btn"
+                  disabled={busy || availability.state === "unavailable"}
+                >
+                  {busy ? "Checking…" : "Claim username"}
+                </button>
+              </div>
+              {availability.state === "available" ? (
+                <span className="field-hint field-hint-ok">{availability.message}</span>
+              ) : availability.state === "unavailable" ? (
+                <span className="field-hint field-hint-err">{availability.message}</span>
+              ) : null}
             </form>
             <div className="login-alt">
               <button
@@ -462,6 +497,9 @@ export function LoginPage({ search }: LoginPageProps) {
             </form>
           </>
         )}
+        <footer className="login-footer-privacy">
+          <a href="/privacy">Privacy</a>
+        </footer>
       </section>
     </main>
   );
