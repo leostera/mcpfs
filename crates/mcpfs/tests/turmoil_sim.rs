@@ -1539,7 +1539,11 @@ async fn spawn_os_to_turmoil_tcp_tunnel(target_turmoil_addr: &'static str) -> So
                 .await else {
                     return;
                 };
-                let _ = tokio::io::copy_bidirectional(&mut os_stream, &mut sim_stream).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    tokio::io::copy_bidirectional(&mut os_stream, &mut sim_stream),
+                )
+                .await;
             });
         }
     });
@@ -1760,5 +1764,357 @@ fn turmoil_real_git_and_vfs_survive_network_partition_and_converge_losslessly() 
     assert_eq!(
         String::from_utf8_lossy(&show_shared.stdout),
         "machine B canonical edit\n"
+    );
+}
+
+/// Real `git-http-backend` server on `turmoil::net::TcpListener` with live Basic auth
+/// token validation + `/api/token` bootstrap endpoint.
+async fn run_turmoil_authed_git_server(
+    project_root: PathBuf,
+    valid_token: Arc<StdMutex<String>>,
+) -> turmoil::Result {
+    let backend = find_git_http_backend();
+    let listener = TurmoilListener::bind("0.0.0.0:8080").await?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let backend = backend.clone();
+        let root = project_root.clone();
+        let vt = Arc::clone(&valid_token);
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let backend = backend.clone();
+                let root = root.clone();
+                let vt = Arc::clone(&vt);
+                async move {
+                    let path = req.uri().path().to_string();
+                    if path == "/api/token" {
+                        let tok = vt.lock().unwrap().clone();
+                        return Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(tok)))
+                                .unwrap(),
+                        );
+                    }
+                    let expected_tok = vt.lock().unwrap().clone();
+                    let auth_ok = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|h| h.strip_prefix("Basic "))
+                        .and_then(decode_basic_password)
+                        .is_some_and(|pw| pw == expected_tok);
+                    if !auth_ok {
+                        return Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header("WWW-Authenticate", "Basic realm=\"turmoil-git\"")
+                                .body(Full::new(Bytes::from_static(b"Unauthorized\n")))
+                                .unwrap(),
+                        );
+                    }
+                    let method = req.method().as_str().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let ct = req
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = req.into_body().collect().await?.to_bytes();
+                    let resp = tokio::task::spawn_blocking(move || {
+                        run_git_http_backend_cgi(&backend, &root, &method, &path, &query, &ct, &body)
+                    })
+                    .await
+                    .unwrap();
+                    Ok::<_, hyper::Error>(resp)
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        });
+    }
+}
+
+fn decode_basic_password(b64: &str) -> Option<String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in b64.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = TABLE.iter().position(|&c| c == b)? as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    Some(s.split_once(':').map(|(_, p)| p).unwrap_or(&s).to_string())
+}
+
+#[test]
+fn turmoil_real_git_token_expiry_401_and_refresh_under_partition() {
+    let tmp = TempDir::new().unwrap();
+    let bare_skills = init_bare_repo(tmp.path(), "skills");
+    let project_root = tmp.path().to_path_buf();
+    let valid_token = Arc::new(StdMutex::new("tok_v1".to_string()));
+    let refresh_count = Arc::new(AtomicU64::new(0));
+
+    let mut sim = Builder::new()
+        .rng_seed(0x9170_0007)
+        .simulation_duration(Duration::from_secs(120))
+        .tick_duration(Duration::from_millis(2))
+        .min_message_latency(Duration::from_millis(2))
+        .max_message_latency(Duration::from_millis(8))
+        .enable_tokio_io()
+        .build();
+
+    let pr = project_root.clone();
+    let vt = Arc::clone(&valid_token);
+    sim.host("cloud-git", move || {
+        run_turmoil_authed_git_server(pr.clone(), Arc::clone(&vt))
+    });
+
+    let cache_a = tmp.path().join("cache-a");
+    let phase = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+
+    let phase_c = Arc::clone(&phase);
+    let done_c = Arc::clone(&done);
+    let rc_c = Arc::clone(&refresh_count);
+    sim.client("machine-a", async move {
+        let tunnel = spawn_os_to_turmoil_tcp_tunnel("cloud-git:8080").await;
+        let skills_url = format!("http://{tunnel}/skills.git");
+
+        let skills = WritableGitRepo::open(WritableRepoSpec {
+            label: "skills".into(),
+            remote: skills_url,
+            token: "tok_v1".into(),
+            branch: "main".into(),
+            dir: cache_a.join("skills"),
+            debounce: Duration::from_secs(60),
+        })
+        .await
+        .expect("open authed skills");
+
+        // Install a real token refresher that calls back into `skills.update_token(...)`
+        // over Turmoil TCP (proving zero git_lock self-deadlock on 401!).
+        let skills_for_cb = Arc::clone(&skills);
+        let rc_cb = Arc::clone(&rc_c);
+        skills.set_token_refresher(Arc::new(move || {
+            let repo = Arc::clone(&skills_for_cb);
+            let rc = Arc::clone(&rc_cb);
+            Box::pin(async move {
+                rc.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = turmoil_http_request_with_timeout(
+                    "cloud-git:8080",
+                    Method::GET,
+                    "/api/token",
+                    None,
+                    Bytes::new(),
+                    Duration::from_secs(2),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+                anyhow::ensure!(status == StatusCode::OK, "token fetch HTTP {status}");
+                let new_tok = String::from_utf8_lossy(&body).trim().to_string();
+                repo.update_token(&new_tok).await?;
+                Ok(new_tok)
+            })
+        }));
+
+        phase_c.store(1, Ordering::SeqCst);
+        // Wait until driver partitioned, rotated token to tok_v2, AND repaired partition!
+        while phase_c.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Write a new file and flush: hits real 401 -> refreshes token over Turmoil -> retries & pushes!
+        std::fs::write(cache_a.join("skills/refreshed.md"), "pushed after 401 refresh\n").unwrap();
+        skills.mark_dirty();
+        skills.flush_now().await.expect("flush must recover from 401 without deadlock");
+
+        // Also test pull_if_clean after another token rotation!
+        phase_c.store(3, Ordering::SeqCst);
+        while phase_c.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        skills.pull_if_clean().await.expect("pull_if_clean must recover from 401 without deadlock");
+
+        let _ = skills.close().await;
+        done_c.store(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    while phase.load(Ordering::SeqCst) < 1 {
+        step_real_time(&mut sim);
+    }
+    // Partition, rotate token to tok_v2, then heal!
+    sim.partition("machine-a", "cloud-git");
+    *valid_token.lock().unwrap() = "tok_v2".to_string();
+    for _ in 0..10 {
+        step_real_time(&mut sim);
+    }
+    sim.repair("machine-a", "cloud-git");
+    phase.store(2, Ordering::SeqCst);
+
+    while phase.load(Ordering::SeqCst) < 3 {
+        step_real_time(&mut sim);
+    }
+    // Rotate token again to tok_v3 before pull_if_clean!
+    *valid_token.lock().unwrap() = "tok_v3".to_string();
+    phase.store(4, Ordering::SeqCst);
+
+    while done.load(Ordering::SeqCst) < 1 {
+        if step_real_time(&mut sim) {
+            break;
+        }
+    }
+    assert_eq!(done.load(Ordering::SeqCst), 1);
+    assert!(
+        refresh_count.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 reactive 401 refreshes (push + pull)"
+    );
+
+    let show = StdCommand::new("git")
+        .current_dir(&bare_skills)
+        .args(["show", "refs/heads/main:refreshed.md"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout),
+        "pushed after 401 refresh\n"
+    );
+}
+
+#[test]
+fn turmoil_real_git_asymmetric_oneway_drop_and_crash_restart() {
+    let tmp = TempDir::new().unwrap();
+    let bare_skills = init_bare_repo(tmp.path(), "skills");
+    let project_root = tmp.path().to_path_buf();
+
+    let mut sim = Builder::new()
+        .rng_seed(0x9170_0008)
+        .simulation_duration(Duration::from_secs(120))
+        .tick_duration(Duration::from_millis(2))
+        .min_message_latency(Duration::from_millis(2))
+        .max_message_latency(Duration::from_millis(8))
+        .enable_tokio_io()
+        .build();
+
+    let pr = project_root.clone();
+    sim.host("cloud-git", move || run_turmoil_git_server(pr.clone()));
+
+    let wt_dir = tmp.path().join("wt-machine-a");
+    let boot_num = Arc::new(AtomicU64::new(0));
+    let phase = Arc::new(AtomicU64::new(0));
+    let recovered = Arc::new(AtomicU64::new(0));
+
+    let wt_h = wt_dir.clone();
+    let bn_h = Arc::clone(&boot_num);
+    let ph_h = Arc::clone(&phase);
+    let rec_h = Arc::clone(&recovered);
+    sim.host("machine-a", move || {
+        let wt = wt_h.clone();
+        let boot = bn_h.fetch_add(1, Ordering::SeqCst) + 1;
+        let ph = Arc::clone(&ph_h);
+        let rec = Arc::clone(&rec_h);
+        async move {
+            let tunnel = spawn_os_to_turmoil_tcp_tunnel("cloud-git:8080").await;
+            let skills_url = format!("http://{tunnel}/skills.git");
+            let skills = WritableGitRepo::open(WritableRepoSpec {
+                label: "skills".into(),
+                remote: skills_url,
+                token: "tok".into(),
+                branch: "main".into(),
+                dir: wt.clone(),
+                debounce: Duration::from_secs(60),
+            })
+            .await
+            .expect("open skills on host");
+
+            if boot == 1 {
+                // Signal initialized; driver applies asymmetric partition_oneway!
+                ph.store(1, Ordering::SeqCst);
+                while ph.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // Write a file locally and start flush while return path is blackholed!
+                // Local git commit runs, then git push blocks against the asymmetric drop;
+                // once committed locally on disk, driver abruptly CRASHES machine-a mid-push!
+                std::fs::write(wt.join("survived-crash.md"), "committed before crash\n").unwrap();
+                skills.mark_dirty();
+                let flush_repo = Arc::clone(&skills);
+                tokio::spawn(async move {
+                    let _ = flush_repo.flush_now().await;
+                });
+                // Wait until local commit exists in git log, then signal driver to crash us mid-push!
+                loop {
+                    let out = StdCommand::new("git")
+                        .current_dir(&wt)
+                        .args(["cat-file", "-e", "HEAD:survived-crash.md"])
+                        .status();
+                    if out.is_ok_and(|s| s.success()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                ph.store(3, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            } else {
+                // Boot 2 (after abrupt crash mid-push + bounce + network repair!):
+                // init_worktree MUST clean any stale locks, preserve the unpushed local
+                // commit on disk, and push it cleanly!
+                skills.flush_now().await.expect("rebooted daemon flushes survived commit");
+                let _ = skills.close().await;
+                rec.store(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    });
+
+    while phase.load(Ordering::SeqCst) < 1 {
+        step_real_time(&mut sim);
+    }
+    // Blackhole ONLY return path cloud-git -> machine-a!
+    sim.partition_oneway("cloud-git", "machine-a");
+    phase.store(2, Ordering::SeqCst);
+
+    // Wait until boot 1 committed locally and hit the asymmetric drop, then CRASH!
+    while phase.load(Ordering::SeqCst) < 3 {
+        step_real_time(&mut sim);
+    }
+    sim.crash("machine-a");
+    sim.repair("cloud-git", "machine-a");
+    for _ in 0..10 {
+        step_real_time(&mut sim);
+    }
+    sim.bounce("machine-a");
+
+    for _ in 0..5000 {
+        if recovered.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        let _ = step_real_time(&mut sim);
+    }
+    assert_eq!(boot_num.load(Ordering::SeqCst), 2);
+    assert_eq!(recovered.load(Ordering::SeqCst), 1);
+
+    let show = StdCommand::new("git")
+        .current_dir(&bare_skills)
+        .args(["show", "refs/heads/main:survived-crash.md"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout),
+        "committed before crash\n",
+        "unpushed commit created during asymmetric partition MUST survive host crash & bounce!"
     );
 }
