@@ -314,7 +314,7 @@ export async function handleSelfMcpRequest(
     return jsonRpcResult(id, {
       protocolVersion,
       capabilities: SERVER_CAPABILITIES,
-      serverInfo: { name: "mcpfs", version: "0.6.0" },
+      serverInfo: { name: "mcpfs", version: "0.7.0" },
       instructions: SERVER_INSTRUCTIONS,
     });
   }

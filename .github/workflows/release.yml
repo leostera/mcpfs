@@ -123,7 +123,7 @@ jobs:
           if npm view "@mcpfs/worker@$version" version >/dev/null 2>&1; then
             echo "@mcpfs/worker@$version is already on npm"
           else
-            corepack enable
+            npm install -g pnpm
             pnpm install --frozen-lockfile
             pnpm --dir packages/mcpfs-server types
             pnpm --dir packages/mcpfs-server exec tsc -b --force ../../tsconfig.build.json
@@ -220,14 +220,16 @@ jobs:
             job_workflow_ref: claims.job_workflow_ref,
             environment: claims.environment,
           }));
-          const exchange = await fetch("https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/mcpfs-cli", {
-            method: "POST",
-            headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` },
-          });
-          const body = await exchange.json().catch(() => ({}));
-          if (!exchange.ok || !body.token) {
-            console.error(`npm OIDC exchange failed: HTTP ${exchange.status}`, body.message || body.error || "");
-            process.exit(1);
+          for (const pkg of ["mcpfs-cli", "@mcpfs/cli", "@mcpfs/worker"]) {
+            const exchange = await fetch(`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${encodeURIComponent(pkg)}`, {
+              method: "POST",
+              headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` },
+            });
+            const body = await exchange.json().catch(() => ({}));
+            if (!exchange.ok || !body.token) {
+              console.error(`npm OIDC exchange failed for ${pkg}: HTTP ${exchange.status}`, body.message || body.error || "");
+              process.exit(1);
+            }
+            console.log(`npm OIDC token exchange succeeded for ${pkg} (token redacted).`);
           }
-          console.log("npm OIDC token exchange succeeded for mcpfs-cli (token redacted).");
           EOF
