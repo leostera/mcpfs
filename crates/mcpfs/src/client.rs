@@ -852,8 +852,17 @@ impl WorkspaceProvisioner for ApiClient {
     async fn create_workspace(&self, name: &str) -> Result<WorkspaceBootstrap> {
         validate_name(ResourceKind::Workspace, name)?;
         let path = format!("/workspaces/{}", urlencoding::encode(name));
-        self.send_api_json(reqwest::Method::POST, &path, None, &[], true)
-            .await
+        self.send_api_json(
+            reqwest::Method::POST,
+            &path,
+            None,
+            &[HttpHeader {
+                name: "X-Mcpfs-Workspace-Create",
+                value: "explicit".to_string(),
+            }],
+            true,
+        )
+        .await
     }
 
     async fn delete_workspace(&self, name: &str) -> Result<()> {

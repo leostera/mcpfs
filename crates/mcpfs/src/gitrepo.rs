@@ -1277,10 +1277,12 @@ impl WritableGitRepo {
             if is_unborn_branch_error(&err) {
                 return Ok(());
             }
-            if !is_git_auth_error(&err) {
+            if !is_git_auth_error(&err) && !is_git_repo_not_found_error(&err) {
                 return Err(err);
             }
-            // Refresh token WITHOUT holding `git_lock` to prevent self-deadlock.
+            // Refresh token / bootstrap WITHOUT holding `git_lock` to prevent self-deadlock.
+            // If the workspace was deleted remotely, bootstrap refresh unmounts it locally
+            // and the refresher returns an error without recreating it.
             if !self.refresh_token_unlocked().await? {
                 return Ok(());
             }
@@ -1327,6 +1329,14 @@ impl WritableGitRepo {
         let res = self.flush_now().await;
         self.notify.notify_waiters();
         res
+    }
+
+    /// Stop the background flusher immediately without attempting a final push.
+    /// Used when unmounting a workspace that was deleted remotely or revoked from
+    /// this session's `/access` scope.
+    pub fn shutdown_without_flush(&self) {
+        self.coordinator.close();
+        self.notify.notify_waiters();
     }
 }
 
@@ -1435,7 +1445,7 @@ impl WorkspaceRegistry {
             RemoveDecision::InFlight => return,
         };
         if let Some(repo) = existing {
-            let _ = repo.close().await;
+            repo.shutdown_without_flush();
             if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
                 tracing::warn!("unmount workspace dir {}: {}", repo.dir().display(), e);
             }
@@ -1755,6 +1765,13 @@ pub fn is_git_auth_error(err: &anyhow::Error) -> bool {
         || msg.contains("could not read username")
         || msg.contains("terminal prompts disabled")
         || msg.contains("unauthorized")
+}
+
+pub fn is_git_repo_not_found_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("404")
+        || msg.contains("repository not found")
+        || msg.contains("does not appear to be a git repository")
 }
 
 pub fn is_corrupt_repo_error(err: &anyhow::Error) -> bool {

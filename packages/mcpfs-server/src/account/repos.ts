@@ -307,6 +307,15 @@ function resolveWorkspaceLock(sql: SqlStorage, explicit?: AsyncMutex): AsyncMute
   return lock;
 }
 
+function ensureDeletedWorkspacesSchema(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_workspaces (
+      name TEXT PRIMARY KEY,
+      deleted_at_ms INTEGER NOT NULL
+    );
+  `);
+}
+
 export async function ensureWorkspaceRepo(params: {
   readonly sql: SqlStorage;
   readonly artifacts: Artifacts;
@@ -315,6 +324,7 @@ export async function ensureWorkspaceRepo(params: {
   readonly tokenTtlSeconds: number;
   readonly ensureMeta: (sql: SqlExecLike, userId: string) => Promise<AccountMetaRow>;
   readonly workspaceLock?: AsyncMutex;
+  readonly allowRecreateDeleted?: boolean;
 }): Promise<WorkspaceRepoInfo & { created: boolean }> {
   const name = parseWorkspaceName(params.rawName);
   const lock = resolveWorkspaceLock(params.sql, params.workspaceLock);
@@ -343,6 +353,24 @@ export async function ensureWorkspaceRepo(params: {
       };
     }
 
+    ensureDeletedWorkspacesSchema(params.sql);
+    if (params.allowRecreateDeleted === false) {
+      const tombstone = params.sql
+        .exec<{ name: string }>(
+          "SELECT name FROM deleted_workspaces WHERE name = ?",
+          name,
+        )
+        .toArray()[0];
+      if (tombstone) {
+        throw new HttpError(
+          410,
+          `Workspace "${name}" was deleted; upgrade mcpfs CLI or recreate it explicitly`,
+          undefined,
+          "workspace_deleted",
+        );
+      }
+    }
+
     const repoName = `u-${meta.user_slug}-ws-${name}`;
     const seeded = await ensureRepoWithSeed({
       artifacts: params.artifacts,
@@ -351,6 +379,7 @@ export async function ensureWorkspaceRepo(params: {
       seedFiles: [{ path: ".gitkeep", content: encoder.encode(""), executable: false }],
       commitMessage: `mcpfs: initialize workspace ${name}`,
     });
+    params.sql.exec("DELETE FROM deleted_workspaces WHERE name = ?", name);
     params.sql.exec(
       `INSERT INTO workspaces (name, repo, remote, created_at)
        VALUES (?, ?, ?, ?)
@@ -396,7 +425,15 @@ export async function deleteWorkspaceRepo(params: {
       throw new HttpError(404, `Unknown workspace "${name}"`);
     }
     await deleteArtifactsRepo(params.artifacts, existing.repo);
+    ensureDeletedWorkspacesSchema(params.sql);
     params.sql.exec("DELETE FROM workspaces WHERE name = ?", name);
+    params.sql.exec(
+      `INSERT INTO deleted_workspaces (name, deleted_at_ms)
+       VALUES (?, ?)
+       ON CONFLICT(name) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms`,
+      name,
+      Date.now(),
+    );
     return { name, repo: existing.repo };
   });
 }

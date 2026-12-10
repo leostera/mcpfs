@@ -189,7 +189,18 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     assertUnscopedDeviceSession(auth);
-    const created = unwrapDoResult(await auth.stub.ensureWorkspace(auth.userId, wsName));
+    // Older pre-0.10.0 daemons accidentally called POST /api/workspaces/:name from
+    // their background token refresher whenever a workspace was deleted remotely.
+    // Reject recreating a tombstoned workspace unless the request came from the Web UI
+    // or an upgraded client sending `X-Mcpfs-Workspace-Create: explicit`.
+    const explicitCreate =
+      auth.authMode === "web-cookie" ||
+      c.req.raw.headers.get("X-Mcpfs-Workspace-Create")?.trim().toLowerCase() === "explicit";
+    const created = unwrapDoResult(
+      await auth.stub.ensureWorkspace(auth.userId, wsName, {
+        allowRecreateDeleted: explicitCreate,
+      }),
+    );
     if (created.created) {
       trackEvent(c.get("runtimeOptions")?.analytics, {
         event: "feature_use",

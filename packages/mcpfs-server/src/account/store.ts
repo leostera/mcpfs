@@ -320,6 +320,10 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       remote TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS deleted_workspaces (
+      name TEXT PRIMARY KEY,
+      deleted_at_ms INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS agents (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,

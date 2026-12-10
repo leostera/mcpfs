@@ -23,6 +23,7 @@ import {
   type WorkspaceSummary,
 } from "../api";
 import { workspacesSwrCache } from "../cache-slots";
+import { subscribeAccountEvents } from "../events-client";
 
 interface WorkspacesPageProps {
   readonly onNavigate: (to: string) => void;
@@ -65,29 +66,51 @@ export function WorkspacesPage({
 
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [deletingName, setDeletingName] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const loadWorkspaces = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (workspacesSwrCache.get() === undefined) {
       setLoading(true);
     }
     setError(null);
     try {
       const res = await apiRequest<WorkspacesListResponse>("GET", "/api/workspaces");
+      if (seq !== loadSeqRef.current) return;
       workspacesSwrCache.set(res.workspaces);
       setWorkspaces(res.workspaces);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
       }
       setError(err instanceof Error ? err.message : "Failed to load workspaces");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [onSignedOut]);
 
   useEffect(() => {
     void loadWorkspaces();
+  }, [loadWorkspaces]);
+
+  useEffect(() => {
+    return subscribeAccountEvents((event) => {
+      if (event.type !== "workspace.changed") return;
+      if (event.effect === "deleted") {
+        loadSeqRef.current += 1;
+        setWorkspaces((prev) => {
+          const next = excludeWorkspaceByName(prev, event.workspace);
+          workspacesSwrCache.set(next);
+          return next;
+        });
+      } else {
+        void loadWorkspaces();
+      }
+    });
   }, [loadWorkspaces]);
 
   useEffect(() => {
@@ -149,6 +172,9 @@ export function WorkspacesPage({
     setError(null);
     try {
       await apiRequest("DELETE", `/api/workspaces/${encodeURIComponent(name)}`);
+      // Invalidate any in-flight GET /api/workspaces started before this delete
+      // so a stale snapshot cannot overwrite state and resurrect the row in UI.
+      loadSeqRef.current += 1;
       setConfirmDelete(null);
       setWorkspaces((prev) => {
         const next = excludeWorkspaceByName(prev, name);

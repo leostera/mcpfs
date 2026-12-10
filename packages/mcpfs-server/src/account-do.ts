@@ -1536,6 +1536,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   async ensureWorkspace(
     userId: string,
     rawName: string,
+    options?: { readonly allowRecreateDeleted?: boolean },
   ): Promise<DoResult<WorkspaceRepoInfo & { created: boolean }>> {
     return captureDoResult(async () => {
       const result = await ensureWorkspaceRepo({
@@ -1546,6 +1547,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         tokenTtlSeconds: ARTIFACTS_TOKEN_TTL_SECONDS,
         ensureMeta: ensureAccountMetaRow,
         workspaceLock: this.runtime.locks.workspace,
+        ...(options?.allowRecreateDeleted !== undefined
+          ? { allowRecreateDeleted: options.allowRecreateDeleted }
+          : {}),
       });
       if (result.created) {
         emitAccountEventNow(this.ctx, { type: "workspace.changed", topic: "workspaces", at: new Date().toISOString(), workspace: result.name, effect: "created" });

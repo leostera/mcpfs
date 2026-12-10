@@ -23,7 +23,12 @@ import { handleResourcesDelete, handleResourcesWrite } from "../src/account/mcp/
 import { handleWorkerRequest, type AccountStub } from "../src/index";
 import { generateDeviceToken } from "../src/secrets";
 import { AsyncMutex } from "../src/sync-lock";
-import { parseRepoFileWriteInput, type BootstrapPayload, type RepoFileAction } from "../src/types";
+import {
+  HttpError,
+  parseRepoFileWriteInput,
+  type BootstrapPayload,
+  type RepoFileAction,
+} from "../src/types";
 
 interface LocalGitServer {
   readonly baseUrl: string;
@@ -751,5 +756,204 @@ describe("mcpfs-server real Git HTTP chaos & reliability stress", () => {
     await Promise.all([slowSync, writePromise]);
 
     expect(raced).toBe("completed");
+  });
+
+  it("blocks zombie pre-0.10 daemons from resurrecting a deleted workspace while allowing explicit recreate", async () => {
+    const srv = await startLocalGitHttpServer("u-alice-ws-scratch.git");
+    cleanups.push(() => srv.close());
+    const artifacts = makeFakeArtifacts(srv.baseUrl);
+    const unimpl = vi.fn(async () => {
+      throw new Error("unimplemented");
+    });
+
+    const workspaces = new Map<
+      string,
+      { name: string; repo: string; remote: string; created_at: string }
+    >();
+    const deletedWorkspaces = new Map<string, number>();
+
+    const sql = {
+      exec: <T extends Record<string, unknown>>(query: string, ...bindings: unknown[]) => {
+        const q = query.trim();
+        if (q.startsWith("CREATE TABLE IF NOT EXISTS deleted_workspaces")) {
+          return { toArray: () => [] as T[] };
+        }
+        if (q.startsWith("SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?")) {
+          const row = workspaces.get(String(bindings[0]));
+          return { toArray: () => (row ? [row] : []) as unknown as T[] };
+        }
+        if (q.startsWith("SELECT name FROM deleted_workspaces WHERE name = ?")) {
+          const name = String(bindings[0]);
+          return {
+            toArray: () => (deletedWorkspaces.has(name) ? [{ name }] : []) as unknown as T[],
+          };
+        }
+        if (q.startsWith("INSERT INTO workspaces")) {
+          const name = String(bindings[0]);
+          const repo = String(bindings[1]);
+          const remote = String(bindings[2]);
+          const created_at = String(bindings[3]);
+          workspaces.set(name, { name, repo, remote, created_at });
+          return { toArray: () => [] as T[] };
+        }
+        if (q.startsWith("DELETE FROM workspaces WHERE name = ?")) {
+          workspaces.delete(String(bindings[0]));
+          return { toArray: () => [] as T[] };
+        }
+        if (q.startsWith("INSERT INTO deleted_workspaces")) {
+          deletedWorkspaces.set(String(bindings[0]), Number(bindings[1]));
+          return { toArray: () => [] as T[] };
+        }
+        if (q.startsWith("DELETE FROM deleted_workspaces WHERE name = ?")) {
+          deletedWorkspaces.delete(String(bindings[0]));
+          return { toArray: () => [] as T[] };
+        }
+        return { toArray: () => [] as T[] };
+      },
+    } as never;
+
+    const ensureMeta = async () => ({
+      id: 1,
+      user_id: "alice",
+      user_slug: "alice",
+      servers_repo: "u-alice-servers",
+      servers_remote: `${srv.baseUrl}/u-alice-servers.git`,
+      skills_repo: "u-alice-skills",
+      skills_remote: `${srv.baseUrl}/u-alice-skills.git`,
+      config_version: 1,
+      next_oauth_generation: 0,
+      self_origin: "https://alice.mcpfs.xyz",
+      created_at: "2026-01-01T00:00:00Z",
+    });
+
+    const deviceToken = generateDeviceToken("alice");
+    const stub: AccountStub = {
+      login: unimpl,
+      verifyDeviceToken: async (tok) =>
+        tok === deviceToken
+          ? { userId: "alice", deviceId: "dev-1", deviceName: "Old MacBook" }
+          : null,
+      listSessions: unimpl,
+      mcpOAuthCode: unimpl,
+      webHandoff: unimpl,
+      revokeSession: unimpl,
+      revokeAllSessions: unimpl,
+      bootstrap: unimpl,
+      listServers: unimpl,
+      upsertServer: unimpl,
+      deleteServer: unimpl,
+      setServerOAuthClient: unimpl,
+      prepareServerSignIn: unimpl,
+      getOAuthFlowStatus: unimpl,
+      openOAuthFlow: unimpl,
+      completeOAuthFlow: unimpl,
+      syncNow: unimpl,
+      enqueueSync: unimpl,
+      getSyncOperation: unimpl,
+      listWorkspaces: async () => ({
+        ok: true,
+        value: [...workspaces.values()].map((w) => ({
+          name: w.name,
+          repo: w.repo,
+          remote: w.remote,
+          token: "",
+          expiresAt: "",
+          createdAt: w.created_at,
+        })),
+      }),
+      ensureWorkspace: async (userId, rawName, options) => {
+        try {
+          const val = await ensureWorkspaceRepo({
+            sql,
+            artifacts,
+            userId,
+            rawName,
+            tokenTtlSeconds: 3600,
+            ensureMeta,
+            ...(options?.allowRecreateDeleted !== undefined
+              ? { allowRecreateDeleted: options.allowRecreateDeleted }
+              : {}),
+          });
+          return { ok: true, value: val };
+        } catch (err) {
+          if (err instanceof HttpError) {
+            return { ok: false, status: err.status, error: err.message, errorCode: err.errorCode };
+          }
+          throw err;
+        }
+      },
+      deleteWorkspace: async (rawName) => {
+        try {
+          await deleteWorkspaceRepo({ sql, artifacts, rawName });
+          return { ok: true, value: { deleted: true } };
+        } catch (err) {
+          if (err instanceof HttpError) {
+            return { ok: false, status: err.status, error: err.message, errorCode: err.errorCode };
+          }
+          throw err;
+        }
+      },
+      repoFiles: unimpl,
+      agents: unimpl,
+      providers: unimpl,
+      invokeTool: unimpl,
+      listAuditCalls: unimpl,
+      getAuditCall: unimpl,
+      queryToolCatalog: unimpl,
+    };
+
+    // 1. Legacy daemon can create a brand-new workspace name.
+    const createRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/workspaces/scratch", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${deviceToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(createRes.status).toBe(200);
+    expect(workspaces.has("scratch")).toBe(true);
+
+    // 2. User deletes "scratch".
+    const delRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/workspaces/scratch", {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${deviceToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(delRes.status).toBe(200);
+    expect(workspaces.has("scratch")).toBe(false);
+    expect(deletedWorkspaces.has("scratch")).toBe(true);
+
+    // 3. Zombie pre-0.10 daemon calls POST /api/workspaces/scratch WITHOUT X-Mcpfs-Workspace-Create: explicit
+    //    -> MUST return 410 Gone and keep the workspace deleted!
+    const zombieRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/workspaces/scratch", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${deviceToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(zombieRes.status).toBe(410);
+    expect(workspaces.has("scratch")).toBe(false);
+
+    // 4. Upgraded CLI sending X-Mcpfs-Workspace-Create: explicit can explicitly recreate & clear tombstone.
+    const explicitRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/workspaces/scratch", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "X-Mcpfs-Workspace-Create": "explicit",
+        },
+      }),
+      {},
+      () => stub,
+    );
+    expect(explicitRes.status).toBe(200);
+    expect(workspaces.has("scratch")).toBe(true);
+    expect(deletedWorkspaces.has("scratch")).toBe(false);
   });
 });
