@@ -344,6 +344,7 @@ export function prewarmCachedRepoFiles(
 export class RepoReadTokenCache {
   private readonly entries = new Map<string, CachedReadToken>();
   private readonly inflight = new Map<string, Promise<CachedReadToken>>();
+  private readonly generations = new Map<string, number>();
 
   async getOrMint(
     repoName: string,
@@ -358,6 +359,7 @@ export class RepoReadTokenCache {
     if (pending) {
       return pending;
     }
+    const capturedGen = this.generations.get(repoName) ?? 0;
     const op = mint()
       .then((minted): CachedReadToken => {
         const parsedExp = Date.parse(minted.expiresAt);
@@ -367,18 +369,24 @@ export class RepoReadTokenCache {
           token: minted.token,
           expiresAtMs,
         };
-        this.entries.set(repoName, entry);
+        if ((this.generations.get(repoName) ?? 0) === capturedGen) {
+          this.entries.set(repoName, entry);
+        }
         return entry;
       })
       .finally(() => {
-        this.inflight.delete(repoName);
+        if (this.inflight.get(repoName) === op) {
+          this.inflight.delete(repoName);
+        }
       });
     this.inflight.set(repoName, op);
     return op;
   }
 
   invalidate(repoName: string): void {
+    this.generations.set(repoName, (this.generations.get(repoName) ?? 0) + 1);
     this.entries.delete(repoName);
+    this.inflight.delete(repoName);
   }
 }
 

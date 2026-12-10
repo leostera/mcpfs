@@ -350,6 +350,10 @@ function isNonFastForwardError(err: unknown): boolean {
 }
 
 function isAuthHttpError(err: unknown): boolean {
+  if (isRecord(err) && isRecord(err.data)) {
+    const sc = err.data.statusCode;
+    if (sc === 401 || sc === 403) return true;
+  }
   const msg = formatGitError(err);
   return /\b(?:401|403)\b|unauthorized|forbidden|authentication/i.test(msg);
 }
@@ -358,6 +362,7 @@ interface ResolvedRepoHead {
   readonly remote: string;
   readonly auth: () => { username: string; password: string };
   readonly headOid: string | null;
+  readonly fromCache: boolean;
 }
 
 async function resolveReadAccess(
@@ -398,14 +403,14 @@ async function resolveReadHead(
   const auth = () => ({ username: "x", password: access.token });
   try {
     const headOid = await fetchMainHeadOid(access.remote, auth);
-    return { remote: access.remote, auth, headOid };
+    return { remote: access.remote, auth, headOid, fromCache: access.fromCache };
   } catch (err) {
     if (access.fromCache && cache?.readTokens && isAuthHttpError(err)) {
       cache.readTokens.invalidate(repoName);
       const fresh = await resolveReadAccess(artifacts, repoName, cache);
       const freshAuth = () => ({ username: "x", password: fresh.token });
       const headOid = await fetchMainHeadOid(fresh.remote, freshAuth);
-      return { remote: fresh.remote, auth: freshAuth, headOid };
+      return { remote: fresh.remote, auth: freshAuth, headOid, fromCache: false };
     }
     throw err;
   }
@@ -414,29 +419,50 @@ async function resolveReadHead(
 async function cloneFromResolvedHead(params: {
   readonly resolved: ResolvedRepoHead;
   readonly depth?: number;
+  readonly artifacts?: Artifacts;
+  readonly repoName?: string;
+  readonly cache?: ArtifactsCacheContext;
 }): Promise<{
   readonly fs: MemoryFS;
   readonly dir: string;
   readonly headCommit: string | null;
 }> {
-  const fs = new MemoryFS();
-  const dir = "/repo";
-  if (!params.resolved.headOid) {
-    await git.init({ fs, dir, defaultBranch: "main" });
-    return { fs, dir, headCommit: null };
+  const runClone = async (resolved: ResolvedRepoHead) => {
+    const fs = new MemoryFS();
+    const dir = "/repo";
+    if (!resolved.headOid) {
+      await git.init({ fs, dir, defaultBranch: "main" });
+      return { fs, dir, headCommit: null };
+    }
+    await git.clone({
+      fs,
+      http,
+      dir,
+      url: resolved.remote,
+      ref: "main",
+      singleBranch: true,
+      ...(params.depth !== undefined ? { depth: params.depth } : {}),
+      onAuth: resolved.auth,
+    });
+    const headCommit = await git.resolveRef({ fs, dir, ref: "HEAD" });
+    return { fs, dir, headCommit };
+  };
+
+  try {
+    return await runClone(params.resolved);
+  } catch (err) {
+    if (
+      params.cache?.readTokens &&
+      params.artifacts &&
+      params.repoName &&
+      isAuthHttpError(err)
+    ) {
+      params.cache.readTokens.invalidate(params.repoName);
+      const fresh = await resolveReadHead(params.artifacts, params.repoName, params.cache);
+      return runClone(fresh);
+    }
+    throw err;
   }
-  await git.clone({
-    fs,
-    http,
-    dir,
-    url: params.resolved.remote,
-    ref: "main",
-    singleBranch: true,
-    ...(params.depth !== undefined ? { depth: params.depth } : {}),
-    onAuth: params.resolved.auth,
-  });
-  const headCommit = await git.resolveRef({ fs, dir, ref: "HEAD" });
-  return { fs, dir, headCommit };
 }
 
 async function cloneMainIntoMemory(params: {
@@ -451,29 +477,40 @@ async function cloneMainIntoMemory(params: {
   auth: () => { username: string; password: string };
   headCommit: string | null;
 }> {
-  const minted = await mintRepoToken(params.artifacts, params.repoName, params.scope, 600);
-  const auth = () => ({ username: "x", password: minted.token });
-  const fs = new MemoryFS();
-  const dir = "/repo";
+  const attemptClone = async () => {
+    const minted = await mintRepoToken(params.artifacts, params.repoName, params.scope, 600);
+    const auth = () => ({ username: "x", password: minted.token });
+    const fs = new MemoryFS();
+    const dir = "/repo";
 
-  const headOid = await fetchMainHeadOid(minted.remote, auth);
-  if (!headOid) {
-    await git.init({ fs, dir, defaultBranch: "main" });
-    return { fs, dir, remote: minted.remote, auth, headCommit: null };
+    const headOid = await fetchMainHeadOid(minted.remote, auth);
+    if (!headOid) {
+      await git.init({ fs, dir, defaultBranch: "main" });
+      return { fs, dir, remote: minted.remote, auth, headCommit: null };
+    }
+
+    await git.clone({
+      fs,
+      http,
+      dir,
+      url: minted.remote,
+      ref: "main",
+      singleBranch: true,
+      ...(params.depth !== undefined ? { depth: params.depth } : {}),
+      onAuth: auth,
+    });
+    const headCommit = await git.resolveRef({ fs, dir, ref: "HEAD" });
+    return { fs, dir, remote: minted.remote, auth, headCommit };
+  };
+
+  try {
+    return await attemptClone();
+  } catch (err) {
+    if (isAuthHttpError(err)) {
+      return attemptClone();
+    }
+    throw err;
   }
-
-  await git.clone({
-    fs,
-    http,
-    dir,
-    url: minted.remote,
-    ref: "main",
-    singleBranch: true,
-    ...(params.depth !== undefined ? { depth: params.depth } : {}),
-    onAuth: auth,
-  });
-  const headCommit = await git.resolveRef({ fs, dir, ref: "HEAD" });
-  return { fs, dir, remote: minted.remote, auth, headCommit };
 }
 
 function countNonPlaceholderFiles(fs: MemoryFS, dir: string): number {
@@ -490,7 +527,7 @@ async function readWorkspaceRepoSummaryCached(params: {
     if (params.ws.token) {
       const auth = () => ({ username: "x", password: params.ws.token });
       const headOid = await fetchMainHeadOid(params.ws.remote, auth);
-      resolved = { remote: params.ws.remote, auth, headOid };
+      resolved = { remote: params.ws.remote, auth, headOid, fromCache: false };
     } else if (params.artifacts) {
       resolved = await resolveReadHead(params.artifacts, params.ws.repo, params.cache);
     } else {
@@ -506,7 +543,13 @@ async function readWorkspaceRepoSummaryCached(params: {
       return cached;
     }
 
-    const { fs, dir, headCommit } = await cloneFromResolvedHead({ resolved, depth: 1 });
+    const { fs, dir, headCommit } = await cloneFromResolvedHead({
+      resolved,
+      depth: 1,
+      ...(params.artifacts ? { artifacts: params.artifacts } : {}),
+      repoName: params.ws.repo,
+      ...(params.cache ? { cache: params.cache } : {}),
+    });
     const headEntries = await git.log({ fs, dir, ref: "HEAD", depth: 1 });
     const head = headEntries[0];
     const lastCommit: WorkspaceLastCommit | null = head
@@ -706,6 +749,9 @@ export async function listSkillsRepo(
   const { fs, dir, headCommit } = await cloneFromResolvedHead({
     resolved,
     depth: MAX_COMMIT_LOG,
+    artifacts,
+    repoName,
+    ...(cache ? { cache } : {}),
   });
   const [files, commits] = await Promise.all([
     collectFileEntries(fs, dir),
@@ -750,6 +796,9 @@ export async function listWorkspaceRepoTree(
   const { fs, dir, headCommit } = await cloneFromResolvedHead({
     resolved,
     depth: MAX_COMMIT_LOG,
+    artifacts,
+    repoName,
+    ...(cache ? { cache } : {}),
   });
   const [files, commits] = await Promise.all([
     collectFileEntries(fs, dir),
@@ -807,7 +856,13 @@ export async function readArtifactsRepoFile(
     if (cached) return cached;
   }
 
-  const { fs, dir, headCommit } = await cloneFromResolvedHead({ resolved, depth: 1 });
+  const { fs, dir, headCommit } = await cloneFromResolvedHead({
+    resolved,
+    depth: 1,
+    artifacts,
+    repoName,
+    ...(options?.cache ? { cache: options.cache } : {}),
+  });
   let bytes: Uint8Array;
   try {
     bytes = await readBinaryFile(fs, `${dir}/${relPath}`);
