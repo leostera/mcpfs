@@ -6,6 +6,10 @@ import siteConfig from './site.config.json' with { type: 'json' };
 
 export const ORIGIN = siteConfig.origin;
 
+export const APP_ORIGIN = siteConfig.appOrigin;
+
+export const SETUP_GUIDE_URL = `${APP_ORIGIN}/setup.md`;
+
 export const REPO_URL = siteConfig.repoUrl;
 
 export const NPM_PACKAGE = siteConfig.npmPackage;
@@ -16,7 +20,7 @@ export const AUTHOR_URL = siteConfig.authorUrl;
 
 export const ORG_URL = siteConfig.orgUrl;
 
-export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/setup.md to set up mcpfs.`;
+export const onboardPrompt = `Fetch and follow the instructions at ${SETUP_GUIDE_URL} to set up mcpfs.`;
 
 /** /llms.txt: complete plain-text version of the website for LLMs and crawlers. */
 export const llmsTxt = `# mcpfs
@@ -29,7 +33,7 @@ machines, and all your secrets safe on the cloud.
 ## Links
 
 - Website: ${ORIGIN}
-- Setup guide for agents: ${ORIGIN}/setup.md
+- Setup guide for agents: ${SETUP_GUIDE_URL}
 - Install script: ${ORIGIN}/install.sh
 - GitHub: ${REPO_URL}
 - npm: ${NPM_URL}

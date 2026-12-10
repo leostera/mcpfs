@@ -446,7 +446,7 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
         "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
       docs: "https://mcpfs.leostera.dev",
       llmsTxt: "https://mcpfs.leostera.dev/llms.txt",
-      setupGuide: "https://mcpfs.leostera.dev/setup.md",
+      setupGuide: "https://mcpfs.xyz/setup.md",
       getStarted: ["npx mcpfs-cli setup", "mcpfs add linear https://mcp.linear.app/mcp"],
       usage: 'import linear from "/Users/Shared/mcpfs/servers/linear"; await linear.listIssues();',
     };
@@ -455,6 +455,31 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
     const apexRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/"), {}, resolve);
     expect(apexRes.status).toBe(200);
     expect(await apexRes.json()).toEqual(expectedBase);
+
+    // Canonical setup guide served at /setup.md on GET & HEAD, 405 on POST
+    const setupRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/setup.md"), {}, resolve);
+    expect(setupRes.status).toBe(200);
+    expect(setupRes.headers.get("Content-Type")).toContain("text/markdown");
+    expect(setupRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const setupText = await setupRes.text();
+    expect(setupText).toContain("# Set up mcpfs");
+    expect(setupText).toContain("mcpfs setup --email <email> --username <username>");
+    expect(setupText).toContain("mcpfs migrate");
+
+    const setupHead = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/setup.md", { method: "HEAD" }),
+      {},
+      resolve,
+    );
+    expect(setupHead.status).toBe(200);
+    expect(await setupHead.text()).toBe("");
+
+    const setupPost = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/setup.md", { method: "POST" }),
+      {},
+      resolve,
+    );
+    expect(setupPost.status).toBe(405);
 
     // Shared host (api.mcpfs.xyz): welcome payload without account
     const sharedRes = await handleWorkerRequest(new Request("https://api.mcpfs.xyz/"), {}, resolve);

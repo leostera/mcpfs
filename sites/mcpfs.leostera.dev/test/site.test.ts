@@ -47,8 +47,8 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
   );
   expect(page).toContain('src="/github.svg"');
   expect(page).toContain('src="/mcpfs.svg"');
-  expect(page).toContain('https://mcpfs.leostera.dev/setup.md');
-  expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.leostera.dev/setup.md to set up mcpfs.');
+  expect(page).toContain('https://mcpfs.xyz/setup.md');
+  expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.xyz/setup.md to set up mcpfs.');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp_servers');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp');
   for (const token of [
@@ -188,7 +188,7 @@ test('llms.txt is a complete plain-text version of the v0.4.0 site with zero inf
 
   const text = await response.text();
   expect(text).toContain('> self-hostable mcpfs for all your agents');
-  expect(text).toContain('https://mcpfs.leostera.dev/setup.md');
+  expect(text).toContain('https://mcpfs.xyz/setup.md');
   expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp_servers');
   expect(text).toContain('https://<username>.mcpfs.xyz/mcp');
@@ -225,58 +225,16 @@ test('llms.txt is a complete plain-text version of the v0.4.0 site with zero inf
   expect(text).not.toContain('/Users/leostera');
 });
 
-test('setup.md provides step-by-step v0.4.0 agent onboarding with codemode, run_code, and full CLI commands', async () => {
-  const response = mustRespond(new Request(`${ORIGIN}/setup.md`));
-  expect(response.status).toBe(200);
-  expect(response.headers.get('content-type')).toContain('text/markdown');
-  expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+test('setup.md permanently redirects to https://mcpfs.xyz/setup.md on GET and HEAD', async () => {
+  const get = mustRespond(new Request(`${ORIGIN}/setup.md`));
+  expect(get.status).toBe(301);
+  expect(get.headers.get('location')).toBe('https://mcpfs.xyz/setup.md');
+  expect(get.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(await get.text()).toBe('');
 
-  const text = await response.text();
-  expect(text).toContain('# Set up mcpfs');
-  expect(text).toContain('npm install -g mcpfs-cli');
-  expect(text).toContain('cargo install mcpfs');
-  expect(text).toContain('mcpfs setup');
-  expect(text).toContain('mcpfs setup --email <email> --username <username>');
-  expect(text).toContain('click the sign-in link in the email');
-  expect(text).toContain('desired username');
-  expect(text).toContain('mcpfs migrate');
-  for (const client of ['Claude Code', 'Claude Desktop', 'Cursor', 'Codex', 'VS Code', 'Windsurf', 'Pi', 'OpenCode']) {
-    expect(text).toContain(client);
-  }
-  expect(text).toContain('mcpfs skill --install');
-  expect(text).toContain('https://<username>.mcpfs.xyz/mcp_servers');
-  expect(text).toContain('https://<username>.mcpfs.xyz/mcp');
-  expect(text).not.toContain('/apps');
-  expect(text).toContain('mcpfs add linear https://mcp.linear.app/mcp');
-  expect(text).toContain('codemode');
-  expect(text).toContain('run_code');
-  expect(text).toContain('import linear from "/Users/Shared/mcpfs/servers/linear/index.ts";');
-  expect(text).toContain('https://mcpfs.leostera.dev/install.sh');
-  for (const cmd of [
-    'mcpfs setup',
-    'mcpfs migrate',
-    'mcpfs create-worker',
-    'mcpfs add',
-    'mcpfs rm',
-    'mcpfs ls',
-    'mcpfs sync',
-    'mcpfs skill --install',
-    'mcpfs status',
-    'mcpfs whoami',
-    'mcpfs workspace',
-    'mcpfs daemon start|stop|restart|status|logs',
-    'mcpfs logout',
-    'mcpfs uninstall',
-  ]) {
-    expect(text).toContain(cmd);
-  }
-  for (const route of ['/agents', '/agents/new', '/skills', '/workspaces', '/w/<name>', '/devices', '/activity', '/settings']) {
-    expect(text).toContain(route);
-  }
-  expect(text).not.toContain('mcpfs refresh');
-  expect(text).not.toMatch(FORBIDDEN_V1_TERMS);
-  expect(text).not.toMatch(INTERNAL_INFRA_JARGON);
-  expect(text).not.toContain('/Users/leostera');
+  const head = mustRespond(new Request(`${ORIGIN}/setup.md`, { method: 'HEAD' }));
+  expect(head.status).toBe(301);
+  expect(head.headers.get('location')).toBe('https://mcpfs.xyz/setup.md');
 });
 
 test('static assets pass through and pages only allow GET and HEAD', async () => {

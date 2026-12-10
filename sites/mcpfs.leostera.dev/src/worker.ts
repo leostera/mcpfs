@@ -3,7 +3,7 @@
  * site), /setup.md (agent setup instructions), and static assets.
  */
 import { landing } from './landing.ts';
-import { llmsTxt, setupMd } from './onboarding.ts';
+import { llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
 
 const HTML_HEADERS: Record<string, string> = {
   'content-type': 'text/html; charset=utf-8',
@@ -20,8 +20,8 @@ const TEXT_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
 };
 
-const MARKDOWN_HEADERS: Record<string, string> = {
-  'content-type': 'text/markdown; charset=utf-8',
+const REDIRECT_HEADERS: Record<string, string> = {
+  location: SETUP_GUIDE_URL,
   'cache-control': 'public, max-age=300',
   'x-content-type-options': 'nosniff',
 };
@@ -34,12 +34,17 @@ interface PageSpec {
 const PAGES: Record<string, PageSpec> = {
   '/': { body: landing, headers: HTML_HEADERS },
   '/llms.txt': { body: () => llmsTxt, headers: TEXT_HEADERS },
-  '/setup.md': { body: () => setupMd, headers: MARKDOWN_HEADERS },
 };
 
 /** Route worker-rendered pages; returns null so static assets handle everything else. */
 export function handle(request: Request): Response | null {
   const { pathname } = new URL(request.url);
+  if (pathname === '/setup.md') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+    }
+    return new Response(null, { status: 301, headers: REDIRECT_HEADERS });
+  }
   const page = PAGES[pathname];
   if (!page) return null;
   if (request.method !== 'GET' && request.method !== 'HEAD') {

@@ -15,12 +15,14 @@ import {
   resolveAccountWebOrigin,
 } from "./account/web-auth.js";
 import {
+  DEFAULT_PUBLIC_DOMAIN,
   extractTenantSubdomain,
   isPublicDomainHost,
   type AuthEmailMessage,
   type EmailSender,
 } from "./email-auth.js";
 import { FAVICON_SVG } from "./routes/favicon.js";
+import { SETUP_GUIDE_MD } from "./routes/setup-guide.js";
 import { handleFixtureMcp, handleFixtureOAuth } from "./account/mcp/fixture-mcp.js";
 import { McpRpcError } from "./mcp-client.js";
 import { readCookieValue } from "./mcp-oauth.js";
@@ -91,6 +93,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/": ["GET"],
   "/health": ["GET"],
   "/favicon.svg": ["GET"],
+  "/setup.md": ["GET", "HEAD"],
   "/mcp": ["GET", "POST", "DELETE", "OPTIONS"],
   "/.well-known/oauth-protected-resource": ["GET", "OPTIONS"],
   "/.well-known/oauth-protected-resource/mcp": ["GET", "OPTIONS"],
@@ -330,6 +333,22 @@ function buildHonoApp(
     });
   });
 
+  app.on(["GET", "HEAD"], "/setup.md", (c) => {
+    const url = c.get("reqUrl");
+    return servePublicCachedResponse({
+      request: c.req.raw,
+      cacheKeyUrl: `${url.origin}/setup.md`,
+      cacheControl: "public, max-age=300",
+      etagPrefix: "setup",
+      options,
+      extraHeaders: { "X-Content-Type-Options": "nosniff" },
+      build: () => ({
+        body: SETUP_GUIDE_MD,
+        contentType: "text/markdown; charset=utf-8",
+      }),
+    });
+  });
+
   app.get("/", async (c) => {
     const url = c.get("reqUrl");
     const account = extractTenantSubdomain(url.hostname);
@@ -374,7 +393,7 @@ function buildHonoApp(
           "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
         docs: docsOrigin,
         llmsTxt: `${docsOrigin}/llms.txt`,
-        setupGuide: `${docsOrigin}/setup.md`,
+        setupGuide: `https://${DEFAULT_PUBLIC_DOMAIN}/setup.md`,
         getStarted: ["npx mcpfs-cli setup", `mcpfs add linear https://${EXAMPLE_MCP_DOMAIN}/mcp`],
         usage: 'import linear from "/Users/Shared/mcpfs/servers/linear"; await linear.listIssues();',
       },

@@ -30,6 +30,7 @@ export default defineConfig(({ mode }) => {
           "/.well-known/*",
           "/health",
           "/favicon.svg",
+          "/setup.md",
           "/_fixture/*",
         ],
       },

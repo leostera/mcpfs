@@ -1,5 +1,6 @@
 {
   "origin": "https://mcpfs.leostera.dev",
+  "appOrigin": "https://mcpfs.xyz",
   "repoUrl": "https://github.com/leostera/mcpfs",
   "npmPackage": "mcpfs-cli",
   "npmUrl": "https://www.npmjs.com/package/mcpfs-cli",
