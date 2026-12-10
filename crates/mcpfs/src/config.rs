@@ -108,17 +108,33 @@ impl ResourceKind {
     }
 }
 
-fn valid_name_re() -> &'static Regex {
+fn valid_server_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$").expect("valid name regex"))
 }
 
+fn valid_workspace_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-z0-9][a-z0-9._-]{0,31}$").expect("valid workspace name regex")
+    })
+}
+
 pub fn validate_name(kind: ResourceKind, name: &str) -> Result<()> {
-    if !valid_name_re().is_match(name) {
+    let valid = match kind {
+        ResourceKind::Server => valid_server_name_re().is_match(name),
+        ResourceKind::Workspace => valid_workspace_name_re().is_match(name),
+    };
+    if !valid {
         let label = kind.as_label();
-        bail!(
-            "invalid {label} name {name:?}: must start with a letter or digit and use only [A-Za-z0-9._-] (max 63 chars)"
-        );
+        match kind {
+            ResourceKind::Server => bail!(
+                "invalid {label} name {name:?}: must start with a letter or digit and use only [A-Za-z0-9._-] (max 63 chars)"
+            ),
+            ResourceKind::Workspace => bail!(
+                "invalid {label} name {name:?}: must start with a lowercase letter or digit and use only [a-z0-9._-] (max 32 chars)"
+            ),
+        }
     }
     Ok(())
 }

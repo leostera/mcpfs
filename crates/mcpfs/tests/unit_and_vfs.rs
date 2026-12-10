@@ -710,24 +710,30 @@ async fn pull_if_clean_never_clobbers_local_uncommitted_writes_and_close_stops_d
     let content = std::fs::read_to_string(repo.dir().join("skill.ts")).unwrap();
     assert_eq!(content, "export const v = 999;\n");
 
-    // Flushing against a conflicting remote commit returns Err AND aborts rebase cleanly
-    // (no .git/rebase-merge left behind, no conflict markers written into skill.ts).
-    let conflict_err = repo.flush_now().await;
-    assert!(conflict_err.is_err(), "conflicting rebase must surface error");
+    // Flushing against a conflicting remote commit reconciles losslessly without
+    // leaving `.git/rebase-merge` or conflict markers behind: remote's `v = 2` stays
+    // at `skill.ts` and local's `v = 999` is preserved beside it as `skill.conflict-*.ts`.
+    repo.flush_now().await.unwrap();
     assert!(
         !repo.dir().join(".git/rebase-merge").exists(),
         "failed rebase must be aborted cleanly"
     );
-    let after_abort = std::fs::read_to_string(repo.dir().join("skill.ts")).unwrap();
-    assert_eq!(after_abort, "export const v = 999;\n");
-
-    // Reset remote back to v1 so the already-committed local HEAD can now fast-forward push
-    // even though the worktree has clean `git status --porcelain` (Bug #8 regression!).
-    let v1_sha = run_git_sync(&other_clone, &["rev-parse", "HEAD~1"]);
-    run_git_sync(&bare, &["update-ref", "refs/heads/main", v1_sha.trim()]);
-    repo.flush_now().await.unwrap();
-    let pushed = run_git_sync(&bare, &["show", "refs/heads/main:skill.ts"]);
-    assert_eq!(pushed, "export const v = 999;\n");
+    let canonical = std::fs::read_to_string(repo.dir().join("skill.ts")).unwrap();
+    assert_eq!(canonical, "export const v = 2;\n");
+    let conflict_copy = std::fs::read_dir(repo.dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|n| n.starts_with("skill.conflict-") && n.ends_with(".ts"))
+        .expect("conflicting local edit must be preserved in skill.conflict-*.ts");
+    assert_eq!(
+        std::fs::read_to_string(repo.dir().join(&conflict_copy)).unwrap(),
+        "export const v = 999;\n"
+    );
+    assert_eq!(
+        run_git_sync(&bare, &["show", &format!("refs/heads/main:{conflict_copy}")]),
+        "export const v = 999;\n"
+    );
 
     // Closing must allow Arc<WritableGitRepo> to drop cleanly (debouncer exited!)
     repo.close().await.unwrap();

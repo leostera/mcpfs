@@ -273,8 +273,10 @@ async fn runtime_trace_unified_daemon_conforms_to_volume_mount_spec() {
     );
 
     // 5. Remediate secret -> subsequent flush commits cleanly
+    let mut trunc_attr = empty_sattr();
+    trunc_attr.size = set_size3::size(0);
     let (clean_fid, _) = vfs
-        .create(skills_id, &b"leak.ts"[..].into(), empty_sattr())
+        .create(skills_id, &b"leak.ts"[..].into(), trunc_attr)
         .await
         .unwrap();
     vfs.write(clean_fid, 0, b"export const k = process.env.KEY;\n")
@@ -438,8 +440,10 @@ async fn runtime_trace_utf16_secret_symlink_and_overwrite_rename_conform_to_spec
     );
 
     // 2. Replace with clean file, test overwrite-rename stale inode invalidation, and commit cleanly
+    let mut trunc_attr = empty_sattr();
+    trunc_attr.size = set_size3::size(0);
     let (clean_fid, _) = vfs
-        .create(skills_id, &b"utf16.ts"[..].into(), empty_sattr())
+        .create(skills_id, &b"utf16.ts"[..].into(), trunc_attr)
         .await
         .unwrap();
     vfs.write(clean_fid, 0, b"export const k = 'clean';\n").await.unwrap();

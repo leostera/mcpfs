@@ -81,9 +81,25 @@ fn secret_rules() -> &'static [SecretRule] {
                     .expect("valid regex"),
             },
             SecretRule {
+                name: "mcpfs-token",
+                pattern: Regex::new(r"\bmcpfs_(?:tok|code|ho|flow)_[A-Za-z0-9._-]{12,}\b")
+                    .expect("valid regex"),
+            },
+            SecretRule {
+                name: "google-api-key",
+                pattern: Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").expect("valid regex"),
+            },
+            SecretRule {
                 name: "bearer-jwt",
                 pattern: Regex::new(
                     r"(?i)\bBearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+                )
+                .expect("valid regex"),
+            },
+            SecretRule {
+                name: "env-secret-assignment",
+                pattern: Regex::new(
+                    r"^\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|DATABASE_PASSWORD)\s*=\s*['\x22]?[A-Za-z0-9/+_.-]{16,}['\x22]?",
                 )
                 .expect("valid regex"),
             },
@@ -476,7 +492,11 @@ pub fn scan_worktree(dir: &Path) -> Result<Vec<SecretFinding>> {
     };
     let mut findings = Vec::new();
     for rel in changed_paths {
-        if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
+        if rel.is_empty()
+            || Path::new(&rel)
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        {
             continue;
         }
         let abs = dir.join(&rel);
@@ -636,7 +656,7 @@ fn scan_all_files(root: &Path) -> Result<Vec<SecretFinding>> {
             let file_type = entry.file_type()?;
             let path = entry.path();
             if file_type.is_dir() {
-                if entry.file_name() == ".git" {
+                if entry.file_name().eq_ignore_ascii_case(".git") {
                     continue;
                 }
                 stack.push(path);

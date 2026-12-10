@@ -29,12 +29,14 @@ struct InodeTable {
     next_id: fileid3,
     path_to_id: HashMap<String, fileid3>,
     id_to_path: HashMap<fileid3, String>,
+    id_to_is_dir: HashMap<fileid3, bool>,
 }
 
 impl InodeTable {
     fn new() -> Self {
         let mut path_to_id = HashMap::new();
         let mut id_to_path = HashMap::new();
+        let mut id_to_is_dir = HashMap::new();
         for (id, p) in [
             (ROOT_ID, ""),
             (SERVERS_ID, "servers"),
@@ -43,11 +45,13 @@ impl InodeTable {
         ] {
             path_to_id.insert(p.to_string(), id);
             id_to_path.insert(id, p.to_string());
+            id_to_is_dir.insert(id, true);
         }
         Self {
             next_id: 5,
             path_to_id,
             id_to_path,
+            id_to_is_dir,
         }
     }
 
@@ -64,6 +68,30 @@ impl InodeTable {
         self.path_to_id.insert(path.to_string(), id);
         self.id_to_path.insert(id, path.to_string());
         id
+    }
+
+    /// Records the observed object type (`NF3DIR` vs non-dir) for `id`, or detects
+    /// a type mutation (e.g. remote pull replaced a file with a directory at the
+    /// same path). On type mismatch, evicts the stale inode so callers return
+    /// `NFS3ERR_STALE` instead of mutating `ftype` under a cached NFS filehandle.
+    fn check_or_record_type(&mut self, id: fileid3, is_dir: bool) -> bool {
+        if id <= WORKSPACE_ID {
+            return true;
+        }
+        match self.id_to_is_dir.get(&id).copied() {
+            Some(prev) if prev != is_dir => {
+                if let Some(path) = self.id_to_path.remove(&id) {
+                    self.path_to_id.remove(&path);
+                }
+                self.id_to_is_dir.remove(&id);
+                false
+            }
+            Some(_) => true,
+            None => {
+                self.id_to_is_dir.insert(id, is_dir);
+                true
+            }
+        }
     }
 
     fn path_for_id(&self, id: fileid3) -> Option<String> {
@@ -89,6 +117,7 @@ impl InodeTable {
         for (id, path) in stale {
             self.id_to_path.remove(&id);
             self.path_to_id.remove(&path);
+            self.id_to_is_dir.remove(&id);
         }
     }
 
@@ -165,7 +194,9 @@ fn route_path(clean: &str) -> PathZone {
 }
 
 fn is_hidden_git_path(sub_rel: &str) -> bool {
-    sub_rel == ".git" || sub_rel.starts_with(".git/")
+    sub_rel
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
 fn join_clean(parent: &str, name: &str) -> Result<String, nfsstat3> {
@@ -191,7 +222,7 @@ fn safe_worktree_abs(repo: &WritableGitRepo, sub_rel: &str) -> Result<PathBuf, n
     for comp in Path::new(sub_rel).components() {
         match comp {
             Component::Normal(seg) => {
-                if seg == ".git" {
+                if seg.eq_ignore_ascii_case(".git") {
                     return Err(nfsstat3::NFS3ERR_NOENT);
                 }
                 abs.push(seg);
@@ -208,6 +239,44 @@ fn safe_worktree_abs(repo: &WritableGitRepo, sub_rel: &str) -> Result<PathBuf, n
         }
     }
     Ok(abs)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_exact_case_on_disk(abs: &Path, expected_name: &str) -> Result<(), nfsstat3> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(cpath) = CString::new(abs.as_os_str().as_bytes()) else {
+        return Err(nfsstat3::NFS3ERR_INVAL);
+    };
+    // SAFETY: `open` with O_RDONLY | O_NOFOLLOW is a read-only fd open; fd is always closed below.
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW) };
+    if fd < 0 {
+        return Err(io_err_to_nfs(&std::io::Error::last_os_error()));
+    }
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` is at least PATH_MAX bytes as required by F_GETPATH on macOS.
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+    // SAFETY: `fd` is an open descriptor owned by this function.
+    unsafe {
+        libc::close(fd);
+    }
+    if rc < 0 {
+        return Ok(());
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let actual_path = std::ffi::OsStr::from_bytes(&buf[..nul]);
+    if let Some(actual_name) = Path::new(actual_path).file_name().and_then(|n| n.to_str())
+        && actual_name != expected_name
+    {
+        return Err(nfsstat3::NFS3ERR_NOENT);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_exact_case_on_disk(_abs: &Path, _expected_name: &str) -> Result<(), nfsstat3> {
+    Ok(())
 }
 
 fn sys_time_to_nfs(t: SystemTime) -> nfstime3 {
@@ -535,7 +604,7 @@ impl UnifiedVolumeFS {
         let mut by_name: BTreeMap<String, DirEntry> = BTreeMap::new();
         while let Some(entry) = rd.next_entry().await.map_err(|e| io_err_to_nfs(&e))? {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" {
+            if name.eq_ignore_ascii_case(".git") {
                 continue;
             }
             let Ok(meta) = entry.metadata().await else {
@@ -546,6 +615,22 @@ impl UnifiedVolumeFS {
             }
             let child_path = format!("{clean}/{name}");
             let fid = self.id_for_path(&child_path);
+            let is_dir = meta.is_dir();
+            let fid = if self
+                .inodes
+                .write()
+                .expect("inode lock")
+                .check_or_record_type(fid, is_dir)
+            {
+                fid
+            } else {
+                let next_fid = self.id_for_path(&child_path);
+                self.inodes
+                    .write()
+                    .expect("inode lock")
+                    .check_or_record_type(next_fid, is_dir);
+                next_fid
+            };
             by_name.insert(
                 name.clone(),
                 DirEntry {
@@ -564,38 +649,42 @@ impl UnifiedVolumeFS {
         to_zone: &'a PathZone,
     ) -> Result<RenameTarget<'a>, nfsstat3> {
         match from_zone {
-            PathZone::Skills { sub_rel: from_sub } if !from_sub.is_empty() => {
-                if let PathZone::Skills { sub_rel: to_sub } = to_zone
-                    && !to_sub.is_empty()
-                {
-                    return Ok(RenameTarget {
-                        repo: self.skills_repo.clone(),
-                        from_sub: from_sub.as_str(),
-                        to_sub: to_sub.as_str(),
-                    });
+            PathZone::Skills { sub_rel: from_sub } if !from_sub.is_empty() => match to_zone {
+                PathZone::Skills { sub_rel: to_sub } if !to_sub.is_empty() => Ok(RenameTarget {
+                    repo: self.skills_repo.clone(),
+                    from_sub: from_sub.as_str(),
+                    to_sub: to_sub.as_str(),
+                }),
+                // Cross-repo move (e.g. skills/ -> workspace/<ws>/): return EXDEV so POSIX
+                // `mv` falls back cleanly to copy + unlink instead of failing with EROFS.
+                PathZone::Workspace { sub_rel, .. } if !sub_rel.is_empty() => {
+                    Err(nfsstat3::NFS3ERR_XDEV)
                 }
-                Err(nfsstat3::NFS3ERR_ROFS)
-            }
+                _ => Err(nfsstat3::NFS3ERR_ROFS),
+            },
             PathZone::Workspace {
                 name: from_ws,
                 sub_rel: from_sub,
-            } if !from_sub.is_empty() => {
-                if let PathZone::Workspace {
+            } if !from_sub.is_empty() => match to_zone {
+                PathZone::Workspace {
                     name: to_ws,
                     sub_rel: to_sub,
-                } = to_zone
-                    && from_ws == to_ws
-                    && !to_sub.is_empty()
-                {
+                } if !to_sub.is_empty() => {
+                    if from_ws != to_ws {
+                        return Err(nfsstat3::NFS3ERR_XDEV);
+                    }
                     let repo = self.workspaces.get(from_ws).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-                    return Ok(RenameTarget {
+                    Ok(RenameTarget {
                         repo,
                         from_sub: from_sub.as_str(),
                         to_sub: to_sub.as_str(),
-                    });
+                    })
                 }
-                Err(nfsstat3::NFS3ERR_ROFS)
-            }
+                PathZone::Skills { sub_rel } if !sub_rel.is_empty() => {
+                    Err(nfsstat3::NFS3ERR_XDEV)
+                }
+                _ => Err(nfsstat3::NFS3ERR_ROFS),
+            },
             PathZone::Skills { .. }
             | PathZone::Workspace { .. }
             | PathZone::Root
@@ -630,14 +719,43 @@ impl NFSFileSystem for UnifiedVolumeFS {
         }
 
         let child_path = join_clean(&parent, name)?;
+        let zone = route_path(&child_path);
+        match &zone {
+            PathZone::Skills { sub_rel } | PathZone::Workspace { sub_rel, .. }
+                if !sub_rel.is_empty() =>
+            {
+                let repo = self.resolve_writable_repo(&zone)?;
+                let abs = safe_worktree_abs(&repo, sub_rel)?;
+                verify_exact_case_on_disk(&abs, name)?;
+            }
+            _ => {}
+        }
         let probe_fid = self.peek_id(&child_path).unwrap_or(0);
-        self.stat_path(probe_fid, &child_path).await?;
-        Ok(self.id_for_path(&child_path))
+        let attr = self.stat_path(probe_fid, &child_path).await?;
+        let is_dir = matches!(attr.ftype, ftype3::NF3DIR);
+        let mut table = self.inodes.write().expect("inode lock");
+        let fid = table.id_for_path(&child_path);
+        if !table.check_or_record_type(fid, is_dir) {
+            let fresh = table.id_for_path(&child_path);
+            table.check_or_record_type(fresh, is_dir);
+            return Ok(fresh);
+        }
+        Ok(fid)
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
         let path = self.path_for_id(id)?;
-        self.stat_path(id, &path).await
+        let attr = self.stat_path(id, &path).await?;
+        let is_dir = matches!(attr.ftype, ftype3::NF3DIR);
+        if !self
+            .inodes
+            .write()
+            .expect("inode lock")
+            .check_or_record_type(id, is_dir)
+        {
+            return Err(nfsstat3::NFS3ERR_STALE);
+        }
+        Ok(attr)
     }
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
@@ -649,6 +767,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 if sub_rel.is_empty() {
                     return self.stat_path(id, &clean).await;
                 }
+                let _wt_guard = repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
                 safe_worktree_setattr(&abs, &setattr).await?;
                 repo.mark_dirty();
@@ -732,6 +851,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     return Err(nfsstat3::NFS3ERR_ISDIR);
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
+                let _wt_guard = repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
                 let mut file = tokio::fs::OpenOptions::new()
                     .read(true)
@@ -773,15 +893,23 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     return Err(nfsstat3::NFS3ERR_ACCES);
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
+                let _wt_guard = repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
+                // Per RFC 1813 Section 3.3.8, CREATE(UNCHECKED) on an existing file
+                // MUST NOT truncate unless `attr.size` is explicitly provided.
                 let file = tokio::fs::OpenOptions::new()
                     .create(true)
-                    .truncate(true)
+                    .truncate(false)
                     .write(true)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&abs)
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
+                if let set_size3::size(new_size) = attr.size {
+                    file.set_len(new_size)
+                        .await
+                        .map_err(|e| io_err_to_nfs(&e))?;
+                }
                 if let set_mode3::mode(m) = attr.mode {
                     let _ = file
                         .set_permissions(std::fs::Permissions::from_mode(m & 0o777))
@@ -789,6 +917,10 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 }
                 repo.mark_dirty();
                 let fid = self.id_for_path(&child_path);
+                self.inodes
+                    .write()
+                    .expect("inode lock")
+                    .check_or_record_type(fid, false);
                 let fattr = self.stat_path(fid, &child_path).await?;
                 Ok((fid, fattr))
             }
@@ -814,6 +946,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     return Err(nfsstat3::NFS3ERR_ACCES);
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
+                let _wt_guard = repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
                 let _file = tokio::fs::OpenOptions::new()
                     .create_new(true)
@@ -823,7 +956,12 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
                 repo.mark_dirty();
-                Ok(self.id_for_path(&child_path))
+                let fid = self.id_for_path(&child_path);
+                self.inodes
+                    .write()
+                    .expect("inode lock")
+                    .check_or_record_type(fid, false);
+                Ok(fid)
             }
             PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
                 Err(nfsstat3::NFS3ERR_ROFS)
@@ -846,12 +984,17 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 if sub_rel.is_empty() {
                     return Err(nfsstat3::NFS3ERR_EXIST);
                 }
+                let _wt_guard = self.skills_repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&self.skills_repo, sub_rel)?;
                 tokio::fs::create_dir(&abs)
                     .await
                     .map_err(|e| io_err_to_nfs(&e))?;
                 self.skills_repo.mark_dirty();
                 let fid = self.id_for_path(&child_path);
+                self.inodes
+                    .write()
+                    .expect("inode lock")
+                    .check_or_record_type(fid, true);
                 let attr = self.stat_path(fid, &child_path).await?;
                 Ok((fid, attr))
             }
@@ -871,6 +1014,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                         nfsstat3::NFS3ERR_IO
                     })?;
                 if !sub_rel.is_empty() {
+                    let _wt_guard = repo.lock_worktree_io().await;
                     let abs = safe_worktree_abs(&repo, sub_rel)?;
                     tokio::fs::create_dir(&abs)
                         .await
@@ -878,6 +1022,10 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     repo.mark_dirty();
                 }
                 let fid = self.id_for_path(&child_path);
+                self.inodes
+                    .write()
+                    .expect("inode lock")
+                    .check_or_record_type(fid, true);
                 let attr = self.stat_path(fid, &child_path).await?;
                 Ok((fid, attr))
             }
@@ -898,6 +1046,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 if sub_rel.is_empty() {
                     return Err(nfsstat3::NFS3ERR_ACCES);
                 }
+                let _wt_guard = self.skills_repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&self.skills_repo, sub_rel)?;
                 remove_file_or_empty_dir(&abs).await?;
                 self.invalidate_inode_prefix(&child_path);
@@ -909,8 +1058,13 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 sub_rel,
             } => {
                 if sub_rel.is_empty() {
-                    if self.workspaces.get(ws_name).is_none() {
+                    let Some(repo) = self.workspaces.get(ws_name) else {
                         return Err(nfsstat3::NFS3ERR_NOENT);
+                    };
+                    // Enforce POSIX RMDIR semantics: refuse removing a non-empty workspace
+                    // directory so accidental `rmdir` never destroys user files.
+                    if workspace_dir_has_visible_entries(repo.dir()).await? {
+                        return Err(nfsstat3::NFS3ERR_NOTEMPTY);
                     }
                     self.workspaces
                         .remove_workspace(ws_name)
@@ -920,6 +1074,7 @@ impl NFSFileSystem for UnifiedVolumeFS {
                     return Ok(());
                 }
                 let repo = self.resolve_writable_repo(&zone)?;
+                let _wt_guard = repo.lock_worktree_io().await;
                 let abs = safe_worktree_abs(&repo, sub_rel)?;
                 remove_file_or_empty_dir(&abs).await?;
                 self.invalidate_inode_prefix(&child_path);
@@ -948,12 +1103,18 @@ impl NFSFileSystem for UnifiedVolumeFS {
         let to_zone = route_path(&to_path);
 
         let target = self.resolve_rename_target(&from_zone, &to_zone)?;
+        let _wt_guard = target.repo.lock_worktree_io().await;
 
         let from_abs = safe_worktree_abs(&target.repo, target.from_sub)?;
         let to_abs = safe_worktree_abs(&target.repo, target.to_sub)?;
         tokio::fs::rename(&from_abs, &to_abs)
             .await
             .map_err(|e| io_err_to_nfs(&e))?;
+        if target.from_sub != target.to_sub && target.from_sub.eq_ignore_ascii_case(target.to_sub) {
+            target
+                .repo
+                .record_case_only_rename(target.from_sub, target.to_sub);
+        }
         self.inodes
             .write()
             .expect("inode lock")
@@ -1010,6 +1171,18 @@ impl NFSFileSystem for UnifiedVolumeFS {
     async fn readlink(&self, _id: fileid3) -> Result<nfspath3, nfsstat3> {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
+}
+
+async fn workspace_dir_has_visible_entries(dir: &Path) -> Result<bool, nfsstat3> {
+    let mut rd = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|e| io_err_to_nfs(&e))?;
+    while let Some(entry) = rd.next_entry().await.map_err(|e| io_err_to_nfs(&e))? {
+        if !entry.file_name().eq_ignore_ascii_case(".git") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn remove_file_or_empty_dir(path: &Path) -> Result<(), nfsstat3> {

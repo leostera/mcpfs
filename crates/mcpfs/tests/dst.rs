@@ -54,6 +54,12 @@ fn empty_sattr() -> sattr3 {
     }
 }
 
+fn trunc_sattr() -> sattr3 {
+    let mut attr = empty_sattr();
+    attr.size = set_size3::size(0);
+    attr
+}
+
 struct DelayedMockProvisioner {
     remotes_root: PathBuf,
     delay: Duration,
@@ -134,7 +140,7 @@ async fn dst_debounced_writes_coalesce_and_persist_final_state() {
         let fname = format!("skill-{slot}.ts");
         let body = format!("// step {step}\nexport const v = {step};\n");
         let (fid, _) = vfs
-            .create(skills_id, &fname.as_bytes().into(), empty_sattr())
+            .create(skills_id, &fname.as_bytes().into(), trunc_sattr())
             .await
             .unwrap();
         vfs.write(fid, 0, body.as_bytes()).await.unwrap();
@@ -308,7 +314,7 @@ async fn dst_secret_leak_blocks_auto_commit_until_remediated() {
 
     // Agent fixes the script to read from env instead of hardcoding secrets.
     let (fid2, _) = vfs
-        .create(skills_id, &b"deploy.ts"[..].into(), empty_sattr())
+        .create(skills_id, &b"deploy.ts"[..].into(), trunc_sattr())
         .await
         .unwrap();
     vfs.write(fid2, 0, b"export const key = process.env.LINEAR_KEY;\n")

@@ -337,6 +337,17 @@ impl<V: Clone> WorkspaceProvisionCoordinator<V> {
         st.removing.remove(name);
     }
 
+    /// Cancels an in-flight removal (e.g. when remote deletion failed before local
+    /// teardown) and restores the previous ready handle atomically under the lock.
+    pub fn abort_remove(&self, name: &str, restore: Option<V>) {
+        let mut st = self.state.lock().expect("provision lock poisoned");
+        if st.removing.remove(name)
+            && let Some(val) = restore
+        {
+            st.ready.insert(name.to_string(), val);
+        }
+    }
+
     pub fn is_busy(&self, name: &str) -> bool {
         let st = self.state.lock().expect("provision lock poisoned");
         st.in_flight.contains_key(name) || st.removing.contains(name)

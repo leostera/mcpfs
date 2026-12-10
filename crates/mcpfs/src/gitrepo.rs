@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime};
@@ -7,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use futures_like_refresher::TokenRefreshFn;
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, RwLockReadGuard};
 use url::Url;
 
 use crate::client::{WorkspaceBootstrap, WorkspaceProvisioner};
@@ -472,7 +473,16 @@ pub struct WritableGitRepo {
     coordinator: Arc<DirtyFlushCoordinator>,
     notify: Arc<Notify>,
     flush_done: Arc<Notify>,
+    /// Serializes Git commands. NEVER held while invoking `on_auth_error` refresher
+    /// callbacks (which may call `update_token` on this repo).
     git_lock: AsyncMutex<()>,
+    /// Coordinates NFS worktree mutations (read lock, concurrent) against Git
+    /// worktree-mutating commands like `git add`/`merge`/`rebase` (write lock).
+    /// Lock ordering: always acquire `git_lock` BEFORE `worktree_lock.write()`.
+    worktree_lock: AsyncRwLock<()>,
+    /// Case-only renames `(from_sub, to_sub)` recorded by the VFS on case-insensitive
+    /// filesystems (macOS APFS) so Git explicitly updates index casing on commit.
+    pending_case_renames: StdMutex<Vec<(String, String)>>,
     last_commit: StdMutex<String>,
     last_findings: StdMutex<Vec<SecretFinding>>,
 }
@@ -520,13 +530,33 @@ impl WritableGitRepo {
             notify: Arc::new(Notify::new()),
             flush_done: Arc::new(Notify::new()),
             git_lock: AsyncMutex::new(()),
+            worktree_lock: AsyncRwLock::new(()),
+            pending_case_renames: StdMutex::new(Vec::new()),
             last_commit: StdMutex::new(String::new()),
             last_findings: StdMutex::new(Vec::new()),
         });
 
-        repo.init_worktree().await?;
+        let has_unpushed = repo.init_worktree().await?;
         Self::spawn_debouncer(repo.clone());
+        if has_unpushed {
+            repo.mark_dirty();
+        }
         Ok(repo)
+    }
+
+    /// Acquires a shared read guard for NFS worktree I/O so concurrent NFS writes
+    /// run in parallel while pausing Git index/merge/rebase worktree mutations.
+    pub async fn lock_worktree_io(&self) -> RwLockReadGuard<'_, ()> {
+        self.worktree_lock.read().await
+    }
+
+    /// Records a case-only rename (`Foo.md -> foo.md`) so Git updates the index
+    /// casing even on case-insensitive APFS filesystems (`core.ignorecase=true`).
+    pub fn record_case_only_rename(&self, from_sub: &str, to_sub: &str) {
+        self.pending_case_renames
+            .lock()
+            .expect("case rename lock")
+            .push((from_sub.to_string(), to_sub.to_string()));
     }
 
     pub fn label(&self) -> &str {
@@ -562,7 +592,9 @@ impl WritableGitRepo {
         Ok(())
     }
 
-    async fn init_worktree(&self) -> Result<()> {
+    /// Initializes or recovers the worktree. Returns `true` when unpushed local
+    /// commits exist and should be pushed promptly by the debouncer.
+    async fn init_worktree(&self) -> Result<bool> {
         let _guard = self.git_lock.lock().await;
         let auth_remote = self.auth_remote.read().expect("remote lock").clone();
 
@@ -590,27 +622,66 @@ impl WritableGitRepo {
             }
         }
 
+        ensure_managed_git_exclude(&self.dir.join(".git")).await;
+
+        let mut has_unpushed = false;
         if !auth_remote.is_empty() {
             match run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
                 Ok(_) => {
                     let status = run_git(Some(&self.dir), &["status", "--porcelain"])
                         .await
                         .unwrap_or_default();
-                    if status.iter().all(|b| b.is_ascii_whitespace()) {
-                        run_git(
-                            Some(&self.dir),
-                            &["checkout", "-B", &self.branch, "FETCH_HEAD"],
-                        )
-                        .await?;
+                    let worktree_clean = status.iter().all(|b| b.is_ascii_whitespace());
+                    let has_local_head = run_git(Some(&self.dir), &["rev-parse", "--verify", "HEAD"])
+                        .await
+                        .is_ok();
+                    if !has_local_head {
+                        if worktree_clean {
+                            run_git(
+                                Some(&self.dir),
+                                &["checkout", "-B", &self.branch, "FETCH_HEAD"],
+                            )
+                            .await?;
+                        }
+                    } else {
+                        // Only fast-forward to FETCH_HEAD when local HEAD is an ancestor of
+                        // FETCH_HEAD! Never clobber unpushed local commits on daemon restart.
+                        let local_is_ancestor = Command::new("git")
+                            .env("GIT_TERMINAL_PROMPT", "0")
+                            .current_dir(&self.dir)
+                            .args(["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"])
+                            .status()
+                            .await
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        if local_is_ancestor {
+                            if worktree_clean {
+                                run_git(
+                                    Some(&self.dir),
+                                    &["checkout", "-B", &self.branch, "FETCH_HEAD"],
+                                )
+                                .await?;
+                            }
+                        } else {
+                            tracing::info!(
+                                "preserving unpushed local commits in {} on startup",
+                                self.label
+                            );
+                            has_unpushed = true;
+                        }
                     }
                 }
-                Err(e) if is_unborn_branch_error(&e) => {}
+                Err(e) if is_unborn_branch_error(&e) => {
+                    has_unpushed = run_git(Some(&self.dir), &["rev-parse", "--verify", "HEAD"])
+                        .await
+                        .is_ok();
+                }
                 Err(e) => return Err(e),
             }
         }
 
         self.refresh_head_locked().await;
-        Ok(())
+        Ok(has_unpushed)
     }
 
     async fn refresh_head_locked(&self) {
@@ -629,32 +700,68 @@ impl WritableGitRepo {
 
     fn spawn_debouncer(repo: Arc<Self>) {
         tokio::spawn(async move {
+            const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+            let base_retry = repo.debounce.max(Duration::from_millis(50));
+            let mut retry_backoff: Option<Duration> = None;
+
             loop {
                 if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
                     break;
                 }
-                repo.notify.notified().await;
+                if let Some(delay) = retry_backoff {
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        () = &mut sleep => {}
+                        () = repo.notify.notified() => {
+                            // A new write arrived; fall through to debounce window below.
+                        }
+                    }
+                } else {
+                    repo.notify.notified().await;
+                }
                 if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
                     break;
                 }
-                loop {
-                    if repo.coordinator.is_closed() {
-                        break;
-                    }
-                    let sleep = tokio::time::sleep(repo.debounce);
-                    tokio::pin!(sleep);
-                    tokio::select! {
-                        () = &mut sleep => break,
-                        () = repo.notify.notified() => {
-                            // Debounce: reset wait window on subsequent writes.
+                // Wait out the write debounce window when triggered by fresh writes
+                // (skip extra debounce delay when waking from a retry backoff timer
+                // unless another write arrives).
+                if retry_backoff.is_none() {
+                    loop {
+                        if repo.coordinator.is_closed() {
+                            break;
+                        }
+                        let sleep = tokio::time::sleep(repo.debounce);
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            () = &mut sleep => break,
+                            () = repo.notify.notified() => {
+                                // Debounce: reset wait window on subsequent writes.
+                            }
                         }
                     }
                 }
                 if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
                     break;
                 }
-                if let Err(err) = repo.flush_pending().await {
-                    tracing::warn!("auto-sync {} failed: {}", repo.label, err);
+                match repo.flush_pending().await {
+                    Ok(()) => {
+                        retry_backoff = None;
+                    }
+                    Err(err) => {
+                        tracing::warn!("auto-sync {} failed: {}", repo.label, err);
+                        if !repo.last_findings().is_empty() {
+                            // Secret-scan block requires user remediation; do not spin.
+                            retry_backoff = None;
+                        } else if !repo.coordinator.is_closed() {
+                            // Transient network / 5xx / 429 error: retry with bounded backoff
+                            // so commits never stay wedged forever after the outage clears.
+                            retry_backoff = Some(match retry_backoff {
+                                Some(prev) => prev.saturating_mul(2).min(MAX_RETRY_BACKOFF),
+                                None => base_retry,
+                            });
+                        }
+                    }
                 }
                 if repo.coordinator.is_closed() && !repo.coordinator.has_pending_work() {
                     break;
@@ -726,39 +833,86 @@ impl WritableGitRepo {
     }
 
     async fn execute_flush(&self) -> Result<()> {
-        let _guard = self.git_lock.lock().await;
-        let status = run_git(Some(&self.dir), &["status", "--porcelain"]).await?;
-        if status.iter().all(|b| b.is_ascii_whitespace()) {
-            self.last_findings.lock().expect("findings lock").clear();
-            if self.has_unpushed_commits_locked().await {
-                return self.push_committed_locked().await;
+        let needs_push = {
+            let _guard = self.git_lock.lock().await;
+            let has_case_renames = !self
+                .pending_case_renames
+                .lock()
+                .expect("case rename lock")
+                .is_empty();
+            let status = run_git(Some(&self.dir), &["status", "--porcelain"]).await?;
+            if status.iter().all(|b| b.is_ascii_whitespace()) && !has_case_renames {
+                self.last_findings.lock().expect("findings lock").clear();
+                self.has_unpushed_commits_locked().await
+            } else {
+                let dir_for_scan = self.dir.clone();
+                let findings = tokio::task::spawn_blocking(move || scan_worktree(&dir_for_scan))
+                    .await
+                    .context("join secret scanner task")??;
+                if !findings.is_empty() {
+                    let summary = format_findings(&findings);
+                    tracing::warn!(
+                        "[secret-scan] REFUSED commit in {}: {}",
+                        self.label,
+                        summary
+                    );
+                    *self.last_findings.lock().expect("findings lock") = findings;
+                    bail!("secret detected in {}: {}", self.label, summary);
+                }
+                self.last_findings.lock().expect("findings lock").clear();
+
+                let committed = self.stage_and_commit_locked().await?;
+                committed || self.has_unpushed_commits_locked().await
             }
+        };
+
+        if !needs_push {
             return Ok(());
         }
 
-        let dir_for_scan = self.dir.clone();
-        let findings = tokio::task::spawn_blocking(move || scan_worktree(&dir_for_scan))
-            .await
-            .context("join secret scanner task")??;
-        if !findings.is_empty() {
-            let summary = format_findings(&findings);
-            tracing::warn!(
-                "[secret-scan] REFUSED commit in {}: {}",
-                self.label,
-                summary
-            );
-            *self.last_findings.lock().expect("findings lock") = findings;
-            bail!("secret detected in {}: {}", self.label, summary);
-        }
-        self.last_findings.lock().expect("findings lock").clear();
+        // First push attempt under `git_lock`. If it fails with an auth error,
+        // release `git_lock` BEFORE invoking `on_auth_error` so token refreshers
+        // that call `update_token()` never self-deadlock on `git_lock`.
+        let first_err = {
+            let _guard = self.git_lock.lock().await;
+            match self.push_committed_locked().await {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            }
+        };
 
-        if !self.stage_and_commit_locked().await? {
-            return Ok(());
+        if !is_git_auth_error(&first_err) {
+            return Err(first_err);
         }
+
+        if !self.refresh_token_unlocked().await? {
+            return Err(first_err);
+        }
+
+        let _guard = self.git_lock.lock().await;
         self.push_committed_locked().await
     }
 
     async fn stage_and_commit_locked(&self) -> Result<bool> {
+        let _wt_guard = self.worktree_lock.write().await;
+
+        let case_renames: Vec<(String, String)> = {
+            let mut list = self.pending_case_renames.lock().expect("case rename lock");
+            std::mem::take(&mut *list)
+        };
+        for (from_sub, to_sub) in &case_renames {
+            let _ = run_git(
+                Some(&self.dir),
+                &["rm", "-r", "--cached", "--ignore-unmatch", "--", from_sub],
+            )
+            .await;
+            let _ = run_git(
+                Some(&self.dir),
+                &["-c", "core.ignorecase=false", "add", "--", to_sub],
+            )
+            .await;
+        }
+
         run_git(Some(&self.dir), &["add", "-A"]).await?;
         let staged_clean = Command::new("git")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -841,81 +995,262 @@ impl WritableGitRepo {
         }
     }
 
+    /// Invokes `on_auth_error` WITHOUT holding `self.git_lock`, then updates the
+    /// remote URL under `git_lock`. Returns `Ok(true)` if a non-empty fresh token
+    /// was installed.
+    async fn refresh_token_unlocked(&self) -> Result<bool> {
+        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
+            return Ok(false);
+        };
+        let new_tok = refresher().await?;
+        if new_tok.is_empty() {
+            return Ok(false);
+        }
+        self.update_token(&new_tok).await?;
+        Ok(true)
+    }
+
     async fn push_committed_locked(&self) -> Result<()> {
         let auth_remote = self.auth_remote.read().expect("remote lock").clone();
         if auth_remote.is_empty() {
             return Ok(());
         }
         let push_ref = format!("HEAD:{}", self.branch);
-        let Err(push_err) = run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await
-        else {
-            return Ok(());
-        };
-        if is_git_auth_error(&push_err) {
-            return self.retry_push_with_fresh_token(&push_ref, push_err).await;
+        const MAX_RECONCILE_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_RECONCILE_ATTEMPTS {
+            match run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await {
+                Ok(_) => return Ok(()),
+                Err(push_err) if is_non_fast_forward_error(&push_err) => {
+                    if attempt + 1 >= MAX_RECONCILE_ATTEMPTS {
+                        return Err(push_err);
+                    }
+                    self.rebase_or_resolve_conflict_locked().await?;
+                }
+                Err(push_err) => return Err(push_err),
+            }
         }
-        if is_non_fast_forward_error(&push_err) {
-            return self.rebase_and_push_locked(&push_ref).await;
-        }
-        Err(push_err)
+        Ok(())
     }
 
-    async fn rebase_and_push_locked(&self, push_ref: &str) -> Result<()> {
-        if let Err(rebase_err) = run_git(
+    async fn rebase_or_resolve_conflict_locked(&self) -> Result<()> {
+        // Fetch latest remote branch outside worktree write lock first.
+        run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await?;
+
+        let _wt_guard = self.worktree_lock.write().await;
+        if run_git(
             Some(&self.dir),
             &[
                 "-c",
                 "user.name=mcpfs",
                 "-c",
                 "user.email=mcpfs@local",
-                "pull",
-                "--rebase",
+                "rebase",
                 "--autostash",
-                "origin",
-                &self.branch,
+                "FETCH_HEAD",
             ],
         )
         .await
+        .is_ok()
         {
-            // Never leave the worktree stuck in detached-HEAD rebase state
-            // with conflict markers written into user files.
-            let _ = run_git(Some(&self.dir), &["rebase", "--abort"]).await;
-            return Err(rebase_err);
+            self.refresh_head_locked().await;
+            return Ok(());
         }
+
+        // Rebase hit a content or delete-vs-modify conflict. Abort cleanly so no
+        // conflict markers are left behind, then perform lossless reconciliation:
+        // preserve remote's canonical version and write conflicting local edits
+        // to `<stem>.conflict-<short_sha>.<ext>` (or restore local file if remote
+        // deleted it) so zero data is lost and sync never wedges.
+        let _ = run_git(Some(&self.dir), &["rebase", "--abort"]).await;
+        self.resolve_divergent_conflict_lossless_locked().await?;
         self.refresh_head_locked().await;
-        run_git(Some(&self.dir), &["push", "-u", "origin", push_ref]).await?;
         Ok(())
     }
 
-    async fn retry_push_with_fresh_token(
-        &self,
-        push_ref: &str,
-        push_err: anyhow::Error,
-    ) -> Result<()> {
-        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
-            return Err(push_err);
-        };
-        let new_tok = refresher().await?;
-        if new_tok.is_empty() {
-            return Err(push_err);
-        }
-        let next_remote = inject_basic_auth(RemoteAuth {
-            raw_url: &self.raw_remote,
-            token: &new_tok,
-        })?;
-        *self.auth_remote.write().expect("remote lock") = next_remote.clone();
-        let _ = run_git(
-            Some(&self.dir),
-            &["remote", "set-url", "origin", &next_remote],
+    async fn resolve_divergent_conflict_lossless_locked(&self) -> Result<()> {
+        let local_head = String::from_utf8_lossy(
+            &run_git(Some(&self.dir), &["rev-parse", "--verify", "HEAD"]).await?,
         )
-        .await;
-        match run_git(Some(&self.dir), &["push", "-u", "origin", push_ref]).await {
-            Ok(_) => Ok(()),
-            Err(retry_err) if is_non_fast_forward_error(&retry_err) => {
-                self.rebase_and_push_locked(push_ref).await
-            }
-            Err(retry_err) => Err(retry_err),
+        .trim()
+        .to_string();
+        let remote_head = String::from_utf8_lossy(
+            &run_git(Some(&self.dir), &["rev-parse", "--verify", "FETCH_HEAD"]).await?,
+        )
+        .trim()
+        .to_string();
+        let short_local = &local_head[..local_head.len().min(7)];
+
+        let merge_base = run_git(Some(&self.dir), &["merge-base", &remote_head, &local_head])
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let local_changes = self
+            .collect_tree_changes_locked(merge_base.as_deref(), &local_head)
+            .await?;
+        let remote_touched: HashSet<String> = match &merge_base {
+            Some(base) => self
+                .collect_touched_paths_locked(base, &remote_head)
+                .await?,
+            None => self.list_tree_paths_locked(&remote_head).await?,
+        };
+
+        // Snapshot all locally added/modified blobs from `local_head` before resetting.
+        struct LocalBlob {
+            bytes: Vec<u8>,
+            executable: bool,
         }
+        let mut local_blobs: HashMap<String, LocalBlob> = HashMap::new();
+        for (path, is_delete) in &local_changes {
+            if *is_delete {
+                continue;
+            }
+            let spec = format!("{local_head}:{path}");
+            if let Ok(bytes) = run_git(Some(&self.dir), &["show", &spec]).await {
+                let executable = run_git(Some(&self.dir), &["ls-tree", &local_head, "--", path])
+                    .await
+                    .map(|out| String::from_utf8_lossy(&out).starts_with("100755"))
+                    .unwrap_or(false);
+                local_blobs.insert(path.clone(), LocalBlob { bytes, executable });
+            }
+        }
+
+        // Move branch cleanly onto remote HEAD.
+        run_git(Some(&self.dir), &["reset", "--hard", &remote_head]).await?;
+
+        // Re-apply every local change losslessly on top of remote HEAD.
+        for (path, is_delete) in &local_changes {
+            let abs = self.dir.join(path);
+            if *is_delete {
+                // Only delete if remote didn't modify the file; otherwise keep remote's edits.
+                if !remote_touched.contains(path) && abs.exists() {
+                    let _ = tokio::fs::remove_file(&abs).await;
+                }
+                continue;
+            }
+            let Some(blob) = local_blobs.get(path) else {
+                continue;
+            };
+            let target_abs = if abs.is_file() {
+                let existing = tokio::fs::read(&abs).await.unwrap_or_default();
+                if existing == blob.bytes {
+                    continue;
+                }
+                if remote_touched.contains(path) {
+                    // Both sides modified the same file differently: keep remote at `path`
+                    // and preserve local edit alongside it as a conflict copy.
+                    let conflict_rel = conflict_copy_path(path, short_local);
+                    tracing::warn!(
+                        "sync conflict on {} in {}; preserving local edit at {}",
+                        path,
+                        self.label,
+                        conflict_rel
+                    );
+                    self.dir.join(conflict_rel)
+                } else {
+                    abs
+                }
+            } else {
+                // Either newly added locally, or remote deleted while local modified it:
+                // restore local edit directly at its original path.
+                abs
+            };
+            if let Some(parent) = target_abs.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&target_abs, &blob.bytes).await?;
+            let mode = if blob.executable { 0o755 } else { 0o644 };
+            let _ = tokio::fs::set_permissions(&target_abs, std::fs::Permissions::from_mode(mode))
+                .await;
+        }
+
+        run_git(Some(&self.dir), &["add", "-A"]).await?;
+        let staged_clean = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(&self.dir)
+            .arg("-C")
+            .arg(&self.dir)
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !staged_clean {
+            let msg = format!(
+                "mcpfs: resolve sync conflict in {} ({})",
+                self.label,
+                chrono::Utc::now().to_rfc3339()
+            );
+            run_git(
+                Some(&self.dir),
+                &[
+                    "-c",
+                    "user.name=mcpfs",
+                    "-c",
+                    "user.email=mcpfs@local",
+                    "commit",
+                    "-m",
+                    &msg,
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn collect_tree_changes_locked(
+        &self,
+        base: Option<&str>,
+        target: &str,
+    ) -> Result<Vec<(String, bool)>> {
+        if let Some(base_sha) = base {
+            let out = run_git(
+                Some(&self.dir),
+                &["diff", "--name-status", "--no-renames", "-z", base_sha, target],
+            )
+            .await?;
+            let mut changes = Vec::new();
+            let mut parts = out.split(|&b| b == 0).filter(|s| !s.is_empty());
+            while let Some(status_bytes) = parts.next() {
+                let Some(path_bytes) = parts.next() else {
+                    break;
+                };
+                let status = String::from_utf8_lossy(status_bytes);
+                let path = String::from_utf8_lossy(path_bytes).into_owned();
+                changes.push((path, status.starts_with('D')));
+            }
+            Ok(changes)
+        } else {
+            let paths = self.list_tree_paths_locked(target).await?;
+            Ok(paths.into_iter().map(|p| (p, false)).collect())
+        }
+    }
+
+    async fn collect_touched_paths_locked(&self, base: &str, target: &str) -> Result<HashSet<String>> {
+        let out = run_git(
+            Some(&self.dir),
+            &["diff", "--name-only", "-z", base, target],
+        )
+        .await?;
+        Ok(out
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect())
+    }
+
+    async fn list_tree_paths_locked(&self, treeish: &str) -> Result<HashSet<String>> {
+        let out = run_git(
+            Some(&self.dir),
+            &["ls-tree", "-r", "--name-only", "-z", treeish],
+        )
+        .await?;
+        Ok(out
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect())
     }
 
     pub async fn pull_if_clean(&self) -> Result<()> {
@@ -926,20 +1261,42 @@ impl WritableGitRepo {
         if auth_remote.is_empty() {
             return Ok(());
         }
+
+        let fetch_err = {
+            let _guard = self.git_lock.lock().await;
+            let status = run_git(Some(&self.dir), &["status", "--porcelain"]).await?;
+            if !status.iter().all(|b| b.is_ascii_whitespace()) {
+                return Ok(());
+            }
+            run_git(Some(&self.dir), &["fetch", "origin", &self.branch])
+                .await
+                .err()
+        };
+
+        if let Some(err) = fetch_err {
+            if is_unborn_branch_error(&err) {
+                return Ok(());
+            }
+            if !is_git_auth_error(&err) {
+                return Err(err);
+            }
+            // Refresh token WITHOUT holding `git_lock` to prevent self-deadlock.
+            if !self.refresh_token_unlocked().await? {
+                return Ok(());
+            }
+            let _guard = self.git_lock.lock().await;
+            match run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
+                Ok(_) => {}
+                Err(retry_err) if is_unborn_branch_error(&retry_err) => return Ok(()),
+                Err(retry_err) => return Err(retry_err),
+            }
+        }
+
         let _guard = self.git_lock.lock().await;
-        let status = run_git(Some(&self.dir), &["status", "--porcelain"]).await?;
-        if !status.iter().all(|b| b.is_ascii_whitespace()) {
-            return Ok(());
-        }
+        let _wt_guard = self.worktree_lock.write().await;
 
-        if let Err(err) = run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await
-            && !self.handle_pull_fetch_error(err).await?
-        {
-            return Ok(());
-        }
-
-        // Re-check dirty state AFTER network fetch completes so a concurrent NFS
-        // write that arrived during `git fetch` is never clobbered by merge/checkout.
+        // Re-check dirty state AFTER network fetch completes and under worktree write lock
+        // so a concurrent NFS write is never clobbered by merge/checkout.
         if self.coordinator.has_pending_work() {
             return Ok(());
         }
@@ -962,38 +1319,6 @@ impl WritableGitRepo {
         }
         self.refresh_head_locked().await;
         Ok(())
-    }
-
-    async fn handle_pull_fetch_error(&self, err: anyhow::Error) -> Result<bool> {
-        if is_unborn_branch_error(&err) {
-            return Ok(false);
-        }
-        if !is_git_auth_error(&err) {
-            return Err(err);
-        }
-        let Some(refresher) = self.on_auth_error.read().expect("refresher lock").clone() else {
-            return Err(err);
-        };
-        let new_tok = refresher().await?;
-        if new_tok.is_empty() {
-            // Do not merge stale FETCH_HEAD when fetch failed and no fresh token was returned.
-            return Ok(false);
-        }
-        let next_remote = inject_basic_auth(RemoteAuth {
-            raw_url: &self.raw_remote,
-            token: &new_tok,
-        })?;
-        *self.auth_remote.write().expect("remote lock") = next_remote.clone();
-        let _ = run_git(
-            Some(&self.dir),
-            &["remote", "set-url", "origin", &next_remote],
-        )
-        .await;
-        match run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
-            Ok(_) => Ok(true),
-            Err(retry_err) if is_unborn_branch_error(&retry_err) => Ok(false),
-            Err(retry_err) => Err(retry_err),
-        }
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -1060,10 +1385,12 @@ impl WorkspaceRegistry {
     }
 
     pub async fn sync_from_bootstrap(&self, items: &[WorkspaceBootstrap]) -> Result<()> {
+        let mut active_names: HashSet<&str> = HashSet::new();
         for ws in items {
             if validate_name(ResourceKind::Workspace, &ws.name).is_err() {
                 continue;
             }
+            active_names.insert(ws.name.as_str());
             match self.coordinator.begin_ensure(&ws.name) {
                 ProvisionDecision::Existing(existing) => {
                     if !ws.token.is_empty()
@@ -1091,7 +1418,30 @@ impl WorkspaceRegistry {
                 }
             }
         }
+
+        // Unmount workspaces that were deleted remotely or revoked from this session's
+        // `/access` scope so stale mounts and tokens do not linger locally.
+        for mounted in self.coordinator.names() {
+            if !active_names.contains(mounted.as_str()) {
+                self.unmount_local_workspace(&mounted).await;
+            }
+        }
         Ok(())
+    }
+
+    async fn unmount_local_workspace(&self, name: &str) {
+        let existing = match self.coordinator.begin_remove(name) {
+            RemoveDecision::Proceed(repo) => repo,
+            RemoveDecision::InFlight => return,
+        };
+        if let Some(repo) = existing {
+            let _ = repo.close().await;
+            if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
+                tracing::warn!("unmount workspace dir {}: {}", repo.dir().display(), e);
+            }
+        }
+        self.coordinator.finish_remove(name);
+        self.wake_waiters(name);
     }
 
     async fn open_workspace_repo(&self, ws: &WorkspaceBootstrap) -> Result<Arc<WritableGitRepo>> {
@@ -1226,23 +1576,26 @@ impl WorkspaceRegistry {
             }
         };
 
-        let res = async {
-            if let Some(repo) = existing {
-                let _ = repo.close().await;
-                if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
-                    tracing::warn!("remove workspace dir {}: {}", repo.dir().display(), e);
-                }
-            }
-            if let Some(prov) = &self.provisioner {
-                prov.delete_workspace(name).await?;
-            }
-            Ok(())
+        // Delete remotely FIRST so a transient server/network error never destroys
+        // the local worktree or drops unpushed local data.
+        if let Some(prov) = &self.provisioner
+            && let Err(err) = prov.delete_workspace(name).await
+        {
+            self.coordinator.abort_remove(name, existing);
+            self.wake_waiters(name);
+            return Err(err);
         }
-        .await;
+
+        if let Some(repo) = existing {
+            let _ = repo.close().await;
+            if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
+                tracing::warn!("remove workspace dir {}: {}", repo.dir().display(), e);
+            }
+        }
 
         self.coordinator.finish_remove(name);
         self.wake_waiters(name);
-        res
+        Ok(())
     }
 
     pub async fn pull_all(&self) {
@@ -1272,12 +1625,82 @@ impl WorkspaceRegistry {
 
 pub use crate::config::redact_url_credentials;
 
+fn conflict_copy_path(rel_path: &str, short_sha: &str) -> String {
+    let (dir, base) = match rel_path.rsplit_once('/') {
+        Some((d, b)) => (Some(d), b),
+        None => (None, rel_path),
+    };
+    let conflict_name = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}.conflict-{short_sha}.{ext}"),
+        _ => format!("{base}.conflict-{short_sha}"),
+    };
+    match dir {
+        Some(d) => format!("{d}/{conflict_name}"),
+        None => conflict_name,
+    }
+}
+
+async fn ensure_managed_git_exclude(git_dir: &Path) {
+    const MARKER_START: &str = "# BEGIN mcpfs managed excludes";
+    const MARKER_END: &str = "# END mcpfs managed excludes";
+    const MANAGED_BLOCK: &str = "# BEGIN mcpfs managed excludes\n.DS_Store\n._*\n*.swp\n*.swo\n*~\n# END mcpfs managed excludes\n";
+
+    let info_dir = git_dir.join("info");
+    if tokio::fs::create_dir_all(&info_dir).await.is_err() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = tokio::fs::read_to_string(&exclude_path)
+        .await
+        .unwrap_or_default();
+    if existing.contains(MARKER_START) && existing.contains(MARKER_END) {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(MANAGED_BLOCK);
+    let _ = tokio::fs::write(&exclude_path, updated).await;
+}
+
 async fn cleanup_stale_git_locks(git_dir: &Path) {
-    for rel in ["index.lock", "HEAD.lock", "config.lock", "shallow.lock"] {
+    for rel in [
+        "index.lock",
+        "HEAD.lock",
+        "config.lock",
+        "shallow.lock",
+        "packed-refs.lock",
+    ] {
         let lock_path = git_dir.join(rel);
         if tokio::fs::try_exists(&lock_path).await.unwrap_or(false) {
             tracing::warn!("removing stale git lockfile {}", lock_path.display());
             let _ = tokio::fs::remove_file(&lock_path).await;
+        }
+    }
+    // Recursively clean any stale ref lockfiles under `.git/refs/` (e.g. `refs/heads/main.lock`).
+    let refs_dir = git_dir.join("refs");
+    let mut stack = vec![refs_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".lock"))
+            {
+                tracing::warn!("removing stale git ref lockfile {}", path.display());
+                let _ = tokio::fs::remove_file(&path).await;
+            }
         }
     }
 }

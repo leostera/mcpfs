@@ -12,7 +12,7 @@ use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 
-use crate::client::{ApiClient, BootstrapResponse, RpcForwarder, WorkspaceProvisioner};
+use crate::client::{ApiClient, BootstrapResponse, RpcForwarder};
 use crate::config::{
     DaemonRecord, default_socket_path, load_config, remove_daemon_record_if_pid,
     save_daemon_record, servers_cache_dir, short_sha, worktrees_root_dir,
@@ -26,6 +26,7 @@ use crate::keychain::{default_token_store, token_account_for_config};
 use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
 
 const PROACTIVE_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
+const BOOTSTRAP_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const REACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 const SHUTDOWN_REFRESH_GRACE: Duration = Duration::from_secs(2);
 
@@ -111,6 +112,20 @@ impl DaemonInner {
         Ok(boot)
     }
 
+    async fn refresh_bootstrap_on_auth_error(
+        &self,
+        expected_changed_token: impl Fn(&BootstrapResponse) -> Option<&str>,
+    ) -> Result<BootstrapResponse> {
+        // Force a fresh bootstrap if the cached token is identical to the one that
+        // just failed auth (e.g. short-lived or revoked token within the 10s window).
+        let should_force = {
+            let st = self.state.lock().expect("state lock");
+            st.last_refresh_at.elapsed() >= REACTIVE_REFRESH_COOLDOWN
+                || expected_changed_token(&st.last_boot).is_none_or(|t| !t.is_empty())
+        };
+        self.refresh_bootstrap(should_force).await
+    }
+
     async fn status_snapshot(&self) -> DaemonStatus {
         let (user_id, last_refresh) = {
             let st = self.state.lock().expect("state lock");
@@ -159,7 +174,9 @@ impl DaemonInner {
                 let Some(d) = weak.upgrade() else {
                     bail!("daemon stopped");
                 };
-                let boot = d.refresh_bootstrap(false).await?;
+                let boot = d
+                    .refresh_bootstrap_on_auth_error(|b| Some(b.servers_repo.token.as_str()))
+                    .await?;
                 Ok(boot.servers_repo.token)
             })
         }));
@@ -171,7 +188,9 @@ impl DaemonInner {
                 let Some(d) = weak.upgrade() else {
                     bail!("daemon stopped");
                 };
-                let boot = d.refresh_bootstrap(false).await?;
+                let boot = d
+                    .refresh_bootstrap_on_auth_error(|b| Some(b.skills_repo.token.as_str()))
+                    .await?;
                 Ok(boot.skills_repo.token)
             })
         }));
@@ -183,12 +202,21 @@ impl DaemonInner {
                 let Some(d) = weak.upgrade() else {
                     bail!("daemon stopped");
                 };
-                let boot = d.refresh_bootstrap(false).await?;
+                let ws_check = ws_name.clone();
+                let boot = d
+                    .refresh_bootstrap_on_auth_error(move |b| {
+                        b.workspaces
+                            .iter()
+                            .find(|w| w.name == ws_check)
+                            .map(|w| w.token.as_str())
+                    })
+                    .await?;
                 if let Some(found) = boot.workspaces.iter().find(|w| w.name == ws_name) {
                     return Ok(found.token.clone());
                 }
-                let fresh = d.api_client.create_workspace(&ws_name).await?;
-                Ok(fresh.token)
+                // Never call `create_workspace` here: a missing workspace was deleted
+                // remotely or removed from this device session's `/access` scope.
+                bail!("workspace {ws_name} is no longer accessible")
             })
         }));
     }
@@ -450,6 +478,14 @@ fn spawn_refresh_loop(
         let mut token_ticker = tokio::time::interval(PROACTIVE_TOKEN_REFRESH_INTERVAL);
         token_ticker.tick().await;
 
+        let mut bootstrap_ticker = if !interval.is_zero() {
+            let mut t = tokio::time::interval(BOOTSTRAP_SYNC_INTERVAL.max(interval));
+            t.tick().await;
+            Some(t)
+        } else {
+            None
+        };
+
         let mut poll_ticker = if !interval.is_zero() {
             let mut t = tokio::time::interval(interval);
             t.tick().await;
@@ -465,6 +501,19 @@ fn spawn_refresh_loop(
                     if let Err(e) = daemon.refresh_bootstrap(true).await {
                         tracing::warn!(
                             "proactive token refresh failed: {}",
+                            redact_url_credentials(&format!("{e:#}"))
+                        );
+                    }
+                }
+                _ = async {
+                    match &mut bootstrap_ticker {
+                        Some(t) => t.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Err(e) = daemon.refresh_bootstrap(true).await {
+                        tracing::warn!(
+                            "periodic bootstrap workspace/scope sync failed: {}",
                             redact_url_credentials(&format!("{e:#}"))
                         );
                     }
