@@ -5777,6 +5777,10 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--hair);
+  background: var(--surface);
+  flex-shrink: 0;
 }
 .access-save-bar {
   display: flex;
