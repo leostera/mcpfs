@@ -169,8 +169,14 @@ export function AuthenticatedShell({
   const handleSyncTools = useCallback(async () => {
     setSyncing(true);
     try {
-      await apiRequest("POST", "/api/sync");
-      await loadServers("Synced all MCP tools");
+      const res = await apiRequest<{ failedServers?: readonly { server: string }[] }>("POST", "/api/sync");
+      const failed = res.failedServers ?? [];
+      if (failed.length > 0) {
+        const names = failed.map((f) => f.server).join(", ");
+        await loadServers(`Synced tools (${failed.length} failed: ${names})`);
+      } else {
+        await loadServers("Synced all MCP tools");
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Sync failed");
     } finally {

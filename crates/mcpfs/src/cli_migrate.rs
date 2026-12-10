@@ -244,7 +244,7 @@ async fn recover_add_server_error(
     retried_cf_access: bool,
 ) -> AddAttemptRecovery {
     if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
-        if http_err.requires_cf_access() && !retried_cf_access {
+        if http_err.requires_cf_access_for(&server.url) && !retried_cf_access {
             ui.warning(&format!(
                 "{} is protected by Cloudflare Access.",
                 server.alias
@@ -323,18 +323,35 @@ async fn migrate_one_server(
 async fn sync_after_migration(ui: CliUi, client: &ApiClient) {
     let spinner = ui.spinner("Syncing migrated servers...");
     match client.sync(SyncMode::Blocking).await {
-        Ok(_) => match notify_daemon_refresh().await {
-            DaemonRefreshOutcome::Refreshed(mp) => {
-                spinner.stop_success(&format!("Synced {mp} — migrated tools ready."));
+        Ok(sync_rec) => {
+            let refresh = notify_daemon_refresh().await;
+            if !sync_rec.failed_servers.is_empty() {
+                let n = sync_rec.failed_servers.len();
+                spinner.stop_error(&format!(
+                    "Synced healthy servers, but {n} server(s) failed."
+                ));
+                for f in &sync_rec.failed_servers {
+                    ui.warning(&format!(
+                        "{}: {}",
+                        f.server,
+                        redact_url_credentials(&f.error)
+                    ));
+                }
+            } else {
+                match refresh {
+                    DaemonRefreshOutcome::Refreshed(mp) => {
+                        spinner.stop_success(&format!("Synced {mp} — migrated tools ready."));
+                    }
+                    DaemonRefreshOutcome::NotRunning => {
+                        spinner.stop_success("Synced migrated servers.");
+                    }
+                    DaemonRefreshOutcome::Failed(err) => {
+                        let safe = redact_url_credentials(&format!("{err:#}"));
+                        spinner.stop_error(&format!("Local mount refresh failed: {safe}"));
+                    }
+                }
             }
-            DaemonRefreshOutcome::NotRunning => {
-                spinner.stop_success("Synced migrated servers.");
-            }
-            DaemonRefreshOutcome::Failed(err) => {
-                let safe = redact_url_credentials(&format!("{err:#}"));
-                spinner.stop_error(&format!("Local mount refresh failed: {safe}"));
-            }
-        },
+        }
         Err(err) => {
             let safe = redact_url_credentials(&format!("{err:#}"));
             spinner.stop_error(&format!("Sync failed: {safe}"));

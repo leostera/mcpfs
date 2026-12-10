@@ -16,6 +16,19 @@ export type MeResponse = AuthenticatedMe | { readonly authenticated: false };
 export type ServerStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
 export type ServerKind = "mcp" | "oauth_api" | "apikey_api";
 
+export interface SyncServerFailure {
+  readonly server: string;
+  readonly url: string;
+  readonly error: string;
+  readonly errorCode?: string;
+  readonly status?: ServerStatus;
+}
+
+export interface SyncResponse {
+  readonly changed?: boolean;
+  readonly failedServers?: readonly SyncServerFailure[];
+}
+
 export interface ServerInfo {
   readonly name: string;
   readonly url: string;

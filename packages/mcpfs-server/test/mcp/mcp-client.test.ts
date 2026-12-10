@@ -1,5 +1,7 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
+  hasCloudflareAccessHeader,
   isCloudflareAccessBody,
   isCloudflareAccessRedirectUrl,
   McpAuthRequiredError,
@@ -10,6 +12,11 @@ import {
   resolveSameOriginRedirect,
   type FetchLike,
 } from "../../src/mcp-client";
+import {
+  reconcileSyncDiscoveryOutcomes,
+  type SettledServerDiscovery,
+} from "../../src/account/discover";
+import { ensureAccountSchema, readServerRow, type ServerRow, type SqlExecLike } from "../../src/account/store";
 import { isRecord } from "../../src/types";
 
 function jsonRpcOk(id: unknown, result: unknown, headers: Record<string, string> = {}): Response {
@@ -275,5 +282,172 @@ describe("McpHttpClient", () => {
       });
     const unauthClient = new McpHttpClient(serverUrl, {}, access401Fetch);
     await expect(unauthClient.listTools()).rejects.toBeInstanceOf(McpCloudflareAccessError);
+
+    // 4. Explicit WWW-Authenticate: Cloudflare-Access header triggers McpCloudflareAccessError
+    const makeCfHeaderResp = () =>
+      new Response("Forbidden", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain",
+          "WWW-Authenticate": 'Cloudflare-Access resource_metadata="https://internal.example.com/.well-known/cloudflare-access-protected-resource/mcp"',
+        },
+      });
+    expect(hasCloudflareAccessHeader(makeCfHeaderResp())).toBe(true);
+    const cfHeaderClient = new McpHttpClient(serverUrl, {}, async () => makeCfHeaderResp());
+    await expect(cfHeaderClient.listTools()).rejects.toBeInstanceOf(McpCloudflareAccessError);
+
+    // 5. Generic 403 HTML from non-CF server (e.g. Vercel) must NOT be misdetected as CF Access
+    const vercel403Fetch: FetchLike = async () =>
+      new Response("<html><head><title>403 Forbidden</title></head><body>Blocked by bot protection</body></html>", {
+        status: 403,
+        headers: { "Content-Type": "text/html", Server: "Vercel" },
+      });
+    const vercelClient = new McpHttpClient("https://developers.openai.com/mcp", {}, vercel403Fetch);
+    let vercelErr: unknown;
+    try {
+      await vercelClient.listTools();
+    } catch (err) {
+      vercelErr = err;
+    }
+    expect(vercelErr).toBeInstanceOf(McpRpcError);
+    expect(vercelErr).not.toBeInstanceOf(McpCloudflareAccessError);
+    if (vercelErr instanceof Error) {
+      expect(vercelErr.message).toContain("server: Vercel");
+    }
+
+    // 6. Plain JSON 403 mentioning "cloudflare access" in text must NOT falsely trigger CF Access
+    const json403Fetch: FetchLike = async () =>
+      new Response(JSON.stringify({ error: "Docs about Cloudflare Access are restricted" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json", Server: "Vercel" },
+      });
+    const jsonClient = new McpHttpClient("https://developers.openai.com/mcp", {}, json403Fetch);
+    await expect(jsonClient.listTools()).rejects.toBeInstanceOf(McpRpcError);
+  });
+
+  it("isolates failing servers during sync reconciliation without blocking healthy siblings", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql: SqlExecLike = {
+      exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+        query: string,
+        ...bindings: unknown[]
+      ): { toArray(): T[] } {
+        const trimmed = query.trim();
+        const upper = trimmed.toUpperCase();
+        if (bindings.length === 0 && !upper.startsWith("SELECT") && !upper.includes("RETURNING")) {
+          db.exec(trimmed);
+          return { toArray: () => [] };
+        }
+        const stmt = db.prepare(trimmed);
+        const params = bindings.map((b) =>
+          b === null || typeof b === "string" || typeof b === "number"
+            ? b
+            : b instanceof Uint8Array
+              ? b
+              : String(b),
+        );
+        if (upper.startsWith("SELECT") || upper.includes("RETURNING")) {
+          const rows: T[] = JSON.parse(JSON.stringify(stmt.all(...params)));
+          return { toArray: () => rows };
+        }
+        stmt.run(...params);
+        return { toArray: () => [] };
+      },
+    };
+    ensureAccountSchema(sql);
+
+    const seedServer = (name: string, url: string, status: string, lastError: string | null, hasOAuth = false) => {
+      sql.exec(
+        `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, last_error, oauth_discovery_json, oauth_grant_enc, oauth_generation)
+         VALUES (?, ?, 'mcp', 0, '2026-12-10T00:00:00.000Z', ?, ?, ?, ?, 1)`,
+        name,
+        url,
+        status,
+        lastError,
+        hasOAuth ? "{}" : null,
+        hasOAuth ? "enc" : null,
+      );
+    };
+    seedServer("openaideveloperdocs", "https://developers.openai.com/mcp", "ready", null);
+    seedServer("cf", "https://mcp.cloudflare.com/mcp", "error", "temporary 503");
+    seedServer("gitbench", "https://gitbench.artifacts-dev.workers.dev/mcp", "ready", null);
+    seedServer("linear", "https://mcp.linear.app/mcp", "ready", null, true);
+
+    sql.exec(
+      `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+       VALUES ('gitbench', 'run_bench', 'Run benchmark', '{"type":"object","properties":{}}', NULL, '2026-12-10T00:00:00.000Z')`,
+    );
+
+    const rowsByName = new Map<string, ServerRow>();
+    for (const name of ["openaideveloperdocs", "cf", "gitbench", "linear"]) {
+      const row = readServerRow(sql, name);
+      if (row) rowsByName.set(name, row);
+    }
+
+    const outcomes: SettledServerDiscovery[] = [
+      {
+        ok: true,
+        server: { name: "openaideveloperdocs", url: "https://developers.openai.com/mcp" },
+        discovered: {
+          name: "openaideveloperdocs",
+          url: "https://developers.openai.com/mcp",
+          tools: [{ name: "search_openai_docs", inputSchema: { type: "object", properties: {} } }],
+        },
+      },
+      {
+        ok: true,
+        server: { name: "cf", url: "https://mcp.cloudflare.com/mcp" },
+        discovered: {
+          name: "cf",
+          url: "https://mcp.cloudflare.com/mcp",
+          tools: [{ name: "list_workers", inputSchema: { type: "object", properties: {} } }],
+        },
+      },
+      {
+        ok: false,
+        server: { name: "gitbench", url: "https://gitbench.artifacts-dev.workers.dev/mcp" },
+        error: new McpCloudflareAccessError("https://gitbench.artifacts-dev.workers.dev/mcp", 403),
+      },
+      {
+        ok: false,
+        server: { name: "linear", url: "https://mcp.linear.app/mcp" },
+        error: new McpAuthRequiredError(null),
+      },
+    ];
+
+    const res = reconcileSyncDiscoveryOutcomes({
+      sql,
+      rowsByName,
+      outcomes,
+      redactionPatterns: [],
+    });
+
+    // Healthy servers + cached tools of transiently errored gitbench are preserved; needs_sign_in linear is omitted
+    expect(res.discovered.map((d) => d.name)).toEqual(["openaideveloperdocs", "cf", "gitbench"]);
+    expect(res.oauthAlarmDirty).toBe(true);
+    expect(res.failedServers).toEqual([
+      {
+        server: "gitbench",
+        url: "https://gitbench.artifacts-dev.workers.dev/mcp",
+        error: "This MCP server is protected by Cloudflare Access",
+        errorCode: "cloudflare_access_required",
+        status: "error",
+      },
+      {
+        server: "linear",
+        url: "https://mcp.linear.app/mcp",
+        error: "Sign-in required (upstream returned HTTP 401)",
+        errorCode: "needs_sign_in",
+        status: "needs_sign_in",
+      },
+    ]);
+
+    // Verify real SQLite state: cf auto-healed, gitbench marked error, linear marked needs_sign_in
+    expect(readServerRow(sql, "cf")?.status).toBe("ready");
+    expect(readServerRow(sql, "cf")?.last_error).toBeNull();
+    expect(readServerRow(sql, "gitbench")?.status).toBe("error");
+    expect(readServerRow(sql, "gitbench")?.last_error).toBe("This MCP server is protected by Cloudflare Access");
+    expect(readServerRow(sql, "linear")?.status).toBe("needs_sign_in");
+    expect(readServerRow(sql, "linear")?.oauth_grant_enc).toBeNull();
   });
 });

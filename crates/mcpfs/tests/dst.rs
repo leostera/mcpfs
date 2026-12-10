@@ -877,6 +877,7 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
                         code: None,
                         sign_in_url: None,
                         flow_id: None,
+                        error_url: None,
                     })),
                     1 => Err(anyhow::Error::new(ApiHttpError {
                         status: 429,
@@ -884,6 +885,7 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
                         code: None,
                         sign_in_url: None,
                         flow_id: None,
+                        error_url: None,
                     })),
                     2 => Ok(McpAuthStatusResponse {
                         flow_state: McpAuthFlowState::Pending,
@@ -938,6 +940,7 @@ async fn dst_oauth_polling_transient_5xx_terminal_failed_timeout_and_cancel_mid_
                 code: None,
                 sign_in_url: None,
                 flow_id: None,
+                error_url: None,
             }))
         },
         std::future::pending::<()>(),

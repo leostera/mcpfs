@@ -56,11 +56,35 @@ export function isCloudflareAccessRedirectUrl(location: string | null, currentUr
 }
 
 /**
+ * Detect whether an upstream response carries an explicit Cloudflare Access header.
+ */
+export function hasCloudflareAccessHeader(response: Response): boolean {
+  const wwwAuth = (response.headers.get("www-authenticate") ?? "").toLowerCase();
+  return wwwAuth.includes("cloudflare-access");
+}
+
+/**
  * Detect whether an upstream 401/403 response body is a Cloudflare Access gate page.
  */
 export function isCloudflareAccessBody(body: string): boolean {
   const lower = body.toLowerCase();
   return lower.includes("cloudflare access") || lower.includes(CLOUDFLARE_ACCESS_PATH_MARKER);
+}
+
+function formatForbiddenError(response: Response, body: string): string {
+  const server = response.headers.get("server")?.trim();
+  const serverNote = server ? ` (server: ${server.slice(0, 60)})` : "";
+  const plain = body
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) {
+    return `Upstream MCP server returned HTTP 403 Forbidden${serverNote}`;
+  }
+  const snippet = plain.length > 140 ? `${plain.slice(0, 139)}…` : plain;
+  return `Upstream MCP server returned HTTP 403 Forbidden${serverNote}: ${snippet}`;
 }
 
 /**
@@ -269,6 +293,10 @@ export class McpHttpClient {
 
     if (response.status === 401) {
       const wwwAuthenticate = response.headers.get("WWW-Authenticate");
+      if (hasCloudflareAccessHeader(response)) {
+        await response.body?.cancel().catch(() => {});
+        throw new McpCloudflareAccessError(this.url, 401);
+      }
       if (isHtmlResponse(response)) {
         const htmlBody = await response.text().catch(() => "");
         if (isCloudflareAccessBody(htmlBody)) {
@@ -280,12 +308,18 @@ export class McpHttpClient {
       throw new McpAuthRequiredError(wwwAuthenticate);
     }
 
-    if (response.status === 403 && isHtmlResponse(response)) {
-      const htmlBody = await response.text().catch(() => "");
-      if (isCloudflareAccessBody(htmlBody)) {
+    if (response.status === 403) {
+      if (hasCloudflareAccessHeader(response)) {
+        await response.body?.cancel().catch(() => {});
         throw new McpCloudflareAccessError(this.url, 403);
       }
-      throw new McpRpcError(-32000, "Upstream MCP server returned HTTP 403 Forbidden");
+      if (isHtmlResponse(response)) {
+        const htmlBody = await response.text().catch(() => "");
+        if (isCloudflareAccessBody(htmlBody)) {
+          throw new McpCloudflareAccessError(this.url, 403);
+        }
+        throw new McpRpcError(-32000, formatForbiddenError(response, htmlBody));
+      }
     }
 
     return response;
@@ -309,8 +343,15 @@ export class McpHttpClient {
 
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      if (response.status === 403 && isCloudflareAccessBody(body)) {
+      if (
+        response.status === 403 &&
+        (hasCloudflareAccessHeader(response) ||
+          (isHtmlResponse(response) && isCloudflareAccessBody(body)))
+      ) {
         throw new McpCloudflareAccessError(this.url, 403);
+      }
+      if (response.status === 403) {
+        throw new McpRpcError(-32000, formatForbiddenError(response, body));
       }
       throw new McpRpcError(
         -32000,

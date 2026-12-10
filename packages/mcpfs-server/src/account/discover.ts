@@ -2,8 +2,28 @@ import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth.js";
 import { listConnectorMcpTools } from "../connectors/registry.js";
 import { parseConnectorConfigJson } from "../connectors/types.js";
 import { handleFixtureMcp, handleFixtureOAuth } from "./mcp/fixture-mcp.js";
-import { McpHttpClient, type FetchLike } from "../mcp-client.js";
-import type { DiscoveredServer, UpstreamServerConfig } from "../types.js";
+import {
+  McpAuthRequiredError,
+  McpCloudflareAccessError,
+  McpHttpClient,
+  McpTimeoutError,
+  type FetchLike,
+} from "../mcp-client.js";
+import { redactError } from "../secrets.js";
+import {
+  markServerNeedsSignInRow,
+  parseCatalogRowToTool,
+  parseServerStatus,
+  queryToolCatalogRows,
+  updateServerSyncStatusRow,
+  type ServerRow,
+  type SqlExecLike,
+} from "./store.js";
+import type {
+  DiscoveredServer,
+  SyncServerFailure,
+  UpstreamServerConfig,
+} from "../types.js";
 
 export function createOAuthFetch(
   selfOrigin: string,
@@ -43,28 +63,163 @@ export function createUpstreamClient(
   return new McpHttpClient(server.url, server.headers ?? {}, fetchImpl);
 }
 
+export async function discoverOneServer(
+  srv: UpstreamServerConfig,
+  selfOrigin: string,
+  authEnv: ControlPlaneAuthEnv = {},
+): Promise<DiscoveredServer> {
+  if (srv.kind === "oauth_api" || srv.kind === "apikey_api") {
+    const config = parseConnectorConfigJson(srv.connectorConfigJson ?? null);
+    return {
+      name: srv.name,
+      url: srv.url,
+      tools: config ? listConnectorMcpTools(config) : [],
+    };
+  }
+  const client = createUpstreamClient(srv, selfOrigin, authEnv);
+  const tools = await client.listTools();
+  return {
+    name: srv.name,
+    url: srv.url,
+    tools,
+  };
+}
+
 export async function discoverAllServers(
   servers: readonly UpstreamServerConfig[],
   selfOrigin: string,
   authEnv: ControlPlaneAuthEnv = {},
 ): Promise<DiscoveredServer[]> {
+  return Promise.all(servers.map((srv) => discoverOneServer(srv, selfOrigin, authEnv)));
+}
+
+export type SettledServerDiscovery =
+  | {
+      readonly ok: true;
+      readonly server: UpstreamServerConfig;
+      readonly discovered: DiscoveredServer;
+    }
+  | {
+      readonly ok: false;
+      readonly server: UpstreamServerConfig;
+      readonly error: unknown;
+    };
+
+export async function discoverServersSettled(
+  servers: readonly UpstreamServerConfig[],
+  selfOrigin: string,
+  authEnv: ControlPlaneAuthEnv = {},
+): Promise<SettledServerDiscovery[]> {
   return Promise.all(
-    servers.map(async (srv) => {
-      if (srv.kind === "oauth_api" || srv.kind === "apikey_api") {
-        const config = parseConnectorConfigJson(srv.connectorConfigJson ?? null);
-        return {
-          name: srv.name,
-          url: srv.url,
-          tools: config ? listConnectorMcpTools(config) : [],
-        };
+    servers.map(async (server): Promise<SettledServerDiscovery> => {
+      try {
+        const discovered = await discoverOneServer(server, selfOrigin, authEnv);
+        return { ok: true, server, discovered };
+      } catch (error) {
+        return { ok: false, server, error };
       }
-      const client = createUpstreamClient(srv, selfOrigin, authEnv);
-      const tools = await client.listTools();
-      return {
-        name: srv.name,
-        url: srv.url,
-        tools,
-      };
     }),
   );
+}
+
+const MAX_SYNC_ERROR_CHARS = 240;
+
+function sanitizeSyncErrorText(raw: string): string {
+  const collapsed = raw.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!collapsed) return "Failed to sync upstream MCP server";
+  return collapsed.length > MAX_SYNC_ERROR_CHARS
+    ? `${collapsed.slice(0, MAX_SYNC_ERROR_CHARS - 1)}…`
+    : collapsed;
+}
+
+export interface ReconciledSyncDiscovery {
+  readonly discovered: DiscoveredServer[];
+  readonly failedServers: SyncServerFailure[];
+  readonly oauthAlarmDirty: boolean;
+}
+
+/**
+ * Reconcile per-server settled discovery outcomes into SQLite server statuses,
+ * preserving last-known tools for transiently errored servers so one broken
+ * upstream never blocks healthy servers from syncing.
+ */
+export function reconcileSyncDiscoveryOutcomes(params: {
+  readonly sql: SqlExecLike;
+  readonly rowsByName: ReadonlyMap<string, ServerRow>;
+  readonly outcomes: readonly SettledServerDiscovery[];
+  readonly redactionPatterns: readonly string[];
+}): ReconciledSyncDiscovery {
+  const discovered: DiscoveredServer[] = [];
+  const failedServers: SyncServerFailure[] = [];
+  let oauthAlarmDirty = false;
+
+  for (const outcome of params.outcomes) {
+    const row = params.rowsByName.get(outcome.server.name);
+    if (outcome.ok) {
+      discovered.push(outcome.discovered);
+      if (row && (parseServerStatus(row.status) !== "ready" || row.last_error !== null)) {
+        updateServerSyncStatusRow(params.sql, row.name, "ready", null);
+      }
+      continue;
+    }
+
+    const err = outcome.error;
+    if (err instanceof McpCloudflareAccessError) {
+      const reason = err.message;
+      if (row) {
+        updateServerSyncStatusRow(params.sql, row.name, "error", reason);
+      }
+      failedServers.push({
+        server: outcome.server.name,
+        url: outcome.server.url,
+        error: reason,
+        errorCode: err.errorCode,
+        status: "error",
+      });
+      const cached = queryToolCatalogRows(params.sql, [outcome.server.name]).map(parseCatalogRowToTool);
+      if (cached.length > 0) {
+        discovered.push({ name: outcome.server.name, url: outcome.server.url, tools: cached });
+      }
+      continue;
+    }
+
+    if (err instanceof McpAuthRequiredError) {
+      const reason = "Sign-in required (upstream returned HTTP 401)";
+      if (row) {
+        if (row.oauth_grant_enc || row.oauth_discovery_json) {
+          markServerNeedsSignInRow(params.sql, row.name, row.oauth_generation, reason);
+          oauthAlarmDirty = true;
+        } else {
+          updateServerSyncStatusRow(params.sql, row.name, "needs_sign_in", reason);
+        }
+      }
+      failedServers.push({
+        server: outcome.server.name,
+        url: outcome.server.url,
+        error: reason,
+        errorCode: "needs_sign_in",
+        status: "needs_sign_in",
+      });
+      continue;
+    }
+
+    const redacted = redactError(err, params.redactionPatterns);
+    const reason = sanitizeSyncErrorText(redacted.message);
+    if (row) {
+      updateServerSyncStatusRow(params.sql, row.name, "error", reason);
+    }
+    failedServers.push({
+      server: outcome.server.name,
+      url: outcome.server.url,
+      error: reason,
+      ...(err instanceof McpTimeoutError ? { errorCode: "upstream_timeout" } : {}),
+      status: "error",
+    });
+    const cached = queryToolCatalogRows(params.sql, [outcome.server.name]).map(parseCatalogRowToTool);
+    if (cached.length > 0) {
+      discovered.push({ name: outcome.server.name, url: outcome.server.url, tools: cached });
+    }
+  }
+
+  return { discovered, failedServers, oauthAlarmDirty };
 }

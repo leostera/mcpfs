@@ -1,4 +1,7 @@
-use mcpfs::client::{AddServerResponse, McpAuthFlowState, McpAuthStatusResponse, ServerRef};
+use mcpfs::client::{
+    AddServerResponse, ApiHttpError, McpAuthFlowState, McpAuthStatusResponse, ServerInfo, ServerRef,
+    SyncRecord,
+};
 use serde_json::json;
 
 #[test]
@@ -83,4 +86,208 @@ fn server_upsert_and_oauth_status_wire_contract() {
     .expect("failed OAuth status with server: string must deserialize");
     assert_eq!(poll_failed.flow_state, McpAuthFlowState::Failed);
     assert_eq!(poll_failed.error_detail(), Some("access_denied"));
+
+    // 5. Partial sync failure wire contract (healthy servers synced, sibling failed)
+    let partial_sync: SyncRecord = serde_json::from_value(json!({
+        "changed": true,
+        "commit": "abc123",
+        "failedServers": [
+            {
+                "server": "gitbench",
+                "url": "https://gitbench.artifacts-dev.workers.dev/mcp",
+                "error": "This MCP server is protected by Cloudflare Access",
+                "errorCode": "cloudflare_access_required",
+                "status": "error"
+            }
+        ]
+    }))
+    .expect("SyncRecord with failedServers must deserialize");
+    assert_eq!(partial_sync.failed_servers.len(), 1);
+    assert_eq!(partial_sync.failed_servers[0].server, "gitbench");
+    assert_eq!(
+        partial_sync.failed_servers[0].error_code.as_deref(),
+        Some("cloudflare_access_required")
+    );
+
+    // 6. ServerInfo error status + lastError wire contract
+    let err_srv: ServerInfo = serde_json::from_value(json!({
+        "name": "gitbench",
+        "url": "https://gitbench.artifacts-dev.workers.dev/mcp",
+        "hasHeaders": true,
+        "status": "error",
+        "lastError": "This MCP server is protected by Cloudflare Access"
+    }))
+    .expect("ServerInfo with error status and lastError must deserialize");
+    assert!(err_srv.is_error());
+    assert_eq!(
+        err_srv.clean_last_error(),
+        Some("This MCP server is protected by Cloudflare Access")
+    );
+
+    // 7. ApiHttpError::requires_cf_access_for never misattributes a sibling server's Access 403
+    let cf_err = ApiHttpError {
+        status: 403,
+        message: "This MCP server is protected by Cloudflare Access".to_string(),
+        code: Some("cloudflare_access_required".to_string()),
+        sign_in_url: None,
+        flow_id: None,
+        error_url: Some("https://gitbench.artifacts-dev.workers.dev/mcp".to_string()),
+    };
+    assert!(cf_err.requires_cf_access_for("https://gitbench.artifacts-dev.workers.dev/mcp"));
+    assert!(cf_err.requires_cf_access_for("https://gitbench.artifacts-dev.workers.dev/mcp/"));
+    assert!(!cf_err.requires_cf_access_for("https://developers.openai.com/mcp"));
+}
+
+#[tokio::test]
+async fn cli_sync_reports_partial_failures_and_exits_nonzero_while_ls_shows_error() {
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let (status, body) = match (req.method(), req.uri().path()) {
+                        (&Method::POST, "/api/sync") => (
+                            StatusCode::OK,
+                            json!({
+                                "changed": true,
+                                "commit": "abc123",
+                                "failedServers": [{
+                                    "server": "gitbench",
+                                    "url": "https://gitbench.artifacts-dev.workers.dev/mcp",
+                                    "error": "This MCP server is protected by Cloudflare Access",
+                                    "errorCode": "cloudflare_access_required",
+                                    "status": "error"
+                                }]
+                            }),
+                        ),
+                        (&Method::GET, "/api/servers") => (
+                            StatusCode::OK,
+                            json!({
+                                "servers": [
+                                    {
+                                        "name": "openaideveloperdocs",
+                                        "url": "https://developers.openai.com/mcp",
+                                        "hasHeaders": false,
+                                        "status": "ready"
+                                    },
+                                    {
+                                        "name": "gitbench",
+                                        "url": "https://gitbench.artifacts-dev.workers.dev/mcp",
+                                        "hasHeaders": true,
+                                        "status": "error",
+                                        "lastError": "This MCP server is protected by Cloudflare Access"
+                                    }
+                                ]
+                            }),
+                        ),
+                        (&Method::POST, "/api/servers/openaideveloperdocs") => (
+                            StatusCode::OK,
+                            json!({
+                                "server": {
+                                    "name": "openaideveloperdocs",
+                                    "url": "https://developers.openai.com/mcp",
+                                    "hasHeaders": false,
+                                    "status": "ready"
+                                },
+                                "sync": {
+                                    "changed": true,
+                                    "commit": "abc123",
+                                    "failedServers": [{
+                                        "server": "gitbench",
+                                        "url": "https://gitbench.artifacts-dev.workers.dev/mcp",
+                                        "error": "This MCP server is protected by Cloudflare Access",
+                                        "errorCode": "cloudflare_access_required",
+                                        "status": "error"
+                                    }]
+                                }
+                            }),
+                        ),
+                        _ => (StatusCode::NOT_FOUND, json!({ "error": "not found" })),
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(Full::new(bytes::Bytes::from(body.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("xdg/mcpfs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let worker_url = format!("http://{addr}");
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        json!({
+            "workerUrl": worker_url,
+            "userId": "alice",
+            "deviceId": "dev_test",
+            "mountPoint": tmp.path().join("mnt").to_string_lossy()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_mcpfs"))
+            .args(args)
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+            .env("MCPFS_SOCKET", tmp.path().join("nonexistent.sock"))
+            .env("MCPFS_TOKEN", "mcpfs_dev_test.secret1234567890")
+            .env("NO_COLOR", "1")
+            .output()
+    };
+
+    // 1. `mcpfs sync` exits non-zero and names the failing server + fix hint
+    let sync_out = run(&["sync"]).await.unwrap();
+    assert!(!sync_out.status.success(), "mcpfs sync must exit non-zero on partial failures");
+    let sync_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&sync_out.stdout),
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    assert!(sync_combined.contains("gitbench"), "expected gitbench in output: {sync_combined}");
+    assert!(sync_combined.contains("--cf-access"), "expected --cf-access hint in output: {sync_combined}");
+
+    // 2. `mcpfs ls` clearly marks errored servers and displays lastError
+    let ls_out = run(&["ls"]).await.unwrap();
+    assert!(ls_out.status.success());
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_stdout.contains("[error]"), "expected [error] in ls: {ls_stdout}");
+    assert!(ls_stdout.contains("error: This MCP server is protected by Cloudflare Access"), "ls: {ls_stdout}");
+
+    // 3. `mcpfs add openaideveloperdocs` succeeds even when sibling `gitbench` failed sync
+    let add_out = run(&["add", "openaideveloperdocs", "https://developers.openai.com/mcp"])
+        .await
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "adding healthy server must succeed despite unhealthy sibling: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    assert!(add_combined.contains("Added openaideveloperdocs"), "add: {add_combined}");
+    assert!(add_combined.contains("gitbench"), "expected sibling warning in add: {add_combined}");
 }

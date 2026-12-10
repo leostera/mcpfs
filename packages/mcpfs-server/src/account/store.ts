@@ -563,7 +563,7 @@ export function deleteServerRowAtomic(storage: DurableObjectStorage, name: strin
   });
 }
 
-export function readServerRow(sql: SqlStorage, name: string): ServerRow | null {
+export function readServerRow(sql: SqlExecLike, name: string): ServerRow | null {
   const rows = sql
     .exec<ServerRow>(
       `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
@@ -1404,7 +1404,7 @@ export function queryCatalogedServerNames(sql: SqlStorage): Set<string> {
 }
 
 export function queryToolCatalogRows(
-  sql: SqlStorage,
+  sql: SqlExecLike,
   allowedServers?: readonly string[],
 ): ToolCatalogRow[] {
   if (allowedServers !== undefined) {
@@ -1844,6 +1844,25 @@ export function readPublicServers(sql: SqlStorage): PublicServerInfo[] {
     counts.set(r.server_name, r.tool_count);
   }
   return readServerRows(sql).map((row) => toPublicServerInfo(row, counts.get(row.name) ?? 0));
+}
+
+export function updateServerSyncStatusRow(
+  sql: SqlExecLike,
+  serverName: string,
+  status: ServerConnectionStatus,
+  lastError: string | null,
+): void {
+  sql.exec(
+    `UPDATE servers
+     SET status = ?,
+         last_error = ?,
+         updated_at = ?
+     WHERE name = ?`,
+    status,
+    lastError,
+    new Date().toISOString(),
+    serverName,
+  );
 }
 
 export function markServerNeedsSignInRow(

@@ -1304,7 +1304,30 @@ async fn handle_pending_server_sign_in(
     Ok(())
 }
 
-async fn print_server_added(ui: CliUi, name: &str, url: &str, has_headers: bool, no_sync: bool) {
+fn print_sync_server_failures(ui: CliUi, failures: &[mcpfs::client::SyncServerFailure]) {
+    for f in failures {
+        let safe_err = redact_url_credentials(&f.error);
+        let safe_url = redact_url_credentials(&f.url);
+        ui.warning(&format!("{}: {}", f.server, safe_err));
+        if f.error_code.as_deref() == Some("cloudflare_access_required") {
+            ui.remark(&format!(
+                "Update credentials: mcpfs add {} {} --cf-access",
+                f.server, safe_url
+            ));
+        } else if f.error_code.as_deref() == Some("needs_sign_in") {
+            ui.remark("Run `mcpfs ls` to view sign-in instructions.");
+        }
+    }
+}
+
+async fn print_server_added(
+    ui: CliUi,
+    name: &str,
+    url: &str,
+    has_headers: bool,
+    no_sync: bool,
+    failed_siblings: &[mcpfs::client::SyncServerFailure],
+) {
     let auth_tag = if has_headers { " [auth]" } else { "" };
     if no_sync {
         ui.success(&format!("Added {name} ({url}){auth_tag}"));
@@ -1325,6 +1348,9 @@ async fn print_server_added(ui: CliUi, name: &str, url: &str, has_headers: bool,
                 ));
             }
         }
+    }
+    if !failed_siblings.is_empty() {
+        print_sync_server_failures(ui, failed_siblings);
     }
     ui.outro("Done");
 }
@@ -1415,7 +1441,7 @@ async fn submit_add_server(
             Ok(r) => break r,
             Err(err) => {
                 if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
-                    if http_err.requires_cf_access() && !retried_cf_access {
+                    if http_err.requires_cf_access_for(&args.mcp_url) && !retried_cf_access {
                         retried_cf_access = true;
                         ui.warning("This server is protected by Cloudflare Access.");
                         let extra = collect_cf_access_headers(ui, &args.name, &args.mcp_url)?;
@@ -1501,7 +1527,12 @@ async fn finish_add_server_response(
             sent_headers,
         ),
     };
-    print_server_added(ui, srv_name, srv_url, has_headers, args.no_sync).await;
+    let failed_siblings = res
+        .sync
+        .as_ref()
+        .map(|s| s.failed_servers.as_slice())
+        .unwrap_or(&[]);
+    print_server_added(ui, srv_name, srv_url, has_headers, args.no_sync, failed_siblings).await;
     Ok(())
 }
 
@@ -1565,6 +1596,8 @@ async fn cmd_list() -> Result<()> {
     for srv in &res.servers {
         let tag = if srv.needs_sign_in() {
             " [sign-in required]"
+        } else if srv.is_error() {
+            " [error]"
         } else if srv.has_headers {
             " [auth]"
         } else {
@@ -1576,6 +1609,11 @@ async fn cmd_list() -> Result<()> {
         {
             let resolved = resolve_server_url(ServerOrigin(&cfg.worker_url), raw_url);
             println!("  sign in: {resolved}");
+        }
+        if (srv.is_error() || srv.needs_sign_in())
+            && let Some(err) = srv.clean_last_error()
+        {
+            println!("  error: {}", redact_url_credentials(err));
         }
     }
     Ok(())
@@ -1620,7 +1658,38 @@ async fn cmd_sync(async_mode: bool) -> Result<()> {
         return Ok(());
     }
     let changed = res.changed.unwrap_or(false);
-    match notify_daemon_refresh().await {
+    let refresh = notify_daemon_refresh().await;
+    finish_sync_outcome(ui, spinner, changed, refresh, &res.failed_servers)
+}
+
+fn finish_sync_outcome(
+    ui: CliUi,
+    spinner: mcpfs::ui::UiSpinner,
+    changed: bool,
+    refresh: DaemonRefreshOutcome,
+    failed_servers: &[mcpfs::client::SyncServerFailure],
+) -> Result<()> {
+    if !failed_servers.is_empty() {
+        let n = failed_servers.len();
+        let summary = match &refresh {
+            DaemonRefreshOutcome::Refreshed(mp) => {
+                format!("Synced healthy servers in {mp}, but {n} server(s) failed.")
+            }
+            DaemonRefreshOutcome::NotRunning => {
+                format!("Synced healthy servers, but {n} server(s) failed.")
+            }
+            DaemonRefreshOutcome::Failed(err) => {
+                let safe = redact_url_credentials(&format!("{err:#}"));
+                format!("Local mount refresh failed ({safe}) and {n} server(s) failed.")
+            }
+        };
+        spinner.stop_error(&summary);
+        print_sync_server_failures(ui, failed_servers);
+        let names: Vec<&str> = failed_servers.iter().map(|f| f.server.as_str()).collect();
+        ui.outro_cancel("Sync completed with errors");
+        bail!("failed to sync server(s): {}", names.join(", "));
+    }
+    match refresh {
         DaemonRefreshOutcome::Refreshed(mp) => {
             let msg = if changed {
                 format!("Synced {mp} — tools updated.")

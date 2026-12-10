@@ -16,7 +16,13 @@ import {
   type MaintenanceAlarmChannel,
   type SyncServersPayload,
 } from "./account/alarms.js";
-import { createOAuthFetch, createUpstreamClient, discoverAllServers } from "./account/discover.js";
+import {
+  createOAuthFetch,
+  createUpstreamClient,
+  discoverAllServers,
+  discoverServersSettled,
+  reconcileSyncDiscoveryOutcomes,
+} from "./account/discover.js";
 import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/connector-rpc.js";
 import {
   buildConnectorAuthorizationUrl,
@@ -835,10 +841,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         existing !== null && (existing.url !== effectiveUrl || parseServerKind(existing.kind) !== requestedKind);
       const updatedAt = new Date().toISOString();
 
-      // When adding a brand-new MCP server (or switching to a new URL) with sync enabled,
-      // probe upstream BEFORE committing to the active servers table so an unauthorized
-      // OAuth server never pollutes GET /api/servers or /Users/Shared/mcpfs/servers/.
-      if (requestedKind === "mcp" && input.sync && (existing === null || urlChanged)) {
+      // Probe the target MCP server BEFORE committing so an unauthorized OAuth or
+      // Cloudflare Access server never pollutes GET /api/servers, and errors are
+      // always attributed to the target server rather than an unrelated sibling.
+      const shouldProbeTarget =
+        requestedKind === "mcp" &&
+        input.sync &&
+        (existing === null || urlChanged || hasHeaders || existing.oauth_grant_enc === null);
+      if (shouldProbeTarget) {
         const probeConfig: UpstreamServerConfig =
           hasHeaders && effectiveHeaders
             ? { name, url: effectiveUrl, headers: effectiveHeaders }
@@ -847,23 +857,21 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         try {
           await discoverAllServers([probeConfig], selfOrigin, extractAuthEnv(this.env));
         } catch (err) {
-          if (err instanceof McpCloudflareAccessError) {
-            throw err;
-          }
+          if (err instanceof McpCloudflareAccessError) throw err;
           if (err instanceof McpAuthRequiredError) {
-            return stagePendingOAuthServer({
-              storage: this.ctx.storage,
-              env: this.env,
-              armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-              userId,
-              serverName: name,
-              url: effectiveUrl,
-              headersEnc,
-              hasHeaders,
-              selfOrigin,
-              wwwAuthenticate: err.wwwAuthenticate,
-              returnTo: input.returnTo ?? null,
-            });
+            if (existing === null || urlChanged) {
+              return stagePendingOAuthServer({
+                storage: this.ctx.storage, env: this.env,
+                armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+                userId, serverName: name, url: effectiveUrl, headersEnc, hasHeaders,
+                selfOrigin, wwwAuthenticate: err.wwwAuthenticate, returnTo: input.returnTo ?? null,
+              });
+            }
+            const prep = await prepareOAuthForServerRow(
+              this.ctx.storage, this.env, (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+              userId, name, selfOrigin, err.wwwAuthenticate, undefined, input.returnTo ?? null,
+            );
+            return { status: prep.signInUrl ? "pending_auth" : "needs_client", server: name, signInUrl: prep.signInUrl, flowId: prep.flowId };
           }
           throw redactError(err, probePatterns);
         }
@@ -900,34 +908,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         return { server: requirePublicServerInfo(this.ctx.storage.sql, name) };
       }
 
-      try {
-        const sync = await this.runtime.locks.sync.runExclusive(() =>
-          this.executeSyncSerialized(userId, selfOrigin),
-        );
-        emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: new Date().toISOString(), server: name, effect: "upserted" });
-        return { server: requirePublicServerInfo(this.ctx.storage.sql, name), sync };
-      } catch (err) {
-        if (err instanceof McpAuthRequiredError) {
-          const prep = await prepareOAuthForServerRow(
-            this.ctx.storage,
-            this.env,
-            (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-            userId,
-            name,
-            selfOrigin,
-            err.wwwAuthenticate,
-            undefined,
-            input.returnTo ?? null,
-          );
-          return {
-            status: prep.signInUrl ? "pending_auth" : "needs_client",
-            server: name,
-            signInUrl: prep.signInUrl,
-            flowId: prep.flowId,
-          };
-        }
-        throw err;
-      }
+      const sync = await this.runtime.locks.sync.runExclusive(() =>
+        this.executeSyncSerialized(userId, selfOrigin),
+      );
+      emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: new Date().toISOString(), server: name, effect: "upserted" });
+      return { server: requirePublicServerInfo(this.ctx.storage.sql, name), sync };
     });
   }
 
@@ -1891,14 +1876,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
     const version = metaBefore?.config_version ?? 0;
 
-    const readyRows = readServerRows(this.ctx.storage.sql).filter(
-      (row) => parseServerStatus(row.status) === "ready",
-    );
+    const syncableRows = readServerRows(this.ctx.storage.sql).filter((row) => {
+      const status = parseServerStatus(row.status);
+      return status === "ready" || status === "error";
+    });
+    const rowsByName = new Map(syncableRows.map((row) => [row.name, row]));
     const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
       sql: this.ctx.storage.sql,
       env: this.env,
       userId,
-      rows: readyRows,
+      rows: syncableRows,
       selfOrigin,
       renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
     });
@@ -1907,19 +1894,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       extraSecrets,
     );
 
-    let discovered;
-    try {
-      discovered = await discoverAllServers(
-        decryptedServers,
-        selfOrigin,
-        extractAuthEnv(this.env),
-      );
-    } catch (err) {
-      if (err instanceof McpAuthRequiredError || err instanceof McpCloudflareAccessError) {
-        throw err;
-      }
-      throw redactError(err, redactionPatterns);
-    }
+    const outcomes = await discoverServersSettled(
+      decryptedServers,
+      selfOrigin,
+      extractAuthEnv(this.env),
+    );
 
     const prePushMeta = readAccountMetaRow(this.ctx.storage.sql);
     if (prePushMeta && prePushMeta.config_version > version) {
@@ -1931,6 +1910,20 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         409,
         "Account server configuration changed repeatedly during sync; follow-up sync scheduled",
       );
+    }
+
+    const { discovered, failedServers, oauthAlarmDirty } = reconcileSyncDiscoveryOutcomes({
+      sql: this.ctx.storage.sql,
+      rowsByName,
+      outcomes,
+      redactionPatterns,
+    });
+    if (oauthAlarmDirty) {
+      try {
+        await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
+      } catch {
+        // Existing alarm will self-clean safely.
+      }
     }
 
     replaceToolCatalogAtomic(this.ctx.storage, discovered, new Date().toISOString(), version);
@@ -1955,6 +1948,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       changed: pushResult.changed,
       syncedAt: new Date().toISOString(),
       summary: projection.summary,
+      ...(failedServers.length > 0 ? { failedServers } : {}),
     };
 
     const existingSync = readSyncStateRow(this.ctx.storage.sql);

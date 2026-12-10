@@ -419,8 +419,14 @@ export function ServerDetailDrawer({
     setError(null);
     setBusyAction(`sync:${serverName}`);
     try {
-      await apiRequest("POST", "/api/sync");
-      await onRefresh(`Synced tools for ${serverName}`);
+      const res = await apiRequest<{ failedServers?: readonly { server: string; error: string }[] }>("POST", "/api/sync");
+      const targetFailure = res.failedServers?.find((f) => f.server === serverName);
+      if (targetFailure) {
+        setError(targetFailure.error);
+        await onRefresh();
+      } else {
+        await onRefresh(`Synced tools for ${serverName}`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sync failed");
     } finally {

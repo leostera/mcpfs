@@ -25,6 +25,7 @@ pub struct ApiHttpError {
     pub code: Option<String>,
     pub sign_in_url: Option<String>,
     pub flow_id: Option<String>,
+    pub error_url: Option<String>,
 }
 
 impl ApiHttpError {
@@ -37,6 +38,20 @@ impl ApiHttpError {
 
     pub fn requires_cf_access(&self) -> bool {
         self.code.as_deref() == Some("cloudflare_access_required")
+    }
+
+    /// True when the error is a Cloudflare Access requirement attributable to expected_url
+    /// (never misattributing a sibling server's Access failure).
+    pub fn requires_cf_access_for(&self, expected_url: &str) -> bool {
+        if !self.requires_cf_access() {
+            return false;
+        }
+        let Some(actual) = self.error_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let norm_actual = actual.trim_end_matches('/');
+        let norm_expected = expected_url.trim().trim_end_matches('/');
+        norm_actual.eq_ignore_ascii_case(norm_expected)
     }
 
     pub fn clean_flow_id(&self) -> Option<&str> {
@@ -183,9 +198,21 @@ pub struct ServerInfo {
     pub sign_in_url: Option<String>,
     #[serde(default, alias = "flow_id")]
     pub flow_id: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl ServerInfo {
+    pub fn is_error(&self) -> bool {
+        self.status.as_deref() == Some("error")
+    }
+
+    pub fn clean_last_error(&self) -> Option<&str> {
+        self.last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
     pub fn needs_sign_in(&self) -> bool {
         matches!(
             self.code.as_deref(),
@@ -230,6 +257,18 @@ pub struct BootstrapResponse {
     pub servers: Vec<ServerInfo>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncServerFailure {
+    pub server: String,
+    pub url: String,
+    pub error: String,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncRecord {
@@ -247,6 +286,8 @@ pub struct SyncRecord {
     pub operation_id: Option<String>,
     #[serde(default)]
     pub config_version: Option<u64>,
+    #[serde(default)]
+    pub failed_servers: Vec<SyncServerFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -904,6 +945,7 @@ fn format_api_error(status: StatusCode, location: Option<&str>, bytes: &[u8]) ->
             code,
             sign_in_url: None,
             flow_id: None,
+            error_url: None,
         });
     }
 
@@ -933,6 +975,13 @@ fn format_api_error(status: StatusCode, location: Option<&str>, bytes: &[u8]) ->
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let error_url = parsed
+        .as_ref()
+        .and_then(|v| v.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_url_credentials);
     let message = parsed
         .as_ref()
         .and_then(|v| v.get("error").or_else(|| v.get("message")))
@@ -947,6 +996,7 @@ fn format_api_error(status: StatusCode, location: Option<&str>, bytes: &[u8]) ->
         code,
         sign_in_url,
         flow_id,
+        error_url,
     })
 }
 

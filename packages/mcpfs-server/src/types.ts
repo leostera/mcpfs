@@ -259,6 +259,14 @@ export interface SyncSummary {
   readonly files: number;
 }
 
+export interface SyncServerFailure {
+  readonly server: string;
+  readonly url: string;
+  readonly error: string;
+  readonly errorCode?: string;
+  readonly status?: ServerConnectionStatus;
+}
+
 export interface SyncRecord {
   readonly repo: string;
   readonly remote: string;
@@ -267,6 +275,7 @@ export interface SyncRecord {
   readonly changed: boolean;
   readonly syncedAt: string;
   readonly summary: SyncSummary;
+  readonly failedServers?: readonly SyncServerFailure[];
 }
 
 export interface RepoTokenInfo {
