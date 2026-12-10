@@ -307,7 +307,7 @@ export function AccessDetailDrawer({
       side="right"
     >
       <DrawerBackdrop className="drawer-backdrop" />
-      <DrawerContent className="drawer-panel">
+      <DrawerContent className="drawer-content">
         {session ? (
           <div className="drawer-inner">
             <div className="drawer-header">
