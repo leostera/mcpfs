@@ -240,6 +240,12 @@ export interface RepoFileReadResponse {
   readonly sha256?: string;
 }
 
+export interface RepoFileHistoryResponse {
+  readonly path: string;
+  readonly commit: string | null;
+  readonly commits: readonly RepoCommitEntry[];
+}
+
 export interface RepoFileWriteResponse {
   readonly path: string;
   readonly size: number;

@@ -14,6 +14,7 @@
 
 import {
   isRecord,
+  type RepoFileHistoryResult,
   type RepoFileReadResult,
   type SkillsListResult,
   type WorkspaceLastCommit,
@@ -116,6 +117,15 @@ export function buildRepoFileCacheUrl(
   return `${resolveOrigin(origin)}/_artifacts_cache/v1/${encodeURIComponent(repoName)}/${commitOid.toLowerCase()}/file/${encodeURIComponent(relPath)}`;
 }
 
+export function buildRepoFileHistoryCacheUrl(
+  repoName: string,
+  commitOid: string,
+  relPath: string,
+  origin?: string,
+): string {
+  return `${resolveOrigin(origin)}/_artifacts_cache/v1/${encodeURIComponent(repoName)}/${commitOid.toLowerCase()}/history/${encodeURIComponent(relPath)}`;
+}
+
 async function readCachedJson<T>(
   cache: ArtifactsEdgeCacheLike | null | undefined,
   url: string,
@@ -193,6 +203,11 @@ function isRepoFileReadPayload(val: unknown): val is RepoFileReadResult {
     typeof val.isBinary === "boolean" &&
     typeof val.sha256 === "string"
   );
+}
+
+function isRepoFileHistoryPayload(val: unknown): val is RepoFileHistoryResult {
+  if (!isRecord(val)) return false;
+  return typeof val.path === "string" && Array.isArray(val.commits);
 }
 
 export async function readCachedRepoSummary(
@@ -286,6 +301,36 @@ export function writeCachedWorkspaceTree(
     ctx.edgeCache,
     ctx.waitUntil,
     buildWorkspaceTreeCacheUrl(repoName, commitOid, ctx.cacheOrigin),
+    result,
+  );
+}
+
+export async function readCachedRepoFileHistory(
+  ctx: ArtifactsCacheContext | undefined,
+  repoName: string,
+  commitOid: string,
+  relPath: string,
+): Promise<RepoFileHistoryResult | null> {
+  if (!ctx || !isValidCommitOid(commitOid)) return null;
+  return readCachedJson(
+    ctx.edgeCache,
+    buildRepoFileHistoryCacheUrl(repoName, commitOid, relPath, ctx.cacheOrigin),
+    isRepoFileHistoryPayload,
+  );
+}
+
+export function writeCachedRepoFileHistory(
+  ctx: ArtifactsCacheContext | undefined,
+  repoName: string,
+  commitOid: string,
+  relPath: string,
+  result: RepoFileHistoryResult,
+): void {
+  if (!ctx || !isValidCommitOid(commitOid)) return;
+  scheduleEdgePut(
+    ctx.edgeCache,
+    ctx.waitUntil,
+    buildRepoFileHistoryCacheUrl(repoName, commitOid, relPath, ctx.cacheOrigin),
     result,
   );
 }

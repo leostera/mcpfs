@@ -341,6 +341,13 @@ function makeStatefulStub(
           };
         }
 
+        if (action.op === "history") {
+          return {
+            ok: true,
+            value: { path: action.path, commit: `c${commitCounter}`, commits: [] },
+          };
+        }
+
         // Delete
         const rel = normalizeRepoRelativePath(action.path, {
           allowTrailingSlash: action.precondition === undefined,

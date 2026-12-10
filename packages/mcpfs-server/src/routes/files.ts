@@ -55,6 +55,36 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     return Response.json(data);
   });
 
+  app.get("/api/skills/history", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const relPath = requireQueryPath(url);
+    const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
+    if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {
+      throw new HttpError(
+        403,
+        `Session is not allowed to read skill path "${relPath}"`,
+        undefined,
+        "scoped_skill_forbidden",
+      );
+    }
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "skills",
+            op: "history",
+            path: relPath,
+            ...(commitHint ? { commitHint } : {}),
+          },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
   app.get("/api/skills/file", async (c) => {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
@@ -207,6 +237,38 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
         await auth.stub.repoFiles(
           auth.userId,
           { scope: "workspace", workspace: wsName, op: "tree" },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/workspaces/:name/history", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
+      throw new HttpError(
+        403,
+        `Session is not allowed to read workspace "${wsName}"`,
+        undefined,
+        "scoped_workspace_forbidden",
+      );
+    }
+    const relPath = requireQueryPath(url);
+    const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "workspace",
+            workspace: wsName,
+            op: "history",
+            path: relPath,
+            ...(commitHint ? { commitHint } : {}),
+          },
           url.origin,
         ),
       ),

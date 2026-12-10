@@ -251,6 +251,16 @@ describe("Artifacts commit-SHA cache (Workers Cache API + read token cache)", ()
             },
           };
         }
+        if (action.op === "history") {
+          return {
+            ok: true as const,
+            value: {
+              path: action.path,
+              commit: commitA,
+              commits: [],
+            },
+          };
+        }
         return {
           ok: true as const,
           value: {
@@ -323,6 +333,22 @@ describe("Artifacts commit-SHA cache (Workers Cache API + read token cache)", ()
       () => stub,
     );
     expect(badAtRes.status).toBe(400);
+
+    // 2c. REST skills file history forwards path & commitHint
+    const historyRes = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/api/skills/history?path=demo/SKILL.md&commit=${commitA}`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(historyRes.status).toBe(200);
+    expect(repoFileCalls[2]).toEqual({
+      scope: "skills",
+      op: "history",
+      path: "demo/SKILL.md",
+      commitHint: commitA,
+    });
 
     // 3. MCP resources/list skips both token minting and redundant summary clones
     const mcpRes = await handleWorkerRequest(

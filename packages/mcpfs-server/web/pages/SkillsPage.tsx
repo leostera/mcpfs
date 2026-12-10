@@ -24,6 +24,7 @@ import {
   formatRelativeTime,
   type RepoCommitEntry,
   type RepoFileDeleteResponse,
+  type RepoFileHistoryResponse,
   type RepoFileReadResponse,
   type RepoFileWriteResponse,
   type SkillsListResponse,
@@ -192,6 +193,8 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<RepoFileReadResponse | null>(null);
   const [latestFile, setLatestFile] = useState<RepoFileReadResponse | null>(null);
+  const [fileCommits, setFileCommits] = useState<readonly RepoCommitEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [notFoundAtCommit, setNotFoundAtCommit] = useState(false);
   const [fileLoading, setFileLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -238,14 +241,15 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   const skillsCommitRef = useRef<string | null>(null);
   skillsCommitRef.current = data?.commit ?? null;
   const loadSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
 
-  const commits = useMemo<readonly RepoCommitEntry[]>(() => data?.commits ?? [], [data?.commits]);
-  const headCommitOid = data?.commit ?? commits[0]?.oid ?? null;
+  const commits = fileCommits;
+  const latestFileCommitOid = commits[0]?.oid ?? null;
   const viewingCommit = useMemo<RepoCommitEntry | null>(() => {
     if (!selectedCommitOid) return null;
-    if (headCommitOid && selectedCommitOid === headCommitOid) return null;
+    if (latestFileCommitOid && selectedCommitOid === latestFileCommitOid) return null;
     return commits.find((c) => c.oid === selectedCommitOid) ?? null;
-  }, [commits, headCommitOid, selectedCommitOid]);
+  }, [commits, latestFileCommitOid, selectedCommitOid]);
 
   const loadFile = useCallback(
     async (path: string, atCommitOid: string | null) => {
@@ -288,6 +292,47 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     },
     [onSignedOut],
   );
+
+  const loadFileHistory = useCallback(
+    async (path: string, headCommit: string | null) => {
+      const seq = ++historySeqRef.current;
+      setHistoryLoading(true);
+      try {
+        const commitQuery = headCommit ? `&commit=${encodeURIComponent(headCommit)}` : "";
+        const res = await apiRequest<RepoFileHistoryResponse>(
+          "GET",
+          `/api/skills/history?path=${encodeURIComponent(path)}${commitQuery}`,
+        );
+        if (seq !== historySeqRef.current) return;
+        setFileCommits(res.commits);
+      } catch (err) {
+        if (seq !== historySeqRef.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onSignedOut();
+          return;
+        }
+        setFileCommits([]);
+      } finally {
+        if (seq === historySeqRef.current) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [onSignedOut],
+  );
+
+  useEffect(() => {
+    setSelectedCommitOid(null);
+  }, [selectedPath]);
+
+  useEffect(() => {
+    if (!selectedPath) {
+      setFileCommits([]);
+      setHistoryLoading(false);
+      return;
+    }
+    void loadFileHistory(selectedPath, data?.commit ?? null);
+  }, [selectedPath, data?.commit, loadFileHistory]);
 
   useEffect(() => {
     if (!selectedPath) {
@@ -455,7 +500,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   };
 
   const handleSelectCommit = (commit: RepoCommitEntry) => {
-    if (headCommitOid && commit.oid === headCommitOid) {
+    if (latestFileCommitOid && commit.oid === latestFileCommitOid) {
       setSelectedCommitOid(null);
       return;
     }
@@ -649,18 +694,20 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
         </div>
 
         <div className="repo-history-rail-scroll">
-          {loading && !data ? (
+          {(loading && !data) || (historyLoading && commits.length === 0) ? (
             <div className="repo-tree-skeleton" aria-busy="true">
               <div className="skeleton-line skeleton-title" />
               <div className="skeleton-line skeleton-desc" />
               <div className="skeleton-line skeleton-title" />
             </div>
+          ) : !selectedPath ? (
+            <p className="repo-history-empty">Select a file</p>
           ) : commits.length === 0 ? (
-            <p className="repo-history-empty">No history yet</p>
+            <p className="repo-history-empty">No history for this file</p>
           ) : (
             <ul className="repo-history-list">
               {commits.map((c, idx) => {
-                const isLatest = headCommitOid ? c.oid === headCommitOid : idx === 0;
+                const isLatest = idx === 0;
                 const isActive = viewingCommit ? viewingCommit.oid === c.oid : isLatest;
                 return (
                   <li key={c.oid}>

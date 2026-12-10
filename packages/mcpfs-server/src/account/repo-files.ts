@@ -5,10 +5,12 @@ import {
   isValidCommitOid,
   prewarmCachedRepoFiles,
   readCachedRepoFile,
+  readCachedRepoFileHistory,
   readCachedRepoSummary,
   readCachedSkillsList,
   readCachedWorkspaceTree,
   writeCachedRepoFile,
+  writeCachedRepoFileHistory,
   writeCachedRepoSummary,
   writeCachedSkillsList,
   writeCachedWorkspaceTree,
@@ -28,6 +30,7 @@ import {
   type RepoFileActionResult,
   type RepoFileDeleteResult,
   type RepoFileEntry,
+  type RepoFileHistoryResult,
   type RepoFileReadResult,
   type RepoFileWriteInput,
   type RepoFileWriteResult,
@@ -964,6 +967,60 @@ export async function readArtifactsRepoFile(
   return result;
 }
 
+export async function listArtifactsRepoFileHistory(
+  artifacts: Artifacts,
+  repoName: string,
+  rawPath: string,
+  options?: {
+    readonly cache?: ArtifactsCacheContext;
+    readonly commitHint?: string;
+  },
+): Promise<RepoFileHistoryResult> {
+  const relPath = normalizeRepoRelativePath(rawPath);
+  if (options?.commitHint && isValidCommitOid(options.commitHint)) {
+    const hinted = await readCachedRepoFileHistory(
+      options.cache,
+      repoName,
+      options.commitHint,
+      relPath,
+    );
+    if (hinted) return hinted;
+  }
+
+  const resolved = await resolveReadHead(artifacts, repoName, options?.cache);
+  if (!resolved.headOid) {
+    return { path: relPath, commit: null, commits: [] };
+  }
+  const cached = await readCachedRepoFileHistory(
+    options?.cache,
+    repoName,
+    resolved.headOid,
+    relPath,
+  );
+  if (cached) return cached;
+
+  const { fs, dir, headCommit } = await cloneFromResolvedHead({ resolved });
+  const entries = headCommit
+    ? await git.log({ fs, dir, ref: "HEAD", filepath: relPath })
+    : [];
+  const commits: RepoCommitEntry[] = entries.slice(0, MAX_COMMIT_LOG).map((entry) => ({
+    oid: entry.oid,
+    shortOid: entry.oid.slice(0, 7),
+    message: entry.commit.message.trim(),
+    author: entry.commit.author.name,
+    timestamp: entry.commit.author.timestamp * 1000,
+  }));
+  const result: RepoFileHistoryResult = {
+    path: relPath,
+    commit: headCommit,
+    commits,
+  };
+  if (headCommit) {
+    writeCachedRepoFileHistory(options?.cache, repoName, headCommit, relPath, result);
+  }
+  return result;
+}
+
 export async function writeArtifactsRepoFile(params: {
   artifacts: Artifacts;
   repoName: string;
@@ -1279,7 +1336,7 @@ export async function executeAccountRepoFileAction(params: {
   const validatedWorkspace =
     action.scope === "workspace" ? parseWorkspaceName(action.workspace) : null;
   let accountSecrets: readonly string[] = [];
-  if (action.op === "read") {
+  if (action.op === "read" || action.op === "history") {
     normalizeRepoRelativePath(action.path);
   } else if (action.op === "delete") {
     normalizeRepoRelativePath(action.path, { allowTrailingSlash: action.precondition === undefined });
@@ -1330,6 +1387,12 @@ export async function executeAccountRepoFileAction(params: {
     return readArtifactsRepoFile(env.ARTIFACTS, repoName, action.path, {
       ...(cache ? { cache } : {}),
       ...(action.at ? { at: action.at } : {}),
+      ...(action.commitHint ? { commitHint: action.commitHint } : {}),
+    });
+  }
+  if (action.op === "history") {
+    return listArtifactsRepoFileHistory(env.ARTIFACTS, repoName, action.path, {
+      ...(cache ? { cache } : {}),
       ...(action.commitHint ? { commitHint: action.commitHint } : {}),
     });
   }
