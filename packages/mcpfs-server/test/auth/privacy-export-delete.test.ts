@@ -214,6 +214,7 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
     let accountDeleted = false;
     let identityDeleted = false;
     let leadDeletedEmail: string | null = null;
+    const eventsOrder: string[] = [];
     const analyticsEvents: AnalyticsDataPoint[] = [];
     const analytics: AnalyticsDatasetLike = {
       writeDataPoint: (dp) => {
@@ -227,6 +228,7 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
       sql,
       onDeleted: () => {
         accountDeleted = true;
+        eventsOrder.push("account_deleted");
       },
     });
 
@@ -242,6 +244,7 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
           getLinkedUsername: async () => "ada",
           deleteIdentity: async () => {
             identityDeleted = true;
+            eventsOrder.push("identity_deleted");
             return { ok: true, value: { deleted: true } };
           },
         }),
@@ -315,6 +318,7 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
     expect(accountDeleted).toBe(true);
     expect(identityDeleted).toBe(true);
     expect(leadDeletedEmail).toBe("ada@example.com");
+    expect(eventsOrder).toEqual(["identity_deleted", "account_deleted"]);
 
     // 5. Analytics events contain ZERO PII (no email or username)
     const serializedAnalytics = JSON.stringify(analyticsEvents);
@@ -322,6 +326,58 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
     expect(serializedAnalytics).toContain("account_delete");
     expect(serializedAnalytics).not.toContain("ada@example.com");
     expect(serializedAnalytics).not.toContain("ada");
+  });
+
+  it("aborts DELETE /api/account before wiping Account if Identity deletion fails", async () => {
+    const sql = createAccountSql();
+    executeAccountOwnershipAction(sql, {
+      type: "claim",
+      email: "ada@example.com",
+      createdAt: "2026-04-01T00:00:00Z",
+    });
+    let accountDeleted = false;
+    const token = "mcpfs_tok_fail_identity_delete";
+    const stub = makeAccountStub({
+      username: "ada",
+      validToken: token,
+      sql,
+      onDeleted: () => {
+        accountDeleted = true;
+      },
+    });
+
+    const res = await handleWorkerRequest(
+      new Request("https://ada.mcpfs.xyz/api/account", {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ confirmUsername: "ada" }),
+      }),
+      {},
+      () => stub,
+      {
+        resolveIdentityStub: () => ({
+          createChallenge: vi.fn(),
+          verifyChallenge: vi.fn(),
+          beginUsernameClaim: vi.fn(),
+          finishUsernameClaim: vi.fn(),
+          clearPendingUsername: vi.fn(),
+          getLinkedUsername: async () => "ada",
+          deleteIdentity: async () => ({
+            ok: false,
+            status: 503,
+            error: "Identity DO temporarily unavailable",
+          }),
+        }),
+      },
+    );
+
+    expect(res.status).toBe(503);
+    expect(accountDeleted).toBe(false);
+    const prof = executeAccountOwnershipAction(sql, { type: "get_profile", username: "ada" });
+    expect(prof.type === "get_profile" ? prof.profile?.email : null).toBe("ada@example.com");
   });
 
   it("deleteAccountFromDurableObject wipes all user rows and read-token cache while keeping warm-DO SQLite schema intact", async () => {

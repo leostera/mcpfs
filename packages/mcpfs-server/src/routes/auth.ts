@@ -480,7 +480,13 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     let isReturningUser = false;
     if (sharded) {
       const existingUsername = await sharded.resolveIdentity(input.email).getLinkedUsername();
-      isReturningUser = existingUsername !== null;
+      if (existingUsername !== null) {
+        const profile = await resolveAccountProfileSharded(
+          existingUsername,
+          sharded.resolveAccount(existingUsername),
+        );
+        isReturningUser = profile?.email === input.email;
+      }
     }
 
     let effectiveDesiredUsername = input.username;

@@ -434,6 +434,10 @@ export class Identity extends DurableObject<McpfsDurableEnv> {
           };
         }
 
+        if (state.pending_username !== username) {
+          throw new HttpError(409, "Username claim was superseded by another request");
+        }
+
         this.ctx.storage.sql.exec(
           "UPDATE identity_state SET username = ?, pending_username = NULL WHERE id = 1",
           username,
@@ -445,6 +449,67 @@ export class Identity extends DurableObject<McpfsDurableEnv> {
           value: {
             email: state.email,
             username,
+          },
+        };
+      } catch (err) {
+        return toDoError(err);
+      }
+    });
+  }
+
+  /**
+   * Unlink a stale `username` pointer when `Account(username)` no longer belongs
+   * to this email (for example after a partial account deletion crash), and issue
+   * a fresh `needs_username` claim token so the caller can pick an available handle.
+   */
+  async unlinkStaleUsername(staleUsername: string): Promise<DoResult<VerifyChallengeResult>> {
+    return this.authLock.runExclusive(async () => {
+      try {
+        const expected = parseUsername(staleUsername);
+        const now = Date.now();
+        const state = this.readState();
+        if (!state) {
+          throw new HttpError(404, "Identity not found");
+        }
+        if (state.username && state.username !== expected) {
+          return {
+            ok: true,
+            value: {
+              status: "existing_user",
+              email: state.email,
+              username: state.username,
+            },
+          };
+        }
+
+        this.ctx.storage.sql.exec(
+          "UPDATE identity_state SET username = NULL, pending_username = NULL WHERE id = 1 AND username = ?",
+          expected,
+        );
+
+        const claimToken = generateClaimToken(state.email);
+        const tokenHash = await hashClaimToken(claimToken);
+        const claimExpires = now + CLAIM_TOKEN_TTL_MS;
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO username_claim (id, token_hash, expires_at_ms)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             token_hash = excluded.token_hash,
+             expires_at_ms = excluded.expires_at_ms`,
+          tokenHash,
+          claimExpires,
+        );
+
+        await this.armPruneAlarm(now);
+
+        return {
+          ok: true,
+          value: {
+            status: "needs_username",
+            email: state.email,
+            claimToken,
+            suggestedUsername: deriveBaseUsername(state.email),
           },
         };
       } catch (err) {

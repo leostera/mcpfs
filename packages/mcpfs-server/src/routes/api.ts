@@ -746,6 +746,24 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     if (!auth.stub.ownership) {
       throw new HttpError(501, "Account deletion is unavailable");
     }
+    // Delete the Identity DO *before* wiping Account(username) so a transient failure
+    // can never leave a stale Identity -> username link pointing at a freed handle.
+    let preDeletedEmail: string | null = null;
+    const profileRes = unwrapDoResult(
+      await auth.stub.ownership({ type: "get_profile", username: auth.userId }),
+    );
+    const ownerEmail =
+      profileRes.type === "get_profile" && profileRes.profile?.email
+        ? profileRes.profile.email
+        : null;
+    if (ownerEmail && options?.resolveIdentityStub) {
+      const identityStub = options.resolveIdentityStub(ownerEmail);
+      if (identityStub.deleteIdentity) {
+        unwrapDoResult(await identityStub.deleteIdentity());
+        preDeletedEmail = ownerEmail;
+      }
+    }
+
     const deleteRes = unwrapDoResult(
       await auth.stub.ownership({ type: "delete_account", username: auth.userId }),
     );
@@ -753,15 +771,16 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       throw new HttpError(500, "Unexpected account delete result");
     }
     const deleted = deleteRes.result;
-    if (deleted.email) {
-      if (options?.resolveIdentityStub) {
-        const identityStub = options.resolveIdentityStub(deleted.email);
+    const emailToClean = deleted.email ?? preDeletedEmail;
+    if (emailToClean) {
+      if (emailToClean !== preDeletedEmail && options?.resolveIdentityStub) {
+        const identityStub = options.resolveIdentityStub(emailToClean);
         if (identityStub.deleteIdentity) {
-          await identityStub.deleteIdentity().catch(() => undefined);
+          unwrapDoResult(await identityStub.deleteIdentity());
         }
       }
       if (options?.resolveSignupGateStub) {
-        await options.resolveSignupGateStub().deleteLead(deleted.email).catch(() => undefined);
+        await options.resolveSignupGateStub().deleteLead(emailToClean).catch(() => undefined);
       }
     }
     trackEvent(options?.analytics, {

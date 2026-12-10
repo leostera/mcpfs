@@ -27,6 +27,7 @@ export type IdentityStub = Pick<
   | "getLinkedUsername"
 > & {
   readonly deleteIdentity?: Identity["deleteIdentity"];
+  readonly unlinkStaleUsername?: Identity["unlinkStaleUsername"];
 };
 
 export interface AccountOwnershipStub {
@@ -67,7 +68,24 @@ export async function verifyChallengeSharded(
 ): Promise<VerifyChallengeResult> {
   const email = parseNormalizedEmail(rawEmail);
   const identity = deps.resolveIdentity(email);
-  return unwrapDoResult(await identity.verifyChallenge(email, rawCode));
+  const verified = unwrapDoResult(await identity.verifyChallenge(email, rawCode));
+  if (verified.status === "existing_user") {
+    // Zero-trust ownership verification: never log an email into Account(username)
+    // unless that Account DO's `account_owner` still matches this exact email.
+    // Prevents account takeover if a previous deletion crashed leaving a stale
+    // Identity link while another user later reclaimed the handle.
+    const profile = await resolveAccountProfileSharded(
+      verified.username,
+      deps.resolveAccount(verified.username),
+    );
+    if (!profile || profile.email !== verified.email) {
+      if (identity.unlinkStaleUsername) {
+        return unwrapDoResult(await identity.unlinkStaleUsername(verified.username));
+      }
+      throw new HttpError(403, "Account ownership could not be verified; please sign up again");
+    }
+  }
+  return verified;
 }
 
 export async function claimUsernameSharded(
@@ -101,7 +119,29 @@ export async function claimUsernameSharded(
     throw new HttpError(409, `Username "${candidate}" is already taken`);
   }
 
-  return unwrapDoResult(await identity.finishUsernameClaim(rawClaimToken, candidate));
+  try {
+    const finished = unwrapDoResult(
+      await identity.finishUsernameClaim(rawClaimToken, candidate),
+    );
+    if (finished.username !== candidate) {
+      // Another concurrent request already linked this email to a different handle;
+      // release the unlinked reservation we just created on `candidate`.
+      await account
+        .ownership({ type: "release_unlinked", email: began.email })
+        .catch(() => undefined);
+    }
+    return finished;
+  } catch (err) {
+    // If finishUsernameClaim definitively rejected (expired/consumed token or
+    // superseded by another concurrent claim), release our unlinked Account claim
+    // so `candidate` is never permanently squatted.
+    if (err instanceof HttpError && (err.status === 401 || err.status === 409)) {
+      await account
+        .ownership({ type: "release_unlinked", email: began.email })
+        .catch(() => undefined);
+    }
+    throw err;
+  }
 }
 
 export async function resolveAccountProfileSharded(

@@ -164,10 +164,39 @@ class FakeIdentity implements IdentityStub {
     if (!(await this.checkClaim(rawClaimToken))) {
       return { ok: false as const, status: 401, error: "Invalid claim token" };
     }
+    if (this.username) {
+      this.claimHash = null;
+      return { ok: true as const, value: { email: this.email, username: this.username } };
+    }
+    if (this.pending !== claimedUsername) {
+      return {
+        ok: false as const,
+        status: 409,
+        error: "Username claim was superseded by another request",
+      };
+    }
     this.username = claimedUsername;
     this.pending = null;
     this.claimHash = null;
     return { ok: true as const, value: { email: this.email, username: claimedUsername } };
+  }
+
+  async unlinkStaleUsername(staleUsername: string) {
+    if (this.username === staleUsername) {
+      this.username = null;
+      this.pending = null;
+    }
+    const claimToken = generateClaimToken(this.email);
+    this.claimHash = await hashClaimToken(claimToken);
+    return {
+      ok: true as const,
+      value: {
+        status: "needs_username" as const,
+        email: this.email,
+        claimToken,
+        suggestedUsername: this.email.split("@")[0] ?? "user1",
+      },
+    };
   }
 
   async clearPendingUsername(rawClaimToken: string, failedUsername: string) {
@@ -285,6 +314,95 @@ describe("Sharded Identity <-> Account signup, races & crash recovery", () => {
     if (bobVer.status !== "needs_username") throw new Error("expected needs_username");
     const bobClaim = await claimUsernameSharded(bobVer.claimToken, "handle1", deps);
     expect(bobClaim.username).toBe("handle1");
+  });
+
+  it("releases orphaned Account claim when concurrent same-email claims race for two handles", async () => {
+    const { deps, accounts } = createCluster();
+
+    const start = await startChallengeSharded("alice@example.com", deps);
+    const ver = await verifyChallengeSharded("alice@example.com", start.code, deps);
+    if (ver.status !== "needs_username") throw new Error("expected needs_username");
+
+    // Simulate the exact concurrent interleaving:
+    // Req 1 begins handleA -> Req 2 begins handleB (overwriting pending) ->
+    // Req 1 claims Account(handleA) -> Req 2 claims Account(handleB) and finishes ->
+    // Req 1 reaches finishUsernameClaim and gets 401/409 -> MUST release Account(handleA)!
+    const origResolveAccount = deps.resolveAccount;
+    let releaseReq1AccountClaim!: () => void;
+    const req1Begun = new Promise<void>((resolve) => {
+      releaseReq1AccountClaim = resolve;
+    });
+    let req2Finished!: () => void;
+    const waitReq2Done = new Promise<void>((resolve) => {
+      req2Finished = resolve;
+    });
+
+    const racingDeps = {
+      resolveIdentity: deps.resolveIdentity,
+      resolveAccount: (username: string) => {
+        const inner = origResolveAccount(username);
+        if (username !== "handlea") return inner;
+        return {
+          ownership: async (action: Parameters<typeof inner.ownership>[0]) => {
+            if (action.type === "claim") {
+              // Let Req 2 run begin + claim + finish while Req 1 is between begin and claim!
+              releaseReq1AccountClaim();
+              await waitReq2Done;
+            }
+            return inner.ownership(action);
+          },
+        };
+      },
+    };
+
+    const req1 = claimUsernameSharded(ver.claimToken, "handlea", racingDeps).catch((e) => e);
+    await req1Begun;
+    const req2 = await claimUsernameSharded(ver.claimToken, "handleb", deps);
+    expect(req2).toEqual({ email: "alice@example.com", username: "handleb" });
+    req2Finished();
+
+    const req1Outcome = await req1;
+    expect(req1Outcome).toBeInstanceOf(HttpError);
+
+    // Crucial invariant: handlea MUST NOT be permanently squatted by alice!
+    const handleA = accounts.get("handlea");
+    expect(handleA ? readAccountOwnerProfile(handleA.sql, "handlea") : null).toBeNull();
+
+    // Another user (bob) can cleanly claim handlea!
+    const bobStart = await startChallengeSharded("bob@example.com", deps);
+    const bobVer = await verifyChallengeSharded("bob@example.com", bobStart.code, deps);
+    if (bobVer.status !== "needs_username") throw new Error("expected needs_username");
+    const bobClaim = await claimUsernameSharded(bobVer.claimToken, "handlea", deps);
+    expect(bobClaim).toEqual({ email: "bob@example.com", username: "handlea" });
+  });
+
+  it("blocks account takeover when a stale Identity still points to a deleted & reclaimed handle", async () => {
+    const { deps, identities, accounts } = createCluster();
+
+    // 1. Alice registers and claims "sharedname".
+    const aStart = await startChallengeSharded("alice@example.com", deps);
+    const aVer = await verifyChallengeSharded("alice@example.com", aStart.code, deps);
+    if (aVer.status !== "needs_username") throw new Error("expected needs_username");
+    await claimUsernameSharded(aVer.claimToken, "sharedname", deps);
+
+    // 2. Simulate a catastrophic partial delete where Account("sharedname") was wiped
+    //    and reclaimed by Bob, while Identity("alice@example.com") STILL points to "sharedname"!
+    accounts.delete("sharedname");
+    const bStart = await startChallengeSharded("bob@example.com", deps);
+    const bVer = await verifyChallengeSharded("bob@example.com", bStart.code, deps);
+    if (bVer.status !== "needs_username") throw new Error("expected needs_username");
+    await claimUsernameSharded(bVer.claimToken, "sharedname", deps);
+    expect(identities.get("alice@example.com")?.username).toBe("sharedname");
+
+    // 3. Alice signs in via OTP: verifyChallengeSharded MUST detect the ownership mismatch,
+    //    NEVER return existing_user("sharedname"), unlink the stale handle, and require a new handle!
+    const aRetryStart = await startChallengeSharded("alice@example.com", deps);
+    const aRetryVer = await verifyChallengeSharded("alice@example.com", aRetryStart.code, deps);
+    expect(aRetryVer.status).toBe("needs_username");
+    expect(identities.get("alice@example.com")?.username).toBeNull();
+    // Bob still exclusively owns "sharedname".
+    const bobProfile = await resolveAccountProfileSharded("sharedname", deps.resolveAccount("sharedname"));
+    expect(bobProfile?.email).toBe("bob@example.com");
   });
 });
 
