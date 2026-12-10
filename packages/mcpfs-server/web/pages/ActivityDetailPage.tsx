@@ -93,7 +93,7 @@ export function ActivityDetailPage({
     ? `device:${quoteFilterValue(entry.deviceName?.trim() || entry.deviceId)}`
     : "";
   const deviceFilterHref = `/activity?q=${encodeURIComponent(deviceFilterQuery)}`;
-  const agentHref = entry?.agentId ? `/agents/${encodeURIComponent(entry.agentId)}` : "/agents";
+
   const uaSummary = summarizeUserAgent(entry?.userAgent);
   const hasLocationOrIp = Boolean(entry?.location || entry?.ip);
   const hasUserAgent = Boolean(uaSummary || entry?.userAgent);
@@ -212,15 +212,10 @@ export function ActivityDetailPage({
                 <div className="activity-meta-row">
                   <dt className="activity-meta-label">Agent</dt>
                   <dd className="activity-meta-value">
-                    <a
-                      href={agentHref}
-                      className="activity-inline-link"
-                      onClick={(e) => handleNavClick(e, agentHref)}
-                    >
+                    <span className="activity-inline-link">
                       <BotIcon size={13} aria-hidden="true" />
                       <span>{entry.agentName ?? entry.agentId}</span>
-                      <ArrowUpRightIcon size={13} aria-hidden="true" />
-                    </a>
+                    </span>
                   </dd>
                 </div>
               ) : null}

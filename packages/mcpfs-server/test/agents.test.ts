@@ -590,10 +590,11 @@ describe("Agents HTTP routes, SPA fallback, CSRF Origin, and least-privilege sco
     const handle = (req: Request) =>
       handleWorkerRequest(req, {}, () => stub, { assets: fakeAssets });
 
-    // SPA /agents serves HTML with private, no-cache
+    // Legacy /agents route redirects cleanly to /mcp_servers
     const spaRes = await handle(new Request("https://alice.mcpfs.xyz/agents"));
-    expect(spaRes.status).toBe(200);
-    expect(spaRes.headers.get("Cache-Control")).toBe("private, no-cache");
+    expect(spaRes.status).toBe(302);
+    expect(spaRes.headers.get("Location")).toBe("/mcp_servers");
+    expect(spaRes.headers.get("Cache-Control")).toBe("no-store");
 
     // Unauthenticated GET /api/agents rejected with 401
     const unauthRes = await handle(new Request("https://alice.mcpfs.xyz/api/agents"));

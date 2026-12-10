@@ -459,13 +459,21 @@ function buildHonoApp(
   };
   app.get("/apps", redirectLegacyApps);
   app.get("/apps/", redirectLegacyApps);
+  const redirectLegacyAgents = () =>
+    new Response(null, {
+      status: 302,
+      headers: {
+        Location: DEFAULT_APP_PATH,
+        "Cache-Control": "no-store",
+      },
+    });
+  app.get("/agents", redirectLegacyAgents);
+  app.get("/agents/", redirectLegacyAgents);
+  app.get("/agents/*", redirectLegacyAgents);
 
   for (const spaPath of [
     "/mcp_servers",
     "/mcp_servers/",
-    "/agents",
-    "/agents/",
-    "/agents/*",
     "/skills",
     "/skills/",
     "/skills/*",

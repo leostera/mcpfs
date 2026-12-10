@@ -53,7 +53,6 @@ mcpfs setup --email <email> --username <username>
    Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom REST
    APIs).
 5. Point out the rest of the web dashboard:
-   - \`/agents\` & \`/agents/new\` — 4-step cloud agent setup (connect Cloudflare, Claude, and OpenAI / Codex once in **Settings → Providers**)
    - \`/skills\` — shared \`SKILL.md\` guides and scripts
    - \`/workspaces\` & \`/w/<name>\` — workspaces table + embedded Monaco IDE (\`⌘P\` Quick Open, \`⌘S\` secret-scanned save, Markdown preview, commit history)
    - \`/devices\` & \`/activity\` (\`/activity/act_<base62>\`) — device management and searchable call logs (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`)

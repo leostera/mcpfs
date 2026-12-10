@@ -23,7 +23,6 @@ interface NavbarProps {
 
 const NAV_ITEMS = [
   { path: "/mcp_servers", label: "MCP Servers" },
-  { path: "/agents", label: "Agents" },
   { path: "/skills", label: "Skills" },
   { path: "/workspaces", label: "Workspaces" },
   { path: "/devices", label: "Devices" },
