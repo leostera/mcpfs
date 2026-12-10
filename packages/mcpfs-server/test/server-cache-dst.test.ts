@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   deleteArtifactsRepoPath,
   enrichWorkspacesWithSummaries,
+  listArtifactsRepoFileHistory,
   listSkillsRepo,
   listWorkspaceRepoTree,
   readArtifactsRepoFile,
@@ -877,5 +878,90 @@ describe("mcpfs-server deterministic cache & sync fault-injection simulations", 
       deleteRepoSummaryFromSql(sqlStore.asSqlStorage(), del.repo);
       expect(sqlStore.workspaces.has(ws.name)).toBe(false);
     }
+  });
+
+  // ==========================================================================
+  // TEST 7: Per-file git log history & time-travel (?at=<oid>) under mid-clone 401 & corrupt cache
+  // ==========================================================================
+  it("recovers from mid-clone 401 and corrupt edge cache on per-file history and historical time-travel reads", async () => {
+    const srv = await startSimGitServer();
+    cleanups.push(() => srv.close());
+    srv.createBareRepo("u-alice-skills", {
+      "alpha/SKILL.md": "---\nname: alpha\ndescription: v1\n---\nv1\n",
+      "other/SKILL.md": "---\nname: other\ndescription: o1\n---\no1\n",
+    });
+
+    let mintCount = 0;
+    const artifacts = makeSimArtifacts(srv, {
+      onMint: () => {
+        mintCount += 1;
+      },
+    });
+    const edgeCache = new FaultyEdgeCache(0x707);
+    const readTokens = new RepoReadTokenCache();
+    const cache: ArtifactsCacheContext = {
+      edgeCache,
+      waitUntil: edgeCache.waitUntil,
+      readTokens,
+    };
+
+    const wr1 = await writeArtifactsRepoFile({
+      artifacts,
+      repoName: "u-alice-skills",
+      input: { path: "alpha/SKILL.md", content: "---\nname: alpha\ndescription: v2\n---\nv2\n", message: "alpha v2" },
+      accountSecretPatterns: [],
+      cache,
+    });
+    // Commit touching ONLY other/SKILL.md — must NOT appear in alpha/SKILL.md's per-file history!
+    await writeArtifactsRepoFile({
+      artifacts,
+      repoName: "u-alice-skills",
+      input: { path: "other/SKILL.md", content: "---\nname: other\ndescription: o2\n---\no2\n", message: "other v2" },
+      accountSecretPatterns: [],
+      cache,
+    });
+    const wr3 = await writeArtifactsRepoFile({
+      artifacts,
+      repoName: "u-alice-skills",
+      input: { path: "alpha/SKILL.md", content: "---\nname: alpha\ndescription: v3\n---\nv3\n", message: "alpha v3" },
+      accountSecretPatterns: [],
+      cache,
+    });
+
+    // Warm read token cache first.
+    await readArtifactsRepoFile(artifacts, "u-alice-skills", "alpha/SKILL.md", { cache });
+    const mintsBeforeHistory = mintCount;
+
+    // Inject mid-clone 401 on git-upload-pack during listArtifactsRepoFileHistory!
+    srv.uploadPackFaults.push(401);
+    const hist = await listArtifactsRepoFileHistory(artifacts, "u-alice-skills", "alpha/SKILL.md", { cache });
+    expect(hist.commit).toBe(wr3.commit);
+    expect(hist.commits.map((c) => c.message)).toEqual(["alpha v3", "alpha v2", "seed"]);
+    expect(mintCount).toBe(mintsBeforeHistory + 1);
+
+    // Inject corrupt JSON into edge cache for wr1's file entry + mid-clone 401 during time-travel (?at=wr1.commit)!
+    await edgeCache.drainWaitUntil();
+    for (const key of [...edgeCache.store.keys()]) {
+      if (key.includes(wr1.commit)) {
+        edgeCache.store.set(key, JSON.stringify({ corrupt: true }));
+      }
+    }
+    srv.uploadPackFaults.push(401);
+    const atV2 = await readArtifactsRepoFile(artifacts, "u-alice-skills", "alpha/SKILL.md", {
+      cache,
+      at: wr1.commit,
+    });
+    expect(atV2.commit).toBe(wr1.commit);
+    expect(atV2.content).toBe("---\nname: alpha\ndescription: v2\n---\nv2\n");
+    expect(mintCount).toBe(mintsBeforeHistory + 2);
+
+    // Querying history for a non-existent path returns empty commits (never crashes 500).
+    const missingHist = await listArtifactsRepoFileHistory(
+      artifacts,
+      "u-alice-skills",
+      "alpha/does-not-exist.md",
+      { cache },
+    );
+    expect(missingHist.commits).toEqual([]);
   });
 });

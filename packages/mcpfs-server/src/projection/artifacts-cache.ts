@@ -207,7 +207,18 @@ function isRepoFileReadPayload(val: unknown): val is RepoFileReadResult {
 
 function isRepoFileHistoryPayload(val: unknown): val is RepoFileHistoryResult {
   if (!isRecord(val)) return false;
-  return typeof val.path === "string" && Array.isArray(val.commits);
+  if (typeof val.path !== "string") return false;
+  if (val.commit !== null && typeof val.commit !== "string") return false;
+  if (!Array.isArray(val.commits)) return false;
+  return val.commits.every(
+    (entry) =>
+      isRecord(entry) &&
+      typeof entry.oid === "string" &&
+      typeof entry.shortOid === "string" &&
+      typeof entry.message === "string" &&
+      typeof entry.author === "string" &&
+      typeof entry.timestamp === "number",
+  );
 }
 
 export async function readCachedRepoSummary(

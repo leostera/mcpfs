@@ -874,10 +874,21 @@ async function readArtifactsRepoFileAtCommit(
     );
   }
 
-  let { fs, dir } = await cloneFromResolvedHead({ resolved, depth: MAX_COMMIT_LOG });
+  let { fs, dir } = await cloneFromResolvedHead({
+    resolved,
+    depth: MAX_COMMIT_LOG,
+    artifacts,
+    repoName,
+    ...(cache ? { cache } : {}),
+  });
   let commitMeta = await readCommitAtOid(fs, dir, commitOid);
   if (!commitMeta) {
-    const full = await cloneFromResolvedHead({ resolved });
+    const full = await cloneFromResolvedHead({
+      resolved,
+      artifacts,
+      repoName,
+      ...(cache ? { cache } : {}),
+    });
     fs = full.fs;
     dir = full.dir;
     commitMeta = await readCommitAtOid(fs, dir, commitOid);
@@ -999,10 +1010,23 @@ export async function listArtifactsRepoFileHistory(
   );
   if (cached) return cached;
 
-  const { fs, dir, headCommit } = await cloneFromResolvedHead({ resolved });
-  const entries = headCommit
-    ? await git.log({ fs, dir, ref: "HEAD", filepath: relPath })
-    : [];
+  const { fs, dir, headCommit } = await cloneFromResolvedHead({
+    resolved,
+    artifacts,
+    repoName,
+    ...(options?.cache ? { cache: options.cache } : {}),
+  });
+  let entries: Awaited<ReturnType<typeof git.log>> = [];
+  if (headCommit) {
+    try {
+      entries = await git.log({ fs, dir, ref: "HEAD", filepath: relPath });
+    } catch (err) {
+      if (!(isRecord(err) && err.code === "NotFoundError")) {
+        throw err;
+      }
+      entries = [];
+    }
+  }
   const commits: RepoCommitEntry[] = entries.slice(0, MAX_COMMIT_LOG).map((entry) => ({
     oid: entry.oid,
     shortOid: entry.oid.slice(0, 7),
