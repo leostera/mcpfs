@@ -48,6 +48,10 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
       deviceId,
       authMode: auth.authMode,
       ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+      ...(auth.allowedSkills !== undefined ? { allowedSkills: auth.allowedSkills } : {}),
+      ...(auth.allowedWorkspaces !== undefined
+        ? { allowedWorkspaces: auth.allowedWorkspaces }
+        : {}),
       topics,
     });
     return auth.stub.fetch(internalReq);

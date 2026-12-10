@@ -62,6 +62,7 @@ import {
   emitAgentMutationEvent,
   emitResourceFileEvents,
   handleAccountEventWebSocketMessage,
+  updateDeviceWebSocketScopes,
   WS_PING_TEXT,
   WS_PONG_TEXT,
 } from "./account/mcp/ws-events-hub.js";
@@ -2011,7 +2012,19 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   async ownership(action: AccountLifecycleAction): Promise<DoResult<AccountLifecycleActionResult>> {
     const res = await dispatchAccountLifecycleAction({ ctx: this.ctx, artifacts: this.env.ARTIFACTS, syncLock: this.runtime.locks.sync, action });
     if (res.ok && res.value.type === "update_session_scope") {
-      emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date().toISOString(), deviceId: res.value.session.deviceId, effect: "created" });
+      const updatedSession = res.value.session;
+      updateDeviceWebSocketScopes(this.ctx, updatedSession.deviceId, {
+        ...(updatedSession.allowedServers !== undefined
+          ? { allowedServers: updatedSession.allowedServers }
+          : {}),
+        ...(updatedSession.allowedSkills !== undefined
+          ? { allowedSkills: updatedSession.allowedSkills }
+          : {}),
+        ...(updatedSession.allowedWorkspaces !== undefined
+          ? { allowedWorkspaces: updatedSession.allowedWorkspaces }
+          : {}),
+      });
+      emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date().toISOString(), deviceId: updatedSession.deviceId, effect: "created" });
     } else if (res.ok && res.value.type === "delete_account") {
       this.runtime.locks.repoWrites.clear();
       this.runtime.refreshing.clear();

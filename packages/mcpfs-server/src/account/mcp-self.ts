@@ -1,4 +1,4 @@
-import { isSessionScoped } from "../auth.js";
+import { isSessionScoped, isWorkspaceAllowed } from "../auth.js";
 import {
   parseCodeRunInput,
   runAccountCodemode,
@@ -583,9 +583,18 @@ async function dispatchManagementOrSearchTool(
       return unwrapResult(await auth.stub.syncNow(auth.userId, url.origin));
     }
     case "list_workspaces": {
-      const list = unwrapResult(await auth.stub.listWorkspaces(auth.userId));
+      const list = unwrapResult(
+        await auth.stub.listWorkspaces(auth.userId, {
+          includeTokens: false,
+          includeSummaries: false,
+        }),
+      );
+      const visible =
+        auth.allowedWorkspaces !== undefined
+          ? list.filter((ws) => isWorkspaceAllowed(auth.allowedWorkspaces, ws.name))
+          : list;
       return {
-        workspaces: list.map(({ name, repo, remote, createdAt }) => ({
+        workspaces: visible.map(({ name, repo, remote, createdAt }) => ({
           name,
           repo,
           remote,

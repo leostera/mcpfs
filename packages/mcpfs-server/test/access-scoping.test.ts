@@ -17,6 +17,16 @@ import type {
   AccountLifecycleActionResult,
 } from "../src/account/identity/privacy-data.js";
 import { SESSION_COOKIE_NAME } from "../src/account/web-auth.js";
+import {
+  broadcastAccountEvent,
+  buildInternalEventsRequest,
+  canDeliverEventToAttachment,
+  updateDeviceWebSocketScopes,
+  WS_INTERNAL_ALLOWED_SKILLS_HEADER,
+  WS_INTERNAL_ALLOWED_WORKSPACES_HEADER,
+  type WebSocketHostContext,
+  type WsEventAttachment,
+} from "../src/account/mcp/ws-events-hub.js";
 import { handleWorkerRequest, type AccountStub } from "../src/index.js";
 import { generateDeviceToken } from "../src/secrets.js";
 import type {
@@ -417,6 +427,29 @@ describe("dynamic /access scoping (servers, skills, workspaces)", () => {
     const mcpDeniedJson = await readJson<{ error?: { code: number } }>(mcpDeniedRead);
     expect(mcpDeniedJson.error?.code).toBe(-32002);
 
+    // MCP tools/call list_workspaces MUST filter by allowedWorkspaces too!
+    const mcpWsList = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${clientToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "list_workspaces", arguments: {} },
+        }),
+      }),
+      {},
+      () => stub,
+    );
+    const mcpWsJson = await readJson<{
+      result: { structuredContent?: { workspaces?: Array<{ name: string }> } };
+    }>(mcpWsList);
+    expect(mcpWsJson.result.structuredContent?.workspaces?.map((w) => w.name)).toEqual(["notes"]);
+
     // Admin widens dev-agent back to full access (null)
     const widenRes = await handleWorkerRequest(
       new Request("https://alice.mcpfs.xyz/api/sessions/dev-agent", {
@@ -440,5 +473,152 @@ describe("dynamic /access scoping (servers, skills, workspaces)", () => {
     expect(widenBody.session.allowedServers).toBeUndefined();
     expect(widenBody.session.allowedSkills).toBeUndefined();
     expect(widenBody.session.allowedWorkspaces).toBeUndefined();
+  });
+
+  it("filters WebSocket events by allowedSkills & allowedWorkspaces and updates live sockets on scope narrowing", () => {
+    const req = buildInternalEventsRequest({
+      origin: "https://alice.mcpfs.xyz",
+      deviceId: "dev-1",
+      authMode: "device-token",
+      allowedSkills: ["triage"],
+      allowedWorkspaces: ["notes"],
+      topics: ["resources", "workspaces", "sessions", "agents", "servers"],
+    });
+    expect(req.headers.get(WS_INTERNAL_ALLOWED_SKILLS_HEADER)).toBe('["triage"]');
+    expect(req.headers.get(WS_INTERNAL_ALLOWED_WORKSPACES_HEADER)).toBe('["notes"]');
+
+    const scopedAttachment: WsEventAttachment = {
+      v: 1,
+      deviceId: "dev-1",
+      authMode: "device-token",
+      allowedSkills: ["triage"],
+      allowedWorkspaces: ["notes"],
+      topics: ["resources", "workspaces", "sessions", "agents", "servers"],
+      connectedAt: "2026-12-10T00:00:00Z",
+    };
+
+    // Session/agent admin events MUST be blocked even when allowedServers is undefined!
+    expect(
+      canDeliverEventToAttachment(
+        { type: "session.changed", topic: "sessions", at: "t", deviceId: "d", effect: "created" },
+        scopedAttachment,
+      ),
+    ).toBe(false);
+    expect(
+      canDeliverEventToAttachment(
+        { type: "agent.changed", topic: "agents", at: "t", agentId: "a", effect: "created" },
+        scopedAttachment,
+      ),
+    ).toBe(false);
+
+    // Workspace events filtered by allowedWorkspaces
+    expect(
+      canDeliverEventToAttachment(
+        { type: "workspace.changed", topic: "workspaces", at: "t", workspace: "notes", effect: "created" },
+        scopedAttachment,
+      ),
+    ).toBe(true);
+    expect(
+      canDeliverEventToAttachment(
+        { type: "workspace.changed", topic: "workspaces", at: "t", workspace: "secrets-work", effect: "created" },
+        scopedAttachment,
+      ),
+    ).toBe(false);
+
+    // Resource events filtered by allowedSkills & allowedWorkspaces
+    expect(
+      canDeliverEventToAttachment(
+        {
+          type: "resource.changed",
+          topic: "resources",
+          at: "t",
+          scope: "skills",
+          path: "triage/SKILL.md",
+          uri: "file:///skills/triage/SKILL.md",
+          effect: "updated",
+          commit: "abc",
+        },
+        scopedAttachment,
+      ),
+    ).toBe(true);
+    expect(
+      canDeliverEventToAttachment(
+        {
+          type: "resource.changed",
+          topic: "resources",
+          at: "t",
+          scope: "skills",
+          path: "deploy/SKILL.md",
+          uri: "file:///skills/deploy/SKILL.md",
+          effect: "updated",
+          commit: "abc",
+        },
+        scopedAttachment,
+      ),
+    ).toBe(false);
+    expect(
+      canDeliverEventToAttachment(
+        {
+          type: "resource.changed",
+          topic: "resources",
+          at: "t",
+          scope: "workspace",
+          workspace: "secrets-work",
+          path: "plan.md",
+          uri: "file:///workspaces/secrets-work/plan.md",
+          effect: "updated",
+          commit: "abc",
+        },
+        scopedAttachment,
+      ),
+    ).toBe(false);
+
+    // Live scope narrowing updates active WebSocket attachments immediately!
+    let attachment: unknown = {
+      v: 1,
+      deviceId: "dev-1",
+      authMode: "device-token",
+      topics: ["workspaces", "resources"],
+      connectedAt: "2026-12-10T00:00:00Z",
+    };
+    const sent: string[] = [];
+    const fakeWs = {
+      deserializeAttachment: () => attachment,
+      serializeAttachment: (next: unknown) => {
+        attachment = next;
+      },
+      send: (msg: string) => sent.push(msg),
+    } as unknown as WebSocket;
+    const ctx: WebSocketHostContext = {
+      acceptWebSocket: () => {},
+      getWebSockets: () => [fakeWs],
+    };
+
+    expect(
+      updateDeviceWebSocketScopes(ctx, "dev-1", {
+        allowedWorkspaces: ["notes"],
+        allowedSkills: ["triage"],
+      }),
+    ).toBe(1);
+
+    expect(
+      broadcastAccountEvent(ctx, {
+        type: "workspace.changed",
+        topic: "workspaces",
+        at: "t",
+        workspace: "secrets-work",
+        effect: "created",
+      }),
+    ).toBe(0);
+    expect(
+      broadcastAccountEvent(ctx, {
+        type: "workspace.changed",
+        topic: "workspaces",
+        at: "t",
+        workspace: "notes",
+        effect: "created",
+      }),
+    ).toBe(1);
+    expect(sent).toHaveLength(1);
   });
 });

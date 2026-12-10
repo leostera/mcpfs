@@ -1,4 +1,8 @@
 import {
+  isSkillPathAllowed,
+  isWorkspaceAllowed,
+} from "../../auth.js";
+import {
   HttpError,
   isRecord,
   type RepoFileAction,
@@ -35,6 +39,8 @@ export const INTERNAL_EVENTS_WS_PATH = "/internal/events";
 export const WS_INTERNAL_DEVICE_ID_HEADER = "X-Mcpfs-Ws-Device-Id";
 export const WS_INTERNAL_AUTH_MODE_HEADER = "X-Mcpfs-Ws-Auth-Mode";
 export const WS_INTERNAL_ALLOWED_SERVERS_HEADER = "X-Mcpfs-Ws-Allowed-Servers";
+export const WS_INTERNAL_ALLOWED_SKILLS_HEADER = "X-Mcpfs-Ws-Allowed-Skills";
+export const WS_INTERNAL_ALLOWED_WORKSPACES_HEADER = "X-Mcpfs-Ws-Allowed-Workspaces";
 export const WS_INTERNAL_TOPICS_HEADER = "X-Mcpfs-Ws-Topics";
 
 export const WS_PING_TEXT = "ping";
@@ -63,6 +69,8 @@ export interface WsEventAttachment {
   readonly deviceId: string;
   readonly authMode: WsAuthMode;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly topics: readonly AccountEventTopic[];
   readonly connectedAt: string;
 }
@@ -122,6 +130,14 @@ export function parseEventTopicsArray(raw: unknown): AccountEventTopic[] | null 
   return seen.size > 0 ? [...seen] : null;
 }
 
+function parseOptionalStringListField(raw: unknown): readonly string[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+    return null;
+  }
+  return raw.filter((item): item is string => typeof item === "string");
+}
+
 export function parseWsAttachment(raw: unknown): WsEventAttachment | null {
   if (!isRecord(raw) || raw.v !== 1) return null;
   if (typeof raw.deviceId !== "string" || !raw.deviceId) return null;
@@ -130,15 +146,11 @@ export function parseWsAttachment(raw: unknown): WsEventAttachment | null {
   const topics = parseEventTopicsArray(raw.topics);
   if (!topics) return null;
 
-  let allowedServers: readonly string[] | undefined;
-  if (raw.allowedServers !== undefined) {
-    if (
-      !Array.isArray(raw.allowedServers) ||
-      raw.allowedServers.some((item) => typeof item !== "string")
-    ) {
-      return null;
-    }
-    allowedServers = raw.allowedServers.filter((item): item is string => typeof item === "string");
+  const allowedServers = parseOptionalStringListField(raw.allowedServers);
+  const allowedSkills = parseOptionalStringListField(raw.allowedSkills);
+  const allowedWorkspaces = parseOptionalStringListField(raw.allowedWorkspaces);
+  if (allowedServers === null || allowedSkills === null || allowedWorkspaces === null) {
+    return null;
   }
 
   return {
@@ -146,6 +158,8 @@ export function parseWsAttachment(raw: unknown): WsEventAttachment | null {
     deviceId: raw.deviceId,
     authMode: raw.authMode,
     ...(allowedServers !== undefined ? { allowedServers } : {}),
+    ...(allowedSkills !== undefined ? { allowedSkills } : {}),
+    ...(allowedWorkspaces !== undefined ? { allowedWorkspaces } : {}),
     topics,
     connectedAt: raw.connectedAt,
   };
@@ -158,19 +172,39 @@ export function canDeliverEventToAttachment(
   if (!attachment.topics.includes(event.topic)) {
     return false;
   }
-  if (attachment.allowedServers === undefined) {
+  const isScoped =
+    attachment.allowedServers !== undefined ||
+    attachment.allowedSkills !== undefined ||
+    attachment.allowedWorkspaces !== undefined;
+  if (!isScoped) {
     return true;
   }
   // Scoped device sessions must never receive admin session/agent metadata or
-  // events belonging to MCP servers outside their allowlist.
+  // events belonging to servers, skills, or workspaces outside their allowlists.
   if (event.topic === "sessions" || event.topic === "agents") {
     return false;
   }
   if (event.topic === "servers") {
+    if (attachment.allowedServers === undefined) return true;
     return event.server !== undefined && attachment.allowedServers.includes(event.server);
   }
   if (event.topic === "activity") {
+    if (attachment.allowedServers === undefined) return true;
     return attachment.allowedServers.includes(event.server);
+  }
+  if (event.topic === "workspaces") {
+    return isWorkspaceAllowed(attachment.allowedWorkspaces, event.workspace);
+  }
+  if (event.topic === "resources") {
+    if (event.scope === "workspace") {
+      return (
+        event.workspace !== undefined &&
+        isWorkspaceAllowed(attachment.allowedWorkspaces, event.workspace)
+      );
+    }
+    if (event.scope === "skills") {
+      return isSkillPathAllowed(attachment.allowedSkills, event.path);
+    }
   }
   return true;
 }
@@ -196,6 +230,8 @@ export function buildInternalEventsRequest(params: {
   readonly deviceId: string;
   readonly authMode: WsAuthMode;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly topics: readonly AccountEventTopic[];
 }): Request {
   const headers = new Headers({
@@ -207,22 +243,31 @@ export function buildInternalEventsRequest(params: {
   if (params.allowedServers !== undefined) {
     headers.set(WS_INTERNAL_ALLOWED_SERVERS_HEADER, JSON.stringify(params.allowedServers));
   }
+  if (params.allowedSkills !== undefined) {
+    headers.set(WS_INTERNAL_ALLOWED_SKILLS_HEADER, JSON.stringify(params.allowedSkills));
+  }
+  if (params.allowedWorkspaces !== undefined) {
+    headers.set(WS_INTERNAL_ALLOWED_WORKSPACES_HEADER, JSON.stringify(params.allowedWorkspaces));
+  }
   return new Request(`${params.origin}${INTERNAL_EVENTS_WS_PATH}`, {
     method: "GET",
     headers,
   });
 }
 
-function parseInternalAllowedServersHeader(raw: string | null): readonly string[] | undefined {
+function parseInternalScopeListHeader(
+  raw: string | null,
+  headerLabel: string,
+): readonly string[] | undefined {
   if (raw === null) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new HttpError(400, "Invalid internal allowedServers header");
+    throw new HttpError(400, `Invalid internal ${headerLabel} header`);
   }
   if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
-    throw new HttpError(400, "Invalid internal allowedServers header");
+    throw new HttpError(400, `Invalid internal ${headerLabel} header`);
   }
   return parsed.filter((item): item is string => typeof item === "string");
 }
@@ -267,10 +312,21 @@ export function acceptAccountEventWebSocket(params: {
 
   let topics: AccountEventTopic[];
   let allowedServers: readonly string[] | undefined;
+  let allowedSkills: readonly string[] | undefined;
+  let allowedWorkspaces: readonly string[] | undefined;
   try {
     topics = parseEventTopicsParam(params.request.headers.get(WS_INTERNAL_TOPICS_HEADER));
-    allowedServers = parseInternalAllowedServersHeader(
+    allowedServers = parseInternalScopeListHeader(
       params.request.headers.get(WS_INTERNAL_ALLOWED_SERVERS_HEADER),
+      "allowedServers",
+    );
+    allowedSkills = parseInternalScopeListHeader(
+      params.request.headers.get(WS_INTERNAL_ALLOWED_SKILLS_HEADER),
+      "allowedSkills",
+    );
+    allowedWorkspaces = parseInternalScopeListHeader(
+      params.request.headers.get(WS_INTERNAL_ALLOWED_WORKSPACES_HEADER),
+      "allowedWorkspaces",
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : "Invalid event parameters";
@@ -290,6 +346,8 @@ export function acceptAccountEventWebSocket(params: {
     deviceId,
     authMode: rawAuthMode,
     ...(allowedServers !== undefined ? { allowedServers } : {}),
+    ...(allowedSkills !== undefined ? { allowedSkills } : {}),
+    ...(allowedWorkspaces !== undefined ? { allowedWorkspaces } : {}),
     topics,
     connectedAt: nowIso,
   };
@@ -528,6 +586,37 @@ export function emitAgentMutationEvent(
     ...(action.id !== undefined ? { agentId: action.id } : {}),
     effect,
   });
+}
+
+export function updateDeviceWebSocketScopes(
+  ctx: WebSocketHostContext,
+  deviceId: string,
+  scopes: {
+    readonly allowedServers?: readonly string[];
+    readonly allowedSkills?: readonly string[];
+    readonly allowedWorkspaces?: readonly string[];
+  },
+): number {
+  let updatedCount = 0;
+  for (const ws of ctx.getWebSockets(deviceSocketTag(deviceId))) {
+    const existing = parseWsAttachment(ws.deserializeAttachment());
+    if (!existing) continue;
+    const next: WsEventAttachment = {
+      v: 1,
+      deviceId: existing.deviceId,
+      authMode: existing.authMode,
+      ...(scopes.allowedServers !== undefined ? { allowedServers: scopes.allowedServers } : {}),
+      ...(scopes.allowedSkills !== undefined ? { allowedSkills: scopes.allowedSkills } : {}),
+      ...(scopes.allowedWorkspaces !== undefined
+        ? { allowedWorkspaces: scopes.allowedWorkspaces }
+        : {}),
+      topics: existing.topics,
+      connectedAt: existing.connectedAt,
+    };
+    ws.serializeAttachment(next);
+    updatedCount++;
+  }
+  return updatedCount;
 }
 
 export function closeExpiredDeviceSockets(
