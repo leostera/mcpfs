@@ -11,10 +11,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use mcpfs::config::{
-    CliConfig, DaemonLifecycleLock, DaemonRecord, LAUNCH_AGENT_LABEL, daemon_log_path,
-    dashboard_url_for_config, default_mount_point, default_socket_path, is_daemon_alive,
-    launch_agent_path, load_config, load_daemon_record, remove_daemon_record_if_pid,
-    render_launch_agent_plist, save_config, servers_cache_dir, worktrees_root_dir,
+    CliConfig, DaemonInstanceHolder, DaemonInstanceLock, DaemonLifecycleLock, DaemonRecord,
+    LAUNCH_AGENT_LABEL, daemon_instance_lock_path, daemon_log_path, dashboard_url_for_config,
+    default_mount_point, default_socket_path, format_daemon_already_running_message,
+    is_daemon_alive, is_pid_running_mcpfs_daemon, launch_agent_path, load_config,
+    load_daemon_record, remove_daemon_record_if_pid, render_launch_agent_plist, save_config,
+    servers_cache_dir, worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::{DEFAULT_WRITE_DEBOUNCE, redact_url_credentials};
@@ -129,12 +131,40 @@ async fn cmd_daemon_run(args: DaemonRunArgs) -> Result<()> {
         log_path: args.log_path.or_else(|| daemon_log_path().ok()),
     };
     if args.background {
+        let sock_path = match &opts.socket_path {
+            Some(p) => p.clone(),
+            None => default_socket_path()?,
+        };
+        if let Some(holder) = detect_running_daemon_holder(&sock_path)? {
+            bail!("{}", format_daemon_already_running_message(holder.as_ref()));
+        }
         spawn_background_daemon(&opts)?;
         println!("✓ Mounted {}", target.display());
         Ok(())
     } else {
         run_daemon(opts).await
     }
+}
+
+fn detect_running_daemon_holder(socket_path: &Path) -> Result<Option<Option<DaemonInstanceHolder>>> {
+    let lock_path = daemon_instance_lock_path(socket_path);
+    if let Some(holder) = DaemonInstanceLock::probe_locked_at(&lock_path)? {
+        return Ok(Some(holder));
+    }
+    if let Ok(rec) = load_daemon_record()
+        && is_daemon_alive(&rec)
+        && (rec.socket_path.is_empty() || Path::new(&rec.socket_path) == socket_path)
+    {
+        return Ok(Some(Some(DaemonInstanceHolder {
+            pid: rec.pid,
+            mount_point: if rec.mount_point.is_empty() {
+                None
+            } else {
+                Some(rec.mount_point)
+            },
+        })));
+    }
+    Ok(None)
 }
 
 fn load_saved_daemon_config(mountpoint: Option<PathBuf>) -> Result<SavedDaemonTarget> {
@@ -164,10 +194,18 @@ fn load_saved_daemon_config(mountpoint: Option<PathBuf>) -> Result<SavedDaemonTa
 pub(crate) async fn cmd_daemon_start(mountpoint: Option<PathBuf>) -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs start");
+    let _lifecycle_lock = acquire_lifecycle_lock_async().await?;
+    let sock_path = default_socket_path()?;
+    if let Some(holder) = detect_running_daemon_holder(&sock_path)? {
+        let msg = format_daemon_already_running_message(holder.as_ref());
+        ui.outro_cancel(&msg);
+        bail!("{msg}");
+    }
     let saved = load_saved_daemon_config(mountpoint)?;
     ensure_mountpoint_dir(&saved.mount_point)?;
     let spinner = ui.spinner(&format!("Mounting {}...", saved.mount_point.display()));
-    if let Err(err) = ensure_daemon_running(&saved.cfg).await {
+    let opts = daemon_options_for_config(&saved.cfg, saved.mount_point.clone())?;
+    if let Err(err) = spawn_background_daemon(&opts) {
         spinner.stop_error(&format!("Could not mount {}", saved.mount_point.display()));
         ui.outro_cancel("Start failed");
         return Err(err);
@@ -183,18 +221,51 @@ async fn acquire_lifecycle_lock_async() -> Result<DaemonLifecycleLock> {
         .context("join daemon lifecycle lock task")?
 }
 
+async fn stop_orphan_locked_daemon_if_any(socket_path: &Path) -> Option<String> {
+    let lock_path = daemon_instance_lock_path(socket_path);
+    let Ok(Some(Some(holder))) = DaemonInstanceLock::probe_locked_at(&lock_path) else {
+        return None;
+    };
+    if !is_pid_running_mcpfs_daemon(holder.pid) {
+        return None;
+    }
+    let synthetic = DaemonRecord {
+        pid: holder.pid,
+        port: 0,
+        mount_point: holder.mount_point.clone().unwrap_or_default(),
+        socket_path: socket_path.to_string_lossy().to_string(),
+        worker_url: String::new(),
+        user_id: None,
+        started_at: String::new(),
+        log_path: String::new(),
+    };
+    let _ = stop_running_daemon_quiet(&synthetic).await;
+    Some(
+        holder
+            .mount_point
+            .unwrap_or_else(|| format!("pid {}", holder.pid)),
+    )
+}
+
 pub(crate) async fn cmd_daemon_stop() -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs stop");
     let _lifecycle_lock = acquire_lifecycle_lock_async().await?;
-    let Ok(rec) = load_daemon_record() else {
-        cleanup_orphan_stale_socket().await;
-        ui.info("Mount service is not running.");
+    let sock_path = default_socket_path()?;
+    if let Ok(rec) = load_daemon_record() {
+        stop_running_daemon_quiet(&rec).await?;
+        let _ = stop_orphan_locked_daemon_if_any(&sock_path).await;
+        ui.success(&format!("Unmounted {}", rec.mount_point));
         ui.outro("Stopped");
         return Ok(());
-    };
-    stop_running_daemon_quiet(&rec).await?;
-    ui.success(&format!("Unmounted {}", rec.mount_point));
+    }
+    if let Some(label) = stop_orphan_locked_daemon_if_any(&sock_path).await {
+        ui.success(&format!("Stopped daemon ({label})"));
+        ui.outro("Stopped");
+        return Ok(());
+    }
+    cleanup_orphan_stale_socket().await;
+    ui.info("Mount service is not running.");
     ui.outro("Stopped");
     Ok(())
 }
@@ -216,11 +287,13 @@ pub(crate) async fn cmd_daemon_restart(mountpoint: Option<PathBuf>) -> Result<()
     ui.intro("mcpfs restart");
     let _lifecycle_lock = acquire_lifecycle_lock_async().await?;
     let saved = load_saved_daemon_config(mountpoint)?;
+    let sock_path = default_socket_path()?;
     if let Ok(rec) = load_daemon_record() {
         let _ = stop_running_daemon_quiet(&rec).await;
     } else {
         cleanup_orphan_stale_socket().await;
     }
+    let _ = stop_orphan_locked_daemon_if_any(&sock_path).await;
     ensure_mountpoint_dir(&saved.mount_point)?;
     let spinner = ui.spinner(&format!("Restarting {}...", saved.mount_point.display()));
     let opts = daemon_options_for_config(&saved.cfg, saved.mount_point.clone())?;
@@ -442,6 +515,9 @@ pub(crate) async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
     }
 
     let opts = daemon_options_for_config(cfg, target_mount)?;
+    if let Some(sock) = &opts.socket_path {
+        let _ = stop_orphan_locked_daemon_if_any(sock).await;
+    }
     spawn_background_daemon(&opts)
 }
 

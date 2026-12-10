@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -191,6 +191,148 @@ pub fn daemon_record_path() -> Result<PathBuf> {
 
 pub fn daemon_lock_path() -> Result<PathBuf> {
     Ok(config_root()?.join("daemon.lock"))
+}
+
+/// Runtime single-instance lock path derived from the daemon's socket path so
+/// production daemons enforce a strict singleton while isolated test daemons
+/// using custom `--socket` paths never collide.
+pub fn daemon_instance_lock_path(socket_path: &Path) -> PathBuf {
+    let stem = socket_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcpfsd");
+    let lock_name = format!("{stem}.instance.lock");
+    match socket_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(lock_name),
+        _ => PathBuf::from(lock_name),
+    }
+}
+
+/// Metadata recorded inside the runtime single-instance lock file by the active daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonInstanceHolder {
+    pub pid: u32,
+    pub mount_point: Option<String>,
+}
+
+/// Format an actionable error message instructing the user how to stop an
+/// already-running `mcpfs` daemon before starting another one.
+pub fn format_daemon_already_running_message(holder: Option<&DaemonInstanceHolder>) -> String {
+    match holder {
+        Some(h) if h.pid > 0 => {
+            let where_info = match h.mount_point.as_deref().filter(|s| !s.is_empty()) {
+                Some(mp) => format!("pid {}, mount {mp}", h.pid),
+                None => format!("pid {}", h.pid),
+            };
+            format!(
+                "another mcpfs daemon is already running ({where_info}). \
+                 Stop it first with `mcpfs stop` (or `mcpfs restart`, or `kill {}`).",
+                h.pid
+            )
+        }
+        _ => "another mcpfs daemon is already running. \
+              Stop it first with `mcpfs stop` (or `mcpfs restart`)."
+            .to_string(),
+    }
+}
+
+/// Persistent exclusive advisory `flock(2)` guard held for the entire lifetime
+/// of a running `mcpfs` daemon so two daemons can never run concurrently against
+/// the same socket/worktrees. Released automatically by the OS if the daemon crashes.
+#[derive(Debug)]
+pub struct DaemonInstanceLock {
+    file: File,
+}
+
+impl Drop for DaemonInstanceLock {
+    fn drop(&mut self) {
+        // SAFETY: self.file is a valid open file descriptor for the lifetime of Self.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl DaemonInstanceLock {
+    /// Attempt to acquire the singleton runtime lock without blocking.
+    ///
+    /// Returns `Ok(Ok(lock))` on success, or `Ok(Err(holder))` if another live
+    /// daemon already holds the lock.
+    pub fn try_acquire_at(
+        path: &Path,
+        mount_point: &Path,
+    ) -> Result<std::result::Result<Self, Option<DaemonInstanceHolder>>> {
+        let mut file = open_daemon_lock_file_at(path)?;
+        ensure_cloexec(file.as_raw_fd());
+        // SAFETY: file.as_raw_fd() is a valid open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let pid = std::process::id();
+            let payload = format!("{pid}\n{}\n", mount_point.display());
+            let _ = file.set_len(0);
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(payload.as_bytes());
+            let _ = file.sync_data();
+            return Ok(Ok(Self { file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(Err(read_daemon_instance_holder_at(path)));
+        }
+        Err(err).context("acquire daemon single-instance lock")
+    }
+
+    /// Non-destructively check whether another daemon currently holds the lock
+    /// at `path`. Returns `Some(holder)` if locked by another process, or `None`
+    /// if no daemon holds the lock.
+    pub fn probe_locked_at(path: &Path) -> Result<Option<Option<DaemonInstanceHolder>>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let file = open_daemon_lock_file_at(path)?;
+        ensure_cloexec(file.as_raw_fd());
+        // SAFETY: file.as_raw_fd() is a valid open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            // SAFETY: immediately release the probe lock before dropping.
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            return Ok(None);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(Some(read_daemon_instance_holder_at(path)));
+        }
+        Err(err).context("probe daemon single-instance lock")
+    }
+}
+
+pub fn read_daemon_instance_holder_at(path: &Path) -> Option<DaemonInstanceHolder> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut lines = raw.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let mount_point = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(DaemonInstanceHolder { pid, mount_point })
+}
+
+fn ensure_cloexec(fd: std::os::unix::io::RawFd) {
+    // SAFETY: `fd` is a valid open file descriptor; setting FD_CLOEXEC ensures
+    // child subprocesses (`git`, `mount_nfs`, `umount`) never inherit the lock.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
 }
 
 /// Cross-process exclusive advisory `flock(2)` guard serializing `mcpfs start`,
@@ -442,6 +584,32 @@ pub fn is_daemon_alive(rec: &DaemonRecord) -> bool {
     };
     let cmdline = String::from_utf8_lossy(&out);
     matches_daemon_command(cmdline.trim(), rec)
+}
+
+/// Check whether `pid` is currently alive and running an `mcpfs daemon` process.
+pub fn is_pid_running_mcpfs_daemon(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 performs only a kernel existence/permission check.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) != 0 } {
+        return false;
+    }
+    let out = match Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+    {
+        Ok(o) if o.status.success() => o.stdout,
+        Ok(_) | Err(_) => return false,
+    };
+    let cmdline = String::from_utf8_lossy(&out);
+    let Some(parsed) = split_daemon_cmdline(cmdline.trim()) else {
+        return false;
+    };
+    Path::new(parsed.exe_part)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "mcpfs" || name.starts_with("mcpfs-"))
 }
 
 struct ParsedDaemonCmdline<'a> {

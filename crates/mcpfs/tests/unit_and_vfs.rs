@@ -1756,3 +1756,68 @@ fn round3_cloudflared_origin_validation_and_missing_binary_handling() {
     .unwrap();
     assert_eq!(tok, "eyJvalid.cf.jwt");
 }
+
+#[tokio::test]
+async fn single_instance_daemon_lock_refuses_duplicate_and_instructs_how_to_stop() {
+    use mcpfs::config::{
+        DaemonInstanceLock, daemon_instance_lock_path, format_daemon_already_running_message,
+    };
+    use mcpfs::daemon::{DaemonOptions, run_daemon};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("mcpfsd.sock");
+    let mount = tmp.path().join("mnt");
+    std::fs::create_dir_all(&mount).unwrap();
+
+    let lock_path = daemon_instance_lock_path(&sock);
+    assert_eq!(lock_path, tmp.path().join("mcpfsd.instance.lock"));
+    assert!(DaemonInstanceLock::probe_locked_at(&lock_path).unwrap().is_none());
+
+    // First daemon acquires the singleton runtime lock.
+    let guard = DaemonInstanceLock::try_acquire_at(&lock_path, &mount)
+        .unwrap()
+        .expect("first lock must succeed");
+
+    // Second acquire fails with holder metadata (PID + mountpoint) and clear stop instructions.
+    let holder = DaemonInstanceLock::try_acquire_at(&lock_path, &mount)
+        .unwrap()
+        .expect_err("second lock must be rejected while first is held");
+    let holder = holder.expect("holder metadata must be recorded");
+    assert_eq!(holder.pid, std::process::id());
+    assert_eq!(
+        holder.mount_point.as_deref(),
+        Some(mount.to_string_lossy().as_ref())
+    );
+    let msg = format_daemon_already_running_message(Some(&holder));
+    assert!(msg.contains("already running"), "msg={msg}");
+    assert!(msg.contains("mcpfs stop"), "msg={msg}");
+    assert!(msg.contains("mcpfs restart"), "msg={msg}");
+    assert!(msg.contains(&format!("kill {}", holder.pid)), "msg={msg}");
+
+    // `run_daemon` itself MUST refuse immediately with stop instructions before touching network/NFS!
+    let err = run_daemon(DaemonOptions {
+        worker_url: Some("http://127.0.0.1:1".to_string()),
+        user_id: Some("alice".to_string()),
+        mount_point: mount.clone(),
+        socket_path: Some(sock.clone()),
+        cache_dir: Some(tmp.path().join("cache")),
+        worktrees_dir: Some(tmp.path().join("worktrees")),
+        refresh_interval: Duration::from_secs(5),
+        debounce: Duration::from_millis(50),
+        ready_fd: None,
+        log_path: None,
+    })
+    .await
+    .expect_err("second run_daemon must refuse while lock is held");
+    let err_str = err.to_string();
+    assert!(err_str.contains("already running"), "err={err_str}");
+    assert!(err_str.contains("mcpfs stop"), "err={err_str}");
+    assert!(err_str.contains(&format!("kill {}", holder.pid)), "err={err_str}");
+
+    // Once the first daemon exits (Drop), the lock is cleanly available again.
+    drop(guard);
+    assert!(DaemonInstanceLock::probe_locked_at(&lock_path).unwrap().is_none());
+    let _reacquired = DaemonInstanceLock::try_acquire_at(&lock_path, &mount)
+        .unwrap()
+        .expect("lock must be re-acquirable after drop");
+}

@@ -14,8 +14,10 @@ use tokio::sync::Notify;
 
 use crate::client::{ApiClient, BootstrapResponse, RpcForwarder};
 use crate::config::{
-    DaemonRecord, default_socket_path, load_config, remove_daemon_record_if_pid,
-    save_daemon_record, servers_cache_dir, short_sha, worktrees_root_dir,
+    DaemonInstanceHolder, DaemonInstanceLock, DaemonRecord, daemon_instance_lock_path,
+    default_socket_path, format_daemon_already_running_message, is_daemon_alive, load_config,
+    load_daemon_record, remove_daemon_record_if_pid, save_daemon_record, servers_cache_dir,
+    short_sha, worktrees_root_dir,
 };
 use crate::fs::UnifiedVolumeFS;
 use crate::gitrepo::{
@@ -397,6 +399,32 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         opts.debounce = DEFAULT_WRITE_DEBOUNCE;
     }
     let paths = resolve_daemon_paths(&opts)?;
+    // Enforce a strict single-instance daemon per socket path before touching
+    // worktrees, binding NFS, mounting, or modifying daemon.json.
+    let instance_lock_path = daemon_instance_lock_path(&paths.socket_path);
+    let _instance_lock =
+        match DaemonInstanceLock::try_acquire_at(&instance_lock_path, &paths.abs_mount)? {
+            Ok(lock) => lock,
+            Err(holder) => {
+                let fallback = holder.or_else(|| {
+                    load_daemon_record()
+                        .ok()
+                        .filter(is_daemon_alive)
+                        .map(|r| DaemonInstanceHolder {
+                            pid: r.pid,
+                            mount_point: if r.mount_point.is_empty() {
+                                None
+                            } else {
+                                Some(r.mount_point)
+                            },
+                        })
+                });
+                bail!(
+                    "{}",
+                    format_daemon_already_running_message(fallback.as_ref())
+                );
+            }
+        };
     // Detach from the caller's shell working directory so git subprocesses
     // never fail if that directory is later removed (e.g. a temp dir or worktree).
     let _ = std::env::set_current_dir("/");
