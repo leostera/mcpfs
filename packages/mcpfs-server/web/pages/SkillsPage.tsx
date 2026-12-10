@@ -11,6 +11,7 @@ import {
   ChevronRightIcon,
   FilePlus2Icon,
   FileTextIcon,
+  GitCommitHorizontalIcon,
   PlusIcon,
   SearchIcon,
   Trash2Icon,
@@ -20,6 +21,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   ApiError,
   apiRequest,
+  formatRelativeTime,
+  type RepoCommitEntry,
   type RepoFileDeleteResponse,
   type RepoFileReadResponse,
   type RepoFileWriteResponse,
@@ -186,9 +189,13 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   const [query, setQuery] = useState("");
   const [expandedSkills, setExpandedSkills] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<RepoFileReadResponse | null>(null);
+  const [latestFile, setLatestFile] = useState<RepoFileReadResponse | null>(null);
+  const [notFoundAtCommit, setNotFoundAtCommit] = useState(false);
   const [fileLoading, setFileLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [editorError, setEditorError] = useState<{ message: string; code?: string } | null>(null);
 
@@ -230,31 +237,53 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
 
   const skillsCommitRef = useRef<string | null>(null);
   skillsCommitRef.current = data?.commit ?? null;
+  const loadSeqRef = useRef(0);
+
+  const commits = useMemo<readonly RepoCommitEntry[]>(() => data?.commits ?? [], [data?.commits]);
+  const headCommitOid = data?.commit ?? commits[0]?.oid ?? null;
+  const viewingCommit = useMemo<RepoCommitEntry | null>(() => {
+    if (!selectedCommitOid) return null;
+    if (headCommitOid && selectedCommitOid === headCommitOid) return null;
+    return commits.find((c) => c.oid === selectedCommitOid) ?? null;
+  }, [commits, headCommitOid, selectedCommitOid]);
 
   const loadFile = useCallback(
-    async (path: string) => {
+    async (path: string, atCommitOid: string | null) => {
+      const seq = ++loadSeqRef.current;
       setFileLoading(true);
       setEditorError(null);
+      setNotFoundAtCommit(false);
       try {
-        const latestCommit = skillsCommitRef.current;
-        const commitQuery = latestCommit ? `&commit=${encodeURIComponent(latestCommit)}` : "";
-        const res = await apiRequest<RepoFileReadResponse>(
-          "GET",
-          `/api/skills/file?path=${encodeURIComponent(path)}${commitQuery}`,
-        );
+        const query = atCommitOid
+          ? `path=${encodeURIComponent(path)}&at=${encodeURIComponent(atCommitOid)}`
+          : `path=${encodeURIComponent(path)}${
+              skillsCommitRef.current ? `&commit=${encodeURIComponent(skillsCommitRef.current)}` : ""
+            }`;
+        const res = await apiRequest<RepoFileReadResponse>("GET", `/api/skills/file?${query}`);
+        if (seq !== loadSeqRef.current) return;
         setActiveFile(res);
+        if (!atCommitOid) {
+          setLatestFile(res);
+        }
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
           onSignedOut();
           return;
         }
         setActiveFile(null);
+        if (atCommitOid && err instanceof ApiError && err.code === "file_not_found_at_commit") {
+          setNotFoundAtCommit(true);
+          return;
+        }
         setEditorError({
           message: err instanceof Error ? err.message : `Failed to load ${path}`,
           code: err instanceof ApiError ? err.code : undefined,
         });
       } finally {
-        setFileLoading(false);
+        if (seq === loadSeqRef.current) {
+          setFileLoading(false);
+        }
       }
     },
     [onSignedOut],
@@ -263,10 +292,12 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   useEffect(() => {
     if (!selectedPath) {
       setActiveFile(null);
+      setLatestFile(null);
+      setNotFoundAtCommit(false);
       return;
     }
-    void loadFile(selectedPath);
-  }, [selectedPath, loadFile]);
+    void loadFile(selectedPath, viewingCommit?.oid ?? null);
+  }, [selectedPath, viewingCommit?.oid, loadFile]);
 
   const filteredSkills = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -291,15 +322,16 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     setSaving(true);
     setEditorError(null);
     try {
-      const expectedSha = activeFile?.path === path ? activeFile.sha256 : undefined;
+      const expectedSha = latestFile?.path === path ? latestFile.sha256 : activeFile?.path === path ? activeFile.sha256 : undefined;
       const res = await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
         path,
         content,
         ...(message ? { message } : {}),
         ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
       });
+      setSelectedCommitOid(null);
       await loadSkills(path);
-      await loadFile(path);
+      await loadFile(path, null);
       onNotify(res.changed ? `Saved ${path}` : "No changes");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -422,8 +454,49 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     }
   };
 
+  const handleSelectCommit = (commit: RepoCommitEntry) => {
+    if (headCommitOid && commit.oid === headCommitOid) {
+      setSelectedCommitOid(null);
+      return;
+    }
+    setSelectedCommitOid((prev) => (prev === commit.oid ? null : commit.oid));
+  };
+
+  const handleRestoreCommit = async () => {
+    if (!viewingCommit || !activeFile || activeFile.isBinary || activeFile.content === null || restoring) {
+      return;
+    }
+    setRestoring(true);
+    setEditorError(null);
+    try {
+      const targetPath = activeFile.path;
+      const expectedSha = latestFile?.path === targetPath ? latestFile.sha256 : undefined;
+      await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
+        path: targetPath,
+        content: activeFile.content,
+        message: `Restore ${targetPath} from ${viewingCommit.shortOid}`,
+        ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
+      });
+      setSelectedCommitOid(null);
+      await loadSkills(targetPath);
+      await loadFile(targetPath, null);
+      onNotify(`Restored ${targetPath} from ${viewingCommit.shortOid}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setEditorError({
+        message: err instanceof Error ? err.message : "Failed to restore version",
+        code: err instanceof ApiError ? err.code : undefined,
+      });
+    } finally {
+      setRestoring(false);
+    }
+  };
+
   return (
-    <div className="apps-layout">
+    <div className="apps-layout repo-layout-with-history">
       <aside className="apps-sidebar repo-sidebar" aria-label="Skills explorer">
         <div className="repo-rail-head">
           <div>
@@ -547,17 +620,73 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
       <section className="apps-main repo-main">
         <RepoFileEditor
           file={activeFile}
+          selectedPath={selectedPath}
           loading={fileLoading}
           syncHint="/Users/Shared/mcpfs/skills/"
-          commits={data?.commits ?? []}
+          viewingCommit={viewingCommit}
+          notFoundAtCommit={notFoundAtCommit}
           saving={saving}
+          restoring={restoring}
           deleting={deleting}
           error={editorError}
           onClearError={() => setEditorError(null)}
           onSave={handleSaveFile}
           onDelete={handleDeletePath}
+          onBackToLatest={() => setSelectedCommitOid(null)}
+          onRestoreCommit={handleRestoreCommit}
         />
       </section>
+
+      <aside className="repo-history-rail" aria-label="History">
+        <div className="repo-history-rail-head">
+          <div className="repo-history-rail-title">
+            <GitCommitHorizontalIcon size={14} aria-hidden="true" />
+            <span>History</span>
+          </div>
+          {commits.length > 0 ? (
+            <span className="repo-history-count">{commits.length}</span>
+          ) : null}
+        </div>
+
+        <div className="repo-history-rail-scroll">
+          {loading && !data ? (
+            <div className="repo-tree-skeleton" aria-busy="true">
+              <div className="skeleton-line skeleton-title" />
+              <div className="skeleton-line skeleton-desc" />
+              <div className="skeleton-line skeleton-title" />
+            </div>
+          ) : commits.length === 0 ? (
+            <p className="repo-history-empty">No history yet</p>
+          ) : (
+            <ul className="repo-history-list">
+              {commits.map((c, idx) => {
+                const isLatest = headCommitOid ? c.oid === headCommitOid : idx === 0;
+                const isActive = viewingCommit ? viewingCommit.oid === c.oid : isLatest;
+                return (
+                  <li key={c.oid}>
+                    <button
+                      type="button"
+                      className="repo-history-item"
+                      data-active={isActive ? "true" : undefined}
+                      aria-current={isActive ? "true" : undefined}
+                      onClick={() => handleSelectCommit(c)}
+                    >
+                      <span className="repo-history-item-top">
+                        <code className="repo-commit-sha">{c.shortOid}</code>
+                        {isLatest ? <span className="repo-latest-pill">Latest</span> : null}
+                        <span className="repo-commit-time">
+                          {formatRelativeTime(new Date(c.timestamp).toISOString())}
+                        </span>
+                      </span>
+                      <span className="repo-history-msg">{c.message}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </aside>
 
       <Dialog open={newSkillOpen} onOpenChange={setNewSkillOpen}>
         <DialogBackdrop className="backdrop" />

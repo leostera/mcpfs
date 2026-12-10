@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { FolderGit2Icon, LockIcon, TerminalIcon } from "lucide-react";
 import {
   ApiError,
   apiRequest,
@@ -7,6 +8,9 @@ import {
   type AuthStartResponse,
 } from "../api";
 import { McpfsLogo } from "../components/Logo";
+
+const DOCS_DOMAIN = "mcpfs.leostera.dev";
+const DOCS_ORIGIN = `https://${DOCS_DOMAIN}`;
 
 interface LoginPageProps {
   readonly search: string;
@@ -275,8 +279,68 @@ export function LoginPage({ search }: LoginPageProps) {
   const activeMode: "signin" | "claim" =
     step === "claim_start" || (step === "email" && desiredUsername.length > 0) ? "claim" : "signin";
 
+  const showLandingPitch = tenantSubdomain === null;
+
   return (
-    <main className="login-wrap">
+    <main className={showLandingPitch ? "login-wrap login-wrap-landing" : "login-wrap"}>
+      <div className={showLandingPitch ? "login-landing-grid" : "login-single-col"}>
+        {showLandingPitch ? (
+          <section className="login-pitch" aria-label="About mcpfs">
+            <div className="login-pitch-brand">
+              <McpfsLogo size={32} />
+              <span className="login-pitch-wordmark">mcpfs</span>
+            </div>
+            <p className="login-pitch-tagline mono">self-hostable mcpfs for all your agents</p>
+            <p className="login-pitch-desc">
+              Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced
+              across machines, and all your secrets safe on the cloud.
+            </p>
+            <ul className="login-pitch-pillars">
+              <li className="login-pitch-pillar">
+                <TerminalIcon size={16} aria-hidden="true" className="login-pitch-icon" />
+                <div>
+                  <strong>Tools as TypeScript modules</strong>
+                  <p>
+                    Connect 409+ MCP servers and REST APIs once. Call them from{" "}
+                    <code className="mono">/Users/Shared/mcpfs/servers/</code> or one personal{" "}
+                    <code className="mono">/mcp</code> URL.
+                  </p>
+                </div>
+              </li>
+              <li className="login-pitch-pillar">
+                <FolderGit2Icon size={16} aria-hidden="true" className="login-pitch-icon" />
+                <div>
+                  <strong>Versioned skills &amp; workspaces</strong>
+                  <p>
+                    Git-backed <code className="mono">skills/</code> and{" "}
+                    <code className="mono">workspaces/</code> synced across machines with full
+                    history and browser editing.
+                  </p>
+                </div>
+              </li>
+              <li className="login-pitch-pillar">
+                <LockIcon size={16} aria-hidden="true" className="login-pitch-icon" />
+                <div>
+                  <strong>Secrets stay in the cloud</strong>
+                  <p>
+                    All upstream API keys and OAuth tokens are post-quantum-safe AES-256-GCM
+                    encrypted in your isolated cloud account, never on disk or in Git, and
+                    auto-redacted from tool output.
+                  </p>
+                </div>
+              </li>
+            </ul>
+            <div className="login-pitch-links">
+              <a className="login-pitch-link" href={DOCS_ORIGIN} target="_blank" rel="noopener noreferrer">
+                Documentation
+              </a>
+              <a className="login-pitch-link" href="/setup.md">
+                setup.md
+              </a>
+              <code className="login-pitch-cmd mono">npm install -g mcpfs-cli &amp;&amp; mcpfs setup</code>
+            </div>
+          </section>
+        ) : null}
       <section className="login-card">
         <div className="login-brand">
           <McpfsLogo size={26} />
@@ -509,6 +573,7 @@ export function LoginPage({ search }: LoginPageProps) {
           <a href="/privacy">Privacy</a>
         </footer>
       </section>
+      </div>
     </main>
   );
 }

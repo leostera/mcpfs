@@ -4,14 +4,14 @@
  */
 import { trackSiteView, type SiteAnalyticsDataset } from './analytics.ts';
 import { landing } from './landing.ts';
-import { APP_ORIGIN, llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
+import { llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
 import { privacyPage } from './privacy.ts';
 
 const HTML_HEADERS: Record<string, string> = {
   'content-type': 'text/html; charset=utf-8',
   'cache-control': 'public, max-age=300',
   'content-security-policy':
-    `default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action ${APP_ORIGIN}; frame-ancestors 'none'`,
+    "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'strict-origin-when-cross-origin',
 };

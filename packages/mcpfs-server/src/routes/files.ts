@@ -5,7 +5,7 @@ import {
   isSkillPathAllowed,
   isWorkspaceAllowed,
 } from "../auth.js";
-import { normalizeCommitHint } from "../projection/artifacts-cache.js";
+import { isValidCommitOid, normalizeCommitHint } from "../projection/artifacts-cache.js";
 import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
@@ -23,6 +23,16 @@ function requireQueryPath(url: URL): string {
     throw new HttpError(400, "Missing required query param 'path'", undefined, "invalid_path");
   }
   return path;
+}
+
+function parseOptionalAtCommit(url: URL): string | undefined {
+  const raw = url.searchParams.get("at");
+  if (raw === null) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!isValidCommitOid(trimmed)) {
+    throw new HttpError(400, "Invalid commit SHA for 'at'", undefined, "invalid_commit");
+  }
+  return trimmed;
 }
 
 export function createFilesRoutes(): Hono<McpfsAppEnv> {
@@ -50,7 +60,8 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     const relPath = requireQueryPath(url);
-    const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
+    const at = parseOptionalAtCommit(url);
+    const commitHint = at ? undefined : normalizeCommitHint(url.searchParams.get("commit"));
     if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {
       throw new HttpError(
         403,
@@ -63,7 +74,13 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
       unwrapDoResult(
         await auth.stub.repoFiles(
           auth.userId,
-          { scope: "skills", op: "read", path: relPath, ...(commitHint ? { commitHint } : {}) },
+          {
+            scope: "skills",
+            op: "read",
+            path: relPath,
+            ...(at ? { at } : {}),
+            ...(commitHint ? { commitHint } : {}),
+          },
           url.origin,
         ),
       ),
@@ -210,7 +227,8 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
       );
     }
     const relPath = requireQueryPath(url);
-    const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
+    const at = parseOptionalAtCommit(url);
+    const commitHint = at ? undefined : normalizeCommitHint(url.searchParams.get("commit"));
     return Response.json(
       unwrapDoResult(
         await auth.stub.repoFiles(
@@ -220,6 +238,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
             workspace: wsName,
             op: "read",
             path: relPath,
+            ...(at ? { at } : {}),
             ...(commitHint ? { commitHint } : {}),
           },
           url.origin,

@@ -48,7 +48,7 @@ export { normalizeRepoRelativePath };
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
 const MAX_BINARY_WRITE_BYTES = 1024 * 1024;
 const MAX_BINARY_READ_BYTES = 16 * 1024 * 1024;
-const MAX_COMMIT_LOG = 15;
+const MAX_COMMIT_LOG = 25;
 const MAX_PUSH_ATTEMPTS = 6;
 
 const GIT_AUTHOR = {
@@ -835,6 +835,82 @@ export async function listWorkspaceRepoTree(
   return result;
 }
 
+async function readCommitAtOid(
+  fs: MemoryFS,
+  dir: string,
+  oid: string,
+): Promise<{ readonly timestampMs: number } | null> {
+  try {
+    const entry = await git.readCommit({ fs, dir, oid });
+    return { timestampMs: entry.commit.author.timestamp * 1000 };
+  } catch {
+    return null;
+  }
+}
+
+async function readArtifactsRepoFileAtCommit(
+  artifacts: Artifacts,
+  repoName: string,
+  relPath: string,
+  commitOid: string,
+  cache?: ArtifactsCacheContext,
+): Promise<RepoFileReadResult> {
+  if (!isValidCommitOid(commitOid)) {
+    throw new HttpError(400, "Invalid commit SHA for 'at'", undefined, "invalid_commit");
+  }
+  const cached = await readCachedRepoFile(cache, repoName, commitOid, relPath);
+  if (cached) return cached;
+
+  const resolved = await resolveReadHead(artifacts, repoName, cache);
+  if (!resolved.headOid) {
+    throw new HttpError(
+      404,
+      `Commit "${commitOid.slice(0, 7)}" not found`,
+      undefined,
+      "commit_not_found",
+    );
+  }
+
+  let { fs, dir } = await cloneFromResolvedHead({ resolved, depth: MAX_COMMIT_LOG });
+  let commitMeta = await readCommitAtOid(fs, dir, commitOid);
+  if (!commitMeta) {
+    const full = await cloneFromResolvedHead({ resolved });
+    fs = full.fs;
+    dir = full.dir;
+    commitMeta = await readCommitAtOid(fs, dir, commitOid);
+  }
+  if (!commitMeta) {
+    throw new HttpError(
+      404,
+      `Commit "${commitOid.slice(0, 7)}" not found`,
+      undefined,
+      "commit_not_found",
+    );
+  }
+
+  let bytes: Uint8Array;
+  try {
+    const { blob } = await git.readBlob({ fs, dir, oid: commitOid, filepath: relPath });
+    bytes = blob;
+  } catch {
+    throw new HttpError(
+      404,
+      `File "${relPath}" did not exist at commit ${commitOid.slice(0, 7)}`,
+      undefined,
+      "file_not_found_at_commit",
+    );
+  }
+
+  const result = await buildRepoFileReadResult({
+    relPath,
+    bytes,
+    headCommit: commitOid,
+    lastModified: new Date(commitMeta.timestampMs).toISOString(),
+  });
+  writeCachedRepoFile(cache, repoName, commitOid, relPath, result);
+  return result;
+}
+
 export async function readArtifactsRepoFile(
   artifacts: Artifacts,
   repoName: string,
@@ -842,9 +918,13 @@ export async function readArtifactsRepoFile(
   options?: {
     readonly cache?: ArtifactsCacheContext;
     readonly commitHint?: string;
+    readonly at?: string;
   },
 ): Promise<RepoFileReadResult> {
   const relPath = normalizeRepoRelativePath(rawPath);
+  if (options?.at) {
+    return readArtifactsRepoFileAtCommit(artifacts, repoName, relPath, options.at, options.cache);
+  }
   if (options?.commitHint && isValidCommitOid(options.commitHint)) {
     const hinted = await readCachedRepoFile(options.cache, repoName, options.commitHint, relPath);
     if (hinted) return hinted;
@@ -1249,6 +1329,7 @@ export async function executeAccountRepoFileAction(params: {
   if (action.op === "read") {
     return readArtifactsRepoFile(env.ARTIFACTS, repoName, action.path, {
       ...(cache ? { cache } : {}),
+      ...(action.at ? { at: action.at } : {}),
       ...(action.commitHint ? { commitHint: action.commitHint } : {}),
     });
   }

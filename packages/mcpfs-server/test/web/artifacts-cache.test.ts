@@ -299,6 +299,31 @@ describe("Artifacts commit-SHA cache (Workers Cache API + read token cache)", ()
       commitHint: commitA,
     });
 
+    // 2b. REST skills file read forwards valid ?at= commit SHA and rejects malformed SHAs
+    const skillAtRes = await handleWorkerRequest(
+      new Request(`https://alice.mcpfs.xyz/api/skills/file?path=demo/SKILL.md&at=${commitB}&commit=${commitA}`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(skillAtRes.status).toBe(200);
+    expect(repoFileCalls[1]).toEqual({
+      scope: "skills",
+      op: "read",
+      path: "demo/SKILL.md",
+      at: commitB,
+    });
+
+    const badAtRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/file?path=demo/SKILL.md&at=not-a-sha", {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(badAtRes.status).toBe(400);
+
     // 3. MCP resources/list skips both token minting and redundant summary clones
     const mcpRes = await handleWorkerRequest(
       new Request("https://alice.mcpfs.xyz/mcp", {

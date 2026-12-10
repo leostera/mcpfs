@@ -10,6 +10,7 @@ export default defineConfig(({ mode }) => {
       entrypoint,
       compatibilityDate: "2026-12-08",
       compatibilityFlags: ["nodejs_compat"],
+      observability: { enabled: true },
       workersDev: false,
       previewUrls: false,
       domains: local ? [] : ["mcpfs.xyz"],

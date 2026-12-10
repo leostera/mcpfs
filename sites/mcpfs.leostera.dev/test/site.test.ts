@@ -48,9 +48,9 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
   expect(page).toContain('src="/github.svg"');
   expect(page).toContain('src="/mcpfs.svg"');
   expect(page).toContain('https://mcpfs.xyz/setup.md');
-  expect(page).toContain('action="https://mcpfs.xyz/auth/login"');
-  expect(page).toContain('Claim username');
-  expect(response.headers.get('content-security-policy')).toContain('form-action https://mcpfs.xyz');
+  expect(page).not.toContain('action="https://mcpfs.xyz/auth/login"');
+  expect(page).not.toContain('Claim username');
+  expect(response.headers.get('content-security-policy')).toContain("form-action 'none'");
   expect(onboardPrompt).toBe('Fetch and follow the instructions at https://mcpfs.xyz/setup.md to set up mcpfs.');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp_servers');
   expect(page).toContain('https://&lt;username&gt;.mcpfs.xyz/mcp');
