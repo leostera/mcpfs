@@ -121,6 +121,17 @@ class NpmPackage(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 npm_package.assemble("0.2.0", {}, out)
 
+    def test_unscoped_and_scoped_cli_packages_do_not_collide_in_shared_out_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = pathlib.Path(directory)
+            unscoped = npm_package.assemble("0.8.0", {}, out, package_name="mcpfs-cli")
+            scoped = npm_package.assemble("0.8.0", {}, out, package_name="@mcpfs/cli")
+            self.assertNotEqual(unscoped, scoped)
+            self.assertEqual(json.loads((unscoped / "package.json").read_text())["name"], "mcpfs-cli")
+            scoped_manifest = json.loads((scoped / "package.json").read_text())
+            self.assertEqual(scoped_manifest["name"], "@mcpfs/cli")
+            self.assertEqual(scoped_manifest["publishConfig"], {"access": "public"})
+
     def test_release_workflow_uses_trusted_publishing_without_auth_token_placeholder(self):
         workflow = (npm_package.ROOT / ".github" / "workflows" / "release.yml").read_text()
         npm_job = workflow.split("\n  npm:\n", 1)[1].split("\n  verify-npm-oidc:\n", 1)[0]
@@ -135,7 +146,9 @@ class NpmPackage(unittest.TestCase):
         oidc_job = workflow.split("\n  verify-npm-oidc:\n", 1)[1]
         self.assertIn("workflow_dispatch", oidc_job)
         self.assertIn("id-token: write", oidc_job)
-        self.assertIn("oidc/token/exchange/package/mcpfs-cli", oidc_job)
+        self.assertIn("oidc/token/exchange/package/", oidc_job)
+        for pkg in ("mcpfs-cli", "@mcpfs/cli", "@mcpfs/worker"):
+            self.assertIn(f'"{pkg}"', oidc_job)
 
 
 if __name__ == "__main__":

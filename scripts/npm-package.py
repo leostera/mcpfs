@@ -69,7 +69,7 @@ def assemble(
 ) -> pathlib.Path:
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise SystemExit("expected a stable semantic version")
-    dir_slug = package_name.lstrip("@").replace("/", "-")
+    dir_slug = package_name.replace("@", "scoped-").replace("/", "-")
     package = out / dir_slug
     if package.exists():
         raise SystemExit(f"{package} already exists")

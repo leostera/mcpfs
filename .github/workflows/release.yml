@@ -127,7 +127,7 @@ jobs:
             pnpm install --frozen-lockfile
             pnpm --dir packages/mcpfs-server types
             pnpm --dir packages/mcpfs-server exec tsc -b --force ../../tsconfig.build.json
-            npm publish --provenance --access public --loglevel=verbose packages/mcpfs-server
+            (cd packages/mcpfs-server && npm publish --provenance --access public --loglevel=verbose)
           fi
   crates:
     # Publish workspace crates to crates.io via OIDC trusted publishing

@@ -1,4 +1,4 @@
 % Single source of truth for the mcpfs workspace release version (MAJOR.MINOR.0).
 % Update together with Cargo.toml manifests, package.json manifests, and mcp-self.ts.
-workspace_version("0.7.0").
-workspace_version_toml("\"0.7.0\"").
+workspace_version("0.8.0").
+workspace_version_toml("\"0.8.0\"").
