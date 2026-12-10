@@ -117,10 +117,22 @@ export interface SessionInfo {
   readonly lastSeenAt?: string;
   readonly expiresAt: string;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly ip?: string;
   readonly location?: string;
   readonly userAgent?: string;
   readonly isCurrent?: boolean;
+}
+
+export interface UpdateSessionScopePayload {
+  readonly allowedServers?: readonly string[] | null;
+  readonly allowedSkills?: readonly string[] | null;
+  readonly allowedWorkspaces?: readonly string[] | null;
+}
+
+export interface UpdateSessionScopeResponse {
+  readonly session: SessionInfo;
 }
 
 export interface SessionsResponse {
@@ -529,6 +541,8 @@ export function sanitizeNextPath(raw: string | null): string {
     trimmed.startsWith("/workspaces/") ||
     trimmed.startsWith("/workspaces?") ||
     trimmed.startsWith("/w/") ||
+    trimmed === "/access" ||
+    trimmed.startsWith("/access?") ||
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||

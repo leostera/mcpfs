@@ -21,6 +21,7 @@ import {
 import {
   authenticateControlPlane,
   extractBearerToken,
+  isSessionScoped,
   type ControlPlaneAuthEnv,
 } from "../auth.js";
 import {
@@ -112,6 +113,8 @@ export interface AuthenticatedContext {
   readonly authMode: "device-token" | "web-cookie" | "cloudflare-access" | "bearer" | "local-dev";
   readonly deviceId?: string;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly stub: AccountStub;
 }
 
@@ -129,7 +132,7 @@ export type McpfsAppEnv = {
 export type McpfsContext = Context<McpfsAppEnv>;
 
 export function assertUnscopedDeviceSession(auth: AuthenticatedContext): void {
-  if (auth.allowedServers !== undefined) {
+  if (isSessionScoped(auth)) {
     throw new HttpError(
       403,
       "Scoped device session is not allowed to perform administrative actions",
@@ -174,6 +177,8 @@ export async function authenticateDeviceToken(
     authMode: "device-token",
     deviceId: verified.deviceId,
     ...(verified.allowedServers !== undefined ? { allowedServers: verified.allowedServers } : {}),
+    ...(verified.allowedSkills !== undefined ? { allowedSkills: verified.allowedSkills } : {}),
+    ...(verified.allowedWorkspaces !== undefined ? { allowedWorkspaces: verified.allowedWorkspaces } : {}),
     stub,
   };
 }
@@ -201,6 +206,8 @@ export async function authenticateWebCookie(
     authMode: "web-cookie",
     deviceId: verified.deviceId,
     ...(verified.allowedServers !== undefined ? { allowedServers: verified.allowedServers } : {}),
+    ...(verified.allowedSkills !== undefined ? { allowedSkills: verified.allowedSkills } : {}),
+    ...(verified.allowedWorkspaces !== undefined ? { allowedWorkspaces: verified.allowedWorkspaces } : {}),
     stub,
   };
 }
@@ -258,7 +265,7 @@ export async function readAuthenticatedWebCookie(
   const stub = resolveAccountStub(parsed.userId);
   const meta = extractSessionRequestMeta(request);
   const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
-  if (!verified || verified.allowedServers !== undefined) return null;
+  if (!verified || isSessionScoped(verified)) return null;
   assertSubdomainMatchesUser(url.hostname, verified.userId);
   return {
     userId: verified.userId,
@@ -297,7 +304,7 @@ export async function resolveWebSessionForPage(
   const stub = resolveAccountStub(parsed.userId);
   const meta = extractSessionRequestMeta(request);
   const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
-  if (!verified || verified.allowedServers !== undefined) {
+  if (!verified || isSessionScoped(verified)) {
     return { authenticated: false };
   }
   assertSubdomainMatchesUser(url.hostname, verified.userId);
@@ -339,7 +346,7 @@ export function normalizeAppReturnTo(raw: unknown): string | null {
   if (safe.startsWith("/apps?")) {
     const qs = new URLSearchParams(safe.slice("/apps?".length));
     const tab = qs.get("tab");
-    if (tab === "devices") return "/devices";
+    if (tab === "devices" || tab === "access") return "/access";
     if (tab === "activity") return "/activity";
     qs.delete("tab");
     const rest = qs.toString();

@@ -7,6 +7,11 @@
  */
 
 import {
+  isSessionScoped,
+  isSkillPathAllowed,
+  isWorkspaceAllowed,
+} from "../../auth.js";
+import {
   isRecord,
   normalizeRepoRelativePath,
   parseWorkspaceName,
@@ -88,7 +93,11 @@ export async function handleResourcesStat(
     if (!wsRes.ok) {
       throw new McpJsonRpcError(MCP_INTERNAL_ERROR_CODE, wsRes.error);
     }
-    const sorted = [...wsRes.value].sort((a, b) => compareLex(a.name, b.name));
+    const visibleWorkspaces =
+      auth.allowedWorkspaces !== undefined
+        ? wsRes.value.filter((ws) => isWorkspaceAllowed(auth.allowedWorkspaces, ws.name))
+        : wsRes.value;
+    const sorted = [...visibleWorkspaces].sort((a, b) => compareLex(a.name, b.name));
     const latestMs = sorted.reduce<number | undefined>((acc, ws) => {
       const ts = ws.lastCommit?.timestamp;
       if (typeof ts !== "number") return acc;
@@ -111,22 +120,32 @@ export async function handleResourcesStat(
   }
 
   if (target.kind === "skills_root" || target.kind === "skills_path") {
+    if (target.kind === "skills_path" && !isSkillPathAllowed(auth.allowedSkills, target.path)) {
+      throw notFoundError(target.canonicalUri);
+    }
     const res = await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "list" }, url.origin);
     if (!res.ok) {
       throw new McpJsonRpcError(MCP_INTERNAL_ERROR_CODE, res.error);
     }
     const list = assertSkillsList(res.value);
+    const visibleFiles =
+      auth.allowedSkills !== undefined
+        ? list.files.filter((f) => isSkillPathAllowed(auth.allowedSkills, f.path))
+        : list.files;
     const lastModified = formatTimestamp(list.commits[0]?.timestamp);
     return statFromRepoFiles({
       canonicalUri: target.canonicalUri,
       rootName: "skills",
       subpath: target.kind === "skills_path" ? target.path : "",
-      files: list.files,
+      files: visibleFiles,
       lastModified,
     });
   }
 
   const wsName = target.workspace;
+  if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
+    throw notFoundError(target.canonicalUri);
+  }
   const res = await auth.stub.repoFiles(
     auth.userId,
     { scope: "workspace", workspace: wsName, op: "tree" },
@@ -158,7 +177,7 @@ export async function handleResourcesWrite(
   const precondition = parseWritePrecondition(params);
   const contents = parseWriteContents(params.contents);
 
-  if (auth.allowedServers !== undefined) {
+  if (isSessionScoped(auth)) {
     throw notSupportedError(
       target.canonicalUri,
       "Scoped device session is not permitted to mutate resources",
@@ -243,7 +262,7 @@ export async function handleResourcesDelete(
   const target = parseResourceOpsUri(params.uri);
   const ifMatch = parseDeleteIfMatch(params);
 
-  if (auth.allowedServers !== undefined) {
+  if (isSessionScoped(auth)) {
     throw notSupportedError(
       target.canonicalUri,
       "Scoped device session is not permitted to delete resources",

@@ -25,7 +25,7 @@ const NAV_ITEMS = [
   { path: "/mcp_servers", label: "MCP Servers" },
   { path: "/skills", label: "Skills" },
   { path: "/workspaces", label: "Workspaces" },
-  { path: "/devices", label: "Devices" },
+  { path: "/access", label: "Access" },
   { path: "/activity", label: "Activity" },
 ] as const;
 

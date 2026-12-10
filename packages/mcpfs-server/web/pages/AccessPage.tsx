@@ -1,6 +1,7 @@
 import {
   ActivityIcon,
   BotIcon,
+  ChevronRightIcon,
   GlobeIcon,
   LaptopIcon,
   RefreshCwIcon,
@@ -18,8 +19,9 @@ import {
   type SessionsResponse,
 } from "../api";
 import { devicesSwrCache } from "../cache-slots";
+import { AccessDetailDrawer } from "../components/AccessDetailDrawer";
 
-interface DevicesPageProps {
+interface AccessPageProps {
   readonly onSignedOut: () => void;
   readonly onNotify: (msg: string) => void;
   readonly onNavigate: (to: string) => void;
@@ -32,6 +34,13 @@ function removeSessionById(
   return list.filter((s) => s.deviceId !== deviceId);
 }
 
+function replaceSessionById(
+  list: readonly SessionInfo[],
+  updated: SessionInfo,
+): readonly SessionInfo[] {
+  return list.map((s) => (s.deviceId === updated.deviceId ? updated : s));
+}
+
 function kindMeta(kind: SessionKind): { label: string; icon: typeof LaptopIcon } {
   if (kind === "web") return { label: "Web", icon: GlobeIcon };
   if (kind === "oauth") return { label: "OAuth", icon: ShieldCheckIcon };
@@ -39,14 +48,47 @@ function kindMeta(kind: SessionKind): { label: string; icon: typeof LaptopIcon }
   return { label: "CLI", icon: LaptopIcon };
 }
 
-export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPageProps) {
+function buildScopeSummary(session: SessionInfo): readonly { label: string; restricted: boolean }[] {
+  const chips: { label: string; restricted: boolean }[] = [];
+  if (session.allowedServers !== undefined) {
+    const n = session.allowedServers.length;
+    chips.push({
+      label: n === 0 ? "No servers" : n === 1 ? "1 server" : `${n} servers`,
+      restricted: true,
+    });
+  }
+  if (session.allowedSkills !== undefined) {
+    const n = session.allowedSkills.length;
+    chips.push({
+      label: n === 0 ? "No skills" : n === 1 ? "1 skill" : `${n} skills`,
+      restricted: true,
+    });
+  }
+  if (session.allowedWorkspaces !== undefined) {
+    const n = session.allowedWorkspaces.length;
+    chips.push({
+      label: n === 0 ? "No workspaces" : n === 1 ? "1 workspace" : `${n} workspaces`,
+      restricted: true,
+    });
+  }
+  if (chips.length === 0) {
+    chips.push({ label: "Full access", restricted: false });
+  }
+  return chips;
+}
+
+export function AccessPage({ onSignedOut, onNotify, onNavigate }: AccessPageProps) {
   const [sessions, setSessions] = useState<readonly SessionInfo[]>(
     () => devicesSwrCache.get() ?? [],
   );
   const [loading, setLoading] = useState(() => devicesSwrCache.get() === undefined);
   const [error, setError] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [confirmCurrentId, setConfirmCurrentId] = useState<string | null>(null);
+
+  const selectedSession =
+    selectedId !== null ? (sessions.find((s) => s.deviceId === selectedId) ?? null) : null;
 
   const loadSessions = useCallback(async () => {
     if (devicesSwrCache.get() === undefined) {
@@ -62,7 +104,7 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
         onSignedOut();
         return;
       }
-      setError(err instanceof Error ? err.message : "Failed to load devices");
+      setError(err instanceof Error ? err.message : "Failed to load access sessions");
     } finally {
       setLoading(false);
     }
@@ -71,6 +113,15 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
   useEffect(() => {
     void loadSessions();
   }, [loadSessions]);
+
+  function handleUpdated(updated: SessionInfo) {
+    setSessions((prev) => {
+      const next = replaceSessionById(prev, updated);
+      devicesSwrCache.set(next);
+      return next;
+    });
+    onNotify(`Updated access for ${updated.deviceName}`);
+  }
 
   async function handleRevoke(session: SessionInfo) {
     if (session.isCurrent && confirmCurrentId !== session.deviceId) {
@@ -90,9 +141,12 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
         devicesSwrCache.set(next);
         return next;
       });
+      if (selectedId === session.deviceId) {
+        setSelectedId(null);
+      }
       onNotify(`Revoked ${session.deviceName}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to revoke session");
+      setError(err instanceof Error ? err.message : "Failed to revoke access");
     } finally {
       setRevokingId(null);
       setConfirmCurrentId(null);
@@ -100,9 +154,9 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
   }
 
   return (
-    <section className="page-container" aria-label="Devices">
+    <section className="page-container" aria-label="Access">
       <div className="page-head">
-        <h1 className="page-title">Devices</h1>
+        <h1 className="page-title">Access</h1>
         <button
           type="button"
           className="btn-secondary"
@@ -128,7 +182,7 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
         </div>
       ) : sessions.length === 0 ? (
         <div className="empty-state">
-          <h2 className="empty-title">No devices</h2>
+          <h2 className="empty-title">No active access</h2>
         </div>
       ) : (
         <div className="list-surface">
@@ -137,27 +191,27 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
             const Icon = meta.icon;
             const uaSummary = summarizeUserAgent(session.userAgent);
             const isConfirming = confirmCurrentId === session.deviceId;
+            const scopeChips = buildScopeSummary(session);
             return (
-              <div key={session.deviceId} className="device-row">
+              <div
+                key={session.deviceId}
+                className="device-row access-row"
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedId(session.deviceId)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setSelectedId(session.deviceId);
+                  }
+                }}
+              >
                 <div className="device-main">
                   <div className="device-title-row">
                     <span className="device-icon" aria-hidden="true">
                       <Icon size={15} />
                     </span>
-                    <a
-                      href={`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`}
-                      className="device-name"
-                      style={{ textDecoration: "none", color: "inherit" }}
-                      onClick={(e) => {
-                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                          return;
-                        }
-                        e.preventDefault();
-                        onNavigate(`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`);
-                      }}
-                    >
-                      {session.deviceName}
-                    </a>
+                    <span className="device-name">{session.deviceName}</span>
                     <span className={`kind-badge kind-${session.kind}`}>{meta.label}</span>
                     {session.isCurrent ? (
                       <span className="status-pill status-ok">This session</span>
@@ -176,19 +230,24 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
                     </span>
                   </div>
 
-                  {session.allowedServers && session.allowedServers.length > 0 ? (
-                    <div className="scope-pills">
-                      <span className="scope-label">Scoped to:</span>
-                      {session.allowedServers.map((srv) => (
-                        <code key={srv} className="mono scope-pill">
-                          {srv}
-                        </code>
-                      ))}
-                    </div>
-                  ) : null}
+                  <div className="scope-pills">
+                    {scopeChips.map((chip) => (
+                      <span
+                        key={chip.label}
+                        className={`scope-pill${chip.restricted ? " is-restricted" : " is-full"}`}
+                      >
+                        {chip.label}
+                      </span>
+                    ))}
+                  </div>
                 </div>
 
-                <div className="device-actions" style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <div
+                  className="device-actions"
+                  style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
                   <a
                     href={`/activity?q=${encodeURIComponent(`device:${session.deviceId}`)}`}
                     className="btn btn-sm"
@@ -218,12 +277,26 @@ export function DevicesPage({ onSignedOut, onNotify, onNavigate }: DevicesPagePr
                           : "Revoke"}
                     </span>
                   </button>
+                  <ChevronRightIcon size={14} className="access-row-chevron" aria-hidden="true" />
                 </div>
               </div>
             );
           })}
         </div>
       )}
+
+      <AccessDetailDrawer
+        session={selectedSession}
+        revoking={selectedSession !== null && revokingId === selectedSession.deviceId}
+        confirmingRevoke={
+          selectedSession !== null && confirmCurrentId === selectedSession.deviceId
+        }
+        onClose={() => setSelectedId(null)}
+        onUpdated={handleUpdated}
+        onRevoke={(s) => void handleRevoke(s)}
+        onNavigate={onNavigate}
+        onSignedOut={onSignedOut}
+      />
     </section>
   );
 }

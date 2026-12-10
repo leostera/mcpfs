@@ -1,0 +1,444 @@
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {},
+  RpcTarget: class {},
+}));
+
+import {
+  extractSkillNameFromPath,
+  isSkillAllowed,
+  isSkillPathAllowed,
+  isWorkspaceAllowed,
+  parseUpdateSessionScopeInput,
+} from "../src/auth.js";
+import type {
+  AccountLifecycleAction,
+  AccountLifecycleActionResult,
+} from "../src/account/identity/privacy-data.js";
+import { SESSION_COOKIE_NAME } from "../src/account/web-auth.js";
+import { handleWorkerRequest, type AccountStub } from "../src/index.js";
+import { generateDeviceToken } from "../src/secrets.js";
+import type {
+  BootstrapPayload,
+  PublicSessionInfo,
+  RepoFileAction,
+  RepoFileActionResult,
+  WorkspaceRepoInfo,
+} from "../src/types.js";
+
+async function readJson<T>(res: Response): Promise<T> {
+  return res.json();
+}
+
+function makeScopedHarness() {
+  const adminWebToken = generateDeviceToken("alice");
+  const clientToken = generateDeviceToken("alice");
+
+  const sessionState: {
+    allowedServers?: readonly string[];
+    allowedSkills?: readonly string[];
+    allowedWorkspaces?: readonly string[];
+  } = {};
+
+  const stub: AccountStub = {
+    login: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    verifyDeviceToken: vi.fn(async (tok: string) => {
+      if (tok === adminWebToken) {
+        return { deviceId: "web-admin", deviceName: "Browser", userId: "alice" };
+      }
+      if (tok === clientToken) {
+        return {
+          deviceId: "dev-agent",
+          deviceName: "Axo Agent",
+          userId: "alice",
+          ...(sessionState.allowedServers !== undefined
+            ? { allowedServers: sessionState.allowedServers }
+            : {}),
+          ...(sessionState.allowedSkills !== undefined
+            ? { allowedSkills: sessionState.allowedSkills }
+            : {}),
+          ...(sessionState.allowedWorkspaces !== undefined
+            ? { allowedWorkspaces: sessionState.allowedWorkspaces }
+            : {}),
+        };
+      }
+      return null;
+    }),
+    ownership: vi.fn(
+      async (action: AccountLifecycleAction): Promise<
+        { readonly ok: true; readonly value: AccountLifecycleActionResult } |
+        { readonly ok: false; readonly status: number; readonly error: string }
+      > => {
+        if (action.type !== "update_session_scope") {
+          return { ok: false, status: 400, error: "unsupported" };
+        }
+        if (action.deviceId !== "dev-agent") {
+          return { ok: false, status: 404, error: `Unknown device "${action.deviceId}"` };
+        }
+        const { input } = action;
+        if (input.allowedServers !== undefined) {
+          sessionState.allowedServers = input.allowedServers === null ? undefined : input.allowedServers;
+        }
+        if (input.allowedSkills !== undefined) {
+          sessionState.allowedSkills = input.allowedSkills === null ? undefined : input.allowedSkills;
+        }
+        if (input.allowedWorkspaces !== undefined) {
+          sessionState.allowedWorkspaces =
+            input.allowedWorkspaces === null ? undefined : input.allowedWorkspaces;
+        }
+        const session: PublicSessionInfo = {
+          deviceId: "dev-agent",
+          deviceName: "Axo Agent",
+          kind: "oauth",
+          createdAt: "2026-12-10T00:00:00.000Z",
+          expiresAt: "2027-01-10T00:00:00.000Z",
+          ...(sessionState.allowedServers !== undefined
+            ? { allowedServers: sessionState.allowedServers }
+            : {}),
+          ...(sessionState.allowedSkills !== undefined
+            ? { allowedSkills: sessionState.allowedSkills }
+            : {}),
+          ...(sessionState.allowedWorkspaces !== undefined
+            ? { allowedWorkspaces: sessionState.allowedWorkspaces }
+            : {}),
+        };
+        return { ok: true, value: { type: "update_session_scope", session } };
+      },
+    ),
+    listSessions: vi.fn(async () => ({ sessions: [] })),
+    mcpOAuthCode: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    webHandoff: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    revokeSession: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    revokeAllSessions: vi.fn(async () => ({ revoked: 0 })),
+    bootstrap: vi.fn(async (): Promise<{ readonly ok: true; readonly value: BootstrapPayload }> => ({
+      ok: true,
+      value: {
+        userId: "alice",
+        serversRepo: { name: "s", remote: "https://r/s", token: "t", expiresAt: "2027-01-01T00:00:00.000Z", commit: "abc123" },
+        skillsRepo: { name: "k", remote: "https://r/k", token: "t", expiresAt: "2027-01-01T00:00:00.000Z" },
+        servers: [
+          {
+            name: "github",
+            url: "https://github.example/mcp",
+            status: "ready",
+            hasHeaders: false,
+            updatedAt: "2026-12-10T00:00:00.000Z",
+          },
+          {
+            name: "linear",
+            url: "https://linear.example/mcp",
+            status: "ready",
+            hasHeaders: false,
+            updatedAt: "2026-12-10T00:00:00.000Z",
+          },
+        ],
+        workspaces: [
+          { name: "notes", repo: "w-notes", remote: "https://r/notes", token: "t", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-12-10T00:00:00.000Z" },
+          { name: "secrets-work", repo: "w-sw", remote: "https://r/sw", token: "t", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-12-10T00:00:00.000Z" },
+        ],
+      },
+    })),
+    listServers: vi.fn(async () => ({
+      servers: [
+        { name: "github", url: "https://github.example/mcp", status: "ready" as const, hasHeaders: false, updatedAt: "2026-12-10T00:00:00.000Z" },
+        { name: "linear", url: "https://linear.example/mcp", status: "ready" as const, hasHeaders: false, updatedAt: "2026-12-10T00:00:00.000Z" },
+      ],
+      lastSync: null,
+    })),
+    upsertServer: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    deleteServer: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    setServerOAuthClient: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    prepareServerSignIn: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    getOAuthFlowStatus: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    openOAuthFlow: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    completeOAuthFlow: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    syncNow: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    enqueueSync: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    getSyncOperation: vi.fn(async () => ({ status: "not_found" as const })),
+    listWorkspaces: vi.fn(async (): Promise<{ readonly ok: true; readonly value: WorkspaceRepoInfo[] }> => ({
+      ok: true,
+      value: [
+        { name: "notes", repo: "w-notes", remote: "https://r/notes", token: "t", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-12-10T00:00:00.000Z", fileCount: 1 },
+        { name: "secrets-work", repo: "w-sw", remote: "https://r/sw", token: "t", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-12-10T00:00:00.000Z", fileCount: 1 },
+      ],
+    })),
+    ensureWorkspace: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    deleteWorkspace: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    repoFiles: vi.fn(async (_userId: string, action: RepoFileAction): Promise<{ readonly ok: true; readonly value: RepoFileActionResult }> => {
+      if (action.scope === "skills" && action.op === "list") {
+        return {
+          ok: true,
+          value: {
+            repo: "skills",
+            commit: null,
+            skills: [
+              {
+                id: "triage",
+                name: "triage",
+                entryPath: "triage/SKILL.md",
+                dir: "triage",
+                tags: [],
+                description: "Triage issues",
+                frontmatter: { name: "triage", description: "Triage issues" },
+                files: [{ path: "triage/SKILL.md", size: 42, isBinary: false, sha256: "a".repeat(64) }],
+              },
+              {
+                id: "deploy",
+                name: "deploy",
+                entryPath: "deploy/SKILL.md",
+                dir: "deploy",
+                tags: [],
+                description: "Deploy prod",
+                frontmatter: { name: "deploy", description: "Deploy prod" },
+                files: [{ path: "deploy/SKILL.md", size: 42, isBinary: false, sha256: "b".repeat(64) }],
+              },
+            ],
+            files: [
+              { path: "triage/SKILL.md", size: 42, isBinary: false, sha256: "a".repeat(64) },
+              { path: "deploy/SKILL.md", size: 42, isBinary: false, sha256: "b".repeat(64) },
+            ],
+            commits: [],
+          },
+        };
+      }
+      if (action.scope === "skills" && action.op === "read") {
+        return {
+          ok: true,
+          value: { path: action.path, content: "# skill", isBinary: false, size: 7, sha256: "a".repeat(64), commit: null },
+        };
+      }
+      if (action.scope === "workspace" && action.op === "tree") {
+        return {
+          ok: true,
+          value: {
+            workspace: action.workspace,
+            repo: `w-${action.workspace}`,
+            commit: null,
+            files: [{ path: "README.md", size: 10, isBinary: false, sha256: "c".repeat(64) }],
+            commits: [],
+          },
+        };
+      }
+      return {
+        ok: true,
+        value: { path: "README.md", content: "hello", isBinary: false, size: 5, sha256: "c".repeat(64), commit: null },
+      };
+    }),
+    agents: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    providers: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    invokeTool: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+    listAuditCalls: vi.fn(async () => ({ calls: [] })),
+    getAuditCall: vi.fn(async () => ({ ok: false as const, status: 404, error: "unused" })),
+    queryToolCatalog: vi.fn(async () => ({ ok: false as const, status: 501, error: "unused" })),
+  };
+
+  return { adminWebToken, clientToken, stub };
+}
+
+describe("dynamic /access scoping (servers, skills, workspaces)", () => {
+  it("parses and validates UpdateSessionScopeInput and skill/workspace helpers", () => {
+    expect(
+      parseUpdateSessionScopeInput({
+        allowedServers: ["github", "github"],
+        allowedSkills: ["triage"],
+        allowedWorkspaces: null,
+      }),
+    ).toEqual({
+      allowedServers: ["github"],
+      allowedSkills: ["triage"],
+      allowedWorkspaces: null,
+    });
+    expect(extractSkillNameFromPath("triage/SKILL.md")).toBe("triage");
+    expect(extractSkillNameFromPath("README.md")).toBeNull();
+    expect(isSkillAllowed(["triage"], "triage")).toBe(true);
+    expect(isSkillAllowed(["triage"], "deploy")).toBe(false);
+    expect(isSkillPathAllowed(["triage"], "triage/SKILL.md")).toBe(true);
+    expect(isSkillPathAllowed(["triage"], "deploy/SKILL.md")).toBe(false);
+    expect(isWorkspaceAllowed(["notes"], "notes")).toBe(true);
+    expect(isWorkspaceAllowed(["notes"], "secrets-work")).toBe(false);
+  });
+
+  it("dynamically scopes and unscopes a session via PATCH /api/sessions/:deviceId and enforces across REST & MCP", async () => {
+    const { adminWebToken, clientToken, stub } = makeScopedHarness();
+
+    const patchRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/dev-agent", {
+        method: "PATCH",
+        headers: {
+          Cookie: `${SESSION_COOKIE_NAME}=${adminWebToken}`,
+          Origin: "https://alice.mcpfs.xyz",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          allowedServers: ["github"],
+          allowedSkills: ["triage"],
+          allowedWorkspaces: ["notes"],
+        }),
+      }),
+      {},
+      () => stub,
+    );
+    expect(patchRes.status).toBe(200);
+    const patchBody = await readJson<{ session: PublicSessionInfo }>(patchRes);
+    expect(patchBody.session.allowedServers).toEqual(["github"]);
+    expect(patchBody.session.allowedSkills).toEqual(["triage"]);
+    expect(patchBody.session.allowedWorkspaces).toEqual(["notes"]);
+
+    // Prevent current web session from locking itself out
+    const selfRestrict = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/web-admin", {
+        method: "PATCH",
+        headers: {
+          Cookie: `${SESSION_COOKIE_NAME}=${adminWebToken}`,
+          Origin: "https://alice.mcpfs.xyz",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ allowedServers: ["github"] }),
+      }),
+      {},
+      () => stub,
+    );
+    expect(selfRestrict.status).toBe(400);
+
+    // Scoped client cannot widen its own scope
+    const escalate = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/dev-agent", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${clientToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ allowedServers: null }),
+      }),
+      {},
+      () => stub,
+    );
+    expect(escalate.status).toBe(403);
+
+    // REST enforcement: servers, skills, workspaces, bootstrap
+    const serversRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/servers", {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    const serversBody = await readJson<{ servers: { name: string }[] }>(serversRes);
+    expect(serversBody.servers.map((s) => s.name)).toEqual(["github"]);
+
+    const skillsRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills", {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    const skillsBody = await readJson<{ skills: { name: string }[]; files: { path: string }[] }>(
+      skillsRes,
+    );
+    expect(skillsBody.skills.map((s) => s.name)).toEqual(["triage"]);
+    expect(skillsBody.files.map((f) => f.path)).toEqual(["triage/SKILL.md"]);
+
+    const forbiddenSkillRead = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/file?path=deploy/SKILL.md", {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(forbiddenSkillRead.status).toBe(403);
+
+    const wsListRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/workspaces", {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    const wsListBody = await readJson<{ workspaces: { name: string }[] }>(wsListRes);
+    expect(wsListBody.workspaces.map((w) => w.name)).toEqual(["notes"]);
+
+    const forbiddenWsTree = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/workspaces/secrets-work/tree", {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(forbiddenWsTree.status).toBe(403);
+
+    const bootRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/bootstrap", {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    const bootBody = await readJson<{ servers: { name: string }[]; workspaces: { name: string }[] }>(
+      bootRes,
+    );
+    expect(bootBody.servers.map((s) => s.name)).toEqual(["github"]);
+    expect(bootBody.workspaces.map((w) => w.name)).toEqual(["notes"]);
+
+    // MCP enforcement: skills/list and resources/read
+    const mcpSkillsList = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${clientToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "skills/list", params: {} }),
+      }),
+      {},
+      () => stub,
+    );
+    const mcpSkillsJson = await readJson<{ result: { skills: { uri: string }[] } }>(mcpSkillsList);
+    expect(mcpSkillsJson.result.skills.map((s) => s.uri)).toEqual(["file:///skills/triage/SKILL.md"]);
+
+    const mcpDeniedRead = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${clientToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "resources/read",
+          params: { uri: "file:///workspaces/secrets-work/README.md" },
+        }),
+      }),
+      {},
+      () => stub,
+    );
+    const mcpDeniedJson = await readJson<{ error?: { code: number } }>(mcpDeniedRead);
+    expect(mcpDeniedJson.error?.code).toBe(-32002);
+
+    // Admin widens dev-agent back to full access (null)
+    const widenRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/sessions/dev-agent", {
+        method: "PATCH",
+        headers: {
+          Cookie: `${SESSION_COOKIE_NAME}=${adminWebToken}`,
+          Origin: "https://alice.mcpfs.xyz",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          allowedServers: null,
+          allowedSkills: null,
+          allowedWorkspaces: null,
+        }),
+      }),
+      {},
+      () => stub,
+    );
+    expect(widenRes.status).toBe(200);
+    const widenBody = await readJson<{ session: PublicSessionInfo }>(widenRes);
+    expect(widenBody.session.allowedServers).toBeUndefined();
+    expect(widenBody.session.allowedSkills).toBeUndefined();
+    expect(widenBody.session.allowedWorkspaces).toBeUndefined();
+  });
+});

@@ -1,3 +1,4 @@
+import { isSessionScoped } from "../auth.js";
 import {
   parseCodeRunInput,
   runAccountCodemode,
@@ -105,6 +106,8 @@ export interface McpSelfAuthContext {
   readonly userId: string;
   readonly deviceId?: string;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly stub: McpSelfAccountStub;
 }
 
@@ -669,7 +672,7 @@ async function runDescribeTool(
 }
 
 function assertUnscopedForSelfTool(auth: McpSelfAuthContext): void {
-  if (auth.allowedServers !== undefined) {
+  if (isSessionScoped(auth)) {
     throw new HttpError(
       403,
       "Scoped device session is not permitted to perform administrative account mutations",

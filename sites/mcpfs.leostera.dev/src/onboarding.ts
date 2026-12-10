@@ -83,7 +83,7 @@ Desktop/iOS, ChatGPT) connect one personal MCP URL over OAuth 2.1:
 - \`/agents\` & \`/agents/new\` — launch and manage Cloudflare, Claude, and OpenAI / Codex cloud agents via a 4-step wizard using scoped MCP sessions
 - \`/skills\` — browse and edit shared \`SKILL.md\` guides and scripts synced across machines
 - \`/workspaces\` & \`/w/<name>\` — scalable workspaces table (name, last commit, file count) and full-bleed embedded Monaco code IDE (nested folder tree, multi-tab editing, \`⌘P\` Quick Open, \`⌘S\` secret-scanned save, Markdown preview, commit history)
-- \`/devices\` — monitor mounted devices, click any device to filter its activity, or revoke access in one click
+- \`/access\` — configure per-device, OAuth client, and agent access to servers, skills, and workspaces, or revoke access in one click
 - \`/activity\` & \`/activity/act_<base62>\` — searchable metadata-only call log (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`) with compact per-call detail views
 - \`/settings\` — connect Cloudflare, Claude, and OpenAI / Codex once in **Settings → Providers** (encrypted in your account vault, never pasted per agent) and revoke other web sessions
 
@@ -100,7 +100,7 @@ One mounted folder on macOS — or plain \`git clone\` on Linux, CI, and sandbox
 - **Encrypted in the cloud:** Upstream OAuth tokens, REST connector credentials, and AI provider keys stay encrypted in the cloud with automatic token refresh — never in local config files, env vars, or Git.
 - **Zero-egress sandboxes & host allowlists:** Cloud Code Mode (\`run_code\`) runs with zero outbound internet access, REST connectors enforce strict host allowlists, and runtime redaction scrubs leaked secrets from tool responses and errors.
 - **macOS Keychain & secret-scanned saves:** Your local device token lives in macOS Keychain, and edits in \`skills/\`, \`workspace/\`, and \`/w/<name>\` are scanned for leaked keys before saving or syncing.
-- **Searchable \`/activity\` & 1-click revocation:** Inspect \`act_…\` activity logs by device, server, tool, agent, or status on \`/activity\`, and revoke devices or other sessions on \`/devices\` and \`/settings\`.
+- **Searchable \`/activity\` & live \`/access\` scoping:** Inspect \`act_…\` activity logs by device, server, tool, agent, or status on \`/activity\`, dynamically scope servers/skills/workspaces per session on \`/access\`, and revoke any session in one click.
 
 ## CLI commands
 
@@ -170,7 +170,7 @@ mcpfs setup --email <email> --username <username>
    - \`/agents\` & \`/agents/new\` — 4-step cloud agent setup (connect Cloudflare, Claude, and OpenAI / Codex once in **Settings → Providers**)
    - \`/skills\` — shared \`SKILL.md\` guides and scripts
    - \`/workspaces\` & \`/w/<name>\` — workspaces table + embedded Monaco IDE (\`⌘P\` Quick Open, \`⌘S\` secret-scanned save, Markdown preview, commit history)
-   - \`/devices\` & \`/activity\` (\`/activity/act_<base62>\`) — device management and searchable call logs (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`)
+   - \`/access\` & \`/activity\` (\`/activity/act_<base62>\`) — per-device/client/agent access scoping and searchable call logs (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`)
    - \`/settings\` — account-level AI providers and session revocation
 
 ## 3. Discover & migrate existing MCP configs

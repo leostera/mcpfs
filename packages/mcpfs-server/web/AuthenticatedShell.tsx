@@ -23,8 +23,8 @@ const WorkspacesPage = lazy(() =>
 const WorkspaceIdePage = lazy(() =>
   import("./pages/WorkspaceIdePage").then((m) => ({ default: m.WorkspaceIdePage })),
 );
-const DevicesPage = lazy(() =>
-  import("./pages/DevicesPage").then((m) => ({ default: m.DevicesPage })),
+const AccessPage = lazy(() =>
+  import("./pages/AccessPage").then((m) => ({ default: m.AccessPage })),
 );
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
@@ -206,8 +206,8 @@ export function AuthenticatedShell({
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
             />
-          ) : pathname === "/devices" ? (
-            <DevicesPage
+          ) : pathname === "/access" || pathname === "/devices" ? (
+            <AccessPage
               onSignedOut={() => onSignedOut()}
               onNotify={showToast}
               onNavigate={(to) => onNavigate(to)}

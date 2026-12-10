@@ -9,6 +9,7 @@ import {
   type OAuthGrant,
 } from "../mcp-oauth.js";
 import { computeUserSlug, decryptJsonEnvelope } from "../secrets.js";
+import { formatPublicSessionRow } from "../auth.js";
 import { constantTimeEqualStrings } from "./mcp-oauth-as.js";
 import { WEB_SESSION_RENEW_THRESHOLD_MS, WEB_SESSION_TTL_SECONDS } from "./web-auth.js";
 import {
@@ -66,6 +67,8 @@ export interface SessionLookupRow {
   device_id: string;
   device_name: string;
   allowed_servers_json: string | null;
+  allowed_skills_json: string | null;
+  allowed_workspaces_json: string | null;
 }
 
 export interface OAuthFlowRow {
@@ -106,11 +109,13 @@ interface SessionListRow {
   [key: string]: SqlStorageValue;
   device_id: string;
   device_name: string;
-  kind: string;
+  kind: string | null;
   created_at: string;
   last_active_at: string | null;
   expires_at_ms: number;
   allowed_servers_json: string | null;
+  allowed_skills_json: string | null;
+  allowed_workspaces_json: string | null;
   client_ip: string | null;
   location: string | null;
   user_agent: string | null;
@@ -226,6 +231,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       last_active_at TEXT,
       expires_at_ms INTEGER NOT NULL,
       allowed_servers_json TEXT,
+      allowed_skills_json TEXT,
+      allowed_workspaces_json TEXT,
       client_ip TEXT,
       location TEXT,
       user_agent TEXT
@@ -384,6 +391,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     "ALTER TABLE servers ADD COLUMN oauth_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE servers ADD COLUMN oauth_expires_at_ms INTEGER",
     "ALTER TABLE device_sessions ADD COLUMN allowed_servers_json TEXT",
+    "ALTER TABLE device_sessions ADD COLUMN allowed_skills_json TEXT",
+    "ALTER TABLE device_sessions ADD COLUMN allowed_workspaces_json TEXT",
     "ALTER TABLE device_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'device'",
     "ALTER TABLE device_sessions ADD COLUMN last_active_at TEXT",
     "ALTER TABLE device_sessions ADD COLUMN client_ip TEXT",
@@ -592,36 +601,15 @@ export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessio
   const rows = sql
     .exec<SessionListRow>(
       `SELECT device_id, device_name, kind, created_at, last_active_at, expires_at_ms,
-              allowed_servers_json, client_ip, location, user_agent
+              allowed_servers_json, allowed_skills_json, allowed_workspaces_json,
+              client_ip, location, user_agent
        FROM device_sessions
        WHERE expires_at_ms > ?
        ORDER BY created_at DESC`,
       nowMs,
     )
     .toArray();
-  return rows.map((row) => {
-    const allowed = parseStoredAllowedServers(row.allowed_servers_json);
-    const kind: SessionKind =
-      row.kind === "web"
-        ? "web"
-        : row.kind === "oauth"
-          ? "oauth"
-          : row.kind === "agent"
-            ? "agent"
-            : "cli";
-    return {
-      deviceId: row.device_id,
-      deviceName: row.device_name,
-      kind,
-      createdAt: row.created_at,
-      ...(row.last_active_at ? { lastSeenAt: row.last_active_at } : {}),
-      expiresAt: new Date(row.expires_at_ms).toISOString(),
-      ...(allowed !== undefined ? { allowedServers: allowed } : {}),
-      ...(row.client_ip ? { ip: row.client_ip } : {}),
-      ...(row.location ? { location: row.location } : {}),
-      ...(row.user_agent ? { userAgent: row.user_agent } : {}),
-    };
-  });
+  return rows.map((row) => formatPublicSessionRow(row));
 }
 
 const LAST_SEEN_THROTTLE_MS = 5 * 60_000;

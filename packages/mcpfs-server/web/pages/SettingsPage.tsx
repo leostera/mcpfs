@@ -261,18 +261,18 @@ export function SettingsPage({
         <div className="settings-rows">
           <div className="settings-row">
             <div className="settings-row-info">
-              <span className="settings-label">Active devices &amp; OAuth clients</span>
+              <span className="settings-label">Devices, OAuth clients &amp; agent access</span>
             </div>
             <a
-              href="/devices"
+              href="/access"
               className="btn btn-sm"
               onClick={(e) => {
                 if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                 e.preventDefault();
-                onNavigate("/devices");
+                onNavigate("/access");
               }}
             >
-              <span>Manage devices</span>
+              <span>Manage access</span>
               <ArrowRightIcon size={13} aria-hidden="true" />
             </a>
           </div>

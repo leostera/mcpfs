@@ -117,7 +117,8 @@ export function normalizeAppRouteTemplate(pathname: string): string {
   if (clean === "/skills" || clean.startsWith("/skills/")) return "/skills";
   if (clean === "/workspaces" || clean.startsWith("/workspaces/")) return "/workspaces";
   if (clean.startsWith("/w/")) return "/w/:name";
-  if (clean === "/devices") return "/devices";
+  if (clean === "/access") return "/access";
+  if (clean === "/devices") return "/access";
   if (clean === "/activity") return "/activity";
   if (clean.startsWith("/activity/")) return "/activity/:id";
   if (clean === "/settings") return "/settings";

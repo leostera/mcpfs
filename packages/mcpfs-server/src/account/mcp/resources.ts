@@ -5,6 +5,11 @@
  */
 
 import {
+  isSkillAllowed,
+  isSkillPathAllowed,
+  isWorkspaceAllowed,
+} from "../../auth.js";
+import {
   isRecord,
   normalizeRepoRelativePath,
   parseWorkspaceName,
@@ -84,6 +89,8 @@ export interface McpResourcesAccountStub {
 export interface McpResourcesAuthContext {
   readonly userId: string;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly stub: McpResourcesAccountStub;
 }
 
@@ -524,10 +531,15 @@ export async function handleResourcesList(
   // Validate cursor before touching Artifacts repos.
   decodePageCursor(params.cursor);
 
-  const [skillsRepo, workspaces] = await Promise.all([
+  const [skillsRepo, allWorkspaces] = await Promise.all([
     fetchSkillsRepoList(auth, url.origin),
     fetchWorkspaceList(auth),
   ]);
+
+  const workspaces =
+    auth.allowedWorkspaces !== undefined
+      ? allWorkspaces.filter((ws) => isWorkspaceAllowed(auth.allowedWorkspaces, ws.name))
+      : allWorkspaces;
 
   const sortedWorkspaces = [...workspaces].sort((a, b) => compareLex(a.name, b.name));
   const workspaceTrees = await mapWithConcurrency(
@@ -563,6 +575,7 @@ export async function handleResourcesList(
 
   for (const file of sortFiles(skillsRepo.files)) {
     if (isHiddenPlaceholder(file.path)) continue;
+    if (!isSkillPathAllowed(auth.allowedSkills, file.path)) continue;
     const skillMeta = skillMetaByEntry.get(file.path);
     allResources.push(
       buildFileResource({
@@ -628,6 +641,20 @@ export async function handleResourcesRead(
   auth: McpResourcesAuthContext,
 ): Promise<McpResourceReadResult> {
   const target = parseFileResourceUri(params.uri);
+  if (target.scope === "skills" && !isSkillPathAllowed(auth.allowedSkills, target.path)) {
+    throw new McpJsonRpcError(
+      MCP_RESOURCE_NOT_FOUND_CODE,
+      `Resource not accessible: ${target.canonicalUri}`,
+      { uri: target.canonicalUri },
+    );
+  }
+  if (target.scope === "workspace" && !isWorkspaceAllowed(auth.allowedWorkspaces, target.workspace)) {
+    throw new McpJsonRpcError(
+      MCP_RESOURCE_NOT_FOUND_CODE,
+      `Resource not accessible: ${target.canonicalUri}`,
+      { uri: target.canonicalUri },
+    );
+  }
   const action: RepoFileAction =
     target.scope === "skills"
       ? { scope: "skills", op: "read", path: target.path }
@@ -710,7 +737,9 @@ export async function handleResourcesDirectoryRead(
       { uri: "file:///workspaces", name: "workspaces", mimeType: "inode/directory" },
     ];
   } else if (target.kind === "workspaces_root") {
-    const workspaces = await fetchWorkspaceList(auth);
+    const workspaces = (await fetchWorkspaceList(auth)).filter((ws) =>
+      isWorkspaceAllowed(auth.allowedWorkspaces, ws.name),
+    );
     entries = [...workspaces]
       .sort((a, b) => compareLex(a.name, b.name))
       .map((ws): McpResource => {
@@ -732,15 +761,26 @@ export async function handleResourcesDirectoryRead(
       }
     }
     const lastModified = formatCommitTimestamp(skillsRepo.commits[0]?.timestamp);
+    const visibleFiles =
+      auth.allowedSkills !== undefined
+        ? skillsRepo.files.filter((f) => isSkillPathAllowed(auth.allowedSkills, f.path))
+        : skillsRepo.files;
     entries = listDirectDirectoryChildren({
       uriPrefix: "skills",
       subpath: target.subpath,
       canonicalDirUri: target.canonicalUri,
-      files: skillsRepo.files,
+      files: visibleFiles,
       lastModified,
       skillMetaByEntry,
     });
   } else {
+    if (!isWorkspaceAllowed(auth.allowedWorkspaces, target.workspace)) {
+      throw new McpJsonRpcError(
+        MCP_INVALID_PARAMS_CODE,
+        `Directory not found: ${target.canonicalUri}`,
+        { uri: target.canonicalUri, reason: "notFound" },
+      );
+    }
     const res = await auth.stub.repoFiles(
       auth.userId,
       { scope: "workspace", workspace: target.workspace, op: "tree" },
@@ -785,7 +825,11 @@ export async function handleSkillsList(
 ): Promise<McpSkillsListResult> {
   decodePageCursor(params.cursor);
   const skillsRepo = await fetchSkillsRepoList(auth, url.origin);
-  const entries = buildSpecSkillEntries(skillsRepo.skills);
+  const visibleSkills =
+    auth.allowedSkills !== undefined
+      ? skillsRepo.skills.filter((s) => isSkillAllowed(auth.allowedSkills, s.name))
+      : skillsRepo.skills;
+  const entries = buildSpecSkillEntries(visibleSkills);
   const { page, nextCursor } = paginateItems(entries, params.cursor, pageSize);
   return {
     resultType: "complete",
@@ -803,6 +847,12 @@ export async function handleSkillsGet(
 ): Promise<McpSkillGetResult> {
   const target = parseFileResourceUri(params.uri);
   if (target.scope !== "skills" || !target.path.endsWith("/SKILL.md")) {
+    throw new McpJsonRpcError(
+      MCP_INVALID_PARAMS_CODE,
+      `No skill is served at ${target.canonicalUri}`,
+    );
+  }
+  if (!isSkillPathAllowed(auth.allowedSkills, target.path)) {
     throw new McpJsonRpcError(
       MCP_INVALID_PARAMS_CODE,
       `No skill is served at ${target.canonicalUri}`,

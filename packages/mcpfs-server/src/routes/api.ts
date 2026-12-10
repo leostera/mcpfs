@@ -25,6 +25,10 @@ import {
   parseRpcCallInput,
   parseServerUpsertInput,
 } from "../types.js";
+import {
+  isWorkspaceAllowed,
+  parseUpdateSessionScopeInput,
+} from "../auth.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertSubdomainMatchesUser,
@@ -170,6 +174,8 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       authMode: auth.authMode,
       ...(auth.deviceId ? { deviceId: auth.deviceId } : {}),
       ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+      ...(auth.allowedSkills !== undefined ? { allowedSkills: auth.allowedSkills } : {}),
+      ...(auth.allowedWorkspaces !== undefined ? { allowedWorkspaces: auth.allowedWorkspaces } : {}),
     });
   });
 
@@ -184,11 +190,21 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       action: "bootstrap",
       clientKind: "cli",
     });
-    if (auth.allowedServers !== undefined) {
-      const allowed = new Set(auth.allowedServers);
+    if (auth.allowedServers !== undefined || auth.allowedWorkspaces !== undefined) {
+      const allowedServers =
+        auth.allowedServers !== undefined ? new Set(auth.allowedServers) : null;
       return Response.json({
         ...payload,
-        servers: payload.servers.filter((srv) => allowed.has(srv.name)),
+        ...(allowedServers
+          ? { servers: payload.servers.filter((srv) => allowedServers.has(srv.name)) }
+          : {}),
+        ...(auth.allowedWorkspaces !== undefined
+          ? {
+              workspaces: payload.workspaces.filter((ws) =>
+                isWorkspaceAllowed(auth.allowedWorkspaces, ws.name),
+              ),
+            }
+          : {}),
       });
     }
     return Response.json(payload);
@@ -574,6 +590,52 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       });
     }
     return Response.json(result, { headers });
+  });
+
+  app.patch("/api/sessions/:deviceId", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const deviceId = decodePathParam(c.req.param("deviceId"), "device id");
+    const auth = await authenticateDeviceOrControlPlane(
+      c.req.raw,
+      authEnv,
+      url,
+      resolveAccountStub,
+    );
+    assertUnscopedDeviceSession(auth);
+    const input = parseUpdateSessionScopeInput(await readJsonBody(c.req.raw));
+    const restrictsScope =
+      Array.isArray(input.allowedServers) ||
+      Array.isArray(input.allowedSkills) ||
+      Array.isArray(input.allowedWorkspaces);
+    if (auth.authMode === "web-cookie" && auth.deviceId === deviceId && restrictsScope) {
+      throw new HttpError(
+        400,
+        "Cannot restrict your current web session; restrict another device, OAuth client, or agent instead",
+        undefined,
+        "cannot_restrict_current_web_session",
+      );
+    }
+    if (!auth.stub.ownership) {
+      throw new HttpError(501, "Session access scoping is unavailable");
+    }
+    const lifecycleRes = unwrapDoResult(
+      await auth.stub.ownership({
+        type: "update_session_scope",
+        deviceId,
+        input,
+      }),
+    );
+    if (lifecycleRes.type !== "update_session_scope") {
+      throw new HttpError(500, "Unexpected session scope response");
+    }
+    return Response.json({
+      session: {
+        ...lifecycleRes.session,
+        isCurrent: Boolean(auth.deviceId && lifecycleRes.session.deviceId === auth.deviceId),
+      },
+    });
   });
 
   app.delete("/api/sessions/:deviceId", async (c) => {

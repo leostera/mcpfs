@@ -1,4 +1,9 @@
 import { Hono } from "hono";
+import {
+  isSkillAllowed,
+  isSkillPathAllowed,
+  isWorkspaceAllowed,
+} from "../auth.js";
 import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
@@ -25,9 +30,17 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
-    return Response.json(
-      unwrapDoResult(await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "list" }, url.origin)),
+    const data = unwrapDoResult(
+      await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "list" }, url.origin),
     );
+    if (auth.allowedSkills !== undefined && "skills" in data && "files" in data) {
+      return Response.json({
+        ...data,
+        skills: data.skills.filter((skill) => isSkillAllowed(auth.allowedSkills, skill.name)),
+        files: data.files.filter((file) => isSkillPathAllowed(auth.allowedSkills, file.path)),
+      });
+    }
+    return Response.json(data);
   });
 
   app.get("/api/skills/file", async (c) => {
@@ -35,6 +48,14 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     const relPath = requireQueryPath(url);
+    if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {
+      throw new HttpError(
+        403,
+        `Session is not allowed to read skill path "${relPath}"`,
+        undefined,
+        "scoped_skill_forbidden",
+      );
+    }
     return Response.json(
       unwrapDoResult(
         await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "read", path: relPath }, url.origin),
@@ -82,8 +103,17 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
-    const workspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
-    if (auth.authMode === "web-cookie" || auth.allowedServers !== undefined) {
+    const allWorkspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
+    const workspaces =
+      auth.allowedWorkspaces !== undefined
+        ? allWorkspaces.filter((ws) => isWorkspaceAllowed(auth.allowedWorkspaces, ws.name))
+        : allWorkspaces;
+    if (
+      auth.authMode === "web-cookie" ||
+      auth.allowedServers !== undefined ||
+      auth.allowedSkills !== undefined ||
+      auth.allowedWorkspaces !== undefined
+    ) {
       return Response.json({
         workspaces: workspaces.map((ws) => ({
           name: ws.name,
@@ -139,6 +169,14 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
+      throw new HttpError(
+        403,
+        `Session is not allowed to access workspace "${wsName}"`,
+        undefined,
+        "scoped_workspace_forbidden",
+      );
+    }
     return Response.json(
       unwrapDoResult(
         await auth.stub.repoFiles(
@@ -155,6 +193,14 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
+      throw new HttpError(
+        403,
+        `Session is not allowed to read workspace "${wsName}"`,
+        undefined,
+        "scoped_workspace_forbidden",
+      );
+    }
     const relPath = requireQueryPath(url);
     return Response.json(
       unwrapDoResult(

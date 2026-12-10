@@ -87,7 +87,7 @@ $ mkdir /Users/Shared/mcpfs/workspace/eng-sprint-42
     title: 'mcpfs status',
     look: 'terminal',
     name: 'Zero secrets on disk',
-    caption: 'filter /activity by device:, server:, tool:, or status:error, and revoke devices on /devices.',
+    caption: 'filter /activity by device:, server:, tool:, or status:error, and configure or revoke access on /access.',
     text: `$ mcpfs status
   account  https://leostera.mcpfs.xyz
   web      https://leostera.mcpfs.xyz/mcp_servers

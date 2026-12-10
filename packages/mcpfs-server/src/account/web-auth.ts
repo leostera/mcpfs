@@ -312,6 +312,8 @@ export function sanitizeWebReturnTo(raw: unknown): string | null {
     trimmed.startsWith("/workspaces/") ||
     trimmed.startsWith("/workspaces?") ||
     trimmed.startsWith("/w/") ||
+    trimmed === "/access" ||
+    trimmed.startsWith("/access?") ||
     trimmed === "/devices" ||
     trimmed.startsWith("/devices?") ||
     trimmed === "/activity" ||

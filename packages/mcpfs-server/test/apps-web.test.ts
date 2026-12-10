@@ -363,7 +363,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(sessionsRes.status).toBe(403);
   });
 
-  it("serves SPA routes (/mcp_servers, /devices, /activity, /auth/login), /favicon.svg, /api/me, and redirects legacy /apps", async () => {
+  it("serves SPA routes (/mcp_servers, /access, /activity, /auth/login), /favicon.svg, /api/me, and redirects legacy /apps & /devices", async () => {
     const webToken = generateDeviceToken("alice");
     const stub = makeStub({
       verifyDeviceToken: vi.fn(async (tok) =>
@@ -371,7 +371,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       ),
     });
 
-    // Legacy /apps redirects 302 -> /mcp_servers (and ?tab=devices -> /devices)
+    // Legacy /apps redirects 302 -> /mcp_servers (and ?tab=devices -> /access)
     const legacyApps = await handleWorkerRequest(
       new Request("https://alice.mcpfs.xyz/apps"),
       {},
@@ -386,7 +386,15 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       () => stub,
     );
     expect(legacyDevicesTab.status).toBe(302);
-    expect(legacyDevicesTab.headers.get("Location")).toBe("/devices");
+    expect(legacyDevicesTab.headers.get("Location")).toBe("/access");
+
+    const legacyDevicesPath = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/devices"),
+      {},
+      () => stub,
+    );
+    expect(legacyDevicesPath.status).toBe(302);
+    expect(legacyDevicesPath.headers.get("Location")).toBe("/access");
 
     // GET /api/me returns 200 { authenticated: false } (no-store) when unauthenticated,
     // and profile JSON when authenticated (avoiding noisy 401 console errors on /auth/login)
@@ -437,7 +445,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
           }),
       ),
     };
-    for (const path of ["/mcp_servers", "/devices", "/activity"]) {
+    for (const path of ["/mcp_servers", "/access", "/activity"]) {
       const spaRes = await handleWorkerRequest(
         new Request(`https://alice.mcpfs.xyz${path}`),
         {},

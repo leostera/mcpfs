@@ -5256,6 +5256,191 @@ button:disabled {
   gap: 10px;
 }
 
+/* Access rows & scope drawer */
+.access-row {
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+.access-row:hover {
+  background: var(--bg-soft);
+}
+.access-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.access-row-chevron {
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.scope-pill.is-full {
+  color: var(--ink-3);
+  background: transparent;
+  border: 1px solid var(--hair);
+}
+.scope-pill.is-restricted {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.access-drawer-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.access-locked-note {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--bg-soft);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+  margin-bottom: 16px;
+}
+.access-scopes-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.access-scope-section {
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--surface);
+}
+.access-scope-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.access-scope-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.access-mode-tabs {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--bg-soft);
+  gap: 2px;
+}
+.access-mode-tab {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.access-mode-tab.is-active {
+  background: var(--surface);
+  color: var(--ink-1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.access-mode-tab:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.access-scope-empty {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.access-checklist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.access-check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--bg-soft);
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color var(--duration-fast), background var(--duration-fast), color var(--duration-fast);
+}
+.access-check-item:hover {
+  border-color: var(--hair-strong);
+  color: var(--ink-1);
+}
+.access-check-item.is-checked {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--hair));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--ink-1);
+}
+.access-check-box {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid var(--hair-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.access-check-item.is-checked .access-check-box {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.access-check-name {
+  font-size: 12px;
+}
+.access-meta-card {
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.access-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.access-meta-key {
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.access-meta-val {
+  color: var(--ink-1);
+  text-align: right;
+  word-break: break-word;
+}
+.access-drawer-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.access-save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.access-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 /* Accessibility */
 .sr-only {
   position: absolute;

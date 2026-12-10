@@ -55,7 +55,7 @@ mcpfs setup --email <email> --username <username>
 5. Point out the rest of the web dashboard:
    - \`/skills\` — shared \`SKILL.md\` guides and scripts
    - \`/workspaces\` & \`/w/<name>\` — workspaces table + embedded Monaco IDE (\`⌘P\` Quick Open, \`⌘S\` secret-scanned save, Markdown preview, commit history)
-   - \`/devices\` & \`/activity\` (\`/activity/act_<base62>\`) — device management and searchable call logs (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`)
+   - \`/access\` & \`/activity\` (\`/activity/act_<base62>\`) — per-device/client/agent access scoping and searchable call logs (\`device:…\`, \`server:…\`, \`tool:…\`, \`status:error\`)
    - \`/settings\` — account-level AI providers and session revocation
 
 ## 3. Discover & migrate existing MCP configs

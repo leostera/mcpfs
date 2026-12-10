@@ -137,6 +137,9 @@ function makeAccountStub(opts: {
           },
         };
       }
+      if (action.type === "update_session_scope") {
+        return { ok: false, status: 501, error: "unused" };
+      }
       return { ok: true, value: executeAccountOwnershipAction(opts.sql, action) };
     },
   };

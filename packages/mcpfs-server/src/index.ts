@@ -128,6 +128,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/skills/": ["GET"],
   "/workspaces": ["GET"],
   "/workspaces/": ["GET"],
+  "/access": ["GET"],
+  "/access/": ["GET"],
   "/devices": ["GET"],
   "/devices/": ["GET"],
   "/activity": ["GET"],
@@ -195,7 +197,7 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/workspaces\/[^/]+\/tree$/, ["GET"]],
   [/^\/api\/workspaces\/[^/]+\/file$/, ["GET", "PUT", "DELETE"]],
   [/^\/api\/workspaces\/[^/]+$/, ["POST", "DELETE"]],
-  [/^\/api\/sessions\/[^/]+$/, ["DELETE"]],
+  [/^\/api\/sessions\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/admin\/signups\/[^/]+$/, ["DELETE"]],
 ];
 
@@ -471,6 +473,14 @@ function buildHonoApp(
   app.get("/agents/", redirectLegacyAgents);
   app.get("/agents/*", redirectLegacyAgents);
 
+  const redirectLegacyDevices = () =>
+    new Response(null, {
+      status: 302,
+      headers: { Location: "/access", "Cache-Control": "no-store" },
+    });
+  app.get("/devices", redirectLegacyDevices);
+  app.get("/devices/", redirectLegacyDevices);
+
   for (const spaPath of [
     "/mcp_servers",
     "/mcp_servers/",
@@ -481,8 +491,8 @@ function buildHonoApp(
     "/workspaces/",
     "/workspaces/*",
     "/w/*",
-    "/devices",
-    "/devices/",
+    "/access",
+    "/access/",
     "/activity",
     "/activity/",
     "/activity/*",

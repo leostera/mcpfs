@@ -6,9 +6,15 @@
  * credential columns, session token hashes, OAuth secrets, or raw API keys.
  */
 
+import { updateDeviceSessionScopeInSql } from "../../auth.js";
 import { deleteArtifactsRepo } from "../../artifacts-sync.js";
 import type { AsyncMutex } from "../../sync-lock.js";
-import type { McpfsDurableEnv } from "../../types.js";
+import {
+  HttpError,
+  type McpfsDurableEnv,
+  type PublicSessionInfo,
+  type UpdateSessionScopeInput,
+} from "../../types.js";
 import { captureDoResult, type DoResult } from "../repos.js";
 import {
   queryAuditCalls,
@@ -310,12 +316,18 @@ async function deleteReposBestEffort(
 export type AccountLifecycleAction =
   | AccountOwnershipAction
   | { readonly type: "export_data"; readonly username: string }
-  | { readonly type: "delete_account"; readonly username: string };
+  | { readonly type: "delete_account"; readonly username: string }
+  | {
+      readonly type: "update_session_scope";
+      readonly deviceId: string;
+      readonly input: UpdateSessionScopeInput;
+    };
 
 export type AccountLifecycleActionResult =
   | AccountOwnershipActionResult
   | { readonly type: "export_data"; readonly data: AccountDataExport }
-  | { readonly type: "delete_account"; readonly result: DeleteAccountResult };
+  | { readonly type: "delete_account"; readonly result: DeleteAccountResult }
+  | { readonly type: "update_session_scope"; readonly session: PublicSessionInfo };
 
 export async function deleteAccountFromDurableObject(params: {
   readonly ctx: DurableObjectState;
@@ -365,6 +377,20 @@ export async function dispatchAccountLifecycleAction(params: {
         }),
       })),
     );
+  }
+  if (action.type === "update_session_scope") {
+    return captureDoResult(async () => {
+      const updated = updateDeviceSessionScopeInSql(
+        ctx.storage.sql,
+        action.deviceId,
+        action.input,
+        Date.now(),
+      );
+      if (!updated) {
+        throw new HttpError(404, `Unknown or expired device session "${action.deviceId}"`);
+      }
+      return { type: "update_session_scope" as const, session: updated };
+    });
   }
   return captureDoResult(async () => executeAccountOwnershipAction(ctx.storage.sql, action));
 }

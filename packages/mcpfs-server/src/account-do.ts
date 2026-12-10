@@ -65,6 +65,7 @@ import {
   WS_PING_TEXT,
   WS_PONG_TEXT,
 } from "./account/mcp/ws-events-hub.js";
+import { parseStoredScopeList } from "./auth.js";
 import { ensureAccountOwnerSchema } from "./account/identity/ownership.js";
 import { executeAccountProviderAction } from "./account/providers.js";
 import { enrichWorkspacesWithSummaries, executeAccountRepoFileAction } from "./account/repo-files.js";
@@ -623,7 +624,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           location: string | null;
         }
       >(
-        `SELECT device_id, device_name, allowed_servers_json, kind, expires_at_ms, last_active_at, client_ip, location
+        `SELECT device_id, device_name, allowed_servers_json, allowed_skills_json, allowed_workspaces_json, kind, expires_at_ms, last_active_at, client_ip, location
          FROM device_sessions
          WHERE token_hash = ? AND expires_at_ms > ?`,
         hash,
@@ -657,11 +658,15 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       }
     }
     const allowedServers = parseStoredAllowedServers(row.allowed_servers_json);
+    const allowedSkills = parseStoredScopeList(row.allowed_skills_json);
+    const allowedWorkspaces = parseStoredScopeList(row.allowed_workspaces_json);
     return {
       deviceId: row.device_id,
       deviceName: row.device_name,
       userId: meta.user_id,
       ...(allowedServers !== undefined ? { allowedServers } : {}),
+      ...(allowedSkills !== undefined ? { allowedSkills } : {}),
+      ...(allowedWorkspaces !== undefined ? { allowedWorkspaces } : {}),
       ...(renewedExpiresAtMs !== null ? { renewedExpiresAtMs } : {}),
     };
   }
@@ -1977,12 +1982,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   }
 
   async ownership(action: AccountLifecycleAction): Promise<DoResult<AccountLifecycleActionResult>> {
-    return dispatchAccountLifecycleAction({
-      ctx: this.ctx,
-      artifacts: this.env.ARTIFACTS,
-      syncLock: this.runtime.locks.sync,
-      action,
-    });
+    const res = await dispatchAccountLifecycleAction({ ctx: this.ctx, artifacts: this.env.ARTIFACTS, syncLock: this.runtime.locks.sync, action });
+    if (res.ok && res.value.type === "update_session_scope") {
+      emitAccountEventNow(this.ctx, { type: "session.changed", topic: "sessions", at: new Date().toISOString(), deviceId: res.value.session.deviceId, effect: "created" });
+    }
+    return res;
   }
 }
 

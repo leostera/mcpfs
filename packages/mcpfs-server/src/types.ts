@@ -99,10 +99,18 @@ export interface PublicSessionInfo {
   readonly lastSeenAt?: string;
   readonly expiresAt: string;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly ip?: string;
   readonly location?: string;
   readonly userAgent?: string;
   readonly isCurrent?: boolean;
+}
+
+export interface UpdateSessionScopeInput {
+  readonly allowedServers?: readonly string[] | null;
+  readonly allowedSkills?: readonly string[] | null;
+  readonly allowedWorkspaces?: readonly string[] | null;
 }
 
 export interface WebHandoffResult {
@@ -328,6 +336,8 @@ export interface VerifiedDeviceSession {
   readonly deviceName: string;
   readonly userId: string;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
   readonly renewedExpiresAtMs?: number;
 }
 

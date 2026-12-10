@@ -283,7 +283,7 @@ export const RUNTIMES: readonly RuntimeSpec[] = [
   {
     title: 'Workspaces IDE & Activity log',
     detail:
-      'Edit files in /w/<name> (Monaco editor, nested folder tree, multi-tab editing, ⌘P Quick Open, ⌘S secret-scanned save), filter /activity by device:, server:, tool:, or status:error, click any device on /devices to drill in, and inspect any call at /activity/act_….',
+      'Edit files in /w/<name> (Monaco editor, nested folder tree, multi-tab editing, ⌘P Quick Open, ⌘S secret-scanned save), filter /activity by device:, server:, tool:, or status:error, scope servers/skills/workspaces on /access, and inspect any call at /activity/act_….',
   },
   {
     title: 'Install, migrate & self-host CLI',
@@ -307,7 +307,7 @@ export const SAFETY_ITEMS: readonly SafetyItem[] = [
   },
   {
     title: 'Searchable /activity & 1-click revocation',
-    detail: 'Filter metadata-only act_… call logs by device, server, tool, agent, or status on /activity, drill in from /devices, and revoke devices or sessions immediately on /devices and /settings.',
+    detail: 'Filter metadata-only act_… call logs by device, server, tool, agent, or status on /activity, configure per-device/client/agent server, skill, and workspace access on /access, and revoke sessions immediately on /access and /settings.',
   },
 ];
 

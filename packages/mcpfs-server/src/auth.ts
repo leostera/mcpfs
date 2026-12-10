@@ -1,5 +1,13 @@
 import { isLoopbackHostname, base64UrlDecode } from "./secrets.js";
-import { HttpError, isRecord } from "./types.js";
+import {
+  HttpError,
+  isRecord,
+  parseValidName,
+  parseWorkspaceName,
+  type PublicSessionInfo,
+  type SessionKind,
+  type UpdateSessionScopeInput,
+} from "./types.js";
 
 export interface ControlPlaneAuthEnv {
   readonly CF_ACCESS_TEAM_DOMAIN?: string;
@@ -280,4 +288,241 @@ async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
     diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
   }
   return diff === 0;
+}
+
+const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function parseSkillScopeName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!SKILL_NAME_RE.test(trimmed)) {
+    throw new HttpError(
+      400,
+      `Invalid skill name "${raw}": must start with a letter or digit and use only letters, digits, '.', '_' or '-'`,
+      undefined,
+      "invalid_skill_name",
+    );
+  }
+  return trimmed;
+}
+
+export function parseScopeListInput(
+  raw: unknown,
+  fieldName: string,
+  kind: "server" | "skill" | "workspace",
+): readonly string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) {
+    throw new HttpError(400, `Field '${fieldName}' must be an array of names or null`);
+  }
+  if (raw.length > 200) {
+    throw new HttpError(400, `Field '${fieldName}' exceeds maximum of 200 entries`);
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new HttpError(400, `Field '${fieldName}' must contain non-empty strings`);
+    }
+    const parsed =
+      kind === "server"
+        ? parseValidName(item.trim(), "server name")
+        : kind === "workspace"
+          ? parseWorkspaceName(item.trim())
+          : parseSkillScopeName(item.trim());
+    if (!seen.has(parsed)) {
+      seen.add(parsed);
+      normalized.push(parsed);
+    }
+  }
+  return normalized;
+}
+
+export function parseUpdateSessionScopeInput(raw: unknown): UpdateSessionScopeInput {
+  if (!isRecord(raw)) {
+    throw new HttpError(400, "Request body must be a JSON object");
+  }
+  const allowedServers = parseScopeListInput(raw.allowedServers, "allowedServers", "server");
+  const allowedSkills = parseScopeListInput(raw.allowedSkills, "allowedSkills", "skill");
+  const allowedWorkspaces = parseScopeListInput(
+    raw.allowedWorkspaces,
+    "allowedWorkspaces",
+    "workspace",
+  );
+  if (
+    allowedServers === undefined &&
+    allowedSkills === undefined &&
+    allowedWorkspaces === undefined
+  ) {
+    throw new HttpError(
+      400,
+      "Provide at least one of 'allowedServers', 'allowedSkills', or 'allowedWorkspaces'",
+    );
+  }
+  return {
+    ...(allowedServers !== undefined ? { allowedServers } : {}),
+    ...(allowedSkills !== undefined ? { allowedSkills } : {}),
+    ...(allowedWorkspaces !== undefined ? { allowedWorkspaces } : {}),
+  };
+}
+
+export function parseStoredScopeList(
+  raw: string | null | undefined,
+): readonly string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    return parsed.filter((v): v is string => typeof v === "string" && v.length > 0);
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractSkillNameFromPath(relPath: string): string | null {
+  const cleaned = relPath.replace(/^\/+/, "");
+  if (!cleaned) return null;
+  const slashIdx = cleaned.indexOf("/");
+  if (slashIdx <= 0) return null;
+  return cleaned.slice(0, slashIdx);
+}
+
+export function isSkillAllowed(
+  allowedSkills: readonly string[] | undefined,
+  skillName: string,
+): boolean {
+  if (allowedSkills === undefined) return true;
+  return allowedSkills.includes(skillName);
+}
+
+export function isSkillPathAllowed(
+  allowedSkills: readonly string[] | undefined,
+  relPath: string,
+): boolean {
+  if (allowedSkills === undefined) return true;
+  const skillName = extractSkillNameFromPath(relPath);
+  if (!skillName) return false;
+  return allowedSkills.includes(skillName);
+}
+
+export function isWorkspaceAllowed(
+  allowedWorkspaces: readonly string[] | undefined,
+  workspaceName: string,
+): boolean {
+  if (allowedWorkspaces === undefined) return true;
+  return allowedWorkspaces.includes(workspaceName);
+}
+
+export function isSessionScoped(auth: {
+  readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
+}): boolean {
+  return (
+    auth.allowedServers !== undefined ||
+    auth.allowedSkills !== undefined ||
+    auth.allowedWorkspaces !== undefined
+  );
+}
+
+interface SessionScopeRow {
+  device_id: string;
+  device_name: string;
+  kind: string | null;
+  created_at: string;
+  last_active_at: string | null;
+  expires_at_ms: number;
+  allowed_servers_json: string | null;
+  allowed_skills_json: string | null;
+  allowed_workspaces_json: string | null;
+  client_ip: string | null;
+  location: string | null;
+  user_agent: string | null;
+  [key: string]: SqlStorageValue;
+}
+
+export function formatPublicSessionRow(row: SessionScopeRow): PublicSessionInfo {
+  const allowedServers = parseStoredScopeList(row.allowed_servers_json);
+  const allowedSkills = parseStoredScopeList(row.allowed_skills_json);
+  const allowedWorkspaces = parseStoredScopeList(row.allowed_workspaces_json);
+  const kind: SessionKind =
+    row.kind === "web"
+      ? "web"
+      : row.kind === "oauth"
+        ? "oauth"
+        : row.kind === "agent"
+          ? "agent"
+          : "cli";
+  return {
+    deviceId: row.device_id,
+    deviceName: row.device_name,
+    kind,
+    createdAt: row.created_at,
+    ...(row.last_active_at ? { lastSeenAt: row.last_active_at } : {}),
+    expiresAt: new Date(row.expires_at_ms).toISOString(),
+    ...(allowedServers !== undefined ? { allowedServers } : {}),
+    ...(allowedSkills !== undefined ? { allowedSkills } : {}),
+    ...(allowedWorkspaces !== undefined ? { allowedWorkspaces } : {}),
+    ...(row.client_ip ? { ip: row.client_ip } : {}),
+    ...(row.location ? { location: row.location } : {}),
+    ...(row.user_agent ? { userAgent: row.user_agent } : {}),
+  };
+}
+
+export function updateDeviceSessionScopeInSql(
+  sql: SqlStorage,
+  deviceId: string,
+  input: UpdateSessionScopeInput,
+  nowMs: number,
+): PublicSessionInfo | null {
+  const existing = sql
+    .exec<SessionScopeRow>(
+      `SELECT device_id, device_name, kind, created_at, last_active_at, expires_at_ms,
+              allowed_servers_json, allowed_skills_json, allowed_workspaces_json,
+              client_ip, location, user_agent
+       FROM device_sessions
+       WHERE device_id = ? AND expires_at_ms > ?`,
+      deviceId,
+      nowMs,
+    )
+    .toArray()[0];
+  if (!existing) return null;
+
+  const nextServersJson =
+    input.allowedServers === undefined
+      ? existing.allowed_servers_json
+      : input.allowedServers === null
+        ? null
+        : JSON.stringify(input.allowedServers);
+  const nextSkillsJson =
+    input.allowedSkills === undefined
+      ? existing.allowed_skills_json
+      : input.allowedSkills === null
+        ? null
+        : JSON.stringify(input.allowedSkills);
+  const nextWorkspacesJson =
+    input.allowedWorkspaces === undefined
+      ? existing.allowed_workspaces_json
+      : input.allowedWorkspaces === null
+        ? null
+        : JSON.stringify(input.allowedWorkspaces);
+
+  sql.exec(
+    `UPDATE device_sessions
+     SET allowed_servers_json = ?,
+         allowed_skills_json = ?,
+         allowed_workspaces_json = ?
+     WHERE device_id = ?`,
+    nextServersJson,
+    nextSkillsJson,
+    nextWorkspacesJson,
+    deviceId,
+  );
+
+  return formatPublicSessionRow({
+    ...existing,
+    allowed_servers_json: nextServersJson,
+    allowed_skills_json: nextSkillsJson,
+    allowed_workspaces_json: nextWorkspacesJson,
+  });
 }
