@@ -360,7 +360,8 @@ async fn download_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> 
 
 fn create_staging_dir() -> Result<PathBuf> {
     let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).context("generate random staging directory suffix")?;
+    getrandom::fill(&mut nonce)
+        .map_err(|err| anyhow::anyhow!("generate random staging directory suffix: {err}"))?;
     let mut suffix = String::with_capacity(16);
     for b in nonce {
         suffix.push_str(&format!("{b:02x}"));
