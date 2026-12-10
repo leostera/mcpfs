@@ -99,6 +99,7 @@ mcpfs sync                                            Sync servers and update /U
 mcpfs status                                          Show mount, account, and workspaces
 mcpfs workspace ls | create | rm                      Manage workspaces
 mcpfs skill [--install]                               Print or install this agent skill
+mcpfs upgrade [--check] [--version <ver>]             Upgrade mcpfs CLI to the latest release
 mcpfs uninstall [--yes] [--keep-skills] [--all]       Unmount and remove local service, config & cache
 ```
 

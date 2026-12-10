@@ -1,6 +1,7 @@
 mod cli_daemon;
 mod cli_migrate;
 mod cli_uninstall;
+mod cli_upgrade;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,6 +23,7 @@ use cli_daemon::{
 };
 use cli_migrate::{MigrateArgs, cmd_migrate, maybe_offer_setup_migration};
 use cli_uninstall::{UninstallArgs, cmd_uninstall};
+use cli_upgrade::{UpgradeArgs, cmd_upgrade};
 use mcpfs::auth_flow::{
     CallbackHandoff, LoopbackAuthListener, McpAuthPollConfig, McpAuthPollOutcome, StdinLineReader,
     normalize_pasted_code, poll_mcp_auth_status, wait_for_auth_code,
@@ -191,6 +193,8 @@ enum Commands {
     },
     /// Unmount and remove local service, config, cache, credentials, and skills
     Uninstall(UninstallArgs),
+    /// Upgrade the mcpfs CLI to the latest release
+    Upgrade(UpgradeArgs),
     /// Manage the background mount service (start, stop, restart, status, logs)
     #[command(alias = "_daemon")]
     Daemon(Box<DaemonCmdArgs>),
@@ -293,6 +297,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Whoami => cmd_whoami().await,
         Commands::Logout { all } => cmd_logout(all).await,
         Commands::Uninstall(args) => cmd_uninstall(args).await,
+        Commands::Upgrade(args) => cmd_upgrade(args).await,
         Commands::Daemon(args) => cmd_daemon(*args).await,
         Commands::Start { mountpoint } => cmd_daemon_start(mountpoint).await,
         Commands::Stop => cmd_daemon_stop().await,

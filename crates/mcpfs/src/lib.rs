@@ -13,3 +13,4 @@ pub mod socket;
 pub mod sync_core;
 pub mod ui;
 pub mod uninstall;
+pub mod upgrade;

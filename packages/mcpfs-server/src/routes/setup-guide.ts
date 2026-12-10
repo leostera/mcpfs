@@ -129,6 +129,7 @@ Agents, Grokbot, Claude Desktop/iOS, ChatGPT), configure one single personal MCP
 - \`mcpfs workspace <ls|create|rm>\` — list, create, or remove isolated workspaces under \`/Users/Shared/mcpfs/workspace/\`
 - \`mcpfs daemon start|stop|restart|status|logs\` (or \`mcpfs start|stop|restart\`) — manage the background mount service
 - \`mcpfs logout\` — unmount and sign out
+- \`mcpfs upgrade [--check] [--version <ver>]\` — upgrade the \`mcpfs\` CLI to the latest release
 - \`mcpfs uninstall [--yes] [--keep-skills] [--all]\` — unmount and remove local service, config, and cache
 
 Source: ${REPO_URL}
