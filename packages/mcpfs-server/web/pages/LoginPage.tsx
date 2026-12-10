@@ -271,6 +271,10 @@ export function LoginPage({ search }: LoginPageProps) {
     }
   }
 
+  const showModeTabs = step === "claim_start" || step === "email";
+  const activeMode: "signin" | "claim" =
+    step === "claim_start" || (step === "email" && desiredUsername.length > 0) ? "claim" : "signin";
+
   return (
     <main className="login-wrap">
       <section className="login-card">
@@ -278,6 +282,37 @@ export function LoginPage({ search }: LoginPageProps) {
           <McpfsLogo size={26} />
           <span className="brand-name">mcpfs</span>
         </div>
+
+        {showModeTabs ? (
+          <div className="login-mode-tabs" role="tablist" aria-label="Authentication mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "signin"}
+              className={`login-mode-tab ${activeMode === "signin" ? "is-active" : ""}`}
+              onClick={() => {
+                setDesiredUsername("");
+                setAvailability({ state: "idle" });
+                setError(null);
+                setStep("email");
+              }}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "claim"}
+              className={`login-mode-tab ${activeMode === "claim" ? "is-active" : ""}`}
+              onClick={() => {
+                setError(null);
+                setStep("claim_start");
+              }}
+            >
+              Claim your username
+            </button>
+          </div>
+        ) : null}
 
         {error ? (
           <div className="alert-banner alert-error" role="alert">
@@ -312,7 +347,7 @@ export function LoginPage({ search }: LoginPageProps) {
                   className="btn-primary claim-inline-btn"
                   disabled={busy || availability.state === "unavailable"}
                 >
-                  {busy ? "Checking…" : "Claim username"}
+                  {busy ? "Checking…" : "Claim"}
                 </button>
               </div>
               {availability.state === "available" ? (
@@ -321,19 +356,6 @@ export function LoginPage({ search }: LoginPageProps) {
                 <span className="field-hint field-hint-err">{availability.message}</span>
               ) : null}
             </form>
-            <div className="login-alt">
-              <button
-                type="button"
-                className="btn-link"
-                onClick={() => {
-                  setDesiredUsername("");
-                  setError(null);
-                  setStep("email");
-                }}
-              >
-                Already have an account? Sign in
-              </button>
-            </div>
           </>
         ) : step === "email" ? (
           <>
@@ -379,20 +401,6 @@ export function LoginPage({ search }: LoginPageProps) {
                     : "Sign in with email"}
               </button>
             </form>
-            {!desiredUsername && !tenantSubdomain ? (
-              <div className="login-alt">
-                <button
-                  type="button"
-                  className="btn-link"
-                  onClick={() => {
-                    setError(null);
-                    setStep("claim_start");
-                  }}
-                >
-                  New to mcpfs? Claim a username
-                </button>
-              </div>
-            ) : null}
           </>
         ) : step === "waitlisted" ? (
           <>
