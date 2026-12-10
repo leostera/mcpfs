@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use console::style;
 
 use mcpfs::config::{
     CliConfig, DaemonInstanceHolder, DaemonInstanceLock, DaemonLifecycleLock, DaemonRecord,
@@ -307,30 +308,45 @@ pub(crate) async fn cmd_daemon_restart(mountpoint: Option<PathBuf>) -> Result<()
     Ok(())
 }
 
+fn print_kv(label: &str, value: impl std::fmt::Display) {
+    println!("{} {}", style(format!("{label:<11}")).dim(), value);
+}
+
+fn print_account_lines(user: &str, account_url: Option<&str>, worker_url: &str) {
+    if let Some(url) = account_url {
+        print_kv(
+            "account:",
+            format!("{} {}", style(user).bold(), style(format!("({url})")).dim()),
+        );
+    } else {
+        print_kv("account:", style(user).bold());
+        print_kv("server:", style(worker_url).dim());
+    }
+}
+
 pub(crate) async fn cmd_status() -> Result<()> {
     let cfg = load_config().ok();
     let sock_path = default_socket_path()?;
     if let Ok(st) = SocketClient::new(sock_path).status().await {
-        println!("status:     mounted");
+        print_kv("status:", style("mounted").green().bold());
         let user = st
             .user_id
             .as_deref()
             .or_else(|| cfg.as_ref().and_then(|c| c.user_id.as_deref()))
             .unwrap_or("-");
-        if let Some(account_url) = cfg.as_ref().and_then(|c| c.account_url.as_deref()) {
-            println!("account:    {user} ({account_url})");
-        } else {
-            println!("account:    {user}");
-            println!("server:     {}", st.worker_url);
-        }
+        print_account_lines(
+            user,
+            cfg.as_ref().and_then(|c| c.account_url.as_deref()),
+            &st.worker_url,
+        );
         if let Some(cfg_ref) = &cfg {
-            println!("dashboard:  {}", dashboard_url_for_config(cfg_ref));
+            print_kv("dashboard:", style(dashboard_url_for_config(cfg_ref)).cyan());
         }
-        println!("mount:      {}", st.mount_point);
+        print_kv("mount:", style(&st.mount_point).yellow());
         if st.workspaces.is_empty() {
-            println!("workspaces: (none)");
+            print_kv("workspaces:", style("(none)").dim());
         } else {
-            println!("workspaces: {}", st.workspaces.join(", "));
+            print_kv("workspaces:", st.workspaces.join(", "));
         }
         return Ok(());
     }
@@ -338,31 +354,36 @@ pub(crate) async fn cmd_status() -> Result<()> {
     if let Ok(rec) = load_daemon_record()
         && is_daemon_alive(&rec)
     {
-        println!("status:     starting");
-        println!("mount:      {}", rec.mount_point);
+        print_kv("status:", style("starting").yellow().bold());
+        print_kv("mount:", style(&rec.mount_point).yellow());
         return Ok(());
     }
 
     match cfg {
         Some(cfg) => {
-            println!("status:     not mounted");
+            print_kv("status:", style("not mounted").yellow().bold());
             let user = cfg.user_id.as_deref().unwrap_or("-");
-            if let Some(account_url) = &cfg.account_url {
-                println!("account:    {user} ({account_url})");
-            } else {
-                println!("account:    {user}");
-                println!("server:     {}", cfg.worker_url);
-            }
-            println!("dashboard:  {}", dashboard_url_for_config(&cfg));
-            println!(
-                "mount:      {}",
-                cfg.mount_point.as_deref().unwrap_or("(default)")
+            print_account_lines(user, cfg.account_url.as_deref(), &cfg.worker_url);
+            print_kv("dashboard:", style(dashboard_url_for_config(&cfg)).cyan());
+            print_kv(
+                "mount:",
+                style(cfg.mount_point.as_deref().unwrap_or("(default)")).yellow(),
             );
-            println!("Run `mcpfs start` to mount your folder.");
+            println!(
+                "{} {} {}",
+                style("Run").dim(),
+                style("`mcpfs start`").cyan(),
+                style("to mount your folder.").dim(),
+            );
         }
         None => {
-            println!("status:     not set up");
-            println!("Run `mcpfs setup` to sign in and mount your tools.");
+            print_kv("status:", style("not set up").dim());
+            println!(
+                "{} {} {}",
+                style("Run").dim(),
+                style("`mcpfs setup`").cyan(),
+                style("to sign in and mount your tools.").dim(),
+            );
         }
     }
     Ok(())

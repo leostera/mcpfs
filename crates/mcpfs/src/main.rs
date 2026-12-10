@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use console::style;
 use url::Url;
 
 use cli_daemon::{
@@ -1600,25 +1601,34 @@ async fn cmd_list() -> Result<()> {
     }
     for srv in &res.servers {
         let tag = if srv.needs_sign_in() {
-            " [sign-in required]"
+            format!(" {}", style("[sign-in required]").yellow())
         } else if srv.is_error() {
-            " [error]"
+            format!(" {}", style("[error]").red())
         } else if srv.has_headers {
-            " [auth]"
+            format!(" {}", style("[auth]").cyan())
         } else {
-            ""
+            String::new()
         };
-        println!("{:<16} {}{}", srv.name, srv.url, tag);
+        println!(
+            "{} {}{}",
+            style(format!("{:<16}", srv.name)).bold(),
+            style(&srv.url).dim(),
+            tag
+        );
         if srv.needs_sign_in()
             && let Some(raw_url) = srv.clean_sign_in_url()
         {
             let resolved = resolve_server_url(ServerOrigin(&cfg.worker_url), raw_url);
-            println!("  sign in: {resolved}");
+            println!("  {} {}", style("sign in:").dim(), style(resolved).cyan());
         }
         if (srv.is_error() || srv.needs_sign_in())
             && let Some(err) = srv.clean_last_error()
         {
-            println!("  error: {}", redact_url_credentials(err));
+            println!(
+                "  {} {}",
+                style("error:").red(),
+                redact_url_credentials(err)
+            );
         }
     }
     Ok(())
@@ -1730,13 +1740,18 @@ async fn cmd_whoami() -> Result<()> {
         .whoami()
         .await?;
     if let Some(account_url) = &cfg.account_url {
-        println!("account: {} ({})", who.user_id, account_url);
+        println!(
+            "{} {} {}",
+            style("account:").dim(),
+            style(&who.user_id).bold(),
+            style(format!("({account_url})")).dim()
+        );
     } else {
-        println!("account: {}", who.user_id);
-        println!("server:  {}", cfg.worker_url);
+        println!("{} {}", style("account:").dim(), style(&who.user_id).bold());
+        println!("{}  {}", style("server:").dim(), style(&cfg.worker_url).dim());
     }
     if let Some(dev_name) = &cfg.device_name {
-        println!("device:  {dev_name}");
+        println!("{}  {}", style("device:").dim(), dev_name);
     }
     Ok(())
 }
