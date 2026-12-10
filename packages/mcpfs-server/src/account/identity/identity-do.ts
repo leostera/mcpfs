@@ -23,6 +23,7 @@ import {
   computeNextPruneAlarmTime,
 } from "../../sync-lock.js";
 import { HttpError, type McpfsDurableEnv } from "../../types.js";
+import { eraseAllSqlRowsPreservingSchema } from "./privacy-data.js";
 
 const ZERO_HASH_HEX = "0".repeat(64);
 
@@ -475,7 +476,9 @@ export class Identity extends DurableObject<McpfsDurableEnv> {
     return this.authLock.runExclusive(async () => {
       try {
         await this.ctx.storage.deleteAlarm();
-        await this.ctx.storage.deleteAll();
+        this.ctx.storage.transactionSync(() => {
+          eraseAllSqlRowsPreservingSchema(this.ctx.storage.sql);
+        });
         return { ok: true, value: { deleted: true } };
       } catch (err) {
         return toDoError(err);

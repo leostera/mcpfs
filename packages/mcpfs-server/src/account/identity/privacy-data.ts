@@ -8,6 +8,7 @@
 
 import { updateDeviceSessionScopeInSql } from "../../auth.js";
 import { deleteArtifactsRepo } from "../../artifacts-sync.js";
+import { getDoReadTokenCache } from "../../projection/artifacts-cache.js";
 import type { AsyncMutex } from "../../sync-lock.js";
 import {
   HttpError,
@@ -329,6 +330,27 @@ export type AccountLifecycleActionResult =
   | { readonly type: "delete_account"; readonly result: DeleteAccountResult }
   | { readonly type: "update_session_scope"; readonly session: PublicSessionInfo };
 
+/**
+ * Erases every row from all user and operational SQLite tables while preserving
+ * table schemas and migration history (`durability_migrations`), so a warm
+ * Durable Object never crashes with `SQLITE_ERROR: no such table` on subsequent
+ * requests after deletion (e.g., stale bearer tokens cleanly get 401 and a
+ * re-registered email/username starts cleanly).
+ */
+export function eraseAllSqlRowsPreservingSchema(sql: SqlStorage): void {
+  const tables = sql
+    .exec<{ [key: string]: SqlStorageValue; name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+    )
+    .toArray();
+  for (const { name } of tables) {
+    if (name === "durability_migrations" || name.endsWith("_migrations")) {
+      continue;
+    }
+    sql.exec(`DELETE FROM "${name.replaceAll('"', '""')}"`);
+  }
+}
+
 export async function deleteAccountFromDurableObject(params: {
   readonly ctx: DurableObjectState;
   readonly artifacts: McpfsDurableEnv["ARTIFACTS"];
@@ -342,9 +364,12 @@ export async function deleteAccountFromDurableObject(params: {
       // Best-effort socket shutdown.
     }
   }
+  getDoReadTokenCache(params.ctx).clear();
   const reposDeleted = await deleteReposBestEffort(params.artifacts, targets.repoNames);
   await params.ctx.storage.deleteAlarm();
-  await params.ctx.storage.deleteAll();
+  params.ctx.storage.transactionSync(() => {
+    eraseAllSqlRowsPreservingSchema(params.ctx.storage.sql);
+  });
   return {
     deleted: true,
     username: params.username,

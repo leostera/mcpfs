@@ -433,6 +433,19 @@ export class RepoReadTokenCache {
     this.entries.delete(repoName);
     this.inflight.delete(repoName);
   }
+
+  clear(): void {
+    const allKeys = new Set<string>([
+      ...this.entries.keys(),
+      ...this.inflight.keys(),
+      ...this.generations.keys(),
+    ]);
+    for (const key of allKeys) {
+      this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+    }
+    this.entries.clear();
+    this.inflight.clear();
+  }
 }
 
 const doTokenCaches = new WeakMap<object, RepoReadTokenCache>();

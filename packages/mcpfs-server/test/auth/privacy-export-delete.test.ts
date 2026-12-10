@@ -14,9 +14,11 @@ import {
 } from "../../src/account/identity/ownership.js";
 import {
   collectAccountCleanupTargetsFromSql,
+  deleteAccountFromDurableObject,
   exportAccountDataFromSql,
 } from "../../src/account/identity/privacy-data.js";
 import { ensureAccountSchema, type SqlExecLike } from "../../src/account/store.js";
+import { getDoReadTokenCache } from "../../src/projection/artifacts-cache.js";
 import { handleWorkerRequest } from "../../src/index.js";
 import type { AccountStub } from "../../src/routes/context.js";
 import { generateDeviceToken } from "../../src/secrets.js";
@@ -320,5 +322,86 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
     expect(serializedAnalytics).toContain("account_delete");
     expect(serializedAnalytics).not.toContain("ada@example.com");
     expect(serializedAnalytics).not.toContain("ada");
+  });
+
+  it("deleteAccountFromDurableObject wipes all user rows and read-token cache while keeping warm-DO SQLite schema intact", async () => {
+    const sql = createAccountSql();
+    sql.exec("CREATE TABLE durability_migrations (id INTEGER PRIMARY KEY, name TEXT)");
+    sql.exec("INSERT INTO durability_migrations (name) VALUES ('init_v1')");
+    executeAccountOwnershipAction(sql, {
+      type: "claim",
+      email: "ada@example.com",
+      createdAt: "2026-04-01T00:00:00Z",
+    });
+    sql.exec(
+      `INSERT INTO account_meta (id, user_id, user_slug, servers_repo, skills_repo, config_version, next_oauth_generation, created_at)
+       VALUES (1, 'ada', 'u-ada', 'u-ada-servers', 'u-ada-skills', 1, 0, '2026-04-01T00:00:00Z')`,
+    );
+    sql.exec(
+      `INSERT INTO device_sessions (device_id, device_name, token_hash, created_at, expires_at_ms, kind)
+       VALUES ('dev-1', 'MacBook', 'hash123', '2026-04-02T00:00:00Z', 1900000000000, 'cli')`,
+    );
+    sql.exec(
+      `INSERT INTO repo_summaries (repo_name, head_oid, last_commit_json, file_count, updated_at_ms)
+       VALUES ('u-ada-skills', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, 2, 1743552000000)`,
+    );
+
+    const deletedRepos: string[] = [];
+    let alarmDeleted = false;
+    const fakeCtx = {
+      storage: {
+        sql,
+        deleteAlarm: async () => {
+          alarmDeleted = true;
+        },
+        transactionSync: <T,>(fn: () => T) => fn(),
+      },
+      getWebSockets: () => [],
+    } as unknown as DurableObjectState;
+
+    // Populate in-memory DO read-token cache before deletion.
+    const tokenCache = getDoReadTokenCache(fakeCtx);
+    await tokenCache.getOrMint("u-ada-skills", async () => ({
+      remote: "https://example.invalid/u-ada-skills.git",
+      token: "old-secret-read-token",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }));
+
+    const res = await deleteAccountFromDurableObject({
+      ctx: fakeCtx,
+      artifacts: {
+        delete: async (name: string) => {
+          deletedRepos.push(name);
+          return true;
+        },
+      } as unknown as Artifacts,
+      username: "ada",
+    });
+
+    expect(res.deleted).toBe(true);
+    expect(res.reposDeleted).toBe(2);
+    expect(alarmDeleted).toBe(true);
+    expect(deletedRepos.sort()).toEqual(["u-ada-servers", "u-ada-skills"]);
+
+    // Tables MUST still exist on the warm DO (zero rows, no SQLITE_ERROR: no such table)!
+    expect(sql.exec("SELECT * FROM account_meta").toArray()).toEqual([]);
+    expect(sql.exec("SELECT * FROM device_sessions").toArray()).toEqual([]);
+    expect(sql.exec("SELECT * FROM repo_summaries").toArray()).toEqual([]);
+    expect(sql.exec("SELECT * FROM account_owner").toArray()).toEqual([]);
+    // Durability migration markers MUST survive!
+    expect(sql.exec("SELECT name FROM durability_migrations").toArray()).toEqual([{ name: "init_v1" }]);
+
+    // In-memory read-token cache MUST be cleared (subsequent mint runs fresh, never serves old token).
+    let freshMints = 0;
+    const fresh = await tokenCache.getOrMint("u-ada-skills", async () => {
+      freshMints += 1;
+      return {
+        remote: "https://example.invalid/u-ada-skills.git",
+        token: "new-token-after-delete",
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      };
+    });
+    expect(freshMints).toBe(1);
+    expect(fresh.token).toBe("new-token-after-delete");
   });
 });
