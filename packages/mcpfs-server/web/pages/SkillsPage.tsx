@@ -16,7 +16,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
   apiRequest,
@@ -228,14 +228,19 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     void loadSkills();
   }, [loadSkills]);
 
+  const skillsCommitRef = useRef<string | null>(null);
+  skillsCommitRef.current = data?.commit ?? null;
+
   const loadFile = useCallback(
     async (path: string) => {
       setFileLoading(true);
       setEditorError(null);
       try {
+        const latestCommit = skillsCommitRef.current;
+        const commitQuery = latestCommit ? `&commit=${encodeURIComponent(latestCommit)}` : "";
         const res = await apiRequest<RepoFileReadResponse>(
           "GET",
-          `/api/skills/file?path=${encodeURIComponent(path)}`,
+          `/api/skills/file?path=${encodeURIComponent(path)}${commitQuery}`,
         );
         setActiveFile(res);
       } catch (err) {

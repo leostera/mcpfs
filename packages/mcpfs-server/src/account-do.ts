@@ -174,6 +174,11 @@ import {
 } from "./mcp-oauth.js";
 import { formatToolSignature, projectCodeMode } from "./projection/projector.js";
 import {
+  buildDoArtifactsCacheContext,
+  deleteRepoSummaryFromSql,
+  getDoReadTokenCache,
+} from "./projection/artifacts-cache.js";
+import {
   assertNoSecretsInProjectedFiles,
   collectRedactionPatterns,
   computeUserSlug,
@@ -209,6 +214,7 @@ import {
   type BootstrapPayload,
   type DeviceSessionLogin,
   type DiscoveredServer,
+  type ListWorkspacesOptions,
   type McpToolCallResult,
   type OAuthClientInput,
   type OAuthFlowStatusResponse,
@@ -1489,29 +1495,28 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     return this.runtime.ops.syncServers.getResult(opId);
   }
 
-  async listWorkspaces(userId: string): Promise<DoResult<WorkspaceRepoInfo[]>> {
+  async listWorkspaces(
+    userId: string,
+    options?: ListWorkspacesOptions,
+  ): Promise<DoResult<WorkspaceRepoInfo[]>> {
     return captureDoResult(async () => {
       await ensureAccountMetaRow(this.ctx.storage.sql, userId);
       const rows = readWorkspaceRows(this.ctx.storage.sql);
-      const mintedRows = await Promise.all(
-        rows.map(async (row): Promise<WorkspaceRepoInfo> => {
-          const minted = await mintRepoToken(
-            this.env.ARTIFACTS,
-            row.repo,
-            "write",
-            ARTIFACTS_TOKEN_TTL_SECONDS,
-          );
-          return {
-            name: row.name,
-            repo: row.repo,
-            remote: minted.remote,
-            token: minted.token,
-            expiresAt: minted.expiresAt,
-            createdAt: row.created_at,
-          };
-        }),
-      );
-      return enrichWorkspacesWithSummaries(mintedRows);
+      const includeTokens = options?.includeTokens ?? true;
+      const includeSummaries = options?.includeSummaries ?? true;
+      const wsRows: WorkspaceRepoInfo[] = includeTokens
+        ? await Promise.all(
+            rows.map(async (row): Promise<WorkspaceRepoInfo> => {
+              const minted = await mintRepoToken(this.env.ARTIFACTS, row.repo, "write", ARTIFACTS_TOKEN_TTL_SECONDS);
+              return { name: row.name, repo: row.repo, remote: minted.remote, token: minted.token, expiresAt: minted.expiresAt, createdAt: row.created_at };
+            }),
+          )
+        : rows.map((row): WorkspaceRepoInfo => ({ name: row.name, repo: row.repo, remote: row.remote, token: "", expiresAt: "", createdAt: row.created_at }));
+      if (!includeSummaries) return wsRows;
+      return enrichWorkspacesWithSummaries(wsRows, {
+        artifacts: this.env.ARTIFACTS,
+        cache: buildDoArtifactsCacheContext(this.ctx),
+      });
     });
   }
 
@@ -1537,21 +1542,15 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
   async deleteWorkspace(rawName: string): Promise<DoResult<{ deleted: true }>> {
     return captureDoResult(async () => {
-      const { name } = await deleteWorkspaceRepo({
-        sql: this.ctx.storage.sql,
-        artifacts: this.env.ARTIFACTS,
-        rawName,
-      });
+      const { name, repo } = await deleteWorkspaceRepo({ sql: this.ctx.storage.sql, artifacts: this.env.ARTIFACTS, rawName });
+      getDoReadTokenCache(this.ctx).invalidate(repo);
+      deleteRepoSummaryFromSql(this.ctx.storage.sql, repo);
       emitAccountEventNow(this.ctx, { type: "workspace.changed", topic: "workspaces", at: new Date().toISOString(), workspace: name, effect: "deleted" });
       return { deleted: true as const };
     });
   }
 
-  async repoFiles(
-    userId: string,
-    action: RepoFileAction,
-    selfOrigin: string,
-  ): Promise<DoResult<RepoFileActionResult>> {
+  async repoFiles(userId: string, action: RepoFileAction, selfOrigin: string): Promise<DoResult<RepoFileActionResult>> {
     const res = await captureDoResult(() =>
       executeAccountRepoFileAction({
         storage: this.ctx.storage,
@@ -1561,11 +1560,10 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         userId,
         action,
         selfOrigin,
+        cache: buildDoArtifactsCacheContext(this.ctx, selfOrigin),
       }),
     );
-    if (res.ok) {
-      emitResourceFileEvents(this.ctx, action, res.value);
-    }
+    if (res.ok) emitResourceFileEvents(this.ctx, action, res.value);
     return res;
   }
 

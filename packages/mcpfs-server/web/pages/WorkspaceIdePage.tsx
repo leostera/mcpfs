@@ -19,7 +19,7 @@ import {
   SearchIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
   apiRequest,
@@ -80,6 +80,8 @@ export function WorkspaceIdePage({
   onNotify,
 }: WorkspaceIdePageProps) {
   const [tree, setTree] = useState<WorkspaceTreeResponse | null>(null);
+  const treeCommitRef = useRef<string | null>(null);
+  treeCommitRef.current = tree?.commit ?? null;
   const [treeLoading, setTreeLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
 
@@ -128,9 +130,12 @@ export function WorkspaceIdePage({
       if (alreadyLoaded) return;
 
       try {
+        const latestCommit = treeCommitRef.current;
+        const commitQuery =
+          !forceReload && latestCommit ? `&commit=${encodeURIComponent(latestCommit)}` : "";
         const res = await apiRequest<RepoFileReadResponse>(
           "GET",
-          `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}`,
+          `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}${commitQuery}`,
         );
         const text = res.content ?? "";
         setBuffers((prev) => ({

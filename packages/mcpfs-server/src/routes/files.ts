@@ -1,9 +1,11 @@
 import { Hono } from "hono";
 import {
+  isSessionScoped,
   isSkillAllowed,
   isSkillPathAllowed,
   isWorkspaceAllowed,
 } from "../auth.js";
+import { normalizeCommitHint } from "../projection/artifacts-cache.js";
 import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
@@ -48,6 +50,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
     const relPath = requireQueryPath(url);
+    const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
     if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {
       throw new HttpError(
         403,
@@ -58,7 +61,11 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     }
     return Response.json(
       unwrapDoResult(
-        await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "read", path: relPath }, url.origin),
+        await auth.stub.repoFiles(
+          auth.userId,
+          { scope: "skills", op: "read", path: relPath, ...(commitHint ? { commitHint } : {}) },
+          url.origin,
+        ),
       ),
     );
   });
@@ -103,17 +110,18 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
-    const allWorkspaces = unwrapDoResult(await auth.stub.listWorkspaces(auth.userId));
+    const redactTokens = auth.authMode === "web-cookie" || isSessionScoped(auth);
+    const allWorkspaces = unwrapDoResult(
+      await auth.stub.listWorkspaces(auth.userId, {
+        includeTokens: !redactTokens,
+        includeSummaries: true,
+      }),
+    );
     const workspaces =
       auth.allowedWorkspaces !== undefined
         ? allWorkspaces.filter((ws) => isWorkspaceAllowed(auth.allowedWorkspaces, ws.name))
         : allWorkspaces;
-    if (
-      auth.authMode === "web-cookie" ||
-      auth.allowedServers !== undefined ||
-      auth.allowedSkills !== undefined ||
-      auth.allowedWorkspaces !== undefined
-    ) {
+    if (redactTokens) {
       return Response.json({
         workspaces: workspaces.map((ws) => ({
           name: ws.name,
@@ -202,11 +210,18 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
       );
     }
     const relPath = requireQueryPath(url);
+    const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
     return Response.json(
       unwrapDoResult(
         await auth.stub.repoFiles(
           auth.userId,
-          { scope: "workspace", workspace: wsName, op: "read", path: relPath },
+          {
+            scope: "workspace",
+            workspace: wsName,
+            op: "read",
+            path: relPath,
+            ...(commitHint ? { commitHint } : {}),
+          },
           url.origin,
         ),
       ),

@@ -1,6 +1,20 @@
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { mintRepoToken } from "../artifacts-sync.js";
+import {
+  isValidCommitOid,
+  prewarmCachedRepoFiles,
+  readCachedRepoFile,
+  readCachedRepoSummary,
+  readCachedSkillsList,
+  readCachedWorkspaceTree,
+  writeCachedRepoFile,
+  writeCachedRepoSummary,
+  writeCachedSkillsList,
+  writeCachedWorkspaceTree,
+  type ArtifactsCacheContext,
+  type RepoSummaryRecord,
+} from "../projection/artifacts-cache.js";
 import { MemoryFS } from "../projection/memory-fs.js";
 import type { AsyncMutex } from "../sync-lock.js";
 import {
@@ -328,6 +342,96 @@ function isNonFastForwardError(err: unknown): boolean {
   );
 }
 
+function isAuthHttpError(err: unknown): boolean {
+  const msg = formatGitError(err);
+  return /\b(?:401|403)\b|unauthorized|forbidden|authentication/i.test(msg);
+}
+
+interface ResolvedRepoHead {
+  readonly remote: string;
+  readonly auth: () => { username: string; password: string };
+  readonly headOid: string | null;
+}
+
+async function resolveReadAccess(
+  artifacts: Artifacts,
+  repoName: string,
+  cache?: ArtifactsCacheContext,
+): Promise<{ readonly remote: string; readonly token: string; readonly fromCache: boolean }> {
+  if (cache?.readTokens) {
+    const entry = await cache.readTokens.getOrMint(repoName, () =>
+      mintRepoToken(artifacts, repoName, "read", 3600),
+    );
+    return { remote: entry.remote, token: entry.token, fromCache: true };
+  }
+  const minted = await mintRepoToken(artifacts, repoName, "read", 600);
+  return { remote: minted.remote, token: minted.token, fromCache: false };
+}
+
+async function fetchMainHeadOid(
+  remote: string,
+  auth: () => { username: string; password: string },
+): Promise<string | null> {
+  const refs = await git.listServerRefs({
+    http,
+    url: remote,
+    prefix: "refs/heads/main",
+    onAuth: auth,
+  });
+  const mainRef = refs.find((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
+  return mainRef?.oid ?? null;
+}
+
+async function resolveReadHead(
+  artifacts: Artifacts,
+  repoName: string,
+  cache?: ArtifactsCacheContext,
+): Promise<ResolvedRepoHead> {
+  const access = await resolveReadAccess(artifacts, repoName, cache);
+  const auth = () => ({ username: "x", password: access.token });
+  try {
+    const headOid = await fetchMainHeadOid(access.remote, auth);
+    return { remote: access.remote, auth, headOid };
+  } catch (err) {
+    if (access.fromCache && cache?.readTokens && isAuthHttpError(err)) {
+      cache.readTokens.invalidate(repoName);
+      const fresh = await resolveReadAccess(artifacts, repoName, cache);
+      const freshAuth = () => ({ username: "x", password: fresh.token });
+      const headOid = await fetchMainHeadOid(fresh.remote, freshAuth);
+      return { remote: fresh.remote, auth: freshAuth, headOid };
+    }
+    throw err;
+  }
+}
+
+async function cloneFromResolvedHead(params: {
+  readonly resolved: ResolvedRepoHead;
+  readonly depth?: number;
+}): Promise<{
+  readonly fs: MemoryFS;
+  readonly dir: string;
+  readonly headCommit: string | null;
+}> {
+  const fs = new MemoryFS();
+  const dir = "/repo";
+  if (!params.resolved.headOid) {
+    await git.init({ fs, dir, defaultBranch: "main" });
+    return { fs, dir, headCommit: null };
+  }
+  await git.clone({
+    fs,
+    http,
+    dir,
+    url: params.resolved.remote,
+    ref: "main",
+    singleBranch: true,
+    ...(params.depth !== undefined ? { depth: params.depth } : {}),
+    onAuth: params.resolved.auth,
+  });
+  const headCommit = await git.resolveRef({ fs, dir, ref: "HEAD" });
+  return { fs, dir, headCommit };
+}
+
 async function cloneMainIntoMemory(params: {
   artifacts: Artifacts;
   repoName: string;
@@ -345,14 +449,8 @@ async function cloneMainIntoMemory(params: {
   const fs = new MemoryFS();
   const dir = "/repo";
 
-  const refs = await git.listServerRefs({
-    http,
-    url: minted.remote,
-    prefix: "refs/heads/main",
-    onAuth: auth,
-  });
-  const hasMain = refs.some((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
-  if (!hasMain) {
+  const headOid = await fetchMainHeadOid(minted.remote, auth);
+  if (!headOid) {
     await git.init({ fs, dir, defaultBranch: "main" });
     return { fs, dir, remote: minted.remote, auth, headCommit: null };
   }
@@ -371,34 +469,37 @@ async function cloneMainIntoMemory(params: {
   return { fs, dir, remote: minted.remote, auth, headCommit };
 }
 
-async function readWorkspaceRepoSummaryFromMinted(
-  remote: string,
-  token: string,
-): Promise<{ readonly lastCommit: WorkspaceLastCommit | null; readonly fileCount: number }> {
+function countNonPlaceholderFiles(fs: MemoryFS, dir: string): number {
+  return fs.listWorkingFiles(dir).filter((relPath) => relPath !== ".gitkeep").length;
+}
+
+async function readWorkspaceRepoSummaryCached(params: {
+  readonly ws: WorkspaceRepoInfo;
+  readonly artifacts?: Artifacts;
+  readonly cache?: ArtifactsCacheContext;
+}): Promise<RepoSummaryRecord> {
   try {
-    const auth = () => ({ username: "x", password: token });
-    const fs = new MemoryFS();
-    const dir = "/repo";
-    const refs = await git.listServerRefs({
-      http,
-      url: remote,
-      prefix: "refs/heads/main",
-      onAuth: auth,
-    });
-    const hasMain = refs.some((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
-    if (!hasMain) {
+    let resolved: ResolvedRepoHead;
+    if (params.ws.token) {
+      const auth = () => ({ username: "x", password: params.ws.token });
+      const headOid = await fetchMainHeadOid(params.ws.remote, auth);
+      resolved = { remote: params.ws.remote, auth, headOid };
+    } else if (params.artifacts) {
+      resolved = await resolveReadHead(params.artifacts, params.ws.repo, params.cache);
+    } else {
       return { lastCommit: null, fileCount: 0 };
     }
-    await git.clone({
-      fs,
-      http,
-      dir,
-      url: remote,
-      ref: "main",
-      singleBranch: true,
-      depth: 1,
-      onAuth: auth,
-    });
+
+    if (!resolved.headOid) {
+      return { lastCommit: null, fileCount: 0 };
+    }
+
+    const cached = await readCachedRepoSummary(params.cache, params.ws.repo, resolved.headOid);
+    if (cached) {
+      return cached;
+    }
+
+    const { fs, dir, headCommit } = await cloneFromResolvedHead({ resolved, depth: 1 });
     const headEntries = await git.log({ fs, dir, ref: "HEAD", depth: 1 });
     const head = headEntries[0];
     const lastCommit: WorkspaceLastCommit | null = head
@@ -408,10 +509,13 @@ async function readWorkspaceRepoSummaryFromMinted(
           timestamp: head.commit.author.timestamp * 1000,
         }
       : null;
-    const fileCount = fs
-      .listWorkingFiles(dir)
-      .filter((relPath) => relPath !== ".gitkeep").length;
-    return { lastCommit, fileCount };
+    const summary: RepoSummaryRecord = {
+      lastCommit,
+      fileCount: countNonPlaceholderFiles(fs, dir),
+    };
+    const commitToCache = headCommit ?? resolved.headOid;
+    writeCachedRepoSummary(params.cache, params.ws.repo, commitToCache, summary);
+    return summary;
   } catch {
     return { lastCommit: null, fileCount: 0 };
   }
@@ -421,6 +525,10 @@ const WORKSPACE_SUMMARY_CONCURRENCY = 4;
 
 export async function enrichWorkspacesWithSummaries(
   workspaces: readonly WorkspaceRepoInfo[],
+  options?: {
+    readonly artifacts?: Artifacts;
+    readonly cache?: ArtifactsCacheContext;
+  },
 ): Promise<WorkspaceRepoInfo[]> {
   if (workspaces.length === 0) return [];
   const results: WorkspaceRepoInfo[] = new Array(workspaces.length);
@@ -431,7 +539,11 @@ export async function enrichWorkspacesWithSummaries(
     if (idx >= workspaces.length) return;
     const ws = workspaces[idx];
     if (ws) {
-      const summary = await readWorkspaceRepoSummaryFromMinted(ws.remote, ws.token);
+      const summary = await readWorkspaceRepoSummaryCached({
+        ws,
+        ...(options?.artifacts ? { artifacts: options.artifacts } : {}),
+        ...(options?.cache ? { cache: options.cache } : {}),
+      });
       results[idx] = {
         ...ws,
         lastCommit: summary.lastCommit,
@@ -515,14 +627,77 @@ async function extractSkillsFromCheckout(
   return summaries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
+async function buildRepoFileReadResult(params: {
+  readonly relPath: string;
+  readonly bytes: Uint8Array;
+  readonly sha256?: string;
+  readonly headCommit: string | null;
+  readonly lastModified?: string;
+}): Promise<RepoFileReadResult> {
+  const sha256 = params.sha256 ?? (await sha256HexBytes(params.bytes));
+  const binary = isBinaryBytes(params.bytes) || params.bytes.byteLength > MAX_TEXT_FILE_BYTES;
+  const blobBase64 =
+    binary && params.bytes.byteLength <= MAX_BINARY_READ_BYTES
+      ? encodeBase64(params.bytes)
+      : undefined;
+  return {
+    path: params.relPath,
+    size: params.bytes.byteLength,
+    isBinary: binary,
+    content: binary ? null : strictDecoder.decode(params.bytes),
+    ...(blobBase64 !== undefined ? { blobBase64 } : {}),
+    sha256,
+    ...(params.lastModified !== undefined ? { lastModified: params.lastModified } : {}),
+    commit: params.headCommit,
+  };
+}
+
+async function prewarmCheckoutFilesToCache(params: {
+  readonly cache?: ArtifactsCacheContext;
+  readonly repoName: string;
+  readonly headCommit: string | null;
+  readonly fs: MemoryFS;
+  readonly dir: string;
+  readonly files: readonly RepoFileEntry[];
+  readonly lastModified?: string;
+}): Promise<void> {
+  if (!params.cache?.edgeCache || !params.headCommit) return;
+  const headCommit = params.headCommit;
+  const candidates = params.files
+    .filter((entry) => entry.path !== ".gitkeep" && entry.size <= 256 * 1024)
+    .slice(0, 64);
+  const settled = await Promise.all(
+    candidates.map(async (entry): Promise<RepoFileReadResult | null> => {
+      try {
+        const bytes = await readBinaryFile(params.fs, `${params.dir}/${entry.path}`);
+        return await buildRepoFileReadResult({
+          relPath: entry.path,
+          bytes,
+          sha256: entry.sha256,
+          headCommit,
+          ...(params.lastModified ? { lastModified: params.lastModified } : {}),
+        });
+      } catch {
+        return null;
+      }
+    }),
+  );
+  const readResults = settled.filter((item): item is RepoFileReadResult => item !== null);
+  prewarmCachedRepoFiles(params.cache, params.repoName, headCommit, readResults);
+}
+
 export async function listSkillsRepo(
   artifacts: Artifacts,
   repoName: string,
+  cache?: ArtifactsCacheContext,
 ): Promise<SkillsListResult> {
-  const { fs, dir, headCommit } = await cloneMainIntoMemory({
-    artifacts,
-    repoName,
-    scope: "read",
+  const resolved = await resolveReadHead(artifacts, repoName, cache);
+  if (resolved.headOid) {
+    const cached = await readCachedSkillsList(cache, repoName, resolved.headOid);
+    if (cached) return cached;
+  }
+  const { fs, dir, headCommit } = await cloneFromResolvedHead({
+    resolved,
     depth: MAX_COMMIT_LOG,
   });
   const [files, commits] = await Promise.all([
@@ -530,76 +705,121 @@ export async function listSkillsRepo(
     readRecentCommits(fs, dir, headCommit),
   ]);
   const skills = await extractSkillsFromCheckout(fs, dir, files);
-  return {
+  const result: SkillsListResult = {
     repo: repoName,
     commit: headCommit,
     skills,
     files,
     commits,
   };
+  if (headCommit) {
+    writeCachedSkillsList(cache, repoName, headCommit, result);
+    const lastModified =
+      commits[0]?.timestamp !== undefined ? new Date(commits[0].timestamp).toISOString() : undefined;
+    await prewarmCheckoutFilesToCache({
+      ...(cache ? { cache } : {}),
+      repoName,
+      headCommit,
+      fs,
+      dir,
+      files,
+      ...(lastModified ? { lastModified } : {}),
+    });
+  }
+  return result;
 }
 
 export async function listWorkspaceRepoTree(
   artifacts: Artifacts,
   workspace: string,
   repoName: string,
+  cache?: ArtifactsCacheContext,
 ): Promise<WorkspaceTreeResult> {
-  const { fs, dir, headCommit } = await cloneMainIntoMemory({
-    artifacts,
-    repoName,
-    scope: "read",
+  const resolved = await resolveReadHead(artifacts, repoName, cache);
+  if (resolved.headOid) {
+    const cached = await readCachedWorkspaceTree(cache, repoName, resolved.headOid);
+    if (cached) return cached;
+  }
+  const { fs, dir, headCommit } = await cloneFromResolvedHead({
+    resolved,
     depth: MAX_COMMIT_LOG,
   });
   const [files, commits] = await Promise.all([
     collectFileEntries(fs, dir),
     readRecentCommits(fs, dir, headCommit),
   ]);
-  return {
+  const result: WorkspaceTreeResult = {
     workspace,
     repo: repoName,
     commit: headCommit,
     files,
     commits,
   };
+  if (headCommit) {
+    writeCachedWorkspaceTree(cache, repoName, headCommit, result);
+    const headEntry = commits[0];
+    writeCachedRepoSummary(cache, repoName, headCommit, {
+      lastCommit: headEntry
+        ? { oid: headEntry.oid, message: headEntry.message, timestamp: headEntry.timestamp }
+        : null,
+      fileCount: files.filter((f) => f.path !== ".gitkeep").length,
+    });
+    const lastModified =
+      headEntry?.timestamp !== undefined ? new Date(headEntry.timestamp).toISOString() : undefined;
+    await prewarmCheckoutFilesToCache({
+      ...(cache ? { cache } : {}),
+      repoName,
+      headCommit,
+      fs,
+      dir,
+      files,
+      ...(lastModified ? { lastModified } : {}),
+    });
+  }
+  return result;
 }
 
 export async function readArtifactsRepoFile(
   artifacts: Artifacts,
   repoName: string,
   rawPath: string,
+  options?: {
+    readonly cache?: ArtifactsCacheContext;
+    readonly commitHint?: string;
+  },
 ): Promise<RepoFileReadResult> {
   const relPath = normalizeRepoRelativePath(rawPath);
-  const { fs, dir, headCommit } = await cloneMainIntoMemory({
-    artifacts,
-    repoName,
-    scope: "read",
-    depth: 1,
-  });
+  if (options?.commitHint && isValidCommitOid(options.commitHint)) {
+    const hinted = await readCachedRepoFile(options.cache, repoName, options.commitHint, relPath);
+    if (hinted) return hinted;
+  }
+
+  const resolved = await resolveReadHead(artifacts, repoName, options?.cache);
+  if (resolved.headOid) {
+    const cached = await readCachedRepoFile(options?.cache, repoName, resolved.headOid, relPath);
+    if (cached) return cached;
+  }
+
+  const { fs, dir, headCommit } = await cloneFromResolvedHead({ resolved, depth: 1 });
   let bytes: Uint8Array;
   try {
     bytes = await readBinaryFile(fs, `${dir}/${relPath}`);
   } catch {
     throw new HttpError(404, `File "${relPath}" not found`, undefined, "file_not_found");
   }
-  const [sha256, commits] = await Promise.all([
-    sha256HexBytes(bytes),
-    headCommit ? readRecentCommits(fs, dir, headCommit) : Promise.resolve([]),
-  ]);
+  const commits = headCommit ? await readRecentCommits(fs, dir, headCommit) : [];
   const lastModified =
     commits[0]?.timestamp !== undefined ? new Date(commits[0].timestamp).toISOString() : undefined;
-  const binary = isBinaryBytes(bytes) || bytes.byteLength > MAX_TEXT_FILE_BYTES;
-  const blobBase64 =
-    binary && bytes.byteLength <= MAX_BINARY_READ_BYTES ? encodeBase64(bytes) : undefined;
-  return {
-    path: relPath,
-    size: bytes.byteLength,
-    isBinary: binary,
-    content: binary ? null : strictDecoder.decode(bytes),
-    ...(blobBase64 !== undefined ? { blobBase64 } : {}),
-    sha256,
-    ...(lastModified !== undefined ? { lastModified } : {}),
-    commit: headCommit,
-  };
+  const result = await buildRepoFileReadResult({
+    relPath,
+    bytes,
+    headCommit,
+    ...(lastModified ? { lastModified } : {}),
+  });
+  if (headCommit) {
+    writeCachedRepoFile(options?.cache, repoName, headCommit, relPath, result);
+  }
+  return result;
 }
 
 export async function writeArtifactsRepoFile(params: {
@@ -607,6 +827,7 @@ export async function writeArtifactsRepoFile(params: {
   repoName: string;
   input: RepoFileWriteInput;
   accountSecretPatterns: readonly string[];
+  cache?: ArtifactsCacheContext;
 }): Promise<RepoFileWriteResult> {
   const relPath = normalizeRepoRelativePath(params.input.path);
   const { bytes, scanText } = decodeWriteBytes(params.input);
@@ -619,6 +840,7 @@ export async function writeArtifactsRepoFile(params: {
     bytes,
     message: params.input.message ?? `Update ${relPath}`,
     ...(params.input.precondition ? { precondition: params.input.precondition } : {}),
+    ...(params.cache ? { cache: params.cache } : {}),
     attempt: 1,
   });
 }
@@ -630,6 +852,7 @@ async function runWriteAttempt(params: {
   bytes: Uint8Array;
   message: string;
   precondition?: RepoWritePrecondition;
+  cache?: ArtifactsCacheContext;
   attempt: number;
 }): Promise<RepoFileWriteResult> {
   const { fs, dir, remote, auth, headCommit } = await cloneMainIntoMemory({
@@ -725,6 +948,20 @@ async function runWriteAttempt(params: {
     throw new HttpError(502, `Failed to push ${params.repoName}: ${formatGitError(err)}`);
   }
 
+  const nowMs = Date.now();
+  writeCachedRepoSummary(params.cache, params.repoName, commit, {
+    lastCommit: { oid: commit, message: params.message, timestamp: nowMs },
+    fileCount: countNonPlaceholderFiles(fs, dir),
+  });
+  const cachedFile = await buildRepoFileReadResult({
+    relPath: params.relPath,
+    bytes: params.bytes,
+    sha256: newSha256,
+    headCommit: commit,
+    lastModified: nowIso,
+  });
+  writeCachedRepoFile(params.cache, params.repoName, commit, params.relPath, cachedFile);
+
   return {
     path: params.relPath,
     size: params.bytes.byteLength,
@@ -742,6 +979,7 @@ export async function deleteArtifactsRepoPath(params: {
   rawPath: string;
   message?: string;
   precondition?: RepoDeletePrecondition;
+  cache?: ArtifactsCacheContext;
 }): Promise<RepoFileDeleteResult> {
   const relPath = normalizeRepoRelativePath(params.rawPath, {
     allowTrailingSlash: params.precondition === undefined,
@@ -752,6 +990,7 @@ export async function deleteArtifactsRepoPath(params: {
     relPath,
     message: params.message?.trim() || `Delete ${relPath}`,
     ...(params.precondition ? { precondition: params.precondition } : {}),
+    ...(params.cache ? { cache: params.cache } : {}),
     attempt: 1,
   });
 }
@@ -762,6 +1001,7 @@ async function runDeleteAttempt(params: {
   relPath: string;
   message: string;
   precondition?: RepoDeletePrecondition;
+  cache?: ArtifactsCacheContext;
   attempt: number;
 }): Promise<RepoFileDeleteResult> {
   const { fs, dir, remote, auth, headCommit } = await cloneMainIntoMemory({
@@ -841,6 +1081,11 @@ async function runDeleteAttempt(params: {
     throw new HttpError(502, `Failed to push ${params.repoName}: ${formatGitError(err)}`);
   }
 
+  writeCachedRepoSummary(params.cache, params.repoName, commit, {
+    lastCommit: { oid: commit, message: params.message, timestamp: Date.now() },
+    fileCount: countNonPlaceholderFiles(fs, dir),
+  });
+
   return {
     path: params.relPath,
     deletedFiles: targets,
@@ -866,8 +1111,9 @@ export async function executeAccountRepoFileAction(params: {
   readonly userId: string;
   readonly action: RepoFileAction;
   readonly selfOrigin: string;
+  readonly cache?: ArtifactsCacheContext;
 }): Promise<RepoFileActionResult> {
-  const { storage, env, repoInitLock, repoWriteLock, userId, action, selfOrigin } = params;
+  const { storage, env, repoInitLock, repoWriteLock, userId, action, selfOrigin, cache } = params;
 
   // Validate workspace name, relative path, size limit, and secret scan STRICTLY BEFORE
   // touching Cloudflare Artifacts (including lazy core-repo creation) or taking repoWriteLock.
@@ -911,17 +1157,21 @@ export async function executeAccountRepoFileAction(params: {
   }
 
   if (action.op === "list") {
-    return listSkillsRepo(env.ARTIFACTS, repoName);
+    return listSkillsRepo(env.ARTIFACTS, repoName, cache);
   }
   if (action.op === "tree") {
     return listWorkspaceRepoTree(
       env.ARTIFACTS,
       validatedWorkspace ?? parseWorkspaceName(action.workspace),
       repoName,
+      cache,
     );
   }
   if (action.op === "read") {
-    return readArtifactsRepoFile(env.ARTIFACTS, repoName, action.path);
+    return readArtifactsRepoFile(env.ARTIFACTS, repoName, action.path, {
+      ...(cache ? { cache } : {}),
+      ...(action.commitHint ? { commitHint: action.commitHint } : {}),
+    });
   }
   if (action.op === "write") {
     return repoWriteLock.runExclusive(() =>
@@ -930,6 +1180,7 @@ export async function executeAccountRepoFileAction(params: {
         repoName,
         input: action.input,
         accountSecretPatterns: accountSecrets,
+        ...(cache ? { cache } : {}),
       }),
     );
   }
@@ -940,6 +1191,7 @@ export async function executeAccountRepoFileAction(params: {
       rawPath: action.path,
       ...(action.message ? { message: action.message } : {}),
       ...(action.precondition ? { precondition: action.precondition } : {}),
+      ...(cache ? { cache } : {}),
     }),
   );
 }

@@ -378,6 +378,13 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     );
     CREATE INDEX IF NOT EXISTS idx_tool_catalog_server
       ON tool_catalog (server_name);
+    CREATE TABLE IF NOT EXISTS repo_summaries (
+      repo_name TEXT PRIMARY KEY,
+      head_oid TEXT NOT NULL,
+      last_commit_json TEXT,
+      file_count INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
   `);
 
   const migrations = [

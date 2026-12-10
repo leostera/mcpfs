@@ -855,9 +855,14 @@ export interface RepoFileDeleteResult {
   readonly previousSha256?: string;
 }
 
+export interface ListWorkspacesOptions {
+  readonly includeTokens?: boolean;
+  readonly includeSummaries?: boolean;
+}
+
 export type RepoFileAction =
   | { readonly scope: "skills"; readonly op: "list" }
-  | { readonly scope: "skills"; readonly op: "read"; readonly path: string }
+  | { readonly scope: "skills"; readonly op: "read"; readonly path: string; readonly commitHint?: string }
   | { readonly scope: "skills"; readonly op: "write"; readonly input: RepoFileWriteInput }
   | {
       readonly scope: "skills";
@@ -867,7 +872,13 @@ export type RepoFileAction =
       readonly precondition?: RepoDeletePrecondition;
     }
   | { readonly scope: "workspace"; readonly workspace: string; readonly op: "tree" }
-  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "read"; readonly path: string }
+  | {
+      readonly scope: "workspace";
+      readonly workspace: string;
+      readonly op: "read";
+      readonly path: string;
+      readonly commitHint?: string;
+    }
   | { readonly scope: "workspace"; readonly workspace: string; readonly op: "write"; readonly input: RepoFileWriteInput }
   | {
       readonly scope: "workspace";

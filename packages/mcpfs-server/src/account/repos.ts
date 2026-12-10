@@ -355,7 +355,7 @@ export async function deleteWorkspaceRepo(params: {
   readonly sql: SqlStorage;
   readonly artifacts: Artifacts;
   readonly rawName: string;
-}): Promise<{ readonly name: string }> {
+}): Promise<{ readonly name: string; readonly repo: string }> {
   const name = parseWorkspaceName(params.rawName);
   const existing = params.sql
     .exec<WorkspaceRow>(
@@ -368,5 +368,5 @@ export async function deleteWorkspaceRepo(params: {
   }
   await deleteArtifactsRepo(params.artifacts, existing.repo);
   params.sql.exec("DELETE FROM workspaces WHERE name = ?", name);
-  return { name };
+  return { name, repo: existing.repo };
 }

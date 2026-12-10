@@ -89,7 +89,10 @@ export async function handleResourcesStat(
   const target = parseResourceOpsUri(params.uri);
 
   if (target.kind === "workspaces_root") {
-    const wsRes = await auth.stub.listWorkspaces(auth.userId);
+    const wsRes = await auth.stub.listWorkspaces(auth.userId, {
+      includeTokens: false,
+      includeSummaries: true,
+    });
     if (!wsRes.ok) {
       throw new McpJsonRpcError(MCP_INTERNAL_ERROR_CODE, wsRes.error);
     }

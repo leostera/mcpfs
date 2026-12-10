@@ -13,6 +13,7 @@ import {
   isRecord,
   normalizeRepoRelativePath,
   parseWorkspaceName,
+  type ListWorkspacesOptions,
   type RepoFileAction,
   type RepoFileActionResult,
   type RepoFileEntry,
@@ -60,7 +61,10 @@ export interface McpResourcesDoResult<T> {
 }
 
 export interface McpResourcesAccountStub {
-  listWorkspaces(userId: string): Promise<
+  listWorkspaces(
+    userId: string,
+    options?: ListWorkspacesOptions,
+  ): Promise<
     | { readonly ok: true; readonly value: WorkspaceRepoInfo[] }
     | {
         readonly ok: false;
@@ -533,7 +537,7 @@ export async function handleResourcesList(
 
   const [skillsRepo, allWorkspaces] = await Promise.all([
     fetchSkillsRepoList(auth, url.origin),
-    fetchWorkspaceList(auth),
+    fetchWorkspaceList(auth, { includeTokens: false, includeSummaries: false }),
   ]);
 
   const workspaces =
@@ -737,9 +741,9 @@ export async function handleResourcesDirectoryRead(
       { uri: "file:///workspaces", name: "workspaces", mimeType: "inode/directory" },
     ];
   } else if (target.kind === "workspaces_root") {
-    const workspaces = (await fetchWorkspaceList(auth)).filter((ws) =>
-      isWorkspaceAllowed(auth.allowedWorkspaces, ws.name),
-    );
+    const workspaces = (
+      await fetchWorkspaceList(auth, { includeTokens: false, includeSummaries: true })
+    ).filter((ws) => isWorkspaceAllowed(auth.allowedWorkspaces, ws.name));
     entries = [...workspaces]
       .sort((a, b) => compareLex(a.name, b.name))
       .map((ws): McpResource => {
@@ -1040,8 +1044,11 @@ async function fetchSkillsRepoList(
   return assertSkillsListResult(res.value);
 }
 
-async function fetchWorkspaceList(auth: McpResourcesAuthContext): Promise<WorkspaceRepoInfo[]> {
-  const res = await auth.stub.listWorkspaces(auth.userId);
+async function fetchWorkspaceList(
+  auth: McpResourcesAuthContext,
+  options?: ListWorkspacesOptions,
+): Promise<WorkspaceRepoInfo[]> {
+  const res = await auth.stub.listWorkspaces(auth.userId, options);
   if (!res.ok) {
     throw mapRepoFailure(res.status, res.error);
   }

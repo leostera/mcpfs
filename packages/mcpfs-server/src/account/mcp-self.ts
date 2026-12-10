@@ -31,6 +31,7 @@ import {
   parseWorkspaceName,
   type AuditCallEntry,
   type AuditQueryOptions,
+  type ListWorkspacesOptions,
   type McpToolCallResult,
   type PublicServerInfo,
   type RepoFileAction,
@@ -70,7 +71,10 @@ export interface McpSelfAccountStub {
     selfOrigin: string,
   ): Promise<McpDoResult<{ deleted: true; sync: SyncRecord }>>;
   syncNow(userId: string, selfOrigin: string): Promise<McpDoResult<SyncRecord>>;
-  listWorkspaces(userId: string): Promise<McpDoResult<WorkspaceRepoInfo[]>>;
+  listWorkspaces(
+    userId: string,
+    options?: ListWorkspacesOptions,
+  ): Promise<McpDoResult<WorkspaceRepoInfo[]>>;
   ensureWorkspace(
     userId: string,
     rawName: string,
