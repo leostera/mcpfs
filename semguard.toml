@@ -70,5 +70,6 @@ deny = [
   "require-allowed-servers-in-codemode-bridge",
   "require-ephemeral-isolate-id-in-codemode",
   "no-raw-analytics-write-outside-helper",
+  "no-fetch-redirect-error",
 ]
 off = []

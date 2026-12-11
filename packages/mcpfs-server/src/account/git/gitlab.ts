@@ -10,7 +10,8 @@
  * - OAuth state tokens + PKCE verifiers are single-use, 10-minute TTL, and cross-checked
  *   with an HttpOnly SameSite=Lax CSRF cookie on the callback endpoint.
  * - `GITLAB_BASE_URL` is strictly validated with `assertSafeExternalUrl` (HTTPS, port 443,
- *   non-private host), and all authenticated GitLab API requests use `redirect: "error"`.
+ *   non-private host), and all authenticated GitLab API requests use `redirect: "manual"` with
+ *   explicit 3xx rejection.
  * - All external GitLab API calls enforce explicit timeouts and strict Zod boundary parsing.
  */
 
@@ -332,9 +333,17 @@ async function fetchGitLabJson(
   const res = await fetch(url, {
     method: "GET",
     headers: buildGitLabHeaders(token),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(GITLAB_FETCH_TIMEOUT_MS),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new HttpError(
+      502,
+      `GitLab API returned unexpected redirect (HTTP ${res.status})`,
+      undefined,
+      "gitlab_redirect_blocked",
+    );
+  }
   let body: unknown = null;
   try {
     body = await res.json();
@@ -407,9 +416,18 @@ async function refreshGitLabTokenIfNeeded(params: {
       grant_type: "refresh_token",
       refresh_token: envelope.refreshToken,
     }).toString(),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(GITLAB_FETCH_TIMEOUT_MS),
   });
+
+  if (tokenRes.status >= 300 && tokenRes.status < 400) {
+    throw new HttpError(
+      502,
+      `GitLab token refresh returned unexpected redirect (HTTP ${tokenRes.status})`,
+      undefined,
+      "gitlab_redirect_blocked",
+    );
+  }
 
   if (!tokenRes.ok) {
     throw new HttpError(
@@ -659,9 +677,18 @@ export async function completeGitLabOAuth(params: {
       redirect_uri: params.callbackUrl,
       code_verifier: stateRow.code_verifier,
     }).toString(),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(GITLAB_FETCH_TIMEOUT_MS),
   });
+
+  if (tokenRes.status >= 300 && tokenRes.status < 400) {
+    throw new HttpError(
+      502,
+      `GitLab token exchange returned unexpected redirect (HTTP ${tokenRes.status})`,
+      undefined,
+      "gitlab_redirect_blocked",
+    );
+  }
 
   if (!tokenRes.ok) {
     throw new HttpError(

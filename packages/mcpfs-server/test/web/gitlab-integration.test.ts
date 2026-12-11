@@ -261,7 +261,7 @@ describe("GitLab OAuth 2.0 (PKCE S256 + refresh) & project inspection", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 
       if (url === "https://gitlab.cfdata.org/oauth/token") {
-        expect(init?.redirect).toBe("error");
+        expect(init?.redirect).toBe("manual");
         const body = new URLSearchParams(String(init?.body ?? ""));
         lastTokenBody = body;
         const grantType = body.get("grant_type");
@@ -292,7 +292,7 @@ describe("GitLab OAuth 2.0 (PKCE S256 + refresh) & project inspection", () => {
       if (url === "https://gitlab.cfdata.org/api/v4/user") {
         const headers = new Headers(init?.headers);
         expect(headers.get("Authorization")).toBe("Bearer glpat-access-1");
-        expect(init?.redirect).toBe("error");
+        expect(init?.redirect).toBe("manual");
         return Response.json({
           id: 42,
           username: "lostera",

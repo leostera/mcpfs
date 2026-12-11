@@ -1,0 +1,6 @@
+% Cloudflare Workers fetch() rejects redirect: "error" unless fetch_redirect_error is enabled.
+%
+% Always use redirect: "manual" and explicitly reject 3xx responses instead.
+ts:property(_, "redirect", Val),
+ts:expr(Val, _, "string", "error", File, Line),
+matchesRegex(File, "^(packages/mcpfs-server/src|sites/[^/]+/src)/")

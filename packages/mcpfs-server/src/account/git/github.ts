@@ -270,9 +270,17 @@ async function fetchGitHubJson(url: string, token: string | null): Promise<{
   const res = await fetch(url, {
     method: "GET",
     headers: buildGitHubHeaders(token),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new HttpError(
+      502,
+      `GitHub API returned unexpected redirect (HTTP ${res.status})`,
+      undefined,
+      "github_redirect_blocked",
+    );
+  }
   let body: unknown = null;
   try {
     body = await res.json();

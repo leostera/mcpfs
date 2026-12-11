@@ -979,9 +979,17 @@ export async function cloneExternalGitFiles(params: {
     if (cleanToken) headers.Authorization = `Bearer ${cleanToken}`;
     const res = await fetchFn(source.cloneUrl, {
       headers,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new HttpError(
+        502,
+        `Skill file URL returned unexpected redirect (HTTP ${res.status})`,
+        undefined,
+        "git_import_redirect_blocked",
+      );
+    }
     if (!res.ok) {
       throw new HttpError(
         res.status === 404 ? 404 : 502,
