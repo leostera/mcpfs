@@ -107,10 +107,10 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
       source: "web",
       desiredUsername: "alice",
       attempts: 1,
-      createdAt: "2026-12-11T01:00:00.000Z",
-      updatedAt: "2026-12-11T01:00:00.000Z",
+      createdAt: 1765414800000,
+      updatedAt: 1765414800000,
       admittedAt: null,
-      admittedDayUtc: null,
+      waitlistEmailSentAt: null,
     },
   ];
 
@@ -152,14 +152,10 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
     getStats: async () => ({
       ok: true,
       value: {
-        totalLeads: leads.length,
-        admittedCount: leads.filter((l) => l.status === "admitted").length,
-        waitlistedCount: leads.filter((l) => l.status === "waitlisted").length,
-        blockedCount: leads.filter((l) => l.status === "blocked").length,
-        admittedToday: 2,
-        dailyLimit: 25,
-        remainingToday: 23,
-        dayUtc: "2026-12-11",
+        totalAdmitted: leads.filter((l) => l.status === "admitted").length,
+        totalWaitlisted: leads.filter((l) => l.status === "waitlisted").length,
+        currentHourAdmitted: 2,
+        currentHourBucket: "2026-12-11T04",
       },
     }),
     listLeads: async (filter) => ({
@@ -393,7 +389,7 @@ describe("Admin Worker HTTP routes", () => {
       typeof overviewRaw === "object" && overviewRaw !== null
         ? Object.fromEntries(Object.entries(overviewRaw))
         : {};
-    expect(overviewObj.signupGate).toMatchObject({ waitlistedCount: 1 });
+    expect(overviewObj.signupGate).toMatchObject({ totalWaitlisted: 1 });
     expect(overviewObj.analytics).toMatchObject({ window: "7d" });
 
     // CSRF guard rejects cross-origin mutation

@@ -17,8 +17,11 @@ const FILTER_OPTIONS: ReadonlyArray<{
   { value: "all", label: "All" },
   { value: "waitlisted", label: "Waitlisted" },
   { value: "admitted", label: "Admitted" },
-  { value: "blocked", label: "Blocked" },
 ];
+
+function formatEpochMs(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+}
 
 export function WaitlistPanel({
   leads,
@@ -100,12 +103,7 @@ export function WaitlistPanel({
             </thead>
             <tbody>
               {leads.map((lead) => {
-                const badgeClass =
-                  lead.status === "admitted"
-                    ? "badge-ok"
-                    : lead.status === "waitlisted"
-                      ? "badge-warn"
-                      : "badge-err";
+                const badgeClass = lead.status === "admitted" ? "badge-ok" : "badge-warn";
                 const busy = busyEmail === lead.email;
                 return (
                   <tr key={lead.email}>
@@ -116,7 +114,7 @@ export function WaitlistPanel({
                     <td className="mono">{lead.desiredUsername ?? "—"}</td>
                     <td className="mono">{lead.source}</td>
                     <td className="num">{lead.attempts}</td>
-                    <td className="mono">{lead.createdAt.slice(0, 16).replace("T", " ")}</td>
+                    <td className="mono">{formatEpochMs(lead.createdAt)}</td>
                     <td className="actions">
                       {lead.status !== "admitted" && (
                         <button

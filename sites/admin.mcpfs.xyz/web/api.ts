@@ -29,14 +29,10 @@ const MeResponseSchema = z.discriminatedUnion("authenticated", [
 export type MeResponse = z.infer<typeof MeResponseSchema>;
 
 const SignupGateStatsSchema = z.object({
-  totalLeads: z.number(),
-  admittedCount: z.number(),
-  waitlistedCount: z.number(),
-  blockedCount: z.number(),
-  admittedToday: z.number(),
-  dailyLimit: z.number(),
-  remainingToday: z.number(),
-  dayUtc: z.string(),
+  totalAdmitted: z.number(),
+  totalWaitlisted: z.number(),
+  currentHourAdmitted: z.number(),
+  currentHourBucket: z.string(),
 });
 
 const TimeWindowSchema = z.enum(["1h", "24h", "7d", "30d", "90d"]);
@@ -70,14 +66,14 @@ export interface OverviewResponse {
 
 const LeadSchema = z.object({
   email: z.string(),
-  status: z.enum(["admitted", "waitlisted", "blocked"]),
-  source: z.string(),
   desiredUsername: z.string().nullable(),
+  status: z.enum(["admitted", "waitlisted"]),
+  source: z.enum(["cli", "web"]),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  admittedAt: z.number().nullable(),
+  waitlistEmailSentAt: z.number().nullable(),
   attempts: z.number(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  admittedAt: z.string().nullable(),
-  admittedDayUtc: z.string().nullable(),
 });
 
 const LeadsResponseSchema = z.object({

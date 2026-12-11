@@ -64,7 +64,7 @@ function isSecureRequest(req: Request): boolean {
 }
 
 function parseLeadStatus(raw: string | undefined): SignupLeadStatus | undefined {
-  if (raw === "admitted" || raw === "waitlisted" || raw === "blocked") {
+  if (raw === "admitted" || raw === "waitlisted") {
     return raw;
   }
   return undefined;

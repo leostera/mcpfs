@@ -232,20 +232,20 @@ export function App() {
         <section className="kpis">
           <KpiCard
             label="Admitted accounts"
-            value={sg ? formatNum(sg.admittedCount) : ""}
-            sub={sg ? `${formatNum(sg.totalLeads)} total leads` : "—"}
+            value={sg ? formatNum(sg.totalAdmitted) : ""}
+            sub={sg ? `${formatNum(sg.totalAdmitted + sg.totalWaitlisted)} total leads` : "—"}
             hasData={sg !== null}
           />
           <KpiCard
-            label="Today's cap"
-            value={sg ? `${formatNum(sg.admittedToday)} / ${formatNum(sg.dailyLimit)}` : ""}
-            sub={sg ? `${formatNum(sg.remainingToday)} left (${sg.dayUtc})` : "—"}
+            label="This hour"
+            value={sg ? formatNum(sg.currentHourAdmitted) : ""}
+            sub={sg ? `bucket ${sg.currentHourBucket}` : "—"}
             hasData={sg !== null}
           />
           <KpiCard
             label="Waitlisted"
-            value={sg ? formatNum(sg.waitlistedCount) : ""}
-            sub={sg ? `${formatNum(sg.blockedCount)} blocked` : "—"}
+            value={sg ? formatNum(sg.totalWaitlisted) : ""}
+            sub={sg ? "awaiting admit" : "—"}
             hasData={sg !== null}
           />
           <KpiCard

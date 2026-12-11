@@ -1,28 +1,24 @@
 export type TimeWindow = "1h" | "24h" | "7d" | "30d" | "90d";
 
-export type SignupLeadStatus = "admitted" | "waitlisted" | "blocked";
+export type SignupLeadStatus = "admitted" | "waitlisted";
 
 export interface SignupGateStats {
-  readonly totalLeads: number;
-  readonly admittedCount: number;
-  readonly waitlistedCount: number;
-  readonly blockedCount: number;
-  readonly admittedToday: number;
-  readonly dailyLimit: number;
-  readonly remainingToday: number;
-  readonly dayUtc: string;
+  readonly totalAdmitted: number;
+  readonly totalWaitlisted: number;
+  readonly currentHourAdmitted: number;
+  readonly currentHourBucket: string;
 }
 
 export interface SignupLeadRecord {
   readonly email: string;
-  readonly status: SignupLeadStatus;
-  readonly source: string;
   readonly desiredUsername: string | null;
+  readonly status: SignupLeadStatus;
+  readonly source: "cli" | "web";
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly admittedAt: number | null;
+  readonly waitlistEmailSentAt: number | null;
   readonly attempts: number;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly admittedAt: string | null;
-  readonly admittedDayUtc: string | null;
 }
 
 export interface SavedQuery {
