@@ -19,6 +19,7 @@ import {
   assertUnscopedDeviceSession,
   authenticateContextDeviceOrWebCookie,
   decodePathParam,
+  isBrowserWebAuthMode,
   readJsonBody,
   unwrapDoResult,
   type McpfsAppEnv,
@@ -175,7 +176,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
   app.get("/api/workspaces", async (c) => {
     const url = c.get("reqUrl");
     const auth = await authenticateContextDeviceOrWebCookie(c);
-    const redactTokens = auth.authMode === "web-cookie" || isSessionScoped(auth);
+    const redactTokens = isBrowserWebAuthMode(auth.authMode) || isSessionScoped(auth);
     const allWorkspaces = unwrapDoResult(
       await auth.stub.listWorkspaces(auth.userId, {
         includeTokens: !redactTokens,
@@ -228,7 +229,15 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
     const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
-    const rawBody = c.req.raw.headers.get("content-length") === "0" ? {} : await readJsonBody(c.req.raw).catch(() => ({}));
+    const bodyText = await c.req.raw.text();
+    let rawBody: unknown = {};
+    if (bodyText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(bodyText);
+      } catch {
+        throw new HttpError(400, "Invalid JSON body", undefined, "invalid_json");
+      }
+    }
     const input = parseWorkspaceExportInput(rawBody);
     const res = unwrapDoResult(
       await auth.stub.repoFiles(
@@ -257,7 +266,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     // Reject recreating a tombstoned workspace unless the request came from the Web UI
     // or an upgraded client sending `X-Mcpfs-Workspace-Create: explicit`.
     const explicitCreate =
-      auth.authMode === "web-cookie" ||
+      isBrowserWebAuthMode(auth.authMode) ||
       c.req.raw.headers.get("X-Mcpfs-Workspace-Create")?.trim().toLowerCase() === "explicit";
     const created = unwrapDoResult(
       await auth.stub.ensureWorkspace(auth.userId, wsName, {
@@ -272,7 +281,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
         status: "ok",
       });
     }
-    if (auth.authMode === "web-cookie") {
+    if (isBrowserWebAuthMode(auth.authMode)) {
       return Response.json({
         name: created.name,
         repo: created.repo,

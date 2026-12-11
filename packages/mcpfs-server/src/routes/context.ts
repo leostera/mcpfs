@@ -140,6 +140,12 @@ export type McpfsAppEnv = {
 
 export type McpfsContext = Context<McpfsAppEnv>;
 
+export function isBrowserWebAuthMode(
+  authMode: AuthenticatedContext["authMode"],
+): boolean {
+  return authMode === "web-cookie" || authMode === "cloudflare-access";
+}
+
 export function assertUnscopedDeviceSession(auth: AuthenticatedContext): void {
   if (isSessionScoped(auth)) {
     throw new HttpError(

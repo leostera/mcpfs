@@ -1379,16 +1379,15 @@ export async function executeAccountRepoFileAction(params: {
         ...(cache ? { cache } : {}),
       });
     }
-    return repoWriteLock.runExclusive(() =>
-      importWorkspaceFromGit({
-        storage,
-        env,
-        userId,
-        input: action.input,
-        deps: gitDeps,
-        ...(cache ? { cache } : {}),
-      }),
-    );
+    return importWorkspaceFromGit({
+      storage,
+      env,
+      repoWriteLock,
+      userId,
+      input: action.input,
+      deps: gitDeps,
+      ...(cache ? { cache } : {}),
+    });
   }
 
   // Validate workspace name, relative path, size limit, and secret scan STRICTLY BEFORE

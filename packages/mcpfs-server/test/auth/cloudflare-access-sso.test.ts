@@ -220,6 +220,45 @@ describe("Cloudflare Access zero-OTP SSO", () => {
           value: executeAccountOwnershipAction(capturedSql, action),
         }),
         listServers: async () => ({ servers: [] }),
+        listWorkspaces: async (_userId: string, opts?: { includeTokens?: boolean }) => ({
+          ok: true as const,
+          value: [
+            {
+              name: "demo",
+              repo: "u-lostera-ws-demo",
+              remote: "https://artifacts.example.com/u-lostera-ws-demo.git",
+              token: opts?.includeTokens ? "tok_should_be_redacted" : "",
+              createdAt: "2026-12-11T00:00:00.000Z",
+              lastCommit: null,
+              fileCount: 1,
+            },
+          ],
+        }),
+        ensureWorkspace: async (
+          _userId: string,
+          wsName: string,
+          opts?: { allowRecreateDeleted?: boolean },
+        ) => {
+          if (!opts?.allowRecreateDeleted) {
+            return {
+              ok: false as const,
+              status: 410,
+              error: `Workspace "${wsName}" was deleted`,
+              errorCode: "workspace_deleted",
+            };
+          }
+          return {
+            ok: true as const,
+            value: {
+              name: wsName,
+              repo: `u-lostera-ws-${wsName}`,
+              remote: `https://artifacts.example.com/u-lostera-ws-${wsName}.git`,
+              token: "tok_should_be_redacted",
+              createdAt: "2026-12-11T00:00:00.000Z",
+              created: true,
+            },
+          };
+        },
         repoFiles: async () => ({ ok: true, value: { files: [], commitOid: null } }),
         login: async (userId: string, deviceName: string) => ({
           ok: true,
@@ -396,5 +435,36 @@ describe("Cloudflare Access zero-OTP SSO", () => {
     );
     expect(cliLoginRes.status).toBe(200);
     expect(await cliLoginRes.json()).toMatchObject({ userId: "lostera", deviceName: "macbook" });
+
+    // 9. Cloudflare Access browser sessions redact workspace tokens and allow recreating tombstoned workspaces
+    const wsListRes = await handleWorkerRequest(
+      new Request(`${origin}/api/workspaces`, {
+        headers: { "Cf-Access-Jwt-Assertion": jwt },
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(wsListRes.status).toBe(200);
+    const wsListJson = (await wsListRes.json()) as { workspaces: Array<Record<string, unknown>> };
+    expect(wsListJson.workspaces).toHaveLength(1);
+    expect(wsListJson.workspaces[0]).not.toHaveProperty("token");
+
+    const wsCreateRes = await handleWorkerRequest(
+      new Request(`${origin}/api/workspaces/demo`, {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": jwt,
+          Origin: origin,
+        },
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(wsCreateRes.status).toBe(200);
+    const wsCreateJson = (await wsCreateRes.json()) as Record<string, unknown>;
+    expect(wsCreateJson.name).toBe("demo");
+    expect(wsCreateJson).not.toHaveProperty("token");
   });
 });

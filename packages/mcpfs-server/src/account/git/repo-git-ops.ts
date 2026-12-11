@@ -8,6 +8,8 @@ import {
   cloneExternalGitFiles,
   importedEntriesToProjectedFiles,
   parseExternalGitSource,
+  type ImportedGitTree,
+  type ParsedExternalGitSource,
 } from "../../projection/git-import.js";
 import { MemoryFS } from "../../projection/memory-fs.js";
 import type { AsyncMutex } from "../../sync-lock.js";
@@ -41,6 +43,12 @@ type WorkspaceRowLike = {
   readonly [key: string]: SqlStorageValue;
 };
 
+type DeletedWorkspaceRowLike = {
+  readonly name: string;
+  readonly deleted_at_ms: number;
+  readonly [key: string]: SqlStorageValue;
+};
+
 export interface RepoGitOpsDeps {
   readonly ensureAccountMeta: () => Promise<{ readonly user_slug: string }>;
   readonly ensureCoreRepos: () => Promise<{ readonly skillsRepo: string }>;
@@ -50,6 +58,11 @@ export interface RepoGitOpsDeps {
     content: string,
     accountSecretPatterns: readonly string[],
   ) => void;
+  readonly cloneExternal?: (params: {
+    readonly source: ParsedExternalGitSource;
+    readonly token?: string;
+  }) => Promise<ImportedGitTree>;
+  readonly nowMs?: () => number;
 }
 
 const DEFAULT_EXPORT_TTL_SECONDS = 3600;
@@ -67,6 +80,36 @@ function isNonFastForwardError(err: unknown): boolean {
   return /non-fast-forward|rejected|fetch first|already exists|409/i.test(msg);
 }
 
+function hasNullByte(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+function ensureDeletedWorkspacesTable(storage: RepoGitOpsStorageLike): void {
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_workspaces (
+      name TEXT PRIMARY KEY,
+      deleted_at_ms INTEGER NOT NULL
+    );
+  `);
+}
+
+function queryDeletedWorkspaceTimestamp(
+  storage: RepoGitOpsStorageLike,
+  wsName: string,
+): number | null {
+  ensureDeletedWorkspacesTable(storage);
+  const row = storage.sql
+    .exec<DeletedWorkspaceRowLike>(
+      "SELECT name, deleted_at_ms FROM deleted_workspaces WHERE name = ?",
+      wsName,
+    )
+    .toArray()[0];
+  return row ? Number(row.deleted_at_ms) : null;
+}
+
 export async function exportWorkspaceRepo(params: {
   readonly artifacts: Artifacts;
   readonly workspace: string;
@@ -75,7 +118,10 @@ export async function exportWorkspaceRepo(params: {
 }): Promise<WorkspaceExportResult> {
   const access: "read" | "write" = params.input.access === "write" ? "write" : "read";
   const rawTtl = params.input.ttlSeconds ?? DEFAULT_EXPORT_TTL_SECONDS;
-  const ttlSeconds = Math.max(MIN_EXPORT_TTL_SECONDS, Math.min(MAX_EXPORT_TTL_SECONDS, Math.floor(rawTtl)));
+  const ttlSeconds = Math.max(
+    MIN_EXPORT_TTL_SECONDS,
+    Math.min(MAX_EXPORT_TTL_SECONDS, Math.floor(rawTtl)),
+  );
 
   const minted = await mintRepoToken(params.artifacts, params.repoName, access, ttlSeconds);
   const { cloneUrl, cloneCommand } = buildWorkspaceCloneCommand({
@@ -99,6 +145,7 @@ export async function exportWorkspaceRepo(params: {
 export async function importWorkspaceFromGit(params: {
   readonly storage: RepoGitOpsStorageLike;
   readonly env: { readonly ARTIFACTS: Artifacts };
+  readonly repoWriteLock: AsyncMutex;
   readonly userId: string;
   readonly input: WorkspaceImportInput;
   readonly deps: RepoGitOpsDeps;
@@ -113,14 +160,16 @@ export async function importWorkspaceFromGit(params: {
 
   const wsName = parseWorkspaceName(params.input.name ?? source.inferredName);
   const meta = await params.deps.ensureAccountMeta();
+  const nowMs = params.deps.nowMs ?? Date.now;
 
-  const existing = params.storage.sql
+  // Fast pre-flight existence check BEFORE touching the untrusted external network.
+  const preExisting = params.storage.sql
     .exec<WorkspaceRowLike>(
       "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
       wsName,
     )
     .toArray()[0];
-  if (existing) {
+  if (preExisting) {
     throw new HttpError(
       409,
       `Workspace "${wsName}" already exists; choose a different name`,
@@ -129,80 +178,107 @@ export async function importWorkspaceFromGit(params: {
     );
   }
 
-  // Clone and scan strictly BEFORE provisioning or writing any DO/Artifacts state.
-  const imported = await cloneExternalGitFiles({
+  // Record start timestamp so we can detect if this workspace was created and explicitly
+  // deleted while our external clone was in flight (prevents tombstone resurrection).
+  const importStartedAtMs = nowMs();
+
+  // Clone and scan strictly OUTSIDE repoWriteLock and BEFORE provisioning any Artifacts state.
+  const cloneFn = params.deps.cloneExternal ?? cloneExternalGitFiles;
+  const imported = await cloneFn({
     source,
     ...(params.input.token ? { token: params.input.token } : {}),
   });
 
   const accountSecrets = await params.deps.collectSecretPatterns();
   for (const file of imported.files) {
-    if (file.scanText) {
-      params.deps.assertNoSecrets(file.path, file.scanText, accountSecrets);
-    }
+    params.deps.assertNoSecrets(file.path, file.scanText, accountSecrets);
   }
 
   const repoName = `u-${meta.user_slug}-ws-${wsName}`;
   const projected = importedEntriesToProjectedFiles(imported.files);
   assertNoSecretsInProjectedFiles(projected, accountSecrets);
   const commitMessage = `mcpfs: import workspace "${wsName}" from ${imported.sourceUrl}`;
+  const nonPlaceholderCount = imported.files.filter((f) => f.path !== ".gitkeep").length;
 
-  const seeded = await ensureRepoWithSeed({
-    artifacts: params.env.ARTIFACTS,
-    repoName,
-    description: `mcpfs workspace "${wsName}" for ${params.userId}`,
-    seedFiles: projected,
-    commitMessage,
-  });
+  return params.repoWriteLock.runExclusive(async () => {
+    // Re-check existence under lock so concurrent imports racing for the same name never clobber.
+    const existing = params.storage.sql
+      .exec<WorkspaceRowLike>(
+        "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
+        wsName,
+      )
+      .toArray()[0];
+    if (existing) {
+      throw new HttpError(
+        409,
+        `Workspace "${wsName}" already exists; choose a different name`,
+        undefined,
+        "workspace_exists",
+      );
+    }
 
-  // If the Artifacts repo existed from a previously deleted workspace, push the imported tree on top.
-  let finalCommit = seeded.commit;
-  let finalRemote = seeded.remote;
-  if (!seeded.created) {
-    const pushed = await pushProjectionToArtifacts({
+    const deletedAtMs = queryDeletedWorkspaceTimestamp(params.storage, wsName);
+    if (deletedAtMs !== null && deletedAtMs >= importStartedAtMs) {
+      throw new HttpError(
+        409,
+        `Workspace "${wsName}" was deleted while import was in progress`,
+        undefined,
+        "workspace_deleted_during_import",
+      );
+    }
+
+    const seeded = await ensureRepoWithSeed({
       artifacts: params.env.ARTIFACTS,
       repoName,
       description: `mcpfs workspace "${wsName}" for ${params.userId}`,
-      files: projected,
+      seedFiles: projected,
       commitMessage,
     });
-    finalCommit = pushed.commit;
-    finalRemote = pushed.remote;
-  }
 
-  const createdAt = new Date().toISOString();
-  params.storage.transactionSync(() => {
-    params.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS deleted_workspaces (
-        name TEXT PRIMARY KEY,
-        deleted_at_ms INTEGER NOT NULL
+    // If the Artifacts repo existed from a previously deleted workspace, push the imported tree on top.
+    let finalCommit = seeded.commit;
+    let finalRemote = seeded.remote;
+    if (!seeded.created) {
+      const pushed = await pushProjectionToArtifacts({
+        artifacts: params.env.ARTIFACTS,
+        repoName,
+        description: `mcpfs workspace "${wsName}" for ${params.userId}`,
+        files: projected,
+        commitMessage,
+      });
+      finalCommit = pushed.commit;
+      finalRemote = pushed.remote;
+    }
+
+    const createdAt = new Date(nowMs()).toISOString();
+    params.storage.transactionSync(() => {
+      ensureDeletedWorkspacesTable(params.storage);
+      params.storage.sql.exec("DELETE FROM deleted_workspaces WHERE name = ?", wsName);
+      params.storage.sql.exec(
+        `INSERT INTO workspaces (name, repo, remote, created_at)
+         VALUES (?, ?, ?, ?)`,
+        wsName,
+        repoName,
+        finalRemote,
+        createdAt,
       );
-    `);
-    params.storage.sql.exec("DELETE FROM deleted_workspaces WHERE name = ?", wsName);
-    params.storage.sql.exec(
-      `INSERT INTO workspaces (name, repo, remote, created_at)
-       VALUES (?, ?, ?, ?)`,
-      wsName,
-      repoName,
-      finalRemote,
-      createdAt,
-    );
-  });
+    });
 
-  writeCachedRepoSummary(params.cache, repoName, finalCommit, {
-    lastCommit: { oid: finalCommit, message: commitMessage, timestamp: Date.now() },
-    fileCount: imported.files.length,
-  });
+    writeCachedRepoSummary(params.cache, repoName, finalCommit, {
+      lastCommit: { oid: finalCommit, message: commitMessage, timestamp: nowMs() },
+      fileCount: nonPlaceholderCount,
+    });
 
-  return {
-    workspace: wsName,
-    repo: repoName,
-    remote: finalRemote,
-    sourceUrl: imported.sourceUrl,
-    commit: finalCommit,
-    fileCount: imported.files.length,
-    created: true,
-  };
+    return {
+      workspace: wsName,
+      repo: repoName,
+      remote: finalRemote,
+      sourceUrl: imported.sourceUrl,
+      commit: finalCommit,
+      fileCount: nonPlaceholderCount,
+      created: true,
+    };
+  });
 }
 
 function validateSkillFolderName(raw: string): string {
@@ -243,7 +319,11 @@ async function writeSkillFilesToArtifacts(params: {
   readonly artifacts: Artifacts;
   readonly repoName: string;
   readonly skillName: string;
-  readonly files: readonly { readonly relPath: string; readonly bytes: Uint8Array; readonly executable: boolean }[];
+  readonly files: readonly {
+    readonly relPath: string;
+    readonly bytes: Uint8Array;
+    readonly executable: boolean;
+  }[];
   readonly commitMessage: string;
   readonly cache?: ArtifactsCacheContext;
   readonly attempt: number;
@@ -253,16 +333,43 @@ async function writeSkillFilesToArtifacts(params: {
   const fs = new MemoryFS();
   const dir = "/repo";
 
-  await git.clone({
-    fs,
+  const refs = await git.listServerRefs({
     http,
-    dir,
     url: minted.remote,
-    ref: "main",
-    singleBranch: true,
-    depth: 1,
+    prefix: "refs/heads/main",
     onAuth: auth,
   });
+  const hasMain = refs.some((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
+  if (hasMain) {
+    await git.clone({
+      fs,
+      http,
+      dir,
+      url: minted.remote,
+      ref: "main",
+      singleBranch: true,
+      depth: 1,
+      onAuth: auth,
+    });
+  } else {
+    await git.init({ fs, dir, defaultBranch: "main" });
+  }
+
+  // Reject colliding imports instead of silently merging over an existing skill folder
+  // and leaving stale files or hitting file-vs-directory conflicts.
+  const existingFiles = fs.listWorkingFiles(dir);
+  const skillPrefix = `${params.skillName}/`;
+  const hasConflict = existingFiles.some(
+    (p) => p === params.skillName || p.startsWith(skillPrefix),
+  );
+  if (hasConflict) {
+    throw new HttpError(
+      409,
+      `Skill "${params.skillName}" already exists; choose a different name`,
+      undefined,
+      "skill_exists",
+    );
+  }
 
   const writtenPaths: string[] = [];
   await params.files.reduce<Promise<void>>((chain, file) => {
@@ -329,31 +436,41 @@ export async function importSkillFromGit(params: {
 
   const skillName = validateSkillFolderName(params.input.name ?? source.inferredName);
 
-  const imported = await cloneExternalGitFiles({
+  const cloneFn = params.deps.cloneExternal ?? cloneExternalGitFiles;
+  const imported = await cloneFn({
     source,
     ...(params.input.token ? { token: params.input.token } : {}),
   });
 
   // Require a SKILL.md (or single markdown file automatically mapped to SKILL.md)
-  const hasSkillMd = imported.files.some((f) => f.path.toLowerCase() === "skill.md");
-  const normalizedFiles =
-    hasSkillMd
-      ? imported.files.map((f) => ({
-          relPath: f.path.toLowerCase() === "skill.md" ? "SKILL.md" : f.path,
-          bytes: f.bytes,
-          scanText: f.scanText,
-          executable: f.executable,
-        }))
-      : imported.files.length === 1 && imported.files[0]?.path.toLowerCase().endsWith(".md")
-        ? [
-            {
-              relPath: "SKILL.md",
-              bytes: imported.files[0].bytes,
-              scanText: imported.files[0].scanText,
-              executable: false,
-            },
-          ]
-        : null;
+  const skillMdCandidates = imported.files.filter((f) => f.path.toLowerCase() === "skill.md");
+  if (skillMdCandidates.length > 1) {
+    throw new HttpError(
+      400,
+      "Imported source contains multiple case-colliding SKILL.md files",
+      undefined,
+      "duplicate_skill_md",
+    );
+  }
+
+  const hasSkillMd = skillMdCandidates.length === 1;
+  const normalizedFiles = hasSkillMd
+    ? imported.files.map((f) => ({
+        relPath: f.path.toLowerCase() === "skill.md" ? "SKILL.md" : f.path,
+        bytes: f.bytes,
+        scanText: f.scanText,
+        executable: f.executable,
+      }))
+    : imported.files.length === 1 && imported.files[0]?.path.toLowerCase().endsWith(".md")
+      ? [
+          {
+            relPath: "SKILL.md",
+            bytes: imported.files[0].bytes,
+            scanText: imported.files[0].scanText,
+            executable: false,
+          },
+        ]
+      : null;
 
   if (!normalizedFiles) {
     throw new HttpError(
@@ -364,12 +481,28 @@ export async function importSkillFromGit(params: {
     );
   }
 
+  const skillMdEntry = normalizedFiles.find((f) => f.relPath === "SKILL.md");
+  if (!skillMdEntry || hasNullByte(skillMdEntry.bytes) || skillMdEntry.scanText.trim().length === 0) {
+    throw new HttpError(
+      400,
+      "Imported SKILL.md must be a non-empty UTF-8 Markdown file",
+      undefined,
+      "invalid_skill_md",
+    );
+  }
+
   const accountSecrets = await params.deps.collectSecretPatterns();
   for (const file of normalizedFiles) {
-    if (file.scanText) {
-      params.deps.assertNoSecrets(`${skillName}/${file.relPath}`, file.scanText, accountSecrets);
-    }
+    params.deps.assertNoSecrets(`${skillName}/${file.relPath}`, file.scanText, accountSecrets);
   }
+  assertNoSecretsInProjectedFiles(
+    normalizedFiles.map((f) => ({
+      path: `${skillName}/${f.relPath}`,
+      content: f.bytes,
+      executable: f.executable,
+    })),
+    accountSecrets,
+  );
 
   const core = await params.deps.ensureCoreRepos();
 

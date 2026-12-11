@@ -38,6 +38,7 @@ import {
   authenticateContextDeviceOrWebCookie,
   authenticateDeviceToken,
   decodePathParam,
+  isBrowserWebAuthMode,
   DEFAULT_APP_PATH,
   normalizeAppReturnTo,
   parseServerPathParam,
@@ -459,7 +460,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       action: "added",
       kind: input.kind ?? "mcp",
       server: serverName,
-      source: auth.authMode === "web-cookie" ? "web" : "cli",
+      source: isBrowserWebAuthMode(auth.authMode) ? "web" : "cli",
     });
     return Response.json(res);
   });
@@ -477,7 +478,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       action: "removed",
       kind: "mcp",
       server: serverName,
-      source: auth.authMode === "web-cookie" ? "web" : "cli",
+      source: isBrowserWebAuthMode(auth.authMode) ? "web" : "cli",
     });
     return Response.json(res);
   });

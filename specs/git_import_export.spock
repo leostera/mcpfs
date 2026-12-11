@@ -1,0 +1,406 @@
+// Formal specification of mcpfs Git Import/Export (workspaces & skills) and
+// Cloudflare Access browser token-redaction / tombstone-recreate invariants:
+//
+// 1. SSRF & Redirect Isolation:
+//    - Initial URL validation rejects non-HTTPS, non-443 ports, trailing-dot
+//      local hostnames (`localhost.`), and all private/link-local/NAT64/IPv4-mapped IPv6.
+//    - Every HTTP redirect hop is re-validated with `redirect: "manual"`.
+//    - Cross-origin redirects strip the user's optional PAT so credentials never leak.
+// 2. Tree-Direct Import (`noCheckout: true`):
+//    - Symlinks (`120000`) and gitlinks (`160000`) are skipped cleanly without
+//      hitting MemoryFS.symlink (`ENOSYS`).
+//    - File count, per-file byte limit, and total byte budget are enforced before
+//      allocating or pushing to Artifacts.
+// 3. Secret Scan Completeness:
+//    - Both text and NUL-containing binary files are scanned against builtin rules
+//      and stored account secrets BEFORE touching Artifacts.
+// 4. Concurrency & Lock Discipline:
+//    - `repoWriteLock` is NEVER held during untrusted external network clones.
+//    - Two concurrent workspace imports racing for the same name serialize inside
+//      `repoWriteLock` with a post-lock existence re-check (second gets 409, zero clobber).
+// 5. Skill Collision Protection:
+//    - Importing a skill into an already-occupied skill folder fails with 409 instead
+//      of silently merging over existing files and leaving stale artifacts.
+// 6. Browser Auth Parity (`web-cookie` & `cloudflare-access`):
+//    - Both browser modes redact workspace tokens from list/create responses and
+//      treat Web UI workspace creation as explicit (clearing tombstones).
+
+const GUARD_REDIRECT_SSRF: Bool;
+const STRIP_PAT_ON_CROSS_ORIGIN: Bool;
+const WALK_TREE_NO_CHECKOUT: Bool;
+const SCAN_BINARY_FILES: Bool;
+const CLONE_OUTSIDE_WRITE_LOCK: Bool;
+const RECHECK_WS_UNDER_LOCK: Bool;
+const CHECK_TOMBSTONE_EPOCH: Bool;
+const REJECT_EXISTING_SKILL: Bool;
+const ACCESS_PARITY_BROWSER_AUTH: Bool;
+
+type ImportPhase = | Idle | Cloning | WaitingLock | Committed | Rejected
+type WsState = | Absent | DeletedTombstone | ExistsA | ExistsB | Clobbered | Resurrected
+type SkillState = | SkillAbsent | SkillV1 | SkillMergedStale
+type Epoch = 0..=2;
+
+struct State {
+    imp_a: ImportPhase,
+    imp_b: ImportPhase,
+    imp_a_epoch: Epoch,
+    imp_b_epoch: Epoch,
+    delete_epoch: Epoch,
+    write_lock_held_by_a: Bool,
+    write_lock_held_by_b: Bool,
+    ws: WsState,
+    skill: SkillState,
+
+    // Fault/violation latches
+    ssrf_reached: Bool,
+    pat_leaked: Bool,
+    symlink_crashed: Bool,
+    secret_committed: Bool,
+    lock_held_during_net: Bool,
+    access_token_leaked: Bool,
+    access_recreate_blocked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            imp_a: Idle,
+            imp_b: Idle,
+            imp_a_epoch: 0,
+            imp_b_epoch: 0,
+            delete_epoch: 0,
+            write_lock_held_by_a: false,
+            write_lock_held_by_b: false,
+            ws: Absent,
+            skill: SkillAbsent,
+            ssrf_reached: false,
+            pat_leaked: false,
+            symlink_crashed: false,
+            secret_committed: false,
+            lock_held_during_net: false,
+            access_token_leaked: false,
+            access_recreate_blocked: false,
+        }
+    }
+
+    // Remote public HTTPS server responds with 302 -> http://169.254.169.254 or https://localhost./
+    action external_redirect_to_private(self) -> State {
+        require !self.ssrf_reached;
+        Self {
+            ..self,
+            ssrf_reached: !GUARD_REDIRECT_SSRF,
+        }
+    }
+
+    // Remote public HTTPS server redirects to another public origin while caller supplied a PAT
+    action external_cross_origin_redirect_with_pat(self) -> State {
+        require !self.pat_leaked;
+        Self {
+            ..self,
+            pat_leaked: !STRIP_PAT_ON_CROSS_ORIGIN,
+        }
+    }
+
+    // External Git repo contains a symlink (mode 120000)
+    action import_repo_with_symlink(self) -> State {
+        require !self.symlink_crashed;
+        Self {
+            ..self,
+            symlink_crashed: !WALK_TREE_NO_CHECKOUT,
+        }
+    }
+
+    // External Git repo contains a secret inside a NUL-prefixed binary blob
+    action import_binary_with_secret(self) -> State {
+        require !self.secret_committed;
+        Self {
+            ..self,
+            secret_committed: !SCAN_BINARY_FILES,
+        }
+    }
+
+    // Worker A starts importing workspace "demo"
+    action ws_import_a_start(self) -> State {
+        require self.imp_a == Idle;
+        require self.ws == Absent || self.ws == DeletedTombstone;
+        if CLONE_OUTSIDE_WRITE_LOCK {
+            Self {
+                ..self,
+                imp_a: Cloning,
+                imp_a_epoch: self.delete_epoch,
+            }
+        } else {
+            require !self.write_lock_held_by_b;
+            Self {
+                ..self,
+                imp_a: Cloning,
+                imp_a_epoch: self.delete_epoch,
+                write_lock_held_by_a: true,
+                lock_held_during_net: true,
+            }
+        }
+    }
+
+    // Worker B concurrently starts importing the SAME workspace "demo"
+    action ws_import_b_start(self) -> State {
+        require self.imp_b == Idle;
+        require self.ws == Absent || self.ws == DeletedTombstone;
+        if CLONE_OUTSIDE_WRITE_LOCK {
+            Self {
+                ..self,
+                imp_b: Cloning,
+                imp_b_epoch: self.delete_epoch,
+            }
+        } else {
+            require !self.write_lock_held_by_a;
+            Self {
+                ..self,
+                imp_b: Cloning,
+                imp_b_epoch: self.delete_epoch,
+                write_lock_held_by_b: true,
+                lock_held_during_net: true,
+            }
+        }
+    }
+
+    action ws_import_a_finish_clone(self) -> State {
+        require self.imp_a == Cloning;
+        Self {
+            ..self,
+            imp_a: WaitingLock,
+        }
+    }
+
+    action ws_import_b_finish_clone(self) -> State {
+        require self.imp_b == Cloning;
+        Self {
+            ..self,
+            imp_b: WaitingLock,
+        }
+    }
+
+    action ws_import_a_commit(self) -> State {
+        require self.imp_a == WaitingLock;
+        require !self.write_lock_held_by_b;
+        let already_exists = self.ws == ExistsA || self.ws == ExistsB || self.ws == Clobbered || self.ws == Resurrected;
+        let deleted_mid_flight = self.ws == DeletedTombstone && self.delete_epoch > self.imp_a_epoch;
+        if (already_exists && RECHECK_WS_UNDER_LOCK) || (deleted_mid_flight && CHECK_TOMBSTONE_EPOCH) {
+            Self {
+                ..self,
+                imp_a: Rejected,
+                write_lock_held_by_a: false,
+            }
+        } else {
+            Self {
+                ..self,
+                imp_a: Committed,
+                write_lock_held_by_a: false,
+                ws: if already_exists {
+                    Clobbered
+                } else if deleted_mid_flight {
+                    Resurrected
+                } else {
+                    ExistsA
+                },
+            }
+        }
+    }
+
+    action ws_import_b_commit(self) -> State {
+        require self.imp_b == WaitingLock;
+        require !self.write_lock_held_by_a;
+        let already_exists = self.ws == ExistsA || self.ws == ExistsB || self.ws == Clobbered || self.ws == Resurrected;
+        let deleted_mid_flight = self.ws == DeletedTombstone && self.delete_epoch > self.imp_b_epoch;
+        if (already_exists && RECHECK_WS_UNDER_LOCK) || (deleted_mid_flight && CHECK_TOMBSTONE_EPOCH) {
+            Self {
+                ..self,
+                imp_b: Rejected,
+                write_lock_held_by_b: false,
+            }
+        } else {
+            Self {
+                ..self,
+                imp_b: Committed,
+                write_lock_held_by_b: false,
+                ws: if already_exists {
+                    Clobbered
+                } else if deleted_mid_flight {
+                    Resurrected
+                } else {
+                    ExistsB
+                },
+            }
+        }
+    }
+
+    // Delete an existing workspace, advancing the delete epoch tombstone
+    action delete_workspace(self) -> State {
+        require self.ws == ExistsA || self.ws == ExistsB;
+        require !self.write_lock_held_by_a && !self.write_lock_held_by_b;
+        require self.delete_epoch < 2;
+        Self {
+            ..self,
+            ws: DeletedTombstone,
+            delete_epoch: self.delete_epoch + 1,
+        }
+    }
+
+    // Cloudflare Access browser lists workspaces & recreates a deleted workspace
+    action cloudflare_access_browser_ops(self) -> State {
+        require self.ws == DeletedTombstone;
+        Self {
+            ..self,
+            access_token_leaked: self.access_token_leaked || !ACCESS_PARITY_BROWSER_AUTH,
+            access_recreate_blocked: self.access_recreate_blocked || !ACCESS_PARITY_BROWSER_AUTH,
+            ws: if ACCESS_PARITY_BROWSER_AUTH { ExistsA } else { DeletedTombstone },
+        }
+    }
+
+    // Skill import creates a new skill folder when absent
+    action skill_import_first(self) -> State {
+        require self.skill == SkillAbsent;
+        Self {
+            ..self,
+            skill: SkillV1,
+        }
+    }
+
+    // Importing another skill with the same folder name must reject (409), not merge stale files
+    action skill_import_collision(self) -> State {
+        require self.skill == SkillV1;
+        Self {
+            ..self,
+            skill: if REJECT_EXISTING_SKILL { SkillV1 } else { SkillMergedStale },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.external_redirect_to_private(),
+            self.external_cross_origin_redirect_with_pat(),
+            self.import_repo_with_symlink(),
+            self.import_binary_with_secret(),
+            self.ws_import_a_start(),
+            self.ws_import_b_start(),
+            self.ws_import_a_finish_clone(),
+            self.ws_import_b_finish_clone(),
+            self.ws_import_a_commit(),
+            self.ws_import_b_commit(),
+            self.delete_workspace(),
+            self.cloudflare_access_browser_ops(),
+            self.skill_import_first(),
+            self.skill_import_collision(),
+        }
+    }
+
+    fn no_ssrf_bypass(self) -> Bool {
+        !self.ssrf_reached
+    }
+
+    fn no_pat_leak(self) -> Bool {
+        !self.pat_leaked
+    }
+
+    fn no_symlink_crash(self) -> Bool {
+        !self.symlink_crashed
+    }
+
+    fn no_secret_committed(self) -> Bool {
+        !self.secret_committed
+    }
+
+    fn no_lock_held_during_network(self) -> Bool {
+        !self.lock_held_during_net
+    }
+
+    fn no_workspace_clobber(self) -> Bool {
+        self.ws != Clobbered && self.ws != Resurrected && !(self.imp_a == Committed && self.imp_b == Committed && self.delete_epoch == 0)
+    }
+
+    fn no_silent_skill_overwrite(self) -> Bool {
+        self.skill != SkillMergedStale
+    }
+
+    fn cloudflare_access_browser_parity(self) -> Bool {
+        !self.access_token_leaked && !self.access_recreate_blocked
+    }
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    const GUARD_REDIRECT_SSRF = true;
+    const STRIP_PAT_ON_CROSS_ORIGIN = true;
+    const WALK_TREE_NO_CHECKOUT = true;
+    const SCAN_BINARY_FILES = true;
+    const CLONE_OUTSIDE_WRITE_LOCK = true;
+    const RECHECK_WS_UNDER_LOCK = true;
+    const CHECK_TOMBSTONE_EPOCH = true;
+    const REJECT_EXISTING_SKILL = true;
+    const ACCESS_PARITY_BROWSER_AUTH = true;
+    invariants = [
+        State::no_ssrf_bypass,
+        State::no_pat_leak,
+        State::no_symlink_crash,
+        State::no_secret_committed,
+        State::no_lock_held_during_network,
+        State::no_workspace_clobber,
+        State::no_silent_skill_overwrite,
+        State::cloudflare_access_browser_parity,
+    ];
+    deadlock = false;
+}
+
+model bug_redirect_ssrf {
+    ..safe;
+    const GUARD_REDIRECT_SSRF = false;
+    expect = invariant(State::no_ssrf_bypass);
+}
+
+model bug_pat_cross_origin_leak {
+    ..safe;
+    const STRIP_PAT_ON_CROSS_ORIGIN = false;
+    expect = invariant(State::no_pat_leak);
+}
+
+model bug_symlink_checkout_crash {
+    ..safe;
+    const WALK_TREE_NO_CHECKOUT = false;
+    expect = invariant(State::no_symlink_crash);
+}
+
+model bug_binary_secret_bypass {
+    ..safe;
+    const SCAN_BINARY_FILES = false;
+    expect = invariant(State::no_secret_committed);
+}
+
+model bug_lock_held_during_clone {
+    ..safe;
+    const CLONE_OUTSIDE_WRITE_LOCK = false;
+    expect = invariant(State::no_lock_held_during_network);
+}
+
+model bug_concurrent_import_clobber {
+    ..safe;
+    const RECHECK_WS_UNDER_LOCK = false;
+    expect = invariant(State::no_workspace_clobber);
+}
+
+model bug_mid_flight_delete_resurrection {
+    ..safe;
+    const CHECK_TOMBSTONE_EPOCH = false;
+    expect = invariant(State::no_workspace_clobber);
+}
+
+model bug_silent_skill_overwrite {
+    ..safe;
+    const REJECT_EXISTING_SKILL = false;
+    expect = invariant(State::no_silent_skill_overwrite);
+}
+
+model bug_access_browser_parity {
+    ..safe;
+    const ACCESS_PARITY_BROWSER_AUTH = false;
+    expect = invariant(State::cloudflare_access_browser_parity);
+}

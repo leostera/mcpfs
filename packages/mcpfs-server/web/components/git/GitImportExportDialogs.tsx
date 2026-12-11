@@ -38,7 +38,10 @@ export function WorkspaceImportDialog({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setToken("");
+      return;
+    }
     setError(null);
   }, [open]);
 
@@ -205,6 +208,10 @@ export function WorkspaceExportDialog({
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    setAccess("read");
+  }, [workspace]);
+
+  useEffect(() => {
     if (!workspace) {
       setData(null);
       setError(null);
@@ -355,7 +362,10 @@ export function SkillImportDialog({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setToken("");
+      return;
+    }
     setError(null);
   }, [open]);
 
