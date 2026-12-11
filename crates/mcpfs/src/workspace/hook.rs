@@ -8,7 +8,10 @@ use crate::gitrepo::run_git;
 use crate::secretscan::{SecretFinding, format_findings, scan_content};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-const MAX_HOOK_BLOB_BYTES: usize = 8 * 1024 * 1024;
+/// Blobs above this limit are scanned via overlapping chunk windows instead of skipped,
+/// preventing padding attacks that try to smuggle secrets past a hard size cutoff.
+const CHUNK_SCAN_WINDOW_BYTES: usize = 512 * 1024;
+const CHUNK_SCAN_OVERLAP_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrePushRefUpdate {
@@ -36,7 +39,9 @@ pub fn parse_pre_push_stdin(stdin_text: &str) -> Vec<PrePushRefUpdate> {
     out
 }
 
-/// Scans every blob introduced by the pushed ref updates for leaked secrets.
+/// Scans every commit introduced by the pushed ref updates for:
+/// 1. Leaked secrets in regular file blobs (including >8 MiB blobs via overlapping chunk windows).
+/// 2. Symlinks (`120000` tree entries) whose targets escape the repository root (`/` or `..`).
 pub async fn scan_pre_push_updates(
     repo_dir: &Path,
     remote_name: &str,
@@ -44,69 +49,180 @@ pub async fn scan_pre_push_updates(
 ) -> Result<Vec<SecretFinding>> {
     let mut findings = Vec::new();
     let mut seen_blobs: HashSet<(String, String)> = HashSet::new();
+    let mut seen_commits: HashSet<String> = HashSet::new();
 
     for update in updates {
         if is_zero_oid(&update.local_sha) {
             // Ref deletion: no new commits to scan.
             continue;
         }
-        let rev_args: Vec<String> = if is_zero_oid(&update.remote_sha) {
-            let remote_glob = if remote_name.is_empty() {
-                "--remotes".to_string()
-            } else {
-                format!("--remotes={remote_name}")
-            };
-            vec![
-                "rev-list".to_string(),
-                "--objects".to_string(),
-                update.local_sha.clone(),
-                "--not".to_string(),
-                remote_glob,
-            ]
-        } else {
-            vec![
-                "rev-list".to_string(),
-                "--objects".to_string(),
-                format!("{}..{}", update.remote_sha, update.local_sha),
-            ]
-        };
 
-        let arg_refs: Vec<&str> = rev_args.iter().map(String::as_str).collect();
-        let raw_list = run_git(Some(repo_dir), &arg_refs)
+        let commit_oids = list_commits_to_scan(repo_dir, remote_name, update).await?;
+        for commit_oid in commit_oids {
+            if !seen_commits.insert(commit_oid.clone()) {
+                continue;
+            }
+            // Inspect every tree entry in this commit (catches both regular blobs and 120000 symlinks).
+            let raw_tree = run_git(
+                Some(repo_dir),
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-tree",
+                    "-r",
+                    "-z",
+                    &commit_oid,
+                ],
+            )
             .await
-            .context("list objects for pre-push secret scan")?;
-        let text = String::from_utf8_lossy(&raw_list);
+            .with_context(|| format!("list tree for commit {commit_oid}"))?;
 
-        for line in text.lines() {
-            let Some((oid, rel_path)) = line.split_once(' ') else {
-                continue;
-            };
-            let rel_path = rel_path.trim();
-            if oid.is_empty() || rel_path.is_empty() {
-                continue;
-            }
-            if !seen_blobs.insert((oid.to_string(), rel_path.to_string())) {
-                continue;
-            }
+            for entry in raw_tree.split(|&b| b == 0) {
+                if entry.is_empty() {
+                    continue;
+                }
+                let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+                    continue;
+                };
+                let meta = String::from_utf8_lossy(&entry[..tab_pos]);
+                let rel_path = String::from_utf8_lossy(&entry[tab_pos + 1..]).to_string();
+                let mut meta_parts = meta.split_whitespace();
+                let mode = meta_parts.next().unwrap_or("");
+                let kind = meta_parts.next().unwrap_or("");
+                let oid = meta_parts.next().unwrap_or("");
+                if kind != "blob" || oid.is_empty() || rel_path.is_empty() {
+                    continue;
+                }
+                if !seen_blobs.insert((oid.to_string(), rel_path.clone())) {
+                    continue;
+                }
 
-            let kind = run_git(Some(repo_dir), &["cat-file", "-t", oid]).await?;
-            if String::from_utf8_lossy(&kind).trim() != "blob" {
-                continue;
+                let data = run_git(Some(repo_dir), &["cat-file", "blob", oid])
+                    .await
+                    .with_context(|| format!("read git blob {oid} ({rel_path})"))?;
+
+                if mode == "120000" {
+                    let target = String::from_utf8_lossy(&data).trim().to_string();
+                    if is_escaping_symlink_target(&rel_path, &target) {
+                        findings.push(SecretFinding {
+                            file: rel_path.clone(),
+                            line: 1,
+                            rule: "symlink-escape".to_string(),
+                            preview: format!("symlink target escapes repository: {target}"),
+                        });
+                    }
+                    findings.extend(scan_content(&rel_path, &data));
+                    continue;
+                }
+
+                findings.extend(scan_blob_bytes(&rel_path, &data));
             }
-            let size_bytes = run_git(Some(repo_dir), &["cat-file", "-s", oid]).await?;
-            let blob_size: usize = String::from_utf8_lossy(&size_bytes)
-                .trim()
-                .parse()
-                .unwrap_or(0);
-            if blob_size == 0 || blob_size > MAX_HOOK_BLOB_BYTES {
-                continue;
-            }
-            let data = run_git(Some(repo_dir), &["cat-file", "blob", oid]).await?;
-            findings.extend(scan_content(rel_path, &data));
         }
     }
 
     Ok(findings)
+}
+
+async fn list_commits_to_scan(
+    repo_dir: &Path,
+    remote_name: &str,
+    update: &PrePushRefUpdate,
+) -> Result<Vec<String>> {
+    let remote_glob = if remote_name.is_empty() {
+        "--remotes".to_string()
+    } else {
+        format!("--remotes={remote_name}")
+    };
+
+    // If remote_sha is non-zero AND present locally, scan `remote_sha..local_sha`.
+    // Otherwise (new branch, force-push, shallow repo), fall back to `local_sha --not --remotes=...`.
+    let use_range = !is_zero_oid(&update.remote_sha)
+        && run_git(
+            Some(repo_dir),
+            &["cat-file", "-e", &format!("{}^{{commit}}", update.remote_sha)],
+        )
+        .await
+        .is_ok();
+
+    let raw = if use_range {
+        run_git(
+            Some(repo_dir),
+            &[
+                "rev-list",
+                &format!("{}..{}", update.remote_sha, update.local_sha),
+            ],
+        )
+        .await
+    } else {
+        run_git(
+            Some(repo_dir),
+            &["rev-list", &update.local_sha, "--not", &remote_glob],
+        )
+        .await
+    }
+    .context("list commits for pre-push secret scan")?;
+
+    Ok(String::from_utf8_lossy(&raw)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn scan_blob_bytes(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
+    if data.len() <= CHUNK_SCAN_WINDOW_BYTES {
+        return scan_content(rel_path, data);
+    }
+    let mut findings = Vec::new();
+    let mut offset = 0usize;
+    let step = CHUNK_SCAN_WINDOW_BYTES - CHUNK_SCAN_OVERLAP_BYTES;
+    while offset < data.len() {
+        let end = (offset + CHUNK_SCAN_WINDOW_BYTES).min(data.len());
+        let chunk_findings = scan_content(rel_path, &data[offset..end]);
+        if !chunk_findings.is_empty() {
+            findings.extend(chunk_findings);
+            break;
+        }
+        if end == data.len() {
+            break;
+        }
+        offset += step;
+    }
+    findings
+}
+
+fn is_escaping_symlink_target(rel_path: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    if target.starts_with('/') {
+        return true;
+    }
+    // Walk normalized path depth from rel_path's parent directory; going below 0 escapes repo root.
+    let mut depth: isize = rel_path
+        .rsplit_once('/')
+        .map(|(dir, _)| {
+            dir.split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .count() as isize
+        })
+        .unwrap_or(0);
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            _ => {
+                depth += 1;
+            }
+        }
+    }
+    false
 }
 
 /// CLI entrypoint for `mcpfs git-hook pre-push <remote_name> <remote_url>`.

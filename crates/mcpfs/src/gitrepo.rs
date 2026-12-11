@@ -1415,7 +1415,7 @@ impl WorkspaceRegistry {
             match self.coordinator.begin_ensure(&ws.name) {
                 ProvisionDecision::Existing(existing) => {
                     if !ws.token.is_empty() {
-                        existing.update_token(&ws.token);
+                        existing.update_token(&ws.token, &ws.expires_at);
                     }
                 }
                 ProvisionDecision::InFlight => {
@@ -1454,7 +1454,7 @@ impl WorkspaceRegistry {
             RemoveDecision::InFlight => return,
         };
         if let Some(repo) = existing
-            && let Err(e) = tokio::fs::remove_dir_all(repo.container_dir()).await
+            && let Err(e) = repo.remove_local_dirs().await
         {
             tracing::warn!(
                 "unmount workspace dir {}: {}",
@@ -1472,6 +1472,7 @@ impl WorkspaceRegistry {
             name: ws.name.clone(),
             remote: ws.remote.clone(),
             token: ws.token.clone(),
+            expires_at: ws.expires_at.clone(),
             default_branch: "main".to_string(),
             container_dir,
             mcpfs_bin: self.mcpfs_bin.clone(),
@@ -1497,10 +1498,25 @@ impl WorkspaceRegistry {
         self.coordinator.names()
     }
 
-    /// Resolves a short-lived Git credential ONLY when `(host, path)` matches a mounted workspace.
-    pub async fn credential_for_remote(&self, host: &str, path: &str) -> GitCredentialResponse {
+    /// Resolves a short-lived Git credential ONLY when `(protocol, host, path)` matches a mounted
+    /// workspace. On `action == "erase"`, invalidates the cached token so the next `get` refreshes.
+    pub async fn handle_git_credential(
+        &self,
+        req: &crate::workspace::GitCredentialRequest,
+    ) -> GitCredentialResponse {
         for entry in self.coordinator.values() {
-            if entry.value.matches_remote(host, path) {
+            if entry
+                .value
+                .matches_remote(&req.protocol, &req.host, &req.path)
+            {
+                if req.action == "erase" {
+                    entry.value.invalidate_cached_token();
+                    return GitCredentialResponse {
+                        matched: true,
+                        username: String::new(),
+                        password: String::new(),
+                    };
+                }
                 match entry.value.credential(false).await {
                     Ok((username, password)) => {
                         return GitCredentialResponse {
@@ -1601,6 +1617,7 @@ impl WorkspaceRegistry {
             name: ws.name.clone(),
             remote: ws.remote.clone(),
             token: ws.token.clone(),
+            expires_at: ws.expires_at.clone(),
             default_branch: "main".to_string(),
             container_dir,
             mcpfs_bin: self.mcpfs_bin.clone(),
@@ -1635,7 +1652,7 @@ impl WorkspaceRegistry {
         }
 
         if let Some(repo) = existing
-            && let Err(e) = tokio::fs::remove_dir_all(repo.container_dir()).await
+            && let Err(e) = repo.remove_local_dirs().await
         {
             tracing::warn!(
                 "remove workspace dir {}: {}",
@@ -1771,6 +1788,9 @@ pub async fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "20")
+        .kill_on_drop(true)
         .current_dir(dir.unwrap_or_else(|| Path::new("/")));
     let safe_args = || {
         args.iter()

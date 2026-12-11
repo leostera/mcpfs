@@ -297,9 +297,7 @@ impl DaemonControl for DaemonInner {
     }
 
     async fn git_credential(&self, req: &GitCredentialRequest) -> GitCredentialResponse {
-        self.workspaces
-            .credential_for_remote(&req.host, &req.path)
-            .await
+        self.workspaces.handle_git_credential(req).await
     }
 }
 

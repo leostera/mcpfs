@@ -2118,3 +2118,183 @@ fn turmoil_real_git_asymmetric_oneway_drop_and_crash_restart() {
         "unpushed commit created during asymmetric partition MUST survive host crash & bounce!"
     );
 }
+
+#[test]
+fn turmoil_git_native_workspaces_parallel_worktrees_survive_partition_and_converge() {
+    let tmp = TempDir::new().unwrap();
+    let bare_ws = init_bare_repo(tmp.path(), "ws-collab");
+    let project_root = tmp.path().to_path_buf();
+    let mcpfs_bin = PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"));
+
+    let mut sim = Builder::new()
+        .rng_seed(0x9170_4242)
+        .simulation_duration(Duration::from_secs(120))
+        .tick_duration(Duration::from_millis(2))
+        .min_message_latency(Duration::from_millis(2))
+        .max_message_latency(Duration::from_millis(6))
+        .enable_tokio_io()
+        .build();
+
+    let pr = project_root.clone();
+    sim.host("cloud-git", move || run_turmoil_git_server(pr.clone()));
+
+    let root_a = tmp.path().join("ws-a");
+    let root_b = tmp.path().join("ws-b");
+    let phase = Arc::new(AtomicU64::new(0));
+    let done_a = Arc::new(AtomicU64::new(0));
+    let done_b = Arc::new(AtomicU64::new(0));
+
+    let phase_a = Arc::clone(&phase);
+    let done_a_c = Arc::clone(&done_a);
+    let bin_a = mcpfs_bin.clone();
+    sim.client("machine-a", async move {
+        let tunnel = spawn_os_to_turmoil_tcp_tunnel("cloud-git:8080").await;
+        let remote = format!("http://{tunnel}/ws-collab.git");
+        let ws = mcpfs::workspace::GitWorkspace::open(mcpfs::workspace::GitWorkspaceSpec {
+            name: "collab".to_string(),
+            remote,
+            token: String::new(),
+            expires_at: String::new(),
+            default_branch: "main".to_string(),
+            container_dir: root_a.join("collab"),
+            mcpfs_bin: Some(bin_a),
+        })
+        .await
+        .expect("open ws A");
+
+        // Machine A creates uncommitted dirty file in main + pushes branch feat-a from sibling worktree
+        std::fs::write(ws.main_dir().join("local-wip-a.txt"), "wip-a\n").unwrap();
+        let main_a = ws.main_dir().to_path_buf();
+        mcpfs::gitrepo::run_git(Some(&main_a), &["worktree", "add", "-b", "feat-a", "../feat-a"])
+            .await
+            .expect("worktree add A");
+        let wt_a = main_a.parent().unwrap().join("feat-a");
+        std::fs::write(wt_a.join("a.txt"), "from machine a\n").unwrap();
+        mcpfs::gitrepo::run_git(Some(&wt_a), &["add", "a.txt"])
+            .await
+            .expect("add A");
+        mcpfs::gitrepo::run_git(
+            Some(&wt_a),
+            &["-c", "user.name=A", "-c", "user.email=a@test", "commit", "-m", "feat-a"],
+        )
+        .await
+        .expect("commit A");
+        mcpfs::gitrepo::run_git(Some(&wt_a), &["push", "-u", "origin", "feat-a"])
+            .await
+            .expect("push feat-a");
+
+        phase_a.store(1, Ordering::SeqCst);
+        while phase_a.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Fetch during partition: must fail cleanly without clobbering local-wip-a.txt!
+        let _ = ws.fetch_remote().await;
+        assert_eq!(
+            std::fs::read_to_string(ws.main_dir().join("local-wip-a.txt")).unwrap(),
+            "wip-a\n"
+        );
+        phase_a.store(3, Ordering::SeqCst);
+
+        while phase_a.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // After partition heals, fetch converges origin/feat-b while keeping local-wip-a.txt intact!
+        ws.fetch_remote().await.expect("fetch after heal on A");
+        assert_eq!(
+            std::fs::read_to_string(ws.main_dir().join("local-wip-a.txt")).unwrap(),
+            "wip-a\n"
+        );
+        let check = mcpfs::gitrepo::run_git(
+            Some(ws.main_dir()),
+            &["rev-parse", "--verify", "origin/feat-b"],
+        )
+        .await;
+        assert!(check.is_ok(), "machine-a must see origin/feat-b after heal");
+        done_a_c.store(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let phase_b = Arc::clone(&phase);
+    let done_b_c = Arc::clone(&done_b);
+    let bin_b = mcpfs_bin.clone();
+    sim.client("machine-b", async move {
+        let tunnel = spawn_os_to_turmoil_tcp_tunnel("cloud-git:8080").await;
+        let remote = format!("http://{tunnel}/ws-collab.git");
+        let ws = mcpfs::workspace::GitWorkspace::open(mcpfs::workspace::GitWorkspaceSpec {
+            name: "collab".to_string(),
+            remote,
+            token: String::new(),
+            expires_at: String::new(),
+            default_branch: "main".to_string(),
+            container_dir: root_b.join("collab"),
+            mcpfs_bin: Some(bin_b),
+        })
+        .await
+        .expect("open ws B");
+
+        while phase_b.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Machine B pushes feat-b from sibling worktree while Machine A is partitioned!
+        let main_b = ws.main_dir().to_path_buf();
+        mcpfs::gitrepo::run_git(Some(&main_b), &["worktree", "add", "-b", "feat-b", "../feat-b"])
+            .await
+            .expect("worktree add B");
+        let wt_b = main_b.parent().unwrap().join("feat-b");
+        std::fs::write(wt_b.join("b.txt"), "from machine b\n").unwrap();
+        mcpfs::gitrepo::run_git(Some(&wt_b), &["add", "b.txt"])
+            .await
+            .expect("add B");
+        mcpfs::gitrepo::run_git(
+            Some(&wt_b),
+            &["-c", "user.name=B", "-c", "user.email=b@test", "commit", "-m", "feat-b"],
+        )
+        .await
+        .expect("commit B");
+        mcpfs::gitrepo::run_git(Some(&wt_b), &["push", "-u", "origin", "feat-b"])
+            .await
+            .expect("push feat-b");
+
+        ws.fetch_remote().await.expect("fetch on B");
+        let check = mcpfs::gitrepo::run_git(
+            Some(ws.main_dir()),
+            &["rev-parse", "--verify", "origin/feat-a"],
+        )
+        .await;
+        assert!(check.is_ok(), "machine-b must see origin/feat-a");
+        done_b_c.store(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    while phase.load(Ordering::SeqCst) < 1 {
+        step_real_time(&mut sim);
+    }
+    // Partition machine-a from cloud-git while machine-b stays connected and pushes feat-b!
+    sim.partition("machine-a", "cloud-git");
+    phase.store(2, Ordering::SeqCst);
+
+    while phase.load(Ordering::SeqCst) < 3 || done_b.load(Ordering::SeqCst) < 1 {
+        step_real_time(&mut sim);
+    }
+    sim.repair("machine-a", "cloud-git");
+    phase.store(4, Ordering::SeqCst);
+
+    for _ in 0..5000 {
+        if done_a.load(Ordering::SeqCst) >= 1 && done_b.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        let _ = step_real_time(&mut sim);
+    }
+    assert_eq!(done_a.load(Ordering::SeqCst), 1);
+    assert_eq!(done_b.load(Ordering::SeqCst), 1);
+
+    // Both parallel branches exist cleanly on the remote bare repo!
+    for br in ["refs/heads/feat-a", "refs/heads/feat-b"] {
+        let out = StdCommand::new("git")
+            .current_dir(&bare_ws)
+            .args(["rev-parse", "--verify", br])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "remote must have {br}");
+    }
+}

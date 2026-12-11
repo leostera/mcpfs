@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_core_future::BoxFuture;
 use tokio::sync::Mutex as TokioMutex;
 use url::Url;
@@ -21,11 +22,16 @@ mod futures_core_future {
 
 pub type WorkspaceTokenRefresher = Arc<dyn Fn() -> BoxFuture<'static, Result<String>> + Send + Sync>;
 
+/// Proactive refresh margin before token expiry so `git push` never hands Git an about-to-expire token.
+const CREDENTIAL_REFRESH_SKEW_SECS: i64 = 60;
+
 #[derive(Debug, Clone)]
 pub struct GitWorkspaceSpec {
     pub name: String,
     pub remote: String,
     pub token: String,
+    /// Optional RFC3339 expiration timestamp for `token`. Also parsed from `?expires=<unix_secs>`.
+    pub expires_at: String,
     pub default_branch: String,
     /// Container directory (`<worktrees_dir>/workspace/<name>`) holding `<branch>/` worktrees.
     pub container_dir: PathBuf,
@@ -34,21 +40,32 @@ pub struct GitWorkspaceSpec {
     pub mcpfs_bin: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TokenState {
+    token: String,
+    expires_at: Option<DateTime<Utc>>,
+}
+
 /// Real Git-native workspace rooted at `<container_dir>/<default_branch>` (default `main`),
 /// allowing sibling worktrees (`<container_dir>/feat-1`, etc.) right beside it.
 ///
-/// Never auto-commits, never writes tokens into `.git/config`, and never modifies working trees
-/// during background `git fetch --prune`.
+/// Invariants:
+/// - Never auto-commits or writes tokens into `.git/config`.
+/// - Never cleans up `.git/index.lock` (agents may legitimately hold it during `git commit`).
+/// - Background `git fetch --prune` updates `refs/remotes/origin/*` only and never touches
+///   any working tree, index, or `HEAD`.
+/// - Credential lookups strictly pin `(protocol, host, normalized_path)`.
 pub struct GitWorkspace {
     name: String,
     default_branch: String,
     container_dir: PathBuf,
     main_dir: PathBuf,
     clean_remote: String,
+    remote_scheme: String,
     remote_host: String,
     remote_path: String,
     mcpfs_bin: String,
-    token: StdRwLock<String>,
+    token_state: StdRwLock<TokenState>,
     head_commit: StdRwLock<String>,
     git_lock: TokioMutex<()>,
     token_refresher: StdRwLock<Option<WorkspaceTokenRefresher>>,
@@ -74,8 +91,9 @@ impl GitWorkspace {
         };
         let main_dir = spec.container_dir.join(&default_branch);
         let clean_remote = strip_url_credentials(&spec.remote)?;
-        let (remote_host, remote_path) = parse_remote_host_and_path(&clean_remote);
+        let (remote_scheme, remote_host, remote_path) = parse_remote_parts(&clean_remote);
         let mcpfs_bin = resolve_mcpfs_bin_command(spec.mcpfs_bin.as_deref());
+        let initial_expiry = parse_token_expiry(&spec.expires_at, &spec.token);
 
         let ws = Arc::new(Self {
             name: spec.name,
@@ -83,10 +101,14 @@ impl GitWorkspace {
             container_dir: spec.container_dir,
             main_dir,
             clean_remote,
+            remote_scheme,
             remote_host,
             remote_path,
             mcpfs_bin,
-            token: StdRwLock::new(spec.token),
+            token_state: StdRwLock::new(TokenState {
+                token: spec.token,
+                expires_at: initial_expiry,
+            }),
             head_commit: StdRwLock::new(String::new()),
             git_lock: TokioMutex::new(()),
             token_refresher: StdRwLock::new(None),
@@ -125,14 +147,36 @@ impl GitWorkspace {
         *self.token_refresher.write().expect("ws refresher lock") = Some(refresher);
     }
 
-    pub fn update_token(&self, new_token: &str) {
+    pub fn update_token(&self, new_token: &str, expires_at: &str) {
         if !new_token.is_empty() {
-            *self.token.write().expect("ws token lock") = new_token.to_string();
+            let parsed_exp = parse_token_expiry(expires_at, new_token);
+            let mut st = self.token_state.write().expect("ws token lock");
+            st.token = new_token.to_string();
+            st.expires_at = parsed_exp;
         }
     }
 
-    pub fn matches_remote(&self, host: &str, path: &str) -> bool {
-        if self.remote_host.is_empty() {
+    /// Clears the cached in-memory token (called when Git runs `credential erase` after a 401),
+    /// forcing the next `credential()` lookup to refresh from the server.
+    pub fn invalidate_cached_token(&self) {
+        let mut st = self.token_state.write().expect("ws token lock");
+        st.token.clear();
+        st.expires_at = None;
+    }
+
+    /// Strictly pins scheme (prevents https->http downgrade leaks), host, and normalized repo path.
+    pub fn matches_remote(&self, protocol: &str, host: &str, path: &str) -> bool {
+        if self.remote_host.is_empty() || self.remote_scheme.is_empty() {
+            return false;
+        }
+        let req_proto = protocol.trim();
+        if !req_proto.is_empty() && !self.remote_scheme.eq_ignore_ascii_case(req_proto) {
+            return false;
+        }
+        // Never serve an HTTPS token when protocol is missing or downgraded to HTTP.
+        if self.remote_scheme.eq_ignore_ascii_case("https")
+            && !req_proto.eq_ignore_ascii_case("https")
+        {
             return false;
         }
         if !self.remote_host.eq_ignore_ascii_case(host.trim()) {
@@ -144,19 +188,48 @@ impl GitWorkspace {
     }
 
     /// Returns `(username, password)` for Git credential helper requests matching this workspace.
+    /// Proactively refreshes when the cached token is empty or within 60s of expiration.
     pub async fn credential(&self, force_refresh: bool) -> Result<(String, String)> {
-        let current = self.token.read().expect("ws token lock").clone();
-        if !force_refresh && !current.is_empty() {
+        let (current, needs_refresh) = {
+            let st = self.token_state.read().expect("ws token lock");
+            let expiring = st
+                .expires_at
+                .is_some_and(|exp| Utc::now() + ChronoDuration::seconds(CREDENTIAL_REFRESH_SKEW_SECS) >= exp);
+            (st.token.clone(), force_refresh || st.token.is_empty() || expiring)
+        };
+
+        if !needs_refresh {
             let secret = current.split("?expires=").next().unwrap_or(&current);
             return Ok(("x".to_string(), secret.to_string()));
         }
+
         let refresher = self.token_refresher.read().expect("ws refresher").clone();
         if let Some(refresher) = refresher {
-            let fresh = refresher().await?;
-            self.update_token(&fresh);
-            let secret = fresh.split("?expires=").next().unwrap_or(&fresh);
-            return Ok(("x".to_string(), secret.to_string()));
+            match refresher().await {
+                Ok(fresh) if !fresh.is_empty() => {
+                    self.update_token(&fresh, "");
+                    let secret = fresh.split("?expires=").next().unwrap_or(&fresh);
+                    return Ok(("x".to_string(), secret.to_string()));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if current.is_empty() {
+                        return Err(err);
+                    }
+                    // Fall back to existing token only if not already expired.
+                    let expired = self
+                        .token_state
+                        .read()
+                        .expect("ws token lock")
+                        .expires_at
+                        .is_some_and(|exp| Utc::now() >= exp);
+                    if expired {
+                        return Err(err);
+                    }
+                }
+            }
         }
+
         if current.is_empty() {
             bail!("no token available for workspace {}", self.name);
         }
@@ -164,31 +237,35 @@ impl GitWorkspace {
         Ok(("x".to_string(), secret.to_string()))
     }
 
-    /// Lists all worktree/branch directories currently present in `<container_dir>/`
-    /// (e.g. `["main", "feat-1"]`).
+    /// Lists all real (non-symlink) worktree/branch directories currently present in
+    /// `<container_dir>/` (e.g. `["main", "feat-1"]`).
     pub fn list_worktree_dirs(&self) -> Vec<(String, PathBuf)> {
         let mut entries = Vec::new();
         let Ok(rd) = fs::read_dir(&self.container_dir) else {
             return entries;
         };
         for item in rd.flatten() {
-            let Ok(ft) = item.file_type() else {
+            let path = item.path();
+            // Strictly require real directory via symlink_metadata so a planted symlink
+            // inside container_dir can never escape to arbitrary host directories.
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !ft.is_dir() {
+            if !meta.file_type().is_dir() {
                 continue;
             }
             let name = item.file_name().to_string_lossy().to_string();
-            if name.is_empty() || name.starts_with('.') {
+            if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\')
+            {
                 continue;
             }
-            entries.push((name, item.path()));
+            entries.push((name, path));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
     }
 
-    /// Returns `true` if the workspace has any user files, sibling worktrees, or uncommitted changes.
+    /// Returns `true` if the workspace has any user files, sibling worktrees, or unpushed commits.
     pub async fn has_visible_content(&self) -> Result<bool> {
         let dirs = self.list_worktree_dirs();
         for (name, path) in dirs {
@@ -204,7 +281,35 @@ impl GitWorkspace {
                 }
             }
         }
+        // Also protect unpushed local commits even if working tree files were deleted.
+        if self.main_dir.join(".git").exists()
+            && let Ok(out) = run_git(
+                Some(&self.main_dir),
+                &["rev-list", "--branches", "--not", "--remotes", "--count"],
+            )
+            .await
+        {
+            let count: usize = String::from_utf8_lossy(&out).trim().parse().unwrap_or(0);
+            if count > 0 {
+                return Ok(true);
+            }
+        }
         Ok(false)
+    }
+
+    /// Acquires the workspace git lock before tearing down local directories so an in-flight
+    /// background fetch never races with `remove_dir_all`.
+    pub async fn remove_local_dirs(&self) -> Result<()> {
+        let _guard = self.git_lock.lock().await;
+        if tokio::fs::try_exists(&self.container_dir)
+            .await
+            .unwrap_or(false)
+        {
+            tokio::fs::remove_dir_all(&self.container_dir)
+                .await
+                .with_context(|| format!("remove {}", self.container_dir.display()))?;
+        }
+        Ok(())
     }
 
     /// Runs a safe background `git fetch --prune origin` that ONLY updates `refs/remotes/origin/*`
@@ -214,12 +319,18 @@ impl GitWorkspace {
             return Ok(());
         }
         let _guard = self.git_lock.lock().await;
+        if !tokio::fs::try_exists(self.main_dir.join(".git"))
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         if let Err(err) = self.fetch_remote_locked().await {
             if is_git_auth_error(&err) {
                 let refresher = self.token_refresher.read().expect("ws refresher").clone();
                 if let Some(refresher) = refresher {
                     let fresh = refresher().await?;
-                    self.update_token(&fresh);
+                    self.update_token(&fresh, "");
                     self.fetch_remote_locked().await?;
                 } else {
                     return Err(err);
@@ -411,7 +522,7 @@ impl GitWorkspace {
     }
 
     fn ephemeral_auth_header(&self) -> Option<String> {
-        let token = self.token.read().expect("ws token lock").clone();
+        let token = self.token_state.read().expect("ws token lock").token.clone();
         if token.is_empty() {
             return None;
         }
@@ -447,16 +558,33 @@ pub fn strip_url_credentials(raw_url: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-fn parse_remote_host_and_path(clean_remote: &str) -> (String, String) {
+fn parse_remote_parts(clean_remote: &str) -> (String, String, String) {
     let Ok(parsed) = Url::parse(clean_remote) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), String::new());
     };
+    let scheme = parsed.scheme().to_string();
     let host = match (parsed.host_str(), parsed.port()) {
         (Some(h), Some(p)) => format!("{h}:{p}"),
         (Some(h), None) => h.to_string(),
         _ => String::new(),
     };
-    (host, parsed.path().to_string())
+    (scheme, host, parsed.path().to_string())
+}
+
+fn parse_token_expiry(expires_at: &str, token: &str) -> Option<DateTime<Utc>> {
+    let trimmed = expires_at.trim();
+    if !trimmed.is_empty()
+        && let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
+    {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Some((_, raw_exp)) = token.split_once("?expires=") {
+        let digits = raw_exp.split('&').next().unwrap_or(raw_exp).trim();
+        if let Ok(ts) = digits.parse::<i64>() {
+            return DateTime::<Utc>::from_timestamp(ts, 0);
+        }
+    }
+    None
 }
 
 fn normalize_git_http_path(path: &str) -> String {
@@ -476,10 +604,11 @@ fn resolve_mcpfs_bin_command(explicit: Option<&Path>) -> String {
     "mcpfs".to_string()
 }
 
-fn shell_single_quote(raw: &str) -> String {
-    if raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+pub fn shell_single_quote(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
     {
         return raw.to_string();
     }

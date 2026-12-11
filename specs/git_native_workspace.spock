@@ -1,0 +1,308 @@
+// Formal model for Git-native workspaces (`./workspace/<name>/<branch>`):
+//
+// Proves the core safety & security invariants of `GitWorkspace`,
+// `mcpfs git-credential`, `mcpfs git-hook pre-push`, and NFSv3 branch symlinks:
+// 1. `.git/config` never stores remote credentials (`no_token_in_git_config`).
+// 2. `/git-credential` never leaks tokens to mismatched scheme/host/path
+//    (`no_credential_leak`).
+// 3. `pre-push` blocks secret blobs, padded large blobs, and escaping symlinks
+//    (`no_unsafe_push`).
+// 4. Background `git fetch --prune` never clobbers uncommitted dirty files or
+//    HEAD in `main` or sibling worktrees (`fetch_never_clobbers_worktree`).
+// 5. `rmdir` never deletes a workspace with unpushed commits, dirty files, or
+//    sibling worktrees (`no_rmdir_data_loss`).
+// 6. Planted symlinks inside container_dir are never exposed as workspace
+//    branches (`no_container_symlink_escape`).
+
+const STRIP_CONFIG_CREDS: Bool;
+const PIN_CREDENTIAL_SCHEME_HOST_PATH: Bool;
+const SCAN_PRE_PUSH_SECRETS_AND_SYMLINKS: Bool;
+const SCAN_LARGE_BLOBS: Bool;
+const FETCH_IS_READONLY_TO_WORKTREE: Bool;
+const GUARD_RMDIR_UNPUSHED_AND_DIRTY: Bool;
+const REJECT_CONTAINER_SYMLINKS: Bool;
+
+type TokenStatus = Fresh | Expired | Invalidated;
+
+struct State {
+    config_has_token: Bool,
+    token_status: TokenStatus,
+    credential_leaked: Bool,
+    main_dirty: Bool,
+    main_unpushed: Bool,
+    sibling_worktree: Bool,
+    worktree_clobbered: Bool,
+    unsafe_pushed: Bool,
+    rmdir_data_lost: Bool,
+    container_symlink_escaped: Bool,
+    remote_refs_synced: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            config_has_token: !STRIP_CONFIG_CREDS,
+            token_status: Fresh,
+            credential_leaked: false,
+            main_dirty: false,
+            main_unpushed: false,
+            sibling_worktree: false,
+            worktree_clobbered: false,
+            unsafe_pushed: false,
+            rmdir_data_lost: false,
+            container_symlink_escaped: false,
+            remote_refs_synced: false,
+        }
+    }
+
+    action edit_main_dirty(self) -> State {
+        require !self.main_dirty;
+        Self {
+            ..self,
+            main_dirty: true,
+        }
+    }
+
+    action commit_local(self) -> State {
+        require self.main_dirty;
+        Self {
+            ..self,
+            main_dirty: false,
+            main_unpushed: true,
+        }
+    }
+
+    action add_sibling_worktree(self) -> State {
+        require !self.sibling_worktree;
+        Self {
+            ..self,
+            sibling_worktree: true,
+        }
+    }
+
+    action remove_sibling_worktree(self) -> State {
+        require self.sibling_worktree;
+        Self {
+            ..self,
+            sibling_worktree: false,
+        }
+    }
+
+    action expire_token(self) -> State {
+        require self.token_status == Fresh;
+        Self {
+            ..self,
+            token_status: Expired,
+        }
+    }
+
+    action erase_token(self) -> State {
+        require self.token_status != Invalidated;
+        Self {
+            ..self,
+            token_status: Invalidated,
+        }
+    }
+
+    action credential_get_matching(self) -> State {
+        require self.token_status != Fresh;
+        Self {
+            ..self,
+            token_status: Fresh,
+        }
+    }
+
+    action credential_get_foreign_or_http(self) -> State {
+        Self {
+            ..self,
+            credential_leaked: self.credential_leaked || !PIN_CREDENTIAL_SCHEME_HOST_PATH,
+        }
+    }
+
+    action push_clean(self) -> State {
+        require self.main_unpushed && self.token_status == Fresh;
+        Self {
+            ..self,
+            main_unpushed: false,
+            remote_refs_synced: true,
+        }
+    }
+
+    action push_secret_or_symlink(self) -> State {
+        require self.token_status == Fresh;
+        Self {
+            ..self,
+            unsafe_pushed: self.unsafe_pushed || !SCAN_PRE_PUSH_SECRETS_AND_SYMLINKS,
+        }
+    }
+
+    action push_large_padded_secret(self) -> State {
+        require self.token_status == Fresh;
+        Self {
+            ..self,
+            unsafe_pushed: self.unsafe_pushed
+                || !(SCAN_PRE_PUSH_SECRETS_AND_SYMLINKS && SCAN_LARGE_BLOBS),
+        }
+    }
+
+    action background_fetch(self) -> State {
+        require self.token_status == Fresh;
+        if FETCH_IS_READONLY_TO_WORKTREE {
+            Self {
+                ..self,
+                remote_refs_synced: true,
+            }
+        } else if self.main_dirty {
+            Self {
+                ..self,
+                main_dirty: false,
+                worktree_clobbered: true,
+                remote_refs_synced: true,
+            }
+        } else {
+            Self {
+                ..self,
+                remote_refs_synced: true,
+            }
+        }
+    }
+
+    action attempt_rmdir(self) -> State {
+        if self.main_dirty || self.main_unpushed || self.sibling_worktree {
+            if GUARD_RMDIR_UNPUSHED_AND_DIRTY {
+                self
+            } else {
+                Self {
+                    ..self,
+                    main_dirty: false,
+                    main_unpushed: false,
+                    sibling_worktree: false,
+                    rmdir_data_lost: true,
+                }
+            }
+        } else {
+            self
+        }
+    }
+
+    action lookup_planted_container_symlink(self) -> State {
+        Self {
+            ..self,
+            container_symlink_escaped: self.container_symlink_escaped || !REJECT_CONTAINER_SYMLINKS,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.edit_main_dirty(),
+            self.commit_local(),
+            self.add_sibling_worktree(),
+            self.remove_sibling_worktree(),
+            self.expire_token(),
+            self.erase_token(),
+            self.credential_get_matching(),
+            self.credential_get_foreign_or_http(),
+            self.push_clean(),
+            self.push_secret_or_symlink(),
+            self.push_large_padded_secret(),
+            self.background_fetch(),
+            self.attempt_rmdir(),
+            self.lookup_planted_container_symlink(),
+        }
+    }
+
+    fn no_token_in_git_config(self) -> Bool {
+        !self.config_has_token
+    }
+
+    fn no_credential_leak(self) -> Bool {
+        !self.credential_leaked
+    }
+
+    fn no_unsafe_push(self) -> Bool {
+        !self.unsafe_pushed
+    }
+
+    fn fetch_never_clobbers_worktree(self) -> Bool {
+        !self.worktree_clobbered
+    }
+
+    fn no_rmdir_data_loss(self) -> Bool {
+        !self.rmdir_data_lost
+    }
+
+    fn no_container_symlink_escape(self) -> Bool {
+        !self.container_symlink_escaped
+    }
+}
+
+model safe {
+    const STRIP_CONFIG_CREDS = true;
+    const PIN_CREDENTIAL_SCHEME_HOST_PATH = true;
+    const SCAN_PRE_PUSH_SECRETS_AND_SYMLINKS = true;
+    const SCAN_LARGE_BLOBS = true;
+    const FETCH_IS_READONLY_TO_WORKTREE = true;
+    const GUARD_RMDIR_UNPUSHED_AND_DIRTY = true;
+    const REJECT_CONTAINER_SYMLINKS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_token_in_git_config,
+        State::no_credential_leak,
+        State::no_unsafe_push,
+        State::fetch_never_clobbers_worktree,
+        State::no_rmdir_data_loss,
+        State::no_container_symlink_escape,
+    ];
+    inductive = [
+        State::no_token_in_git_config,
+        State::no_credential_leak,
+        State::no_unsafe_push,
+        State::fetch_never_clobbers_worktree,
+        State::no_rmdir_data_loss,
+        State::no_container_symlink_escape,
+    ];
+    deadlock = false;
+}
+
+model bug_token_in_config {
+    ..safe;
+    const STRIP_CONFIG_CREDS = false;
+    expect = invariant(State::no_token_in_git_config);
+}
+
+model bug_http_downgrade_leak {
+    ..safe;
+    const PIN_CREDENTIAL_SCHEME_HOST_PATH = false;
+    expect = invariant(State::no_credential_leak);
+}
+
+model bug_symlink_escape_push {
+    ..safe;
+    const SCAN_PRE_PUSH_SECRETS_AND_SYMLINKS = false;
+    expect = invariant(State::no_unsafe_push);
+}
+
+model bug_large_blob_skip {
+    ..safe;
+    const SCAN_LARGE_BLOBS = false;
+    expect = invariant(State::no_unsafe_push);
+}
+
+model bug_fetch_clobbers_dirty {
+    ..safe;
+    const FETCH_IS_READONLY_TO_WORKTREE = false;
+    expect = invariant(State::fetch_never_clobbers_worktree);
+}
+
+model bug_rmdir_drops_unpushed {
+    ..safe;
+    const GUARD_RMDIR_UNPUSHED_AND_DIRTY = false;
+    expect = invariant(State::no_rmdir_data_loss);
+}
+
+model bug_container_symlink_exposed {
+    ..safe;
+    const REJECT_CONTAINER_SYMLINKS = false;
+    expect = invariant(State::no_container_symlink_escape);
+}

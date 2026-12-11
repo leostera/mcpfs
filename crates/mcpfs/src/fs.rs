@@ -458,16 +458,25 @@ impl UnifiedVolumeFS {
     }
 
     fn resolve_workspace_branch_target(&self, ws_name: &str, branch: &str) -> Option<PathBuf> {
-        if branch.is_empty() || branch.contains('/') || branch.starts_with('.') {
+        if branch.is_empty()
+            || branch.contains('/')
+            || branch.contains('\\')
+            || branch.starts_with('.')
+        {
             return None;
         }
         let ws = self.workspaces.get(ws_name)?;
         let candidate = ws.container_dir().join(branch);
-        if candidate.is_dir() {
-            Some(candidate)
-        } else {
-            None
+        // Use symlink_metadata (never follow symlinks!) so a planted symlink inside
+        // container_dir can never escape to arbitrary host paths.
+        let meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
         }
+        if verify_exact_case_on_disk(&candidate, branch).is_err() {
+            return None;
+        }
+        Some(candidate)
     }
 
     fn stat_read_only(

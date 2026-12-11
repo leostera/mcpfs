@@ -23,7 +23,33 @@ use tokio::sync::oneshot;
 use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
 use crate::config::{ResourceKind, validate_name};
 use crate::gitrepo::redact_url_credentials;
-use crate::workspace::{GitCredentialRequest, GitCredentialResponse};
+
+/// Request sent by `mcpfs git-credential` over the 0600 daemon Unix socket.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCredentialRequest {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+/// Response from daemon `POST /git-credential`. Only populated when `(protocol, host, path)`
+/// strictly matches an active mounted workspace remote.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCredentialResponse {
+    #[serde(default)]
+    pub matched: bool,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;

@@ -98,9 +98,7 @@ impl DaemonControl for RegistryControl {
     }
 
     async fn git_credential(&self, req: &GitCredentialRequest) -> GitCredentialResponse {
-        self.workspaces
-            .credential_for_remote(&req.host, &req.path)
-            .await
+        self.workspaces.handle_git_credential(req).await
     }
 }
 
@@ -263,6 +261,7 @@ async fn unix_socket_git_credential_pins_host_and_path() {
         remote: "https://x:should-strip@artifacts.example.test/git/mcpfs/u-alice-ws-billing.git"
             .to_string(),
         token: "art_v2_live_ephemeral_token_999999?expires=1890000000".to_string(),
+        expires_at: String::new(),
         default_branch: "main".to_string(),
         container_dir: tmp.path().join("ws/billing"),
         mcpfs_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"))),
@@ -312,6 +311,7 @@ async fn unix_socket_git_credential_pins_host_and_path() {
     // Foreign host NEVER receives a token
     let evil = client
         .git_credential(&GitCredentialRequest {
+            action: "get".to_string(),
             protocol: "https".to_string(),
             host: "evil.example.test".to_string(),
             path: "git/mcpfs/u-alice-ws-billing.git".to_string(),
@@ -321,9 +321,23 @@ async fn unix_socket_git_credential_pins_host_and_path() {
     assert!(!evil.matched);
     assert!(evil.password.is_empty());
 
+    // HTTP downgrade on same host + path NEVER receives an HTTPS token!
+    let http_downgrade = client
+        .git_credential(&GitCredentialRequest {
+            action: "get".to_string(),
+            protocol: "http".to_string(),
+            host: "artifacts.example.test".to_string(),
+            path: "git/mcpfs/u-alice-ws-billing.git".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(!http_downgrade.matched);
+    assert!(http_downgrade.password.is_empty());
+
     // Wrong workspace path on same host NEVER receives another workspace's token
     let wrong_path = client
         .git_credential(&GitCredentialRequest {
+            action: "get".to_string(),
             protocol: "https".to_string(),
             host: "artifacts.example.test".to_string(),
             path: "git/mcpfs/u-alice-ws-other.git".to_string(),
@@ -331,6 +345,266 @@ async fn unix_socket_git_credential_pins_host_and_path() {
         .await
         .unwrap();
     assert!(!wrong_path.matched);
+}
+
+#[tokio::test]
+async fn redteam_expired_token_and_erase_trigger_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let rc = refresh_calls.clone();
+
+    // Start with an already-expired token (?expires=1000 in 1970)
+    let ws = GitWorkspace::open(GitWorkspaceSpec {
+        name: "ops".to_string(),
+        remote: "https://artifacts.example.test/git/mcpfs/u-alice-ws-ops.git".to_string(),
+        token: "art_v2_expired_token_000000?expires=1000".to_string(),
+        expires_at: String::new(),
+        default_branch: "main".to_string(),
+        container_dir: tmp.path().join("ws/ops"),
+        mcpfs_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"))),
+    })
+    .await
+    .unwrap();
+
+    ws.set_token_refresher(Arc::new(move || {
+        let rc = rc.clone();
+        Box::pin(async move {
+            let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("art_v2_fresh_token_{n}?expires=4102444800"))
+        })
+    }));
+
+    // 1. Expired token triggers proactive refresh on first `credential(false)`
+    let (u1, p1) = ws.credential(false).await.unwrap();
+    assert_eq!(u1, "x");
+    assert_eq!(p1, "art_v2_fresh_token_1");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent call serves cached fresh token (no extra refresh)
+    let (_, p2) = ws.credential(false).await.unwrap();
+    assert_eq!(p2, "art_v2_fresh_token_1");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // 3. `erase` invalidates cached token -> next `get` refreshes to token #2!
+    let ws_reg = Arc::new(WorkspaceRegistry::new(
+        tmp.path().join("ws"),
+        Duration::from_secs(60),
+        None,
+    ));
+    ws_reg.register_local("ops", ws);
+
+    let erase_resp = ws_reg
+        .handle_git_credential(&GitCredentialRequest {
+            action: "erase".to_string(),
+            protocol: "https".to_string(),
+            host: "artifacts.example.test".to_string(),
+            path: "git/mcpfs/u-alice-ws-ops.git".to_string(),
+        })
+        .await;
+    assert!(erase_resp.matched);
+
+    let after_erase = ws_reg
+        .handle_git_credential(&GitCredentialRequest {
+            action: "get".to_string(),
+            protocol: "https".to_string(),
+            host: "artifacts.example.test".to_string(),
+            path: "git/mcpfs/u-alice-ws-ops.git".to_string(),
+        })
+        .await;
+    assert!(after_erase.matched);
+    assert_eq!(after_erase.password, "art_v2_fresh_token_2");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn redteam_pre_push_blocks_symlink_escape_and_large_padded_secret() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_sync(&repo, &["init", "-b", "main"]);
+
+    // Attack A: Commit a symlink escaping outside the repo (`../../etc/passwd`)
+    std::os::unix::fs::symlink("/etc/passwd", repo.join("escape_abs")).unwrap();
+    git_sync(&repo, &["add", "escape_abs"]);
+    git_sync(&repo, &["commit", "-m", "add absolute symlink"]);
+    let sha_abs = git_sync(&repo, &["rev-parse", "HEAD"]);
+    let updates_abs = parse_pre_push_stdin(&format!(
+        "refs/heads/main {sha_abs} refs/heads/main 0000000000000000000000000000000000000000\n"
+    ));
+    let findings_abs = scan_pre_push_updates(&repo, "origin", &updates_abs)
+        .await
+        .unwrap();
+    assert!(
+        findings_abs.iter().any(|f| f.rule == "symlink-escape"),
+        "expected symlink-escape finding for /etc/passwd, got: {findings_abs:?}"
+    );
+
+    // Attack B: Relative symlink escaping above repo root (`../outside`)
+    std::fs::remove_file(repo.join("escape_abs")).unwrap();
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::os::unix::fs::symlink("../../outside", repo.join("sub/escape_rel")).unwrap();
+    git_sync(&repo, &["add", "-A"]);
+    git_sync(&repo, &["commit", "-m", "add relative escaping symlink"]);
+    let sha_rel = git_sync(&repo, &["rev-parse", "HEAD"]);
+    let updates_rel = parse_pre_push_stdin(&format!(
+        "refs/heads/main {sha_rel} refs/heads/main {sha_abs}\n"
+    ));
+    let findings_rel = scan_pre_push_updates(&repo, "origin", &updates_rel)
+        .await
+        .unwrap();
+    assert!(
+        findings_rel.iter().any(|f| f.rule == "symlink-escape"),
+        "expected symlink-escape finding for ../../outside, got: {findings_rel:?}"
+    );
+
+    // Attack C: Large >1 MiB padded file smuggling a secret past naive chunk/size limits
+    std::fs::remove_file(repo.join("sub/escape_rel")).unwrap();
+    let mut padded = vec![b' '; 1024 * 1024 + 17];
+    padded.extend_from_slice(b"\nANTHROPIC_API_KEY=sk-ant-api03-paddedsecret1234567890abcdef\n");
+    std::fs::write(repo.join("huge.txt"), &padded).unwrap();
+    git_sync(&repo, &["add", "-A"]);
+    git_sync(&repo, &["commit", "-m", "add large padded secret"]);
+    let sha_big = git_sync(&repo, &["rev-parse", "HEAD"]);
+    let updates_big = parse_pre_push_stdin(&format!(
+        "refs/heads/main {sha_big} refs/heads/main {sha_rel}\n"
+    ));
+    let findings_big = scan_pre_push_updates(&repo, "origin", &updates_big)
+        .await
+        .unwrap();
+    assert!(
+        !findings_big.is_empty(),
+        "large padded blob secret MUST be caught by chunked scanner!"
+    );
+}
+
+#[tokio::test]
+async fn redteam_planted_container_symlink_and_unpushed_rmdir_and_legacy_migration() {
+    let tmp = TempDir::new().unwrap();
+    let bare_root = tmp.path().join("bare");
+    let mcpfs_bin = PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"));
+
+    // 1. Seed a legacy flat workspace `<ws_root>/legacy/.git` and verify clean migration to `legacy/main/.git`
+    let ws_root_dir = tmp.path().join("workspaces");
+    let legacy_dir = ws_root_dir.join("legacy");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    git_sync(&legacy_dir, &["init", "-b", "main"]);
+    std::fs::write(legacy_dir.join("notes.md"), "migrated safely\n").unwrap();
+    git_sync(&legacy_dir, &["add", "notes.md"]);
+    git_sync(&legacy_dir, &["commit", "-m", "legacy commit"]);
+
+    let migrated = GitWorkspace::open(GitWorkspaceSpec {
+        name: "legacy".to_string(),
+        remote: String::new(),
+        token: String::new(),
+        expires_at: String::new(),
+        default_branch: "main".to_string(),
+        container_dir: legacy_dir.clone(),
+        mcpfs_bin: Some(mcpfs_bin.clone()),
+    })
+    .await
+    .unwrap();
+    assert!(migrated.main_dir().join(".git").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(migrated.main_dir().join("notes.md")).unwrap(),
+        "migrated safely\n"
+    );
+
+    // 2. Plant an attacker symlink `<container>/evil -> /etc` inside a workspace container
+    let prov = Arc::new(LocalBareProvisioner {
+        bare_root,
+        token: String::new(),
+    });
+    let ws_reg = Arc::new(
+        WorkspaceRegistry::new(ws_root_dir, Duration::from_secs(60), Some(prov))
+            .with_mcpfs_bin(mcpfs_bin),
+    );
+    let vfs = make_vfs_with_registry(&tmp, ws_reg.clone()).await;
+    let ws_root = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
+    let (guard_id, _) = vfs.mkdir(ws_root, &b"guard"[..].into()).await.unwrap();
+    let ws = ws_reg.get("guard").unwrap();
+    std::os::unix::fs::symlink("/etc", ws.container_dir().join("evil")).unwrap();
+
+    // NFS readdir AND lookup MUST NOT expose the planted symlink!
+    let entries = vfs.readdir(guard_id, 0, 32).await.unwrap().entries;
+    assert!(
+        entries.iter().all(|e| e.name.as_ref() != b"evil"),
+        "planted symlink must not appear in readdir"
+    );
+    let evil_lookup = vfs.lookup(guard_id, &b"evil"[..].into()).await;
+    assert!(matches!(evil_lookup, Err(nfsstat3::NFS3ERR_NOENT)));
+
+    // 3. Commit a file, then delete the working file so `main/` has no files — unpushed commit
+    //    MUST STILL block `rmdir`!
+    std::fs::write(ws.main_dir().join("secret-work.txt"), "important\n").unwrap();
+    git_sync(ws.main_dir(), &["add", "secret-work.txt"]);
+    git_sync(ws.main_dir(), &["commit", "-m", "unpushed commit"]);
+    std::fs::remove_file(ws.main_dir().join("secret-work.txt")).unwrap();
+    let rmdir_unpushed = vfs.remove(ws_root, &b"guard"[..].into()).await;
+    assert!(
+        matches!(rmdir_unpushed, Err(nfsstat3::NFS3ERR_NOTEMPTY)),
+        "rmdir MUST refuse to delete workspace with unpushed commits, got {rmdir_unpushed:?}"
+    );
+}
+
+#[tokio::test]
+async fn redteam_concurrent_fetch_worktree_and_credential_storm() {
+    let tmp = TempDir::new().unwrap();
+    let bare_root = tmp.path().join("bare");
+    let mcpfs_bin = PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"));
+    let prov = Arc::new(LocalBareProvisioner {
+        bare_root,
+        token: "art_v2_storm_token_1234567890".to_string(),
+    });
+    let ws_reg = Arc::new(
+        WorkspaceRegistry::new(tmp.path().join("ws"), Duration::from_secs(60), Some(prov))
+            .with_mcpfs_bin(mcpfs_bin),
+    );
+    let ws = ws_reg.ensure_workspace("storm").await.unwrap();
+
+    // Seed initial commit on main & push
+    std::fs::write(ws.main_dir().join("seed.txt"), "seed\n").unwrap();
+    git_sync(ws.main_dir(), &["add", "seed.txt"]);
+    git_sync(ws.main_dir(), &["commit", "-m", "seed"]);
+    git_sync(ws.main_dir(), &["push", "-u", "origin", "main"]);
+
+    // Leave uncommitted dirty file in main
+    std::fs::write(ws.main_dir().join("dirty.txt"), "do not touch\n").unwrap();
+
+    // Run 12 concurrent background fetches while simultaneously creating a sibling worktree
+    // and committing inside it!
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let r = ws_reg.clone();
+        handles.push(tokio::spawn(async move {
+            r.pull_all().await;
+        }));
+    }
+
+    let main_dir = ws.main_dir().to_path_buf();
+    let wt_task = tokio::task::spawn_blocking(move || {
+        git_sync(&main_dir, &["worktree", "add", "-b", "agent-1", "../agent-1"]);
+        let wt_dir = main_dir.parent().unwrap().join("agent-1");
+        std::fs::write(wt_dir.join("a1.txt"), "agent 1 work\n").unwrap();
+        git_sync(&wt_dir, &["add", "a1.txt"]);
+        git_sync(&wt_dir, &["commit", "-m", "agent 1 commit"]);
+        git_sync(&wt_dir, &["push", "-u", "origin", "agent-1"]);
+    });
+
+    wt_task.await.unwrap();
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // Dirty file in main must be completely untouched, and agent-1 pushed cleanly!
+    assert_eq!(
+        std::fs::read_to_string(ws.main_dir().join("dirty.txt")).unwrap(),
+        "do not touch\n"
+    );
+    ws_reg.pull_all().await;
+    let origin_a1 = git_sync(ws.main_dir(), &["rev-parse", "--verify", "origin/agent-1"]);
+    assert_eq!(origin_a1.len(), 40);
 }
 
 #[tokio::test]
