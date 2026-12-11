@@ -164,9 +164,9 @@ function normalizeDatasetRef(rawRef: string): string | null {
  * `events.analyticsEngine.mcpfs_events`, strips trailing `FORMAT ...`, rejects tenancy predicates
  * (`accountTag`/`zoneTag` are injected automatically by the binding), and ensures a bounded LIMIT.
  */
-export function validateReadOnlyAnalyticsSql(rawSql: string):
-  | { readonly ok: true; readonly sql: string }
-  | { readonly ok: false; readonly error: string } {
+export function validateReadOnlyAnalyticsSql(
+  rawSql: string,
+): { readonly ok: true; readonly sql: string } | { readonly ok: false; readonly error: string } {
   const trimmed = rawSql.trim().replace(/;+\s*$/, "");
   if (!trimmed) {
     return { ok: false, error: "SQL query cannot be empty" };
@@ -174,7 +174,12 @@ export function validateReadOnlyAnalyticsSql(rawSql: string):
   if (trimmed.length > MAX_SQL_LENGTH) {
     return { ok: false, error: `SQL query exceeds ${MAX_SQL_LENGTH} characters` };
   }
-  if (trimmed.includes(";") || trimmed.includes("--") || trimmed.includes("/*") || trimmed.includes("*/")) {
+  if (
+    trimmed.includes(";") ||
+    trimmed.includes("--") ||
+    trimmed.includes("/*") ||
+    trimmed.includes("*/")
+  ) {
     return { ok: false, error: "Only a single SELECT statement without SQL comments is allowed" };
   }
   if (!/^SELECT\b/i.test(trimmed)) {
@@ -184,7 +189,10 @@ export function validateReadOnlyAnalyticsSql(rawSql: string):
     return { ok: false, error: "Query contains a forbidden SQL keyword" };
   }
   if (ACCOUNT_OR_ZONE_SCOPE_RE.test(trimmed)) {
-    return { ok: false, error: "Do not specify accountTag or zoneTag (scoped automatically by binding)" };
+    return {
+      ok: false,
+      error: "Do not specify accountTag or zoneTag (scoped automatically by binding)",
+    };
   }
 
   let sawDataset = false;
@@ -220,7 +228,12 @@ function toAnalyticsRow(raw: unknown): AnalyticsRow {
   if (!isRecord(raw)) return {};
   const row: Record<string, string | number | boolean | null> = {};
   for (const [key, val] of Object.entries(raw)) {
-    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
+    if (
+      typeof val === "string" ||
+      typeof val === "number" ||
+      typeof val === "boolean" ||
+      val === null
+    ) {
       row[key] = val;
     } else {
       row[key] = JSON.stringify(val);

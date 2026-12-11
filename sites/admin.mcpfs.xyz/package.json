@@ -8,16 +8,29 @@
     "build": "cf build",
     "types": "cf workers types",
     "deploy": "cf deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.web.json",
+    "lint": "oxlint src web test",
+    "fmt": "oxfmt src web test",
+    "fmt:check": "oxfmt --check src web test",
     "test": "bun test"
   },
   "dependencies": {
-    "hono": "^4.12.14"
+    "hono": "^5.0.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.0.0",
     "@cloudflare/workers-types": "5.20261207.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.2.0",
     "cf": "^1.0.0",
+    "lucide-react": "^1.88.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "3.11.3",
     "typescript": "^5.8.2",
     "vite": "^7.3.8"
   }

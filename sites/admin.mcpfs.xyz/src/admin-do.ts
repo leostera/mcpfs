@@ -44,7 +44,9 @@ export class Admin extends DurableObject<AdminWorkerEnv> {
   async verifyOtp(
     email: string,
     code: string,
-  ): Promise<DoResult<{ readonly token: string; readonly email: string; readonly expiresAt: string }>> {
+  ): Promise<
+    DoResult<{ readonly token: string; readonly email: string; readonly expiresAt: string }>
+  > {
     return verifyAdminOtpInSql(this.ctx.storage.sql, email, code);
   }
 

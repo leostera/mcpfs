@@ -111,7 +111,9 @@ export async function verifyAdminOtpInSql(
   rawEmail: string,
   rawCode: string,
   nowMs = Date.now(),
-): Promise<DoResult<{ readonly token: string; readonly email: string; readonly expiresAt: string }>> {
+): Promise<
+  DoResult<{ readonly token: string; readonly email: string; readonly expiresAt: string }>
+> {
   const email = normalizeEmail(rawEmail);
   const code = rawCode.replace(/[\s-]+/g, "");
   if (!email.includes("@") || !/^\d{6}$/.test(code)) {
@@ -219,7 +221,10 @@ export function readCachedDashboardInSql(
       window,
       configured: obj.configured === true,
       cached: true,
-      fetchedAt: typeof obj.fetchedAt === "string" ? obj.fetchedAt : new Date(readNum(row, "fetched_at_ms")).toISOString(),
+      fetchedAt:
+        typeof obj.fetchedAt === "string"
+          ? obj.fetchedAt
+          : new Date(readNum(row, "fetched_at_ms")).toISOString(),
       error: typeof obj.error === "string" ? obj.error : null,
       summary: Array.isArray(obj.summary) ? obj.summary : [],
       funnel: Array.isArray(obj.funnel) ? obj.funnel : [],
@@ -310,9 +315,7 @@ export function deleteSavedQueryInSql(
   if (!trimmed || trimmed.startsWith("preset-")) {
     return { ok: false, status: 400, error: "Cannot delete built-in preset" };
   }
-  const existing = sql
-    .exec("SELECT id FROM saved_queries WHERE id = ?", trimmed)
-    .toArray();
+  const existing = sql.exec("SELECT id FROM saved_queries WHERE id = ?", trimmed).toArray();
   if (existing.length === 0) {
     return { ok: true, value: { deleted: false } };
   }

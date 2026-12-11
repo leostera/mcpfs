@@ -4,8 +4,9 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 /**
  * Private operations & analytics admin console served on admin.mcpfs.xyz.
  *
- * Binds its own SQLite Admin Durable Object (auth sessions, analytics cache, saved SQL)
- * plus a cross-Worker binding to mcpfs's SignupGate Durable Object for live waitlist control.
+ * Binds its own SQLite Admin Durable Object (auth sessions, analytics cache, saved SQL),
+ * Analytics SQL binding (zero-token SQL queries over events.analyticsEngine.mcpfs_events),
+ * and a cross-Worker binding to mcpfs's SignupGate Durable Object for live waitlist control.
  */
 export default defineConfig(({ mode }) => {
   const local = mode === "development" || mode === "test";
@@ -23,7 +24,12 @@ export default defineConfig(({ mode }) => {
       triggers: local
         ? []
         : [triggers.fetch({ pattern: "admin.mcpfs.xyz/*", zone: "mcpfs.xyz" })],
+      assets: {
+        notFoundHandling: "single-page-application",
+        runWorkerFirst: ["/api/*", "/health"],
+      },
       env: {
+        ASSETS: bindings.assets(),
         ADMIN: bindings.durableObject({ worker: "mcpfs-admin", exportName: "Admin" }),
         SIGNUP_GATE: bindings.durableObject({ worker: "mcpfs", exportName: "SignupGate" }),
         ANALYTICS_SQL: bindings.analyticsSql(),

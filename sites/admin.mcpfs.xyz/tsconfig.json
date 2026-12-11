@@ -5,9 +5,5 @@
     "allowImportingTsExtensions": true,
     "types": ["@cloudflare/workers-types"]
   },
-  "include": [
-    "src/**/*.ts",
-    "cloudflare.config.ts",
-    "vite.config.ts"
-  ]
+  "include": ["shared/**/*.ts", "src/**/*.ts", "cloudflare.config.ts", "vite.config.ts"]
 }

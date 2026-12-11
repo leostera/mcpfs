@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { z } from "zod";
 import { parseTimeWindow } from "./analytics.ts";
 import {
   buildAdminOtpEmail,
@@ -19,11 +20,32 @@ import type {
   SignupGateStub,
   SignupLeadStatus,
 } from "./types.ts";
-import { renderDashboardPage, renderLoginPage } from "./ui.ts";
 
 const DEFAULT_FROM_EMAIL = "login@mcpfs.xyz";
 const ADMIN_DO_SINGLETON = "global";
 const SIGNUP_GATE_SINGLETON = "global";
+
+const AuthRequestSchema = z.object({
+  email: z.string().trim().min(3).max(254),
+});
+
+const AuthVerifySchema = z.object({
+  email: z.string().trim().min(3).max(254),
+  code: z.string().trim().min(6).max(12),
+});
+
+const AdmitEmailsSchema = z.object({
+  emails: z.array(z.string().trim().email()).min(1).max(100),
+});
+
+const RunSqlSchema = z.object({
+  sql: z.string().trim().min(1).max(4000),
+});
+
+const SaveQuerySchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  sql: z.string().trim().min(1).max(4000),
+});
 
 function getAdminStub(env: AdminWorkerEnv): AdminStub {
   return env.ADMIN.get(env.ADMIN.idFromName(ADMIN_DO_SINGLETON));
@@ -86,17 +108,15 @@ function applySecurityHeaders(headers: Headers): void {
   headers.set("Cache-Control", "no-store");
   headers.set(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   );
 }
 
-async function parseJsonObject(req: Request): Promise<Record<string, unknown> | null> {
+async function parseBody<T>(req: Request, schema: z.ZodType<T>): Promise<T | null> {
   try {
     const raw: unknown = await req.json();
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      return null;
-    }
-    return Object.fromEntries(Object.entries(raw));
+    const parsed = schema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }
@@ -112,14 +132,22 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
 
   app.get("/health", (c) => c.json({ ok: true, service: "mcpfs-admin" }));
 
-  app.get("/", async (c) => {
+  app.get("/api/me", async (c) => {
     const allowlist = parseAdminAllowlist(c.env.ADMIN_EMAILS);
     const admin = getAdminStub(c.env);
     const session = await resolveAdminAuth(c.req.raw, c.env, admin);
     if (!session) {
-      return c.html(renderLoginPage({ configured: allowlist.size > 0 }));
+      return c.json({
+        authenticated: false,
+        configured: allowlist.size > 0,
+      });
     }
-    return c.html(renderDashboardPage({ email: session.email }));
+    return c.json({
+      authenticated: true,
+      configured: true,
+      email: session.email,
+      expiresAt: session.expiresAt,
+    });
   });
 
   app.post("/api/auth/request", async (c) => {
@@ -130,8 +158,8 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
     if (allowlist.size === 0) {
       return c.json({ error: "ADMIN_EMAILS is not configured" }, 503);
     }
-    const body = await parseJsonObject(c.req.raw);
-    const email = typeof body?.email === "string" ? normalizeEmail(body.email) : "";
+    const body = await parseBody(c.req.raw, AuthRequestSchema);
+    const email = body ? normalizeEmail(body.email) : "";
     if (!email.includes("@")) {
       return c.json({ error: "Valid email is required" }, 400);
     }
@@ -168,15 +196,17 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
     if (allowlist.size === 0) {
       return c.json({ error: "ADMIN_EMAILS is not configured" }, 503);
     }
-    const body = await parseJsonObject(c.req.raw);
-    const email = typeof body?.email === "string" ? normalizeEmail(body.email) : "";
-    const code = typeof body?.code === "string" ? body.code : "";
+    const body = await parseBody(c.req.raw, AuthVerifySchema);
+    if (!body) {
+      return c.json({ error: "Invalid email or 6-digit code" }, 400);
+    }
+    const email = normalizeEmail(body.email);
     if (!allowlist.has(email)) {
       return c.json({ error: "Invalid or expired code" }, 401);
     }
 
     const admin = getAdminStub(c.env);
-    const verified = await admin.verifyOtp(email, code);
+    const verified = await admin.verifyOtp(email, body.code);
     if (!verified.ok) {
       return c.json({ error: verified.error }, verified.status === 400 ? 400 : 401);
     }
@@ -206,7 +236,7 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
   });
 
   app.use("/api/*", async (c, next) => {
-    if (c.req.path.startsWith("/api/auth/")) {
+    if (c.req.path === "/api/me" || c.req.path.startsWith("/api/auth/")) {
       return next();
     }
     const method = c.req.method.toUpperCase();
@@ -242,7 +272,9 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
   app.get("/api/leads", async (c) => {
     const status = parseLeadStatus(c.req.query("status"));
     const rawLimit = Number(c.req.query("limit") ?? 100);
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 100;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 100;
     const gate = getSignupGateStub(c.env);
     const res = await gate.listLeads({ ...(status ? { status } : {}), limit });
     if (!res.ok) {
@@ -252,17 +284,12 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
   });
 
   app.post("/api/leads/admit", async (c) => {
-    const body = await parseJsonObject(c.req.raw);
-    const rawEmails = body?.emails;
-    if (!Array.isArray(rawEmails) || rawEmails.length === 0) {
+    const body = await parseBody(c.req.raw, AdmitEmailsSchema);
+    if (!body) {
       return c.json({ error: "Provide a non-empty emails array" }, 400);
     }
-    const emails = rawEmails.filter((item): item is string => typeof item === "string" && item.includes("@"));
-    if (emails.length === 0) {
-      return c.json({ error: "No valid emails provided" }, 400);
-    }
     const gate = getSignupGateStub(c.env);
-    const res = await gate.admitEmails(emails);
+    const res = await gate.admitEmails(body.emails);
     if (!res.ok) {
       return c.json({ error: res.error }, 400);
     }
@@ -280,10 +307,12 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
   });
 
   app.post("/api/sql", async (c) => {
-    const body = await parseJsonObject(c.req.raw);
-    const sql = typeof body?.sql === "string" ? body.sql : "";
+    const body = await parseBody(c.req.raw, RunSqlSchema);
+    if (!body) {
+      return c.json({ error: "SQL query is required" }, 400);
+    }
     const admin = getAdminStub(c.env);
-    const res = await admin.runSql(sql);
+    const res = await admin.runSql(body.sql);
     if (!res.ok) {
       return c.json({ error: res.error }, res.status === 503 ? 503 : 400);
     }
@@ -297,11 +326,12 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
   });
 
   app.post("/api/queries", async (c) => {
-    const body = await parseJsonObject(c.req.raw);
-    const name = typeof body?.name === "string" ? body.name : "";
-    const sql = typeof body?.sql === "string" ? body.sql : "";
+    const body = await parseBody(c.req.raw, SaveQuerySchema);
+    if (!body) {
+      return c.json({ error: "Query name and SQL are required" }, 400);
+    }
     const admin = getAdminStub(c.env);
-    const res = await admin.saveQuery(name, sql);
+    const res = await admin.saveQuery(body.name, body.sql);
     if (!res.ok) {
       return c.json({ error: res.error }, 400);
     }
@@ -316,6 +346,13 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
       return c.json({ error: res.error }, 400);
     }
     return c.json(res.value);
+  });
+
+  app.all("*", async (c) => {
+    if (c.env.ASSETS) {
+      return c.env.ASSETS.fetch(c.req.raw);
+    }
+    return c.json({ error: "Not found" }, 404);
   });
 
   return app;

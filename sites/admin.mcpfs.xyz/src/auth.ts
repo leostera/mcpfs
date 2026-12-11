@@ -75,7 +75,10 @@ export function readCookie(cookieHeader: string | null, name: string): string | 
   return null;
 }
 
-export function buildSessionCookie(token: string, opts: { readonly secure: boolean; readonly maxAgeSec: number }): string {
+export function buildSessionCookie(
+  token: string,
+  opts: { readonly secure: boolean; readonly maxAgeSec: number },
+): string {
   const attrs = [
     `${SESSION_COOKIE_NAME}=${token}`,
     "Path=/",

@@ -20,7 +20,6 @@ import {
   validateReadOnlyAnalyticsSql,
 } from "../src/analytics.ts";
 import { createAdminApp } from "../src/app.ts";
-import { renderDashboardPage, renderLoginPage } from "../src/ui.ts";
 import type {
   AdminStub,
   AdminWorkerEnv,
@@ -31,7 +30,12 @@ import type {
 
 function toSqliteBindings(values: readonly unknown[]): Array<string | number | boolean | null> {
   return values.map((val) => {
-    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
+    if (
+      typeof val === "string" ||
+      typeof val === "number" ||
+      typeof val === "boolean" ||
+      val === null
+    ) {
       return val;
     }
     return String(val);
@@ -81,13 +85,21 @@ function makeNamespace<T>(stub: T): NamedNamespace<T> {
 
 function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?: string }): {
   readonly env: AdminWorkerEnv;
-  readonly sentEmails: Array<{ readonly to: string; readonly subject: string; readonly text: string }>;
+  readonly sentEmails: Array<{
+    readonly to: string;
+    readonly subject: string;
+    readonly text: string;
+  }>;
   readonly leads: SignupLeadRecord[];
 } {
   const sql = makeTestSql();
   ensureAdminSchema(sql);
 
-  const sentEmails: Array<{ readonly to: string; readonly subject: string; readonly text: string }> = [];
+  const sentEmails: Array<{
+    readonly to: string;
+    readonly subject: string;
+    readonly text: string;
+  }> = [];
   const leads: SignupLeadRecord[] = [
     {
       email: "alice@example.com",
@@ -193,7 +205,9 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
 
 describe("validateReadOnlyAnalyticsSql", () => {
   test("accepts mcpfs_events or FQN, rewrites to events.analyticsEngine.mcpfs_events, and strips FORMAT", () => {
-    const res = validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE timestamp >= NOW() - INTERVAL '1' DAY FORMAT JSON;");
+    const res = validateReadOnlyAnalyticsSql(
+      "SELECT blob1 FROM mcpfs_events WHERE timestamp >= NOW() - INTERVAL '1' DAY FORMAT JSON;",
+    );
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.sql).toContain("FROM events.analyticsEngine.mcpfs_events");
@@ -206,8 +220,12 @@ describe("validateReadOnlyAnalyticsSql", () => {
     expect(validateReadOnlyAnalyticsSql("DELETE FROM mcpfs_events").ok).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT * FROM other_dataset").ok).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT 1 FROM mcpfs_events; DROP TABLE x").ok).toBe(false);
-    expect(validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events -- comment").ok).toBe(false);
-    expect(validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE accountTag = 'abc'").ok).toBe(false);
+    expect(validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events -- comment").ok).toBe(
+      false,
+    );
+    expect(
+      validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE accountTag = 'abc'").ok,
+    ).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT 1").ok).toBe(false);
   });
 });
@@ -285,7 +303,10 @@ describe("Admin SQLite store", () => {
     if (!saved.ok) return;
     expect(listSavedQueriesInSql(sql).some((q) => q.id === saved.value.id)).toBe(true);
     expect(deleteSavedQueryInSql(sql, "preset-events-24h").ok).toBe(false);
-    expect(deleteSavedQueryInSql(sql, saved.value.id)).toEqual({ ok: true, value: { deleted: true } });
+    expect(deleteSavedQueryInSql(sql, saved.value.id)).toEqual({
+      ok: true,
+      value: { deleted: true },
+    });
   });
 });
 
@@ -298,11 +319,11 @@ describe("Admin Worker HTTP routes", () => {
     const unauth = await app.fetch(new Request("https://admin.mcpfs.xyz/api/overview"), env);
     expect(unauth.status).toBe(401);
 
-    // Unauthenticated root serves login HTML with security headers
-    const loginHtml = await app.fetch(new Request("https://admin.mcpfs.xyz/"), env);
-    expect(loginHtml.status).toBe(200);
-    expect(loginHtml.headers.get("X-Frame-Options")).toBe("DENY");
-    expect(await loginHtml.text()).toContain("mcpfs admin");
+    // Unauthenticated /api/me reports unauthenticated + configured with security headers
+    const meRes = await app.fetch(new Request("https://admin.mcpfs.xyz/api/me"), env);
+    expect(meRes.status).toBe(200);
+    expect(meRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(await meRes.json()).toEqual({ authenticated: false, configured: true });
 
     // Non-allowlisted email returns generic ok without sending email
     const nonAllow = await app.fetch(
@@ -368,7 +389,10 @@ describe("Admin Worker HTTP routes", () => {
     expect(overviewRes.status).toBe(200);
     const overviewRaw: unknown = await overviewRes.json();
     expect(typeof overviewRaw === "object" && overviewRaw !== null).toBe(true);
-    const overviewObj = typeof overviewRaw === "object" && overviewRaw !== null ? Object.fromEntries(Object.entries(overviewRaw)) : {};
+    const overviewObj =
+      typeof overviewRaw === "object" && overviewRaw !== null
+        ? Object.fromEntries(Object.entries(overviewRaw))
+        : {};
     expect(overviewObj.signupGate).toMatchObject({ waitlistedCount: 1 });
     expect(overviewObj.analytics).toMatchObject({ window: "7d" });
 
@@ -417,18 +441,18 @@ describe("Admin Worker HTTP routes", () => {
       env,
     );
     expect(bearerRes.status).toBe(200);
-  });
 
-  test("rendered login and dashboard pages contain syntactically valid JS", () => {
-    for (const html of [
-      renderLoginPage({ configured: true }),
-      renderDashboardPage({ email: "leo@example.com" }),
-    ]) {
-      const match = /<script>([\s\S]*?)<\/script>/.exec(html);
-      expect(match).not.toBeNull();
-      const source = match?.[1] ?? "";
-      const fn = new Function(source);
-      expect(typeof fn).toBe("function");
-    }
+    // Authenticated /api/me returns active session info
+    const authedMe = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/me", {
+        headers: { Cookie: cookiePair },
+      }),
+      env,
+    );
+    expect(authedMe.status).toBe(200);
+    expect(await authedMe.json()).toMatchObject({
+      authenticated: true,
+      email: "leo@example.com",
+    });
   });
 });
