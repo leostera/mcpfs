@@ -867,6 +867,56 @@ export interface ListWorkspacesOptions {
   readonly includeSummaries?: boolean;
 }
 
+export interface WorkspaceExportInput {
+  readonly access?: "read" | "write";
+  readonly ttlSeconds?: number;
+}
+
+export interface WorkspaceExportResult {
+  readonly workspace: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly token: string;
+  readonly expiresAt: string;
+  readonly access: "read" | "write";
+  readonly cloneUrl: string;
+  readonly cloneCommand: string;
+}
+
+export interface WorkspaceImportInput {
+  readonly url: string;
+  readonly name?: string;
+  readonly branch?: string;
+  readonly subpath?: string;
+  readonly token?: string;
+}
+
+export interface WorkspaceImportResult {
+  readonly workspace: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly sourceUrl: string;
+  readonly commit: string;
+  readonly fileCount: number;
+  readonly created: true;
+}
+
+export interface SkillImportInput {
+  readonly url: string;
+  readonly name?: string;
+  readonly branch?: string;
+  readonly subpath?: string;
+  readonly token?: string;
+}
+
+export interface SkillImportResult {
+  readonly skill: string;
+  readonly sourceUrl: string;
+  readonly commit: string;
+  readonly fileCount: number;
+  readonly files: readonly string[];
+}
+
 export type RepoFileAction =
   | { readonly scope: "skills"; readonly op: "list" }
   | {
@@ -890,6 +940,7 @@ export type RepoFileAction =
       readonly message?: string;
       readonly precondition?: RepoDeletePrecondition;
     }
+  | { readonly scope: "skills"; readonly op: "import"; readonly input: SkillImportInput }
   | { readonly scope: "workspace"; readonly workspace: string; readonly op: "tree" }
   | {
       readonly scope: "workspace";
@@ -914,6 +965,18 @@ export type RepoFileAction =
       readonly path: string;
       readonly message?: string;
       readonly precondition?: RepoDeletePrecondition;
+    }
+  | {
+      readonly scope: "workspace";
+      readonly workspace: string;
+      readonly op: "export";
+      readonly input: WorkspaceExportInput;
+    }
+  | {
+      readonly scope: "workspace";
+      readonly workspace: string;
+      readonly op: "import";
+      readonly input: WorkspaceImportInput;
     };
 
 export type RepoFileActionResult =
@@ -922,7 +985,48 @@ export type RepoFileActionResult =
   | RepoFileReadResult
   | RepoFileHistoryResult
   | RepoFileWriteResult
-  | RepoFileDeleteResult;
+  | RepoFileDeleteResult
+  | WorkspaceExportResult
+  | WorkspaceImportResult
+  | SkillImportResult;
+
+const WorkspaceExportBodySchema = z.object({
+  access: z.enum(["read", "write"]).optional(),
+  ttlSeconds: z.number().int().min(300).max(86_400).optional(),
+});
+
+const GitImportBodySchema = z.object({
+  url: z.string().trim().min(1).max(2048),
+  name: z.string().trim().min(1).max(64).optional(),
+  branch: z.string().trim().min(1).max(200).optional(),
+  subpath: z.string().trim().min(1).max(512).optional(),
+  token: z.string().trim().min(1).max(512).optional(),
+});
+
+export function parseWorkspaceExportInput(raw: unknown): WorkspaceExportInput {
+  if (raw === undefined || raw === null) return {};
+  const parsed = WorkspaceExportBodySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpError(400, "Invalid workspace export payload", parsed.error.issues, "invalid_input");
+  }
+  return parsed.data;
+}
+
+export function parseWorkspaceImportInput(raw: unknown): WorkspaceImportInput {
+  const parsed = GitImportBodySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpError(400, "Invalid workspace import payload", parsed.error.issues, "invalid_input");
+  }
+  return parsed.data;
+}
+
+export function parseSkillImportInput(raw: unknown): SkillImportInput {
+  const parsed = GitImportBodySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpError(400, "Invalid skill import payload", parsed.error.issues, "invalid_input");
+  }
+  return parsed.data;
+}
 
 const RepoFileWriteBodySchema = z.object({
   path: z.string().min(1).max(512),

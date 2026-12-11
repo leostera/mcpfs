@@ -17,6 +17,11 @@ import {
   type ArtifactsCacheContext,
   type RepoSummaryRecord,
 } from "../projection/artifacts-cache.js";
+import {
+  exportWorkspaceRepo,
+  importSkillFromGit,
+  importWorkspaceFromGit,
+} from "./git/repo-git-ops.js";
 import { MemoryFS } from "../projection/memory-fs.js";
 import type { AsyncMutex } from "../sync-lock.js";
 import {
@@ -1355,6 +1360,37 @@ export async function executeAccountRepoFileAction(params: {
 }): Promise<RepoFileActionResult> {
   const { storage, env, repoInitLock, repoWriteLock, userId, action, selfOrigin, cache } = params;
 
+  // Handle Git import actions before workspace-existence lookup (imported workspace is brand new).
+  if (action.op === "import") {
+    const gitDeps = {
+      ensureAccountMeta: () => ensureAccountMetaRow(storage.sql, userId),
+      ensureCoreRepos: () =>
+        ensureAccountCoreRepos(storage, env, repoInitLock, userId, ensureAccountMetaRow),
+      collectSecretPatterns: () =>
+        collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin),
+      assertNoSecrets: assertNoSecretsInRepoContent,
+    };
+    if (action.scope === "skills") {
+      return importSkillFromGit({
+        env,
+        repoWriteLock,
+        input: action.input,
+        deps: gitDeps,
+        ...(cache ? { cache } : {}),
+      });
+    }
+    return repoWriteLock.runExclusive(() =>
+      importWorkspaceFromGit({
+        storage,
+        env,
+        userId,
+        input: action.input,
+        deps: gitDeps,
+        ...(cache ? { cache } : {}),
+      }),
+    );
+  }
+
   // Validate workspace name, relative path, size limit, and secret scan STRICTLY BEFORE
   // touching Cloudflare Artifacts (including lazy core-repo creation) or taking repoWriteLock.
   const validatedWorkspace =
@@ -1396,6 +1432,14 @@ export async function executeAccountRepoFileAction(params: {
     repoName = ws.repo;
   }
 
+  if (action.op === "export") {
+    return exportWorkspaceRepo({
+      artifacts: env.ARTIFACTS,
+      workspace: validatedWorkspace ?? parseWorkspaceName(action.workspace),
+      repoName,
+      input: action.input,
+    });
+  }
   if (action.op === "list") {
     return listSkillsRepo(env.ARTIFACTS, repoName, cache);
   }

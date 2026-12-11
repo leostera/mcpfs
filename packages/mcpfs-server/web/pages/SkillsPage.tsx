@@ -9,6 +9,7 @@ import {
 import {
   BookOpenIcon,
   ChevronRightIcon,
+  DownloadIcon,
   FilePlus2Icon,
   FileTextIcon,
   GitCommitHorizontalIcon,
@@ -31,6 +32,7 @@ import {
   type SkillSummary,
 } from "../api";
 import { RepoFileEditor } from "../components/RepoFileEditor";
+import { SkillImportDialog } from "../components/git/GitImportExportDialogs";
 
 interface SkillsPageProps {
   readonly onSignedOut: () => void;
@@ -203,6 +205,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   const [editorError, setEditorError] = useState<{ message: string; code?: string } | null>(null);
 
   const [newSkillOpen, setNewSkillOpen] = useState(false);
+  const [importSkillOpen, setImportSkillOpen] = useState(false);
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillDesc, setNewSkillDesc] = useState("");
   const [creatingSkill, setCreatingSkill] = useState(false);
@@ -555,6 +558,14 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
           <div className="repo-rail-actions">
             <button
               type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setImportSkillOpen(true)}
+            >
+              <DownloadIcon size={13} aria-hidden="true" />
+              <span>Import</span>
+            </button>
+            <button
+              type="button"
               className="btn btn-primary btn-sm"
               onClick={() => {
                 setModalError(null);
@@ -816,6 +827,20 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
           </form>
         </DialogContent>
       </Dialog>
+
+      <SkillImportDialog
+        open={importSkillOpen}
+        onOpenChange={setImportSkillOpen}
+        onSignedOut={onSignedOut}
+        onImported={(res) => {
+          const targetPath = `${res.skill}/SKILL.md`;
+          setExpandedSkills((prev) => ({ ...prev, [res.skill]: true }));
+          setSelectedCommitOid(null);
+          void loadSkills(targetPath);
+          void loadFile(targetPath, null);
+          onNotify(`Imported skill ${res.skill} (${res.fileCount} files)`);
+        }}
+      />
     </div>
   );
 }

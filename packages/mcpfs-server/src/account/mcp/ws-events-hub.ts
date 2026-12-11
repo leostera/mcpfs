@@ -549,6 +549,17 @@ export function buildResourceChangedEvents(
     }));
   }
 
+  if (action.scope === "skills" && action.op === "import" && "files" in result && Array.isArray(result.files)) {
+    return result.files.map((path) => ({
+      type: "resource.changed",
+      topic: "resources",
+      at,
+      scope: "skills",
+      effect: "created",
+      path,
+      uri: encodeResourceUri("skills", undefined, path),
+    }));
+  }
   return [];
 }
 

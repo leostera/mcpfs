@@ -17,6 +17,7 @@ import {
   PanelLeftIcon,
   SaveIcon,
   SearchIcon,
+  UploadIcon,
   XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -33,6 +34,7 @@ import {
 import { MonacoCodeEditor } from "../components/MonacoCodeEditor";
 import { isMarkdownPath, MarkdownPreview } from "../components/RepoFileEditor";
 import { WorkspaceQuickOpen } from "../components/WorkspaceQuickOpen";
+import { WorkspaceExportDialog } from "../components/git/GitImportExportDialogs";
 import { WorkspaceTree } from "../components/WorkspaceTree";
 
 interface WorkspaceIdePageProps {
@@ -97,6 +99,7 @@ export function WorkspaceIdePage({
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [mobileExplorerOpen, setMobileExplorerOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
 
@@ -531,6 +534,16 @@ export function WorkspaceIdePage({
             <span className="ide-tool-label">History</span>
           </button>
 
+          <button
+            type="button"
+            className="ide-tool-btn"
+            onClick={() => setExportOpen(true)}
+            title="Export to Git"
+          >
+            <UploadIcon size={13} aria-hidden="true" />
+            <span className="ide-tool-label">Export</span>
+          </button>
+
           {activePath && activeBuffer && !activeBuffer.isBinary ? (
             <div className="ide-save-group">
               <input
@@ -830,6 +843,13 @@ export function WorkspaceIdePage({
           ) : null}
         </DialogContent>
       </Dialog>
+
+      <WorkspaceExportDialog
+        workspace={exportOpen ? workspaceName : null}
+        onClose={() => setExportOpen(false)}
+        onSignedOut={onSignedOut}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

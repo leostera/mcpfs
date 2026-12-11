@@ -1,0 +1,396 @@
+import git from "isomorphic-git";
+import http from "isomorphic-git/http/web";
+import { ensureRepoWithSeed, mintRepoToken, pushProjectionToArtifacts } from "../../artifacts-sync.js";
+import { assertNoSecretsInProjectedFiles } from "../../secrets.js";
+import { writeCachedRepoSummary, type ArtifactsCacheContext } from "../../projection/artifacts-cache.js";
+import {
+  buildWorkspaceCloneCommand,
+  cloneExternalGitFiles,
+  importedEntriesToProjectedFiles,
+  parseExternalGitSource,
+} from "../../projection/git-import.js";
+import { MemoryFS } from "../../projection/memory-fs.js";
+import type { AsyncMutex } from "../../sync-lock.js";
+import {
+  HttpError,
+  normalizeRepoRelativePath,
+  parseWorkspaceName,
+  type SkillImportInput,
+  type SkillImportResult,
+  type WorkspaceExportInput,
+  type WorkspaceExportResult,
+  type WorkspaceImportInput,
+  type WorkspaceImportResult,
+} from "../../types.js";
+
+export interface RepoGitOpsStorageLike {
+  readonly sql: {
+    exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+      query: string,
+      ...bindings: unknown[]
+    ): { toArray(): T[] };
+  };
+  transactionSync<T>(closure: () => T): T;
+}
+
+type WorkspaceRowLike = {
+  readonly name: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly created_at: string;
+  readonly [key: string]: SqlStorageValue;
+};
+
+export interface RepoGitOpsDeps {
+  readonly ensureAccountMeta: () => Promise<{ readonly user_slug: string }>;
+  readonly ensureCoreRepos: () => Promise<{ readonly skillsRepo: string }>;
+  readonly collectSecretPatterns: () => Promise<readonly string[]>;
+  readonly assertNoSecrets: (
+    relPath: string,
+    content: string,
+    accountSecretPatterns: readonly string[],
+  ) => void;
+}
+
+const DEFAULT_EXPORT_TTL_SECONDS = 3600;
+const MIN_EXPORT_TTL_SECONDS = 300;
+const MAX_EXPORT_TTL_SECONDS = 86_400;
+const MAX_PUSH_ATTEMPTS = 6;
+
+const GIT_AUTHOR = {
+  name: "mcpfs",
+  email: "mcpfs@cloudflare.local",
+};
+
+function isNonFastForwardError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /non-fast-forward|rejected|fetch first|already exists|409/i.test(msg);
+}
+
+export async function exportWorkspaceRepo(params: {
+  readonly artifacts: Artifacts;
+  readonly workspace: string;
+  readonly repoName: string;
+  readonly input: WorkspaceExportInput;
+}): Promise<WorkspaceExportResult> {
+  const access: "read" | "write" = params.input.access === "write" ? "write" : "read";
+  const rawTtl = params.input.ttlSeconds ?? DEFAULT_EXPORT_TTL_SECONDS;
+  const ttlSeconds = Math.max(MIN_EXPORT_TTL_SECONDS, Math.min(MAX_EXPORT_TTL_SECONDS, Math.floor(rawTtl)));
+
+  const minted = await mintRepoToken(params.artifacts, params.repoName, access, ttlSeconds);
+  const { cloneUrl, cloneCommand } = buildWorkspaceCloneCommand({
+    remote: minted.remote,
+    token: minted.token,
+    workspace: params.workspace,
+  });
+
+  return {
+    workspace: params.workspace,
+    repo: params.repoName,
+    remote: minted.remote,
+    token: minted.token,
+    expiresAt: minted.expiresAt,
+    access,
+    cloneUrl,
+    cloneCommand,
+  };
+}
+
+export async function importWorkspaceFromGit(params: {
+  readonly storage: RepoGitOpsStorageLike;
+  readonly env: { readonly ARTIFACTS: Artifacts };
+  readonly userId: string;
+  readonly input: WorkspaceImportInput;
+  readonly deps: RepoGitOpsDeps;
+  readonly cache?: ArtifactsCacheContext;
+}): Promise<WorkspaceImportResult> {
+  const source = parseExternalGitSource({
+    rawUrl: params.input.url,
+    ...(params.input.branch ? { branch: params.input.branch } : {}),
+    ...(params.input.subpath ? { subpath: params.input.subpath } : {}),
+    allowRawSkillFile: false,
+  });
+
+  const wsName = parseWorkspaceName(params.input.name ?? source.inferredName);
+  const meta = await params.deps.ensureAccountMeta();
+
+  const existing = params.storage.sql
+    .exec<WorkspaceRowLike>(
+      "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
+      wsName,
+    )
+    .toArray()[0];
+  if (existing) {
+    throw new HttpError(
+      409,
+      `Workspace "${wsName}" already exists; choose a different name`,
+      undefined,
+      "workspace_exists",
+    );
+  }
+
+  // Clone and scan strictly BEFORE provisioning or writing any DO/Artifacts state.
+  const imported = await cloneExternalGitFiles({
+    source,
+    ...(params.input.token ? { token: params.input.token } : {}),
+  });
+
+  const accountSecrets = await params.deps.collectSecretPatterns();
+  for (const file of imported.files) {
+    if (file.scanText) {
+      params.deps.assertNoSecrets(file.path, file.scanText, accountSecrets);
+    }
+  }
+
+  const repoName = `u-${meta.user_slug}-ws-${wsName}`;
+  const projected = importedEntriesToProjectedFiles(imported.files);
+  assertNoSecretsInProjectedFiles(projected, accountSecrets);
+  const commitMessage = `mcpfs: import workspace "${wsName}" from ${imported.sourceUrl}`;
+
+  const seeded = await ensureRepoWithSeed({
+    artifacts: params.env.ARTIFACTS,
+    repoName,
+    description: `mcpfs workspace "${wsName}" for ${params.userId}`,
+    seedFiles: projected,
+    commitMessage,
+  });
+
+  // If the Artifacts repo existed from a previously deleted workspace, push the imported tree on top.
+  let finalCommit = seeded.commit;
+  let finalRemote = seeded.remote;
+  if (!seeded.created) {
+    const pushed = await pushProjectionToArtifacts({
+      artifacts: params.env.ARTIFACTS,
+      repoName,
+      description: `mcpfs workspace "${wsName}" for ${params.userId}`,
+      files: projected,
+      commitMessage,
+    });
+    finalCommit = pushed.commit;
+    finalRemote = pushed.remote;
+  }
+
+  const createdAt = new Date().toISOString();
+  params.storage.transactionSync(() => {
+    params.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS deleted_workspaces (
+        name TEXT PRIMARY KEY,
+        deleted_at_ms INTEGER NOT NULL
+      );
+    `);
+    params.storage.sql.exec("DELETE FROM deleted_workspaces WHERE name = ?", wsName);
+    params.storage.sql.exec(
+      `INSERT INTO workspaces (name, repo, remote, created_at)
+       VALUES (?, ?, ?, ?)`,
+      wsName,
+      repoName,
+      finalRemote,
+      createdAt,
+    );
+  });
+
+  writeCachedRepoSummary(params.cache, repoName, finalCommit, {
+    lastCommit: { oid: finalCommit, message: commitMessage, timestamp: Date.now() },
+    fileCount: imported.files.length,
+  });
+
+  return {
+    workspace: wsName,
+    repo: repoName,
+    remote: finalRemote,
+    sourceUrl: imported.sourceUrl,
+    commit: finalCommit,
+    fileCount: imported.files.length,
+    created: true,
+  };
+}
+
+function validateSkillFolderName(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(cleaned)) {
+    throw new HttpError(
+      400,
+      "Skill name must be 1..64 lowercase letters, digits, '.', '_', or '-'",
+      undefined,
+      "invalid_skill_name",
+    );
+  }
+  return cleaned;
+}
+
+async function ensureParentDirs(fs: MemoryFS, dir: string, relPath: string): Promise<void> {
+  const segments = relPath.split("/");
+  const parentDirs: string[] = [];
+  let acc = dir;
+  for (let i = 0; i < segments.length - 1; i++) {
+    acc = `${acc}/${segments[i] ?? ""}`;
+    parentDirs.push(acc);
+  }
+  await parentDirs.reduce<Promise<void>>(
+    (chain, folder) =>
+      chain.then(async () => {
+        try {
+          await fs.mkdir(folder);
+        } catch {
+          // Directory already exists
+        }
+      }),
+    Promise.resolve(),
+  );
+}
+
+async function writeSkillFilesToArtifacts(params: {
+  readonly artifacts: Artifacts;
+  readonly repoName: string;
+  readonly skillName: string;
+  readonly files: readonly { readonly relPath: string; readonly bytes: Uint8Array; readonly executable: boolean }[];
+  readonly commitMessage: string;
+  readonly cache?: ArtifactsCacheContext;
+  readonly attempt: number;
+}): Promise<{ readonly commit: string; readonly filePaths: readonly string[] }> {
+  const minted = await mintRepoToken(params.artifacts, params.repoName, "write", 300);
+  const auth = () => ({ username: "x", password: minted.token });
+  const fs = new MemoryFS();
+  const dir = "/repo";
+
+  await git.clone({
+    fs,
+    http,
+    dir,
+    url: minted.remote,
+    ref: "main",
+    singleBranch: true,
+    depth: 1,
+    onAuth: auth,
+  });
+
+  const writtenPaths: string[] = [];
+  await params.files.reduce<Promise<void>>((chain, file) => {
+    return chain.then(async () => {
+      const targetRel = normalizeRepoRelativePath(`${params.skillName}/${file.relPath}`);
+      writtenPaths.push(targetRel);
+      const fullPath = `${dir}/${targetRel}`;
+      await ensureParentDirs(fs, dir, targetRel);
+      await fs.writeFile(fullPath, file.bytes);
+      await fs.chmod(fullPath, file.executable ? 0o100755 : 0o100644);
+      await git.add({ fs, dir, filepath: targetRel });
+    });
+  }, Promise.resolve());
+
+  const commit = await git.commit({
+    fs,
+    dir,
+    message: params.commitMessage,
+    author: GIT_AUTHOR,
+  });
+
+  try {
+    await git.push({
+      fs,
+      http,
+      dir,
+      url: minted.remote,
+      ref: "main",
+      onAuth: auth,
+    });
+  } catch (err) {
+    if (params.attempt < MAX_PUSH_ATTEMPTS && isNonFastForwardError(err)) {
+      const backoffMs = Math.min(250, 20 * params.attempt + Math.floor(Math.random() * 25));
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      return writeSkillFilesToArtifacts({ ...params, attempt: params.attempt + 1 });
+    }
+    throw new HttpError(
+      502,
+      `Failed to push imported skill: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  writeCachedRepoSummary(params.cache, params.repoName, commit, {
+    lastCommit: { oid: commit, message: params.commitMessage, timestamp: Date.now() },
+    fileCount: fs.listWorkingFiles(dir).filter((p) => p !== ".gitkeep").length,
+  });
+
+  return { commit, filePaths: writtenPaths };
+}
+
+export async function importSkillFromGit(params: {
+  readonly env: { readonly ARTIFACTS: Artifacts };
+  readonly repoWriteLock: AsyncMutex;
+  readonly input: SkillImportInput;
+  readonly deps: RepoGitOpsDeps;
+  readonly cache?: ArtifactsCacheContext;
+}): Promise<SkillImportResult> {
+  const source = parseExternalGitSource({
+    rawUrl: params.input.url,
+    ...(params.input.branch ? { branch: params.input.branch } : {}),
+    ...(params.input.subpath ? { subpath: params.input.subpath } : {}),
+    allowRawSkillFile: true,
+  });
+
+  const skillName = validateSkillFolderName(params.input.name ?? source.inferredName);
+
+  const imported = await cloneExternalGitFiles({
+    source,
+    ...(params.input.token ? { token: params.input.token } : {}),
+  });
+
+  // Require a SKILL.md (or single markdown file automatically mapped to SKILL.md)
+  const hasSkillMd = imported.files.some((f) => f.path.toLowerCase() === "skill.md");
+  const normalizedFiles =
+    hasSkillMd
+      ? imported.files.map((f) => ({
+          relPath: f.path.toLowerCase() === "skill.md" ? "SKILL.md" : f.path,
+          bytes: f.bytes,
+          scanText: f.scanText,
+          executable: f.executable,
+        }))
+      : imported.files.length === 1 && imported.files[0]?.path.toLowerCase().endsWith(".md")
+        ? [
+            {
+              relPath: "SKILL.md",
+              bytes: imported.files[0].bytes,
+              scanText: imported.files[0].scanText,
+              executable: false,
+            },
+          ]
+        : null;
+
+  if (!normalizedFiles) {
+    throw new HttpError(
+      400,
+      "Imported source must contain a SKILL.md file (specify subpath if the skill lives in a subdirectory)",
+      undefined,
+      "missing_skill_md",
+    );
+  }
+
+  const accountSecrets = await params.deps.collectSecretPatterns();
+  for (const file of normalizedFiles) {
+    if (file.scanText) {
+      params.deps.assertNoSecrets(`${skillName}/${file.relPath}`, file.scanText, accountSecrets);
+    }
+  }
+
+  const core = await params.deps.ensureCoreRepos();
+
+  const commitMessage = `mcpfs: import skill "${skillName}" from ${imported.sourceUrl}`;
+  const written = await params.repoWriteLock.runExclusive(() =>
+    writeSkillFilesToArtifacts({
+      artifacts: params.env.ARTIFACTS,
+      repoName: core.skillsRepo,
+      skillName,
+      files: normalizedFiles,
+      commitMessage,
+      ...(params.cache ? { cache: params.cache } : {}),
+      attempt: 1,
+    }),
+  );
+
+  return {
+    skill: skillName,
+    sourceUrl: imported.sourceUrl,
+    commit: written.commit,
+    fileCount: written.filePaths.length,
+    files: written.filePaths,
+  };
+}

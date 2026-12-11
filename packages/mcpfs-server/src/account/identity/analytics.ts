@@ -79,7 +79,10 @@ export type AnalyticsEvent =
       readonly event: "feature_use";
       readonly feature:
         | "skill_save"
+        | "skill_import"
         | "workspace_create"
+        | "workspace_import"
+        | "workspace_export"
         | "workspace_save"
         | "agent_create"
         | "agent_run"

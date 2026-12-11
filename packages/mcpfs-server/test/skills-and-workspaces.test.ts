@@ -232,6 +232,10 @@ function makeInMemoryFilesAccountStub(options?: {
           };
         }
 
+        if (action.op !== "delete") {
+          return { ok: false, status: 501, error: "Unsupported test op" };
+        }
+
         const rel = normalizeRepoRelativePath(action.path, { allowTrailingSlash: true });
         const deletedFiles = [...filesMap.keys()].filter(
           (p) => p === rel || p.startsWith(`${rel}/`),

@@ -223,6 +223,35 @@ export interface WorkspacesListResponse {
   readonly workspaces: readonly WorkspaceSummary[];
 }
 
+export interface WorkspaceExportResponse {
+  readonly workspace: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly token: string;
+  readonly expiresAt: string;
+  readonly access: "read" | "write";
+  readonly cloneUrl: string;
+  readonly cloneCommand: string;
+}
+
+export interface WorkspaceImportResponse {
+  readonly workspace: string;
+  readonly repo: string;
+  readonly remote: string;
+  readonly sourceUrl: string;
+  readonly commit: string;
+  readonly fileCount: number;
+  readonly created: true;
+}
+
+export interface SkillImportResponse {
+  readonly skill: string;
+  readonly sourceUrl: string;
+  readonly commit: string;
+  readonly fileCount: number;
+  readonly files: readonly string[];
+}
+
 export interface WorkspaceTreeResponse {
   readonly workspace: string;
   readonly repo: string;

@@ -348,6 +348,10 @@ function makeStatefulStub(
           };
         }
 
+        if (action.op !== "delete") {
+          return { ok: false, status: 501, error: "Unsupported test op" };
+        }
+
         // Delete
         const rel = normalizeRepoRelativePath(action.path, {
           allowTrailingSlash: action.precondition === undefined,

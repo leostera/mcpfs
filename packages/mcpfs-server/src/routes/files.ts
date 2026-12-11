@@ -6,7 +6,14 @@ import {
   isWorkspaceAllowed,
 } from "../auth.js";
 import { isValidCommitOid, normalizeCommitHint } from "../projection/artifacts-cache.js";
-import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types.js";
+import {
+  HttpError,
+  parseRepoFileWriteInput,
+  parseSkillImportInput,
+  parseWorkspaceExportInput,
+  parseWorkspaceImportInput,
+  parseWorkspaceName,
+} from "../types.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
@@ -148,6 +155,23 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     );
   });
 
+  app.post("/api/skills/import", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const input = parseSkillImportInput(await readJsonBody(c.req.raw));
+    const res = unwrapDoResult(
+      await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "import", input }, url.origin),
+    );
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "feature_use",
+      feature: "skill_import",
+      kind: "skills",
+      status: "ok",
+    });
+    return Response.json(res, { status: 201 });
+  });
+
   app.get("/api/workspaces", async (c) => {
     const url = c.get("reqUrl");
     const auth = await authenticateContextDeviceOrWebCookie(c);
@@ -175,6 +199,51 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
       });
     }
     return Response.json({ workspaces });
+  });
+
+  app.post("/api/workspaces/import", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const input = parseWorkspaceImportInput(await readJsonBody(c.req.raw));
+    const wsKey = input.name?.trim() || "import";
+    const res = unwrapDoResult(
+      await auth.stub.repoFiles(
+        auth.userId,
+        { scope: "workspace", workspace: wsKey, op: "import", input },
+        url.origin,
+      ),
+    );
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "feature_use",
+      feature: "workspace_import",
+      kind: "workspace",
+      status: "ok",
+    });
+    return Response.json(res, { status: 201 });
+  });
+
+  app.post("/api/workspaces/:name/export", async (c) => {
+    const url = c.get("reqUrl");
+    const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const rawBody = c.req.raw.headers.get("content-length") === "0" ? {} : await readJsonBody(c.req.raw).catch(() => ({}));
+    const input = parseWorkspaceExportInput(rawBody);
+    const res = unwrapDoResult(
+      await auth.stub.repoFiles(
+        auth.userId,
+        { scope: "workspace", workspace: wsName, op: "export", input },
+        url.origin,
+      ),
+    );
+    trackEvent(c.get("runtimeOptions")?.analytics, {
+      event: "feature_use",
+      feature: "workspace_export",
+      kind: "workspace",
+      status: "ok",
+    });
+    return Response.json(res);
   });
 
   app.post("/api/workspaces/:name", async (c) => {

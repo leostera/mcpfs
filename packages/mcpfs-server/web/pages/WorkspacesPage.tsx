@@ -8,10 +8,12 @@ import {
 } from "@ui-sdk/react/dialog";
 import {
   ArrowUpRightIcon,
+  DownloadIcon,
   FolderGit2Icon,
   PlusIcon,
   SearchIcon,
   Trash2Icon,
+  UploadIcon,
   XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -23,6 +25,10 @@ import {
   type WorkspaceSummary,
 } from "../api";
 import { workspacesSwrCache } from "../cache-slots";
+import {
+  WorkspaceExportDialog,
+  WorkspaceImportDialog,
+} from "../components/git/GitImportExportDialogs";
 import { subscribeAccountEvents } from "../events-client";
 
 interface WorkspacesPageProps {
@@ -63,6 +69,8 @@ export function WorkspacesPage({
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [exportWorkspace, setExportWorkspace] = useState<string | null>(null);
 
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [deletingName, setDeletingName] = useState<string | null>(null);
@@ -197,18 +205,28 @@ export function WorkspacesPage({
     <section className="page-container" aria-label="Workspaces">
       <div className="page-head">
         <h1 className="page-title">Workspaces</h1>
-        <button
-          type="button"
-          className="btn-primary"
-          onClick={() => {
-            setModalError(null);
-            setNewName("");
-            setNewOpen(true);
-          }}
-        >
-          <PlusIcon size={14} aria-hidden="true" />
-          <span>New workspace</span>
-        </button>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setImportOpen(true)}
+          >
+            <DownloadIcon size={14} aria-hidden="true" />
+            <span>Import from Git</span>
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              setModalError(null);
+              setNewName("");
+              setNewOpen(true);
+            }}
+          >
+            <PlusIcon size={14} aria-hidden="true" />
+            <span>New workspace</span>
+          </button>
+        </div>
       </div>
 
       <div className="ws-toolbar">
@@ -376,6 +394,15 @@ export function WorkspacesPage({
                         </div>
                       ) : (
                         <div className="ws-row-actions">
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            aria-label={`Export ${ws.name}`}
+                            onClick={() => setExportWorkspace(ws.name)}
+                          >
+                            <UploadIcon size={12} aria-hidden="true" />
+                            <span>Export</span>
+                          </button>
                           <a
                             href={href}
                             className="btn-ghost-sm ws-open-btn"
@@ -447,6 +474,24 @@ export function WorkspacesPage({
           </form>
         </DialogContent>
       </Dialog>
+
+      <WorkspaceImportDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        onSignedOut={onSignedOut}
+        onImported={(res) => {
+          onNotify(`Imported ${res.workspace} (${res.fileCount} files)`);
+          void loadWorkspaces();
+          onNavigate(workspaceHref(res.workspace));
+        }}
+      />
+
+      <WorkspaceExportDialog
+        workspace={exportWorkspace}
+        onClose={() => setExportWorkspace(null)}
+        onSignedOut={onSignedOut}
+        onNotify={onNotify}
+      />
     </section>
   );
 }

@@ -1599,7 +1599,18 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         cache: buildDoArtifactsCacheContext(this.ctx, selfOrigin),
       }),
     );
-    if (res.ok) emitResourceFileEvents(this.ctx, action, res.value);
+    if (res.ok) {
+      if (action.scope === "workspace" && action.op === "import" && "workspace" in res.value) {
+        emitAccountEventNow(this.ctx, {
+          type: "workspace.changed",
+          topic: "workspaces",
+          at: new Date().toISOString(),
+          workspace: res.value.workspace,
+          effect: "created",
+        });
+      }
+      emitResourceFileEvents(this.ctx, action, res.value);
+    }
     return res;
   }
 
