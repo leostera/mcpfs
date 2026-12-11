@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "mcpfs"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "mcpfs-sync-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "loom",
  "serde_json",
