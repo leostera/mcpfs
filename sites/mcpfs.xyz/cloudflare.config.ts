@@ -55,6 +55,7 @@ export default defineConfig(({ mode }) => {
       exports: {
         Account: exports.durableObject({ storage: "sqlite" }),
         Identity: exports.durableObject({ storage: "sqlite" }),
+        SignupGate: exports.durableObject({ state: "deleted" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),
         Keystone: exports.worker(),
