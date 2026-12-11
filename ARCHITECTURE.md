@@ -1,6 +1,6 @@
 # Architecture
 
-`mcpfs` (`0.11.0`) splits MCP integration into two planes on Cloudflare:
+`mcpfs` (`0.12.0`) splits MCP integration into two planes on Cloudflare:
 
 1. **The Git Plane (Cloudflare Artifacts):** Compiled, versioned TypeScript bindings (`servers/`), reusable agent scripts (`skills/`), and per-task workspaces (`workspace/<name>/`). Zero secrets ever enter Git.
 2. **The Control & Execution Plane (Cloudflare Worker + sharded `Account` & `Identity` Durable Objects + Dynamic Workers + R2 CDN):** Zero global singletons. Serves the Hono + Zod v4 API and React SPA (Vite + Workers Static Assets), holds AES-GCM encrypted credentials for MCP servers, REST connectors, and AI providers, executes Cloud Code Mode (`run_code`) inside zero-egress Dynamic Workers, and logs metadata-only `act_<base62>` activity records.

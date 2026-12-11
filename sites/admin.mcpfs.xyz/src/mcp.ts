@@ -5,7 +5,7 @@ import type { AdminMcpResourceInfo, AdminMcpToolInfo, AdminStub, WaitlistStub } 
 export const ADMIN_MCP_PROTOCOL_VERSION = "2025-03-26";
 export const ADMIN_MCP_SERVER_INFO = {
   name: "mcpfs-admin",
-  version: "0.11.0",
+  version: "0.12.0",
 } as const;
 
 interface JsonRpcRequest {
