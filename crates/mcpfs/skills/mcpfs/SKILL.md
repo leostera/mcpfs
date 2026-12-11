@@ -68,17 +68,21 @@ or `/Users/Shared/mcpfs/skills/` and import them from `codemode`.
 ### 4. Save reusable skills and helper scripts
 
 Store scripts or `SKILL.md` guides you want to reuse across sessions in
-`/Users/Shared/mcpfs/skills/`. Changes in `skills/` sync automatically.
+`/Users/Shared/mcpfs/skills/`.
+- In **managed** mode (default), changes in `skills/` sync automatically.
+- In **manual** mode (`mcpfs mode manual`), `/Users/Shared/mcpfs/` itself is a real Git
+  repository (with read-only `./servers` and separate `./workspace/*` repos excluded via
+  `.git/info/exclude`). Manage commits, pulls, rebases, and pushes directly with `git`.
 
 Never write API keys, tokens, private keys, or credentials into `/Users/Shared/mcpfs/skills/`
 or `/Users/Shared/mcpfs/workspace/` — secret scanning blocks commits that contain them.
 
 ### 5. Use isolated Git-native workspaces for task outputs
 
-Create a fresh workspace with plain `mkdir`:
+Create a fresh workspace with the CLI (works in both `managed` and `manual` modes):
 
 ```sh
-mkdir /Users/Shared/mcpfs/workspace/<task>
+mcpfs workspace create <task>
 cd /Users/Shared/mcpfs/workspace/<task>/main
 ```
 
@@ -90,6 +94,10 @@ For parallel agents or feature branches, add sibling worktrees beside `main`:
 git worktree add -b feat-1 ../feat-1
 # now accessible at /Users/Shared/mcpfs/workspace/<task>/feat-1
 ```
+
+List local branches/status with `mcpfs workspace ls`, fetch remote refs with
+`mcpfs workspace sync`, and remove clean workspaces with `mcpfs workspace rm <task>`
+(refuses if local worktrees have uncommitted changes or unpushed commits unless `--force`).
 
 A `pre-push` hook automatically blocks pushing commits that contain leaked
 secrets or escaping symlinks. Use lowercase letters, digits, underscores, and
@@ -103,13 +111,14 @@ Install globally with `npm install -g mcpfs-cli` or `cargo install mcpfs`.
 mcpfs setup --email <email> --username <name>                  Non-interactive setup (1-click email link)
 mcpfs setup --email <email> --send-code / --code <CODE>        Headless fallback (remote machine)
 mcpfs setup [--email <email>] [--mountpoint <dir>]    Sign in and mount /Users/Shared/mcpfs
+mcpfs mode [managed|manual]                           Show or switch mount mode
 mcpfs migrate [--dry-run] [--yes] [--from <path>]     Import MCP servers from editor configs
 mcpfs add <name> <url> [--auth] [--header]            Connect an MCP server
 mcpfs ls                                              List connected MCP servers
 mcpfs rm <name>                                       Disconnect an MCP server
 mcpfs sync                                            Sync servers and update /Users/Shared/mcpfs
-mcpfs status                                          Show mount, account, and workspaces
-mcpfs workspace ls | create | rm                      Manage workspaces
+mcpfs status                                          Show mount, mode, account, and workspaces
+mcpfs workspace ls | create | rm | sync               Manage Git-native workspaces
 mcpfs skill [--install]                               Print or install this agent skill
 mcpfs upgrade [--check] [--version <ver>]             Upgrade mcpfs CLI to the latest release
 mcpfs uninstall [--yes] [--keep-skills] [--all]       Unmount and remove local service, config & cache

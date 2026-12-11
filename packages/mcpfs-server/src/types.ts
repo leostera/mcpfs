@@ -326,6 +326,7 @@ export interface BootstrapPayload {
   readonly userId: string;
   readonly serversRepo: ServersRepoInfo;
   readonly skillsRepo: RepoTokenInfo;
+  readonly homeRepo?: RepoTokenInfo;
   readonly workspaces: readonly WorkspaceRepoInfo[];
   readonly servers: readonly PublicServerInfo[];
 }

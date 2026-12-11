@@ -130,6 +130,7 @@ import {
   captureDoResult,
   deleteWorkspaceRepo,
   ensureAccountCoreRepos,
+  ensureAccountHomeRepo,
   ensureWorkspaceRepo,
   runAuditedRpcCall,
   type DoResult,
@@ -738,13 +739,15 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   async bootstrap(userId: string): Promise<DoResult<BootstrapPayload>> {
     return captureDoResult(async () => {
       const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
+      const home = await ensureAccountHomeRepo(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
       const lastSync = readSyncStateRow(this.ctx.storage.sql);
       const servers = readPublicServers(this.ctx.storage.sql);
       const workspaceRows = readWorkspaceRows(this.ctx.storage.sql);
 
-      const [serversToken, skillsToken, workspaces] = await Promise.all([
+      const [serversToken, skillsToken, homeToken, workspaces] = await Promise.all([
         mintRepoToken(this.env.ARTIFACTS, repos.serversRepo, "read", ARTIFACTS_TOKEN_TTL_SECONDS),
         mintRepoToken(this.env.ARTIFACTS, repos.skillsRepo, "write", ARTIFACTS_TOKEN_TTL_SECONDS),
+        mintRepoToken(this.env.ARTIFACTS, home.homeRepo, "write", ARTIFACTS_TOKEN_TTL_SECONDS),
         Promise.all(
           workspaceRows.map(async (ws): Promise<WorkspaceRepoInfo> => {
             const minted = await mintRepoToken(
@@ -778,6 +781,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           remote: skillsToken.remote,
           token: skillsToken.token,
           expiresAt: skillsToken.expiresAt,
+        },
+        homeRepo: {
+          name: home.homeRepo,
+          remote: homeToken.remote,
+          token: homeToken.token,
+          expiresAt: homeToken.expiresAt,
         },
         workspaces,
         servers,

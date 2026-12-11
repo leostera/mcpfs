@@ -12,6 +12,13 @@ const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// and UTF-16BE with aligned overlap windows) instead of skipped.
 const CHUNK_SCAN_WINDOW_BYTES: usize = 512 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrePushHookOptions {
+    /// When true (for the root personal `home` repository), reject any commit touching
+    /// reserved mount paths (`servers`, `servers/...`, `workspace`, `workspace/...`).
+    pub block_reserved_home_paths: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrePushRefUpdate {
     pub local_ref: String,
@@ -45,6 +52,22 @@ pub async fn scan_pre_push_updates(
     repo_dir: &Path,
     remote_name: &str,
     updates: &[PrePushRefUpdate],
+) -> Result<Vec<SecretFinding>> {
+    scan_pre_push_updates_with_options(
+        repo_dir,
+        remote_name,
+        updates,
+        PrePushHookOptions::default(),
+    )
+    .await
+}
+
+/// Scans every commit introduced by the pushed ref updates with configurable policy options.
+pub async fn scan_pre_push_updates_with_options(
+    repo_dir: &Path,
+    remote_name: &str,
+    updates: &[PrePushRefUpdate],
+    options: PrePushHookOptions,
 ) -> Result<Vec<SecretFinding>> {
     let mut findings = Vec::new();
     let mut seen_blobs: HashSet<(String, String)> = HashSet::new();
@@ -107,6 +130,17 @@ pub async fn scan_pre_push_updates(
                 let mode = meta_parts.next().unwrap_or("");
                 let kind = meta_parts.next().unwrap_or("");
                 let oid = meta_parts.next().unwrap_or("");
+                if options.block_reserved_home_paths && is_reserved_home_path(&rel_path) {
+                    findings.push(SecretFinding {
+                        file: rel_path.clone(),
+                        line: 1,
+                        rule: "reserved-home-path".to_string(),
+                        preview: format!(
+                            "reserved path {rel_path:?} cannot be committed to the mcpfs home repository"
+                        ),
+                    });
+                    continue;
+                }
                 if kind != "blob" || oid.is_empty() || rel_path.is_empty() {
                     continue;
                 }
@@ -232,19 +266,35 @@ fn is_escaping_symlink_target(rel_path: &str, target: &str) -> bool {
     false
 }
 
-/// CLI entrypoint for `mcpfs git-hook pre-push <remote_name> <remote_url>`.
+/// CLI entrypoint for `mcpfs git-hook pre-push [--home] <remote_name> <remote_url>`.
 pub async fn run_pre_push_hook(repo_dir: &Path, remote_name: &str) -> Result<()> {
+    run_pre_push_hook_with_options(repo_dir, remote_name, PrePushHookOptions::default()).await
+}
+
+pub async fn run_pre_push_hook_with_options(
+    repo_dir: &Path,
+    remote_name: &str,
+    options: PrePushHookOptions,
+) -> Result<()> {
     let mut stdin_text = String::new();
     io::stdin().read_to_string(&mut stdin_text)?;
     let updates = parse_pre_push_stdin(&stdin_text);
-    let findings = scan_pre_push_updates(repo_dir, remote_name, &updates).await?;
+    let findings = scan_pre_push_updates_with_options(repo_dir, remote_name, &updates, options).await?;
     if !findings.is_empty() {
         let summary = format_findings(&findings);
         bail!(
-            "mcpfs pre-push secret scan blocked push: {summary}\nRemove the secret (or pass --no-verify to override explicitly)."
+            "mcpfs pre-push secret scan blocked push: {summary}\nFix the flagged file(s) (or pass --no-verify to override explicitly)."
         );
     }
     Ok(())
+}
+
+fn is_reserved_home_path(rel_path: &str) -> bool {
+    let norm = rel_path.trim_start_matches('/');
+    norm == "servers"
+        || norm.starts_with("servers/")
+        || norm == "workspace"
+        || norm.starts_with("workspace/")
 }
 
 fn is_zero_oid(oid: &str) -> bool {

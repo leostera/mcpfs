@@ -537,6 +537,7 @@ async fn cli_migrate_yes_adds_without_copying_secrets_polls_oauth_and_syncs_once
         device_id: Some("dev_1".to_string()),
         device_name: Some("test-mac".to_string()),
         mount_point: Some(home.path().join("mnt").to_string_lossy().to_string()),
+        mode: mcpfs::config::MountMode::Managed,
     };
     write_file(
         &xdg.path().join("mcpfs/config.json"),
@@ -751,6 +752,7 @@ async fn cli_setup_with_no_migrate_is_deterministic_even_when_local_configs_exis
         device_id: Some("dev_1".to_string()),
         device_name: Some("test-mac".to_string()),
         mount_point: Some(home.path().join("mnt").to_string_lossy().to_string()),
+        mode: mcpfs::config::MountMode::Managed,
     };
     write_file(
         &xdg.path().join("mcpfs/config.json"),

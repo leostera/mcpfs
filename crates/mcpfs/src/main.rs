@@ -35,11 +35,12 @@ use mcpfs::client::{
     WorkspaceProvisioner, fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
-    CliConfig, ResourceKind, ServerOrigin, configured_default_server, dashboard_url_for_config,
-    default_account_url, default_mount_point, default_socket_path, is_daemon_alive, load_config,
-    load_daemon_record, redact_url_credentials, remove_config, resolve_server_url, save_config,
-    validate_name,
+    CliConfig, MountMode, ResourceKind, ServerOrigin, configured_default_server,
+    dashboard_url_for_config, default_account_url, default_mount_point, default_socket_path,
+    is_daemon_alive, load_config, load_daemon_record, redact_url_credentials, remove_config,
+    resolve_server_url, save_config, validate_name,
 };
+use mcpfs::manual::inspect_local_worktrees;
 use mcpfs::create_worker::{AuthMode, CreateWorkerInput, run_create_worker};
 use mcpfs::keychain::{
     MemoryTokenStore, SecretToken, TokenStore, default_token_store, token_account_for_config,
@@ -84,6 +85,9 @@ struct SetupArgs {
     /// Directory to mount your tools at
     #[arg(long)]
     mountpoint: Option<PathBuf>,
+    /// Mount mode: "managed" (default) or "manual" (Git-native repo at mountpoint, no NFS)
+    #[arg(long, value_name = "managed|manual")]
+    mode: Option<MountMode>,
     /// Name for this device
     #[arg(long)]
     device_name: Option<String>,
@@ -225,6 +229,12 @@ enum Commands {
         #[arg(long, alias = "mount")]
         mountpoint: Option<PathBuf>,
     },
+    /// Show or switch mount mode ("managed" or "manual")
+    Mode {
+        /// Target mode: "managed" or "manual" (omit to show current mode)
+        #[arg(value_name = "managed|manual")]
+        mode: Option<MountMode>,
+    },
     /// Manage workspaces under /Users/Shared/mcpfs/workspace/
     #[command(alias = "ws")]
     Workspace {
@@ -248,11 +258,14 @@ enum Commands {
         #[arg(long, env = "MCPFS_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Git hook runner invoked by workspace repositories
+    /// Git hook runner invoked by workspace and home repositories
     #[command(hide = true)]
     GitHook {
         /// Hook name (currently: pre-push)
         hook: String,
+        /// Enforce home-repo guardrails (blocks committing reserved servers/ and workspace/ paths)
+        #[arg(long)]
+        home: bool,
         /// Remote name passed by Git
         #[arg(default_value = "origin")]
         remote_name: String,
@@ -264,11 +277,21 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum WorkspaceAction {
+    /// List workspaces and their local Git branches/worktrees
     #[command(alias = "list")]
     Ls,
+    /// Create a new Git-native workspace under ./workspace/<name>/main
     Create { name: String },
+    /// Remove a workspace (guards against uncommitted edits or unpushed commits unless --force)
     #[command(alias = "delete")]
-    Rm { name: String },
+    Rm {
+        name: String,
+        /// Remove even if local worktrees have uncommitted changes or unpushed commits
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
+    /// Fetch remote refs and sync workspaces with the server
+    Sync,
 }
 
 #[tokio::main]
@@ -345,6 +368,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Start { mountpoint } => cmd_daemon_start(mountpoint).await,
         Commands::Stop => cmd_daemon_stop().await,
         Commands::Restart { mountpoint } => cmd_daemon_restart(mountpoint).await,
+        Commands::Mode { mode } => cmd_mode(mode).await,
         Commands::Workspace { action } => cmd_workspace(action).await,
         Commands::Skill { install } => {
             let mode = if install {
@@ -364,6 +388,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         }
         Commands::GitHook {
             hook,
+            home,
             remote_name,
             _remote_url,
         } => {
@@ -371,7 +396,14 @@ async fn dispatch(cmd: Commands) -> Result<()> {
                 bail!("unsupported git hook: {hook}");
             }
             let cwd = std::env::current_dir().context("resolve current directory")?;
-            mcpfs::workspace::run_pre_push_hook(&cwd, &remote_name).await
+            mcpfs::workspace::run_pre_push_hook_with_options(
+                &cwd,
+                &remote_name,
+                mcpfs::workspace::PrePushHookOptions {
+                    block_reserved_home_paths: home,
+                },
+            )
+            .await
         }
     }
 }
@@ -841,6 +873,7 @@ fn build_setup_session(
         Some(p) => p,
         None => default_mount_point()?,
     };
+    let existing_mode = load_config().ok().map(|c| c.mode).unwrap_or_default();
     let cfg = CliConfig {
         worker_url: server_origin,
         account_url: Some(resolved_account_url.clone()),
@@ -848,6 +881,7 @@ fn build_setup_session(
         device_id,
         device_name: resp_device_name.or(Some(dev_name)),
         mount_point: Some(target_mount.to_string_lossy().to_string()),
+        mode: existing_mode,
     };
     Ok(SetupAuthSession {
         cfg,
@@ -1054,7 +1088,10 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     // Release stdin before spawning sudo or any child process that reads from the TTY.
     input.stop();
 
-    let session = build_setup_session(auth_res, server_origin, dev_name, args.mountpoint)?;
+    let mut session = build_setup_session(auth_res, server_origin, dev_name, args.mountpoint)?;
+    if let Some(requested_mode) = args.mode {
+        session.cfg.mode = requested_mode;
+    }
     let handoff_token = session.token.clone();
     persist_setup_config(
         ui,
@@ -1193,6 +1230,7 @@ async fn cmd_login(
         None => default_mount_point()?,
     };
 
+    let existing_mode = load_config().ok().map(|c| c.mode).unwrap_or_default();
     let cfg = CliConfig {
         worker_url: server_url,
         account_url: None,
@@ -1200,6 +1238,7 @@ async fn cmd_login(
         device_id: Some(res.device_id.clone()),
         device_name: Some(res.device_name.clone()),
         mount_point: Some(target_mount.to_string_lossy().to_string()),
+        mode: existing_mode,
     };
 
     let store = default_token_store();
@@ -1849,6 +1888,47 @@ async fn cmd_logout(all: bool) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_mode(target: Option<MountMode>) -> Result<()> {
+    let mut cfg = load_config().context("not signed in — run `mcpfs setup` first")?;
+    let Some(next_mode) = target else {
+        println!(
+            "mode: {} ({})",
+            style(cfg.mode.as_str()).magenta().bold(),
+            match cfg.mode {
+                MountMode::Managed => "daemon-managed mount with auto-sync on skills/",
+                MountMode::Manual =>
+                    "Git-native repo at mountpoint (no NFS; agents manage git directly)",
+            }
+        );
+        return Ok(());
+    };
+    if cfg.mode == next_mode {
+        println!("Already using {} mode.", style(next_mode.as_str()).bold());
+        return Ok(());
+    }
+    cfg.mode = next_mode;
+    save_config(cfg.clone())?;
+    println!(
+        "{} Switched mode to {}",
+        style("✓").green().bold(),
+        style(next_mode.as_str()).magenta().bold()
+    );
+    if load_daemon_record()
+        .ok()
+        .is_some_and(|rec| is_daemon_alive(&rec))
+    {
+        cmd_daemon_restart(cfg.mount_point.map(PathBuf::from)).await?;
+    } else {
+        println!(
+            "{} Run {} to start in {} mode.",
+            style("Next:").dim(),
+            style("`mcpfs start`").cyan(),
+            next_mode.as_str()
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
     match action {
         WorkspaceAction::Ls => {
@@ -1857,7 +1937,7 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
             let res = client.list_workspaces().await?;
             if res.workspaces.is_empty() {
                 println!(
-                    "No workspaces yet. Create one with `mkdir /Users/Shared/mcpfs/workspace/<name>` or `mcpfs workspace create <name>`."
+                    "No workspaces yet. Create one with `mcpfs workspace create <name>`."
                 );
                 return Ok(());
             }
@@ -1869,11 +1949,38 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
                     default_mount_point().unwrap_or_else(|_| PathBuf::from("/Users/Shared/mcpfs"))
                 });
             for ws in &res.workspaces {
-                println!(
-                    "{:<18} {}",
-                    ws.name,
-                    mount_base.join("workspace").join(&ws.name).display()
-                );
+                let ws_dir = mount_base.join("workspace").join(&ws.name);
+                let worktrees = inspect_local_worktrees(&ws_dir).await;
+                if worktrees.is_empty() {
+                    println!("{:<18} {}", style(&ws.name).bold(), ws_dir.display());
+                } else {
+                    let branches: Vec<String> = worktrees
+                        .iter()
+                        .map(|wt| {
+                            let mut tags = Vec::new();
+                            if !wt.head_short.is_empty() {
+                                tags.push(wt.head_short.clone());
+                            }
+                            if wt.dirty {
+                                tags.push("dirty".to_string());
+                            }
+                            if wt.unpushed_commits > 0 {
+                                tags.push(format!("{} unpushed", wt.unpushed_commits));
+                            }
+                            if tags.is_empty() {
+                                wt.branch.clone()
+                            } else {
+                                format!("{} ({})", wt.branch, tags.join(", "))
+                            }
+                        })
+                        .collect();
+                    println!(
+                        "{:<18} {}  {}",
+                        style(&ws.name).bold(),
+                        ws_dir.display(),
+                        style(branches.join("  ")).dim()
+                    );
+                }
             }
             Ok(())
         }
@@ -1888,20 +1995,91 @@ async fn cmd_workspace(action: WorkspaceAction) -> Result<()> {
             let cfg = load_config()?;
             let client = ApiClient::from_config(&cfg, default_token_store())?;
             let ws = client.create_workspace(&name).await?;
+            if cfg.mode == MountMode::Manual {
+                let mount_base = cfg
+                    .mount_point
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        default_mount_point()
+                            .unwrap_or_else(|_| PathBuf::from("/Users/Shared/mcpfs"))
+                    });
+                let repo = mcpfs::workspace::GitWorkspace::open(mcpfs::workspace::GitWorkspaceSpec {
+                    name: ws.name.clone(),
+                    remote: ws.remote.clone(),
+                    token: ws.token.clone(),
+                    expires_at: ws.expires_at.clone(),
+                    default_branch: "main".to_string(),
+                    container_dir: mount_base.join("workspace").join(&ws.name),
+                    mcpfs_bin: None,
+                })
+                .await?;
+                println!("✓ Workspace ready: {}", repo.main_dir().display());
+                return Ok(());
+            }
             println!("✓ Created workspace {}", ws.name);
             Ok(())
         }
-        WorkspaceAction::Rm { name } => {
+        WorkspaceAction::Rm { name, force } => {
             validate_name(ResourceKind::Workspace, &name)?;
             let cfg = load_config()?;
+            let mount_base = cfg
+                .mount_point
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    default_mount_point().unwrap_or_else(|_| PathBuf::from("/Users/Shared/mcpfs"))
+                });
+            let ws_dir = mount_base.join("workspace").join(&name);
+            if !force {
+                let worktrees = inspect_local_worktrees(&ws_dir).await;
+                let unsafe_branches: Vec<String> = worktrees
+                    .iter()
+                    .filter(|wt| wt.dirty || wt.unpushed_commits > 0)
+                    .map(|wt| {
+                        let mut reasons = Vec::new();
+                        if wt.dirty {
+                            reasons.push("uncommitted changes".to_string());
+                        }
+                        if wt.unpushed_commits > 0 {
+                            reasons.push(format!("{} unpushed commit(s)", wt.unpushed_commits));
+                        }
+                        format!("{} ({})", wt.branch, reasons.join(", "))
+                    })
+                    .collect();
+                if !unsafe_branches.is_empty() {
+                    bail!(
+                        "refusing to remove workspace {name:?} with unsaved local work in: {}. Push or commit first, or pass --force.",
+                        unsafe_branches.join("; ")
+                    );
+                }
+            }
             let client = ApiClient::from_config(&cfg, default_token_store())?;
             client.delete_workspace(&name).await?;
-            if let DaemonRefreshOutcome::Failed(err) = notify_daemon_refresh().await {
-                eprintln!("warning: local mount refresh failed: {err:#}");
+            match notify_daemon_refresh().await {
+                DaemonRefreshOutcome::Refreshed(_) => {}
+                DaemonRefreshOutcome::NotRunning => {
+                    if ws_dir.exists() {
+                        let _ = fs::remove_dir_all(&ws_dir);
+                    }
+                }
+                DaemonRefreshOutcome::Failed(err) => {
+                    eprintln!("warning: local mount refresh failed: {err:#}");
+                }
             }
             println!("✓ Removed workspace {name}");
             Ok(())
         }
+        WorkspaceAction::Sync => match notify_daemon_refresh().await {
+            DaemonRefreshOutcome::Refreshed(mp) => {
+                println!("✓ Synced workspaces and fetched remote refs for {mp}");
+                Ok(())
+            }
+            DaemonRefreshOutcome::NotRunning => {
+                bail!("mcpfs daemon is not running — start it with `mcpfs start` first");
+            }
+            DaemonRefreshOutcome::Failed(err) => Err(err),
+        },
     }
 }
 

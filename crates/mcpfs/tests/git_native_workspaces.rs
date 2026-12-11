@@ -76,6 +76,7 @@ impl DaemonControl for RegistryControl {
             worker_url: "https://example.test".to_string(),
             mount_point: "/tmp/mount".to_string(),
             socket_path: "/tmp/sock".to_string(),
+            mode: "managed".to_string(),
             servers_commit: String::new(),
             skills_commit: String::new(),
             workspaces: self.workspaces.names(),

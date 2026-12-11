@@ -1,0 +1,254 @@
+// Formal specification for mcpfs manual mode (zero-NFSv3 local Git home repository).
+//
+// Proves four core safety invariants and verifies each guard is load-bearing via
+// fault-injection (`bug_*`) models:
+// 1. Daemon background refresh in manual mode NEVER auto-commits or clobbers dirty home edits.
+// 2. Reserved mount paths (`servers/` and `workspace/`) are NEVER pushed to the `home` remote.
+// 3. Atomic `servers` symlink ALWAYS points to a live, non-garbage-collected read-only snapshot.
+// 4. Non-forced `mcpfs workspace rm` NEVER deletes a workspace with uncommitted edits or unpushed commits.
+
+const BLOCK_RESERVED_HOME_PATHS: Bool;
+const MANUAL_FETCH_NEVER_CLOBBERS: Bool;
+const KEEP_ACTIVE_AND_PREV_SNAPSHOT: Bool;
+const GUARD_WORKSPACE_RM_UNSAVED: Bool;
+
+struct State {
+    home_dirty: Bool,
+    home_clobbered: Bool,
+    home_committed_reserved: Bool,
+    home_pushed_reserved: Bool,
+    servers_active_snap: Int,
+    servers_prev_snap: Int,
+    servers_gc_floor: Int,
+    ws_exists: Bool,
+    ws_dirty: Bool,
+    ws_unpushed: Bool,
+    ws_deleted_unsafe: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            home_dirty: false,
+            home_clobbered: false,
+            home_committed_reserved: false,
+            home_pushed_reserved: false,
+            servers_active_snap: 1,
+            servers_prev_snap: 0,
+            servers_gc_floor: 1,
+            ws_exists: true,
+            ws_dirty: false,
+            ws_unpushed: false,
+            ws_deleted_unsafe: false,
+        }
+    }
+
+    action agent_edit_home(self) -> State {
+        require !self.home_dirty;
+        Self {
+            ..self,
+            home_dirty: true,
+        }
+    }
+
+    action agent_commit_home(self) -> State {
+        require self.home_dirty;
+        Self {
+            ..self,
+            home_dirty: false,
+        }
+    }
+
+    action agent_force_add_reserved_path(self) -> State {
+        require !self.home_committed_reserved;
+        Self {
+            ..self,
+            home_committed_reserved: true,
+        }
+    }
+
+    action home_pre_push(self) -> State {
+        require self.home_committed_reserved;
+        if BLOCK_RESERVED_HOME_PATHS {
+            // Pre-push hook rejects push; user resets reserved path locally.
+            Self {
+                ..self,
+                home_committed_reserved: false,
+            }
+        } else {
+            Self {
+                ..self,
+                home_committed_reserved: false,
+                home_pushed_reserved: true,
+            }
+        }
+    }
+
+    action daemon_manual_refresh(self) -> State {
+        if MANUAL_FETCH_NEVER_CLOBBERS {
+            // Safe `git fetch --prune` updates remote refs only; never touches working tree.
+            self
+        } else {
+            Self {
+                ..self,
+                home_clobbered: self.home_clobbered || self.home_dirty,
+            }
+        }
+    }
+
+    action publish_next_servers_snapshot(self) -> State {
+        require self.servers_active_snap < 4;
+        let next_snap = self.servers_active_snap + 1;
+        let prev_snap = self.servers_active_snap;
+        if KEEP_ACTIVE_AND_PREV_SNAPSHOT {
+            Self {
+                ..self,
+                servers_active_snap: next_snap,
+                servers_prev_snap: prev_snap,
+                servers_gc_floor: prev_snap,
+            }
+        } else {
+            // Bug: GC deletes even the active snapshot.
+            Self {
+                ..self,
+                servers_active_snap: next_snap,
+                servers_prev_snap: prev_snap,
+                servers_gc_floor: next_snap + 1,
+            }
+        }
+    }
+
+    action agent_dirty_workspace(self) -> State {
+        require self.ws_exists && !self.ws_dirty;
+        Self {
+            ..self,
+            ws_dirty: true,
+        }
+    }
+
+    action agent_commit_workspace(self) -> State {
+        require self.ws_exists && self.ws_dirty;
+        Self {
+            ..self,
+            ws_dirty: false,
+            ws_unpushed: true,
+        }
+    }
+
+    action agent_push_workspace(self) -> State {
+        require self.ws_exists && self.ws_unpushed;
+        Self {
+            ..self,
+            ws_unpushed: false,
+        }
+    }
+
+    action workspace_rm(self) -> State {
+        require self.ws_exists;
+        if GUARD_WORKSPACE_RM_UNSAVED {
+            require !self.ws_dirty && !self.ws_unpushed;
+            Self {
+                ..self,
+                ws_exists: false,
+            }
+        } else {
+            let lost = self.ws_dirty || self.ws_unpushed;
+            Self {
+                ..self,
+                ws_exists: false,
+                ws_dirty: false,
+                ws_unpushed: false,
+                ws_deleted_unsafe: self.ws_deleted_unsafe || lost,
+            }
+        }
+    }
+
+    action workspace_create(self) -> State {
+        require !self.ws_exists;
+        Self {
+            ..self,
+            ws_exists: true,
+            ws_dirty: false,
+            ws_unpushed: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.agent_edit_home(),
+            self.agent_commit_home(),
+            self.agent_force_add_reserved_path(),
+            self.home_pre_push(),
+            self.daemon_manual_refresh(),
+            self.publish_next_servers_snapshot(),
+            self.agent_dirty_workspace(),
+            self.agent_commit_workspace(),
+            self.agent_push_workspace(),
+            self.workspace_rm(),
+            self.workspace_create(),
+        }
+    }
+
+    fn manual_fetch_never_clobbers_home(self) -> Bool {
+        !self.home_clobbered
+    }
+
+    fn reserved_paths_never_pushed_to_home(self) -> Bool {
+        !self.home_pushed_reserved
+    }
+
+    fn active_servers_snapshot_never_gced(self) -> Bool {
+        self.servers_active_snap >= self.servers_gc_floor
+            && self.servers_active_snap > self.servers_prev_snap
+    }
+
+    fn workspace_rm_never_deletes_unsaved_work(self) -> Bool {
+        !self.ws_deleted_unsafe
+    }
+}
+
+model safe {
+    const BLOCK_RESERVED_HOME_PATHS = true;
+    const MANUAL_FETCH_NEVER_CLOBBERS = true;
+    const KEEP_ACTIVE_AND_PREV_SNAPSHOT = true;
+    const GUARD_WORKSPACE_RM_UNSAVED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::manual_fetch_never_clobbers_home,
+        State::reserved_paths_never_pushed_to_home,
+        State::active_servers_snapshot_never_gced,
+        State::workspace_rm_never_deletes_unsaved_work,
+    ];
+    inductive = [
+        State::manual_fetch_never_clobbers_home,
+        State::reserved_paths_never_pushed_to_home,
+        State::active_servers_snapshot_never_gced,
+        State::workspace_rm_never_deletes_unsaved_work,
+    ];
+    deadlock = false;
+}
+
+model bug_reserved_home_path_pushed {
+    ..safe;
+    const BLOCK_RESERVED_HOME_PATHS = false;
+    expect = invariant(State::reserved_paths_never_pushed_to_home);
+}
+
+model bug_manual_fetch_clobbers_dirty_home {
+    ..safe;
+    const MANUAL_FETCH_NEVER_CLOBBERS = false;
+    expect = invariant(State::manual_fetch_never_clobbers_home);
+}
+
+model bug_servers_snapshot_gc_deletes_active {
+    ..safe;
+    const KEEP_ACTIVE_AND_PREV_SNAPSHOT = false;
+    expect = invariant(State::active_servers_snapshot_never_gced);
+}
+
+model bug_workspace_rm_drops_unsaved_work {
+    ..safe;
+    const GUARD_WORKSPACE_RM_UNSAVED = false;
+    expect = invariant(State::workspace_rm_never_deletes_unsaved_work);
+}

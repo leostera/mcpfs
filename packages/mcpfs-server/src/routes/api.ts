@@ -221,12 +221,20 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         ...payload,
         ...(auth.allowedSkills !== undefined
           ? {
-              // Git tokens grant repo-wide write access to u-*-skills; never hand out
-              // an unscoped skills Git token when allowedSkills restricts this session.
+              // Git tokens grant repo-wide write access to u-*-skills and u-*-home; never hand out
+              // an unscoped Git token when allowedSkills restricts this session.
               skillsRepo: {
                 ...payload.skillsRepo,
                 token: "",
               },
+              ...(payload.homeRepo
+                ? {
+                    homeRepo: {
+                      ...payload.homeRepo,
+                      token: "",
+                    },
+                  }
+                : {}),
             }
           : {}),
         ...(allowedServers

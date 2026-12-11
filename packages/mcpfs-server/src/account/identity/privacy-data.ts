@@ -35,6 +35,7 @@ export interface ExportedAccountProfile {
   readonly createdAt: string | null;
   readonly serversRepo: string | null;
   readonly skillsRepo: string | null;
+  readonly homeRepo: string | null;
 }
 
 export interface ExportedServer {
@@ -224,6 +225,7 @@ export function exportAccountDataFromSql(
       createdAt: profile?.createdAt ?? null,
       serversRepo: meta?.servers_repo ?? null,
       skillsRepo: meta?.skills_repo ?? null,
+      homeRepo: meta?.home_repo ?? null,
     },
     servers: serverRows.map((row) => ({
       name: row.name,
@@ -281,6 +283,7 @@ export function collectAccountCleanupTargetsFromSql(
   const repos = new Set<string>();
   if (meta?.servers_repo) repos.add(meta.servers_repo);
   if (meta?.skills_repo) repos.add(meta.skills_repo);
+  if (meta?.home_repo) repos.add(meta.home_repo);
 
   const workspaceRows = sql
     .exec<{ [key: string]: SqlStorageValue; repo: string }>("SELECT repo FROM workspaces")

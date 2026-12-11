@@ -509,6 +509,7 @@ impl DaemonControl for StubControl {
             worker_url: "http://127.0.0.1:8787".into(),
             mount_point: "/tmp/spock".into(),
             socket_path: "/tmp/spock.sock".into(),
+            mode: "managed".into(),
             servers_commit: String::new(),
             skills_commit: String::new(),
             workspaces: Vec::new(),

@@ -23,6 +23,20 @@ pub type WorkspaceTokenRefresher = Arc<dyn Fn() -> BoxFuture<'static, Result<Str
 
 /// Proactive refresh margin before token expiry so `git push` never hands Git an about-to-expire token.
 const CREDENTIAL_REFRESH_SKEW_SECS: i64 = 60;
+const MANAGED_EXCLUDE_BEGIN: &str = "# >>> mcpfs managed excludes";
+const MANAGED_EXCLUDE_END: &str = "# <<< mcpfs managed excludes";
+
+#[derive(Debug, Clone)]
+pub struct GitHomeSpec {
+    pub remote: String,
+    pub token: String,
+    pub expires_at: String,
+    pub default_branch: String,
+    /// Root mount directory (e.g. `/Users/Shared/mcpfs`) initialized directly as a Git checkout.
+    pub root_dir: PathBuf,
+    /// Optional explicit path to the `mcpfs` binary used in `credential.helper` and `pre-push`.
+    pub mcpfs_bin: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone)]
 pub struct GitWorkspaceSpec {
@@ -57,6 +71,9 @@ struct TokenState {
 pub struct GitWorkspace {
     name: String,
     default_branch: String,
+    direct_root: bool,
+    block_reserved_home_paths: bool,
+    exclude_patterns: Vec<String>,
     container_dir: PathBuf,
     main_dir: PathBuf,
     clean_remote: String,
@@ -84,12 +101,46 @@ impl fmt::Debug for GitWorkspace {
 
 impl GitWorkspace {
     pub async fn open(spec: GitWorkspaceSpec) -> Result<Arc<Self>> {
+        Self::open_internal(spec, false, false, Vec::new()).await
+    }
+
+    /// Opens the personal `home` Git repository directly at `spec.root_dir` (no `/main`
+    /// nesting), excluding `/servers` and `/workspace/` via `.git/info/exclude` and enforcing
+    /// reserved-path + secret checks in the locally pinned `pre-push` hook.
+    pub async fn open_home(spec: GitHomeSpec) -> Result<Arc<Self>> {
+        Self::open_internal(
+            GitWorkspaceSpec {
+                name: "home".to_string(),
+                remote: spec.remote,
+                token: spec.token,
+                expires_at: spec.expires_at,
+                default_branch: spec.default_branch,
+                container_dir: spec.root_dir,
+                mcpfs_bin: spec.mcpfs_bin,
+            },
+            true,
+            true,
+            vec!["/servers".to_string(), "/workspace/".to_string()],
+        )
+        .await
+    }
+
+    async fn open_internal(
+        spec: GitWorkspaceSpec,
+        direct_root: bool,
+        block_reserved_home_paths: bool,
+        exclude_patterns: Vec<String>,
+    ) -> Result<Arc<Self>> {
         let default_branch = if spec.default_branch.trim().is_empty() {
             "main".to_string()
         } else {
             spec.default_branch.trim().to_string()
         };
-        let main_dir = spec.container_dir.join(&default_branch);
+        let main_dir = if direct_root {
+            spec.container_dir.clone()
+        } else {
+            spec.container_dir.join(&default_branch)
+        };
         let clean_remote = strip_url_credentials(&spec.remote)?;
         let (remote_scheme, remote_host, remote_path) = parse_remote_parts(&clean_remote);
         let mcpfs_bin = resolve_mcpfs_bin_command(spec.mcpfs_bin.as_deref());
@@ -98,6 +149,9 @@ impl GitWorkspace {
         let ws = Arc::new(Self {
             name: spec.name,
             default_branch,
+            direct_root,
+            block_reserved_home_paths,
+            exclude_patterns,
             container_dir: spec.container_dir,
             main_dir,
             clean_remote,
@@ -390,11 +444,13 @@ impl GitWorkspace {
             .with_context(|| format!("create {}", self.container_dir.display()))?;
 
         // Migrate legacy flat workspace `<container>/.git` -> `<container>/<default_branch>/`.
-        let legacy_git = self.container_dir.join(".git");
-        if tokio::fs::try_exists(&legacy_git).await.unwrap_or(false)
-            && !tokio::fs::try_exists(&self.main_dir).await.unwrap_or(false)
-        {
-            self.migrate_legacy_flat_layout().await?;
+        if !self.direct_root {
+            let legacy_git = self.container_dir.join(".git");
+            if tokio::fs::try_exists(&legacy_git).await.unwrap_or(false)
+                && !tokio::fs::try_exists(&self.main_dir).await.unwrap_or(false)
+            {
+                self.migrate_legacy_flat_layout().await?;
+            }
         }
 
         let git_dir = self.main_dir.join(".git");
@@ -406,7 +462,12 @@ impl GitWorkspace {
                         "corrupt git repo at {}; re-initializing",
                         self.main_dir.display()
                     );
-                    let _ = tokio::fs::remove_dir_all(&self.main_dir).await;
+                    if self.direct_root {
+                        // Never wipe the root mount dir (it holds `workspace/` and `servers`).
+                        let _ = tokio::fs::remove_dir_all(&git_dir).await;
+                    } else {
+                        let _ = tokio::fs::remove_dir_all(&self.main_dir).await;
+                    }
                     true
                 }
                 Err(_) => false,
@@ -447,6 +508,7 @@ impl GitWorkspace {
         }
 
         self.configure_local_git_settings().await?;
+        self.sync_managed_excludes().await?;
         self.install_pre_push_hook().await?;
 
         // Initial fetch & fast-forward checkout on a brand-new empty checkout only.
@@ -545,12 +607,58 @@ impl GitWorkspace {
         Ok(())
     }
 
+    async fn sync_managed_excludes(&self) -> Result<()> {
+        if self.exclude_patterns.is_empty() {
+            return Ok(());
+        }
+        let info_dir = self.main_dir.join(".git").join("info");
+        tokio::fs::create_dir_all(&info_dir).await?;
+        let exclude_path = info_dir.join("exclude");
+        let existing = tokio::fs::read_to_string(&exclude_path)
+            .await
+            .unwrap_or_default();
+        let mut kept_lines: Vec<&str> = Vec::new();
+        let mut in_managed = false;
+        for line in existing.lines() {
+            if line.trim() == MANAGED_EXCLUDE_BEGIN {
+                in_managed = true;
+                continue;
+            }
+            if line.trim() == MANAGED_EXCLUDE_END {
+                in_managed = false;
+                continue;
+            }
+            if !in_managed {
+                kept_lines.push(line);
+            }
+        }
+        let mut updated = kept_lines.join("\n");
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(MANAGED_EXCLUDE_BEGIN);
+        updated.push('\n');
+        for pattern in &self.exclude_patterns {
+            updated.push_str(pattern);
+            updated.push('\n');
+        }
+        updated.push_str(MANAGED_EXCLUDE_END);
+        updated.push('\n');
+        tokio::fs::write(&exclude_path, updated.as_bytes()).await?;
+        Ok(())
+    }
+
     async fn install_pre_push_hook(&self) -> Result<()> {
         let hooks_dir = self.main_dir.join(".git").join("hooks");
         tokio::fs::create_dir_all(&hooks_dir).await?;
         let hook_path = hooks_dir.join("pre-push");
+        let home_flag = if self.block_reserved_home_paths {
+            " --home"
+        } else {
+            ""
+        };
         let script = format!(
-            "#!/bin/sh\n# Managed by mcpfs — blocks pushing commits that contain leaked secrets.\nexec {} git-hook pre-push \"$@\"\n",
+            "#!/bin/sh\n# Managed by mcpfs — blocks pushing commits that contain leaked secrets.\nexec {} git-hook pre-push{home_flag} \"$@\"\n",
             shell_single_quote(&self.mcpfs_bin),
         );
         tokio::fs::write(&hook_path, script.as_bytes()).await?;

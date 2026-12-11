@@ -13,15 +13,16 @@ use console::style;
 
 use mcpfs::config::{
     CliConfig, DaemonInstanceHolder, DaemonInstanceLock, DaemonLifecycleLock, DaemonRecord,
-    LAUNCH_AGENT_LABEL, daemon_instance_lock_path, daemon_log_path, dashboard_url_for_config,
-    default_mount_point, default_socket_path, format_daemon_already_running_message,
-    is_daemon_alive, is_pid_running_mcpfs_daemon, launch_agent_path, load_config,
-    load_daemon_record, remove_daemon_record_if_pid, render_launch_agent_plist, save_config,
-    servers_cache_dir, worktrees_root_dir,
+    LAUNCH_AGENT_LABEL, MountMode, daemon_instance_lock_path, daemon_log_path,
+    dashboard_url_for_config, default_mount_point, default_socket_path,
+    format_daemon_already_running_message, is_daemon_alive, is_pid_running_mcpfs_daemon,
+    launch_agent_path, load_config, load_daemon_record, remove_daemon_record_if_pid,
+    render_launch_agent_plist, save_config, servers_cache_dir, worktrees_root_dir,
 };
 use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::{DEFAULT_WRITE_DEBOUNCE, redact_url_credentials};
 use mcpfs::keychain::{default_token_store, token_account_for_config};
+use mcpfs::manual::is_path_nfs_mounted;
 use mcpfs::socket::{SocketClient, is_daemon_unavailable};
 use mcpfs::ui::CliUi;
 
@@ -61,6 +62,8 @@ pub(crate) enum DaemonAction {
 pub(crate) struct DaemonRunArgs {
     #[arg(long, alias = "mount")]
     pub mountpoint: Option<PathBuf>,
+    #[arg(long, value_name = "managed|manual")]
+    pub mode: Option<MountMode>,
     #[arg(long)]
     pub socket: Option<PathBuf>,
     #[arg(long)]
@@ -109,20 +112,26 @@ pub(crate) async fn cmd_daemon(args: DaemonCmdArgs) -> Result<()> {
 }
 
 async fn cmd_daemon_run(args: DaemonRunArgs) -> Result<()> {
+    let saved_cfg = load_config().ok();
     let target = match args.mountpoint {
         Some(p) => p,
-        None => match load_config()
-            .ok()
-            .and_then(|c| c.mount_point.map(PathBuf::from))
+        None => match saved_cfg
+            .as_ref()
+            .and_then(|c| c.mount_point.as_deref().map(PathBuf::from))
         {
             Some(p) => p,
             None => default_mount_point()?,
         },
     };
+    let mode = args
+        .mode
+        .or_else(|| saved_cfg.as_ref().map(|c| c.mode))
+        .unwrap_or_default();
     let opts = DaemonOptions {
         worker_url: args.worker_url,
         user_id: args.user_id,
         mount_point: target.clone(),
+        mode,
         socket_path: args.socket,
         cache_dir: args.cache_dir,
         worktrees_dir: args.worktrees_dir,
@@ -342,6 +351,12 @@ pub(crate) async fn cmd_status() -> Result<()> {
         if let Some(cfg_ref) = &cfg {
             print_kv("dashboard:", style(dashboard_url_for_config(cfg_ref)).cyan());
         }
+        let mode_label = if st.mode == "manual" {
+            "manual (Git-native)"
+        } else {
+            "managed"
+        };
+        print_kv("mode:", style(mode_label).magenta());
         print_kv("mount:", style(&st.mount_point).yellow());
         if st.workspaces.is_empty() {
             print_kv("workspaces:", style("(none)").dim());
@@ -365,6 +380,7 @@ pub(crate) async fn cmd_status() -> Result<()> {
             let user = cfg.user_id.as_deref().unwrap_or("-");
             print_account_lines(user, cfg.account_url.as_deref(), &cfg.worker_url);
             print_kv("dashboard:", style(dashboard_url_for_config(&cfg)).cyan());
+            print_kv("mode:", style(cfg.mode.as_str()).magenta());
             print_kv(
                 "mount:",
                 style(cfg.mount_point.as_deref().unwrap_or("(default)")).yellow(),
@@ -496,6 +512,7 @@ fn daemon_options_for_config(cfg: &CliConfig, target_mount: PathBuf) -> Result<D
         worker_url: Some(cfg.worker_url.clone()),
         user_id: cfg.user_id.clone(),
         mount_point: target_mount,
+        mode: cfg.mode,
         socket_path: Some(default_socket_path()?),
         cache_dir: Some(servers_cache_dir()?),
         worktrees_dir: Some(worktrees_root_dir()?),
@@ -521,7 +538,9 @@ pub(crate) async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
                 && existing.user_id == cfg.user_id
             {
                 let sc = SocketClient::new(PathBuf::from(&existing.socket_path));
-                if sc.refresh().await.is_ok() {
+                if let Ok(st) = sc.refresh().await
+                    && (st.mode.is_empty() || st.mode == cfg.mode.as_str())
+                {
                     return Ok(());
                 }
             }
@@ -567,7 +586,7 @@ pub(crate) async fn stop_running_daemon_quiet(rec: &DaemonRecord) -> Result<()> 
         .ok()
         .is_some_and(|cur| cur.pid != rec.pid && is_daemon_alive(&cur));
     if !replaced_by_live {
-        if !rec.mount_point.is_empty() {
+        if !rec.mount_point.is_empty() && is_path_nfs_mounted(Path::new(&rec.mount_point)) {
             unmount_volume(Path::new(&rec.mount_point));
         }
         if !rec.socket_path.is_empty() {
@@ -604,6 +623,8 @@ fn build_daemon_args(opts: &DaemonOptions, ready_fd: i32) -> Vec<String> {
         "--foreground".to_string(),
         "--mountpoint".to_string(),
         opts.mount_point.to_string_lossy().to_string(),
+        "--mode".to_string(),
+        opts.mode.as_str().to_string(),
         "--refresh-secs".to_string(),
         opts.refresh_interval.as_secs().to_string(),
         "--debounce-ms".to_string(),

@@ -66,6 +66,8 @@ pub struct DaemonStatus {
     pub mount_point: String,
     pub socket_path: String,
     #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
     pub servers_commit: String,
     #[serde(default)]
     pub skills_commit: String,

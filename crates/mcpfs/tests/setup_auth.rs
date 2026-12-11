@@ -456,6 +456,7 @@ fn state_nonce_and_code_normalization() {
             device_id: None,
             device_name: None,
             mount_point: None,
+            mode: mcpfs::config::MountMode::Managed,
         }),
         "https://leo.mcpfs.xyz/mcp_servers"
     );
@@ -467,6 +468,7 @@ fn state_nonce_and_code_normalization() {
             device_id: None,
             device_name: None,
             mount_point: None,
+            mode: mcpfs::config::MountMode::Managed,
         }),
         "http://127.0.0.1:8787/mcp_servers"
     );
@@ -719,6 +721,7 @@ async fn auth_contract_and_direct_api_routing() {
         device_id: None,
         device_name: Some("macbook".into()),
         mount_point: Some("/Users/Shared/mcpfs".into()),
+        mode: mcpfs::config::MountMode::Managed,
     };
     let authed = ApiClient::from_config(&cfg, store).unwrap();
 
@@ -1089,6 +1092,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
         device_id: Some("dev_alice".into()),
         device_name: Some("macbook".into()),
         mount_point: Some("/Users/Shared/mcpfs".into()),
+        mode: mcpfs::config::MountMode::Managed,
     };
     let cfg_dir = xdg.path().join("mcpfs");
     std::fs::create_dir_all(&cfg_dir).unwrap();
@@ -1362,6 +1366,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
                 worker_url: "https://mcpfs.xyz".into(),
                 mount_point: "/Users/Shared/mcpfs".into(),
                 socket_path: String::new(),
+                mode: "managed".into(),
                 servers_commit: String::new(),
                 skills_commit: String::new(),
                 workspaces: vec![],
@@ -1442,6 +1447,7 @@ async fn cli_setup_reuses_valid_session_unless_reauth_and_daemon_lifecycle_subco
             device_id: Some("dev_alice".into()),
             device_name: Some("test-mac".into()),
             mount_point: Some("/Users/Shared/mcpfs".into()),
+            mode: mcpfs::config::MountMode::Managed,
         })
         .unwrap(),
     )

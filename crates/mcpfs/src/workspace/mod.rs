@@ -20,5 +20,10 @@ pub use credential::{
 pub use git_exec::{
     is_corrupt_repo_error, is_git_auth_error, is_git_repo_not_found_error, run_git,
 };
-pub use hook::{PrePushRefUpdate, parse_pre_push_stdin, run_pre_push_hook, scan_pre_push_updates};
-pub use repo::{GitWorkspace, GitWorkspaceSpec, encode_basic_auth_header, strip_url_credentials};
+pub use hook::{
+    PrePushHookOptions, PrePushRefUpdate, parse_pre_push_stdin, run_pre_push_hook,
+    run_pre_push_hook_with_options, scan_pre_push_updates, scan_pre_push_updates_with_options,
+};
+pub use repo::{
+    GitHomeSpec, GitWorkspace, GitWorkspaceSpec, encode_basic_auth_header, strip_url_credentials,
+};

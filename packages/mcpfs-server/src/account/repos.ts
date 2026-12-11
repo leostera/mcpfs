@@ -1,4 +1,7 @@
+import git from "isomorphic-git";
+import http from "isomorphic-git/http/web";
 import { deleteArtifactsRepo, ensureRepoWithSeed, mintRepoToken } from "../artifacts-sync.js";
+import { MemoryFS } from "../projection/memory-fs.js";
 import { projectCodeMode } from "../projection/projector.js";
 import { generateActivityId } from "../secrets.js";
 import {
@@ -11,6 +14,7 @@ import {
   HttpError,
   parseWorkspaceName,
   type McpToolCallResult,
+  type ProjectedFile,
   type RpcCallInput,
   type SessionRequestMeta,
   type WorkspaceRepoInfo,
@@ -291,6 +295,123 @@ export async function ensureAccountCoreRepos(
       serversRemote: serversSeeded.remote,
       skillsRepo,
       skillsRemote: skillsSeeded.remote,
+    };
+  });
+}
+
+async function readExistingSkillsSeedFiles(
+  artifacts: Artifacts,
+  skillsRepo: string,
+): Promise<ProjectedFile[]> {
+  try {
+    const minted = await mintRepoToken(artifacts, skillsRepo, "read", 300);
+    const fs = new MemoryFS();
+    const dir = "/skills-migrate";
+    await git.clone({
+      fs,
+      http,
+      dir,
+      url: minted.remote,
+      ref: "main",
+      singleBranch: true,
+      depth: 1,
+      onAuth: () => ({ username: "x", password: minted.token }),
+    });
+    const relPaths = await git.listFiles({ fs, dir });
+    const entries = await Promise.all(
+      relPaths.map(async (relPath): Promise<ProjectedFile | null> => {
+        if (!relPath || relPath.startsWith(".git/") || relPath === ".git") return null;
+        const fullPath = `${dir}/${relPath}`;
+        const [raw, stat] = await Promise.all([fs.readFile(fullPath), fs.stat(fullPath)]);
+        const content = typeof raw === "string" ? encoder.encode(raw) : raw;
+        const executable = (stat.mode & 0o111) !== 0;
+        return {
+          path: `skills/${relPath}`,
+          content,
+          executable,
+        };
+      }),
+    );
+    return entries.filter((entry): entry is ProjectedFile => entry !== null);
+  } catch {
+    return [];
+  }
+}
+
+export async function ensureAccountHomeRepo(
+  storage: CoreReposStorageLike,
+  env: { readonly ARTIFACTS: Artifacts },
+  repoInitLock: AsyncMutex,
+  userId: string,
+  ensureMeta: (sql: SqlExecLike, userId: string) => Promise<AccountMetaRow>,
+): Promise<{ readonly homeRepo: string; readonly homeRemote: string }> {
+  const existing = readAccountMetaRow(storage.sql);
+  if (existing?.home_repo && existing.home_remote) {
+    return {
+      homeRepo: existing.home_repo,
+      homeRemote: existing.home_remote,
+    };
+  }
+
+  return repoInitLock.runExclusive(async () => {
+    const meta = await ensureMeta(storage.sql, userId);
+    if (meta.home_repo && meta.home_remote) {
+      return {
+        homeRepo: meta.home_repo,
+        homeRemote: meta.home_remote,
+      };
+    }
+
+    const homeRepo = `u-${meta.user_slug}-home`;
+    const migratedSkills = meta.skills_repo
+      ? await readExistingSkillsSeedFiles(env.ARTIFACTS, meta.skills_repo)
+      : [];
+
+    const seedFiles: ProjectedFile[] = [
+      {
+        path: "README.md",
+        content: encoder.encode(
+          "# mcpfs home\n\nYour personal Git-backed mcpfs workspace: keep skills under `skills/`, plus notes, memory, and agent instructions.\n",
+        ),
+        executable: false,
+      },
+      ...(migratedSkills.length > 0
+        ? migratedSkills
+        : [
+            {
+              path: "skills/README.md",
+              content: encoder.encode(
+                "# mcpfs skills\n\nAgent-authored reusable TypeScript scripts and `SKILL.md` modules.\n",
+              ),
+              executable: false,
+            },
+          ]),
+    ];
+
+    const homeSeeded = await ensureRepoWithSeed({
+      artifacts: env.ARTIFACTS,
+      repoName: homeRepo,
+      description: `mcpfs personal home repo for ${userId}`,
+      seedFiles,
+      commitMessage:
+        migratedSkills.length > 0
+          ? "mcpfs: initialize home repo from existing skills"
+          : "mcpfs: initialize home repo",
+    });
+
+    storage.transactionSync(() => {
+      storage.sql.exec(
+        `UPDATE account_meta
+         SET home_repo = ?, home_remote = ?
+         WHERE id = 1`,
+        homeRepo,
+        homeSeeded.remote,
+      );
+    });
+
+    return {
+      homeRepo,
+      homeRemote: homeSeeded.remote,
     };
   });
 }

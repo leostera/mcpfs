@@ -448,6 +448,7 @@ impl DaemonControl for MockControl {
             worker_url: "https://mcpfs.example.com".into(),
             mount_point: "/Users/Shared/mcpfs".into(),
             socket_path: "/tmp/test.sock".into(),
+            mode: "managed".into(),
             servers_commit: "111122223333".into(),
             skills_commit: "444455556666".into(),
             workspaces: vec!["demo".into()],
@@ -559,6 +560,7 @@ fn token_store_and_zero_plaintext_config() {
         device_id: Some("dev_1".into()),
         device_name: Some("macbook".into()),
         mount_point: Some("/Users/Shared/mcpfs".into()),
+        mode: mcpfs::config::MountMode::Managed,
     };
     let json = serde_json::to_string(&cfg).unwrap();
     assert!(!json.contains("token"));
@@ -978,6 +980,7 @@ impl DaemonControl for FailingRefreshControl {
             worker_url: "https://mcpfs.xyz".into(),
             mount_point: "/Users/Shared/mcpfs".into(),
             socket_path: "/tmp/fail.sock".into(),
+            mode: "managed".into(),
             servers_commit: "abc".into(),
             skills_commit: "def".into(),
             workspaces: vec![],
@@ -1815,6 +1818,7 @@ async fn single_instance_daemon_lock_refuses_duplicate_and_instructs_how_to_stop
         worker_url: Some("http://127.0.0.1:1".to_string()),
         user_id: Some("alice".to_string()),
         mount_point: mount.clone(),
+        mode: mcpfs::config::MountMode::Managed,
         socket_path: Some(sock.clone()),
         cache_dir: Some(tmp.path().join("cache")),
         worktrees_dir: Some(tmp.path().join("worktrees")),

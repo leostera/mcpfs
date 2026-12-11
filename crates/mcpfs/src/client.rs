@@ -252,6 +252,8 @@ pub struct BootstrapResponse {
     pub servers_repo: RepoBootstrap,
     pub skills_repo: RepoBootstrap,
     #[serde(default)]
+    pub home_repo: Option<RepoBootstrap>,
+    #[serde(default)]
     pub workspaces: Vec<WorkspaceBootstrap>,
     #[serde(default)]
     pub servers: Vec<ServerInfo>,

@@ -40,6 +40,8 @@ export interface AccountMetaRow {
   servers_remote: string | null;
   skills_repo: string | null;
   skills_remote: string | null;
+  home_repo: string | null;
+  home_remote: string | null;
   self_origin: string | null;
   created_at: string;
 }
@@ -203,6 +205,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       servers_remote TEXT,
       skills_repo TEXT,
       skills_remote TEXT,
+      home_repo TEXT,
+      home_remote TEXT,
       self_origin TEXT,
       created_at TEXT NOT NULL
     );
@@ -393,6 +397,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
 
   const migrations = [
     "ALTER TABLE account_meta ADD COLUMN self_origin TEXT",
+    "ALTER TABLE account_meta ADD COLUMN home_repo TEXT",
+    "ALTER TABLE account_meta ADD COLUMN home_remote TEXT",
     "ALTER TABLE account_meta ADD COLUMN next_oauth_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE servers ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'",
     "ALTER TABLE servers ADD COLUMN last_error TEXT",
@@ -445,7 +451,7 @@ export function readAccountMetaRow(sql: SqlExecLike): AccountMetaRow | null {
   const rows = sql
     .exec<AccountMetaRow>(
       `SELECT user_id, user_slug, config_version, next_oauth_generation, servers_repo, servers_remote,
-              skills_repo, skills_remote, self_origin, created_at
+              skills_repo, skills_remote, home_repo, home_remote, self_origin, created_at
        FROM account_meta WHERE id = 1`,
     )
     .toArray();

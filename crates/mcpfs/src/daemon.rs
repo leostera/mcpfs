@@ -14,10 +14,10 @@ use tokio::sync::Notify;
 
 use crate::client::{ApiClient, BootstrapResponse, RpcForwarder};
 use crate::config::{
-    DaemonInstanceHolder, DaemonInstanceLock, DaemonRecord, daemon_instance_lock_path,
+    DaemonInstanceHolder, DaemonInstanceLock, DaemonRecord, MountMode, daemon_instance_lock_path,
     default_socket_path, format_daemon_already_running_message, is_daemon_alive, load_config,
     load_daemon_record, remove_daemon_record_if_pid, save_daemon_record, servers_cache_dir,
-    short_sha, worktrees_root_dir,
+    servers_snapshots_dir, short_sha, worktrees_root_dir,
 };
 use crate::fs::UnifiedVolumeFS;
 use crate::gitrepo::{
@@ -25,8 +25,11 @@ use crate::gitrepo::{
     WritableRepoSpec, redact_url_credentials,
 };
 use crate::keychain::{default_token_store, token_account_for_config};
+use crate::manual::{
+    ServersSnapshotPublisher, ensure_not_legacy_nfs_mount, migrate_legacy_worktrees_into_dir,
+};
 use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
-use crate::workspace::{GitCredentialRequest, GitCredentialResponse};
+use crate::workspace::{GitCredentialRequest, GitCredentialResponse, GitHomeSpec, GitWorkspace};
 
 const PROACTIVE_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const BOOTSTRAP_SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -38,6 +41,7 @@ pub struct DaemonOptions {
     pub worker_url: Option<String>,
     pub user_id: Option<String>,
     pub mount_point: PathBuf,
+    pub mode: MountMode,
     pub socket_path: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub worktrees_dir: Option<PathBuf>,
@@ -51,17 +55,21 @@ struct ResolvedDaemonPaths {
     abs_mount: PathBuf,
     socket_path: PathBuf,
     cache_dir: PathBuf,
+    snapshots_dir: PathBuf,
     worktrees_dir: PathBuf,
 }
 
 struct DaemonInner {
     opts: DaemonOptions,
+    mode: MountMode,
     abs_mount: PathBuf,
     socket_path: PathBuf,
     worker_url: String,
     api_client: Arc<ApiClient>,
     servers_repo: Arc<ReadOnlyGitRepo>,
-    skills_repo: Arc<WritableGitRepo>,
+    servers_publisher: Option<Arc<ServersSnapshotPublisher>>,
+    skills_repo: Option<Arc<WritableGitRepo>>,
+    home_repo: Option<Arc<GitWorkspace>>,
     workspaces: Arc<WorkspaceRegistry>,
     started_at: String,
     state: StdMutex<RefreshState>,
@@ -90,11 +98,17 @@ impl DaemonInner {
                 redact_url_credentials(&format!("{e:#}"))
             );
         }
-        if let Err(e) = self.skills_repo.update_token(&boot.skills_repo.token).await {
+        if let Some(skills_repo) = &self.skills_repo
+            && let Err(e) = skills_repo.update_token(&boot.skills_repo.token).await
+        {
             tracing::warn!(
                 "update skills repo token failed: {}",
                 redact_url_credentials(&format!("{e:#}"))
             );
+        }
+        if let Some(home_repo) = &self.home_repo {
+            let repo_boot = boot.home_repo.as_ref().unwrap_or(&boot.skills_repo);
+            home_repo.update_token(&repo_boot.token, &repo_boot.expires_at);
         }
         if let Err(e) = self.workspaces.sync_from_bootstrap(&boot.workspaces).await {
             tracing::warn!(
@@ -134,6 +148,13 @@ impl DaemonInner {
             let st = self.state.lock().expect("state lock");
             (st.user_id.clone(), st.last_refresh_rfc3339.clone())
         };
+        let skills_commit = if let Some(skills_repo) = &self.skills_repo {
+            skills_repo.head()
+        } else if let Some(home_repo) = &self.home_repo {
+            home_repo.commit()
+        } else {
+            String::new()
+        };
         DaemonStatus {
             ok: true,
             pid: std::process::id(),
@@ -145,11 +166,23 @@ impl DaemonInner {
             worker_url: self.worker_url.clone(),
             mount_point: self.abs_mount.to_string_lossy().to_string(),
             socket_path: self.socket_path.to_string_lossy().to_string(),
+            mode: self.mode.as_str().to_string(),
             servers_commit: self.servers_repo.snapshot().head.clone(),
-            skills_commit: self.skills_repo.head(),
+            skills_commit,
             workspaces: self.workspaces.names(),
             last_refresh,
             started_at: self.started_at.clone(),
+        }
+    }
+
+    async fn publish_servers_if_manual(&self) {
+        if let Some(publisher) = &self.servers_publisher
+            && let Err(e) = publisher.publish(&self.servers_repo).await
+        {
+            tracing::warn!(
+                "publish servers snapshot failed: {}",
+                redact_url_credentials(&format!("{e:#}"))
+            );
         }
     }
 
@@ -159,9 +192,20 @@ impl DaemonInner {
             .fetch()
             .await
             .context("fetch servers repo")?;
-        if let Err(e) = self.skills_repo.pull_if_clean().await {
+        self.publish_servers_if_manual().await;
+        if let Some(skills_repo) = &self.skills_repo
+            && let Err(e) = skills_repo.pull_if_clean().await
+        {
             tracing::warn!(
                 "pull skills repo failed: {}",
+                redact_url_credentials(&format!("{e:#}"))
+            );
+        }
+        if let Some(home_repo) = &self.home_repo
+            && let Err(e) = home_repo.fetch_remote().await
+        {
+            tracing::warn!(
+                "fetch home repo failed: {}",
                 redact_url_credentials(&format!("{e:#}"))
             );
         }
@@ -184,19 +228,45 @@ impl DaemonInner {
             })
         }));
 
-        let weak_sk = Arc::downgrade(self);
-        self.skills_repo.set_token_refresher(Arc::new(move || {
-            let weak = weak_sk.clone();
-            Box::pin(async move {
-                let Some(d) = weak.upgrade() else {
-                    bail!("daemon stopped");
-                };
-                let boot = d
-                    .refresh_bootstrap_on_auth_error(|b| Some(b.skills_repo.token.as_str()))
-                    .await?;
-                Ok(boot.skills_repo.token)
-            })
-        }));
+        if let Some(skills_repo) = &self.skills_repo {
+            let weak_sk = Arc::downgrade(self);
+            skills_repo.set_token_refresher(Arc::new(move || {
+                let weak = weak_sk.clone();
+                Box::pin(async move {
+                    let Some(d) = weak.upgrade() else {
+                        bail!("daemon stopped");
+                    };
+                    let boot = d
+                        .refresh_bootstrap_on_auth_error(|b| Some(b.skills_repo.token.as_str()))
+                        .await?;
+                    Ok(boot.skills_repo.token)
+                })
+            }));
+        }
+
+        if let Some(home_repo) = &self.home_repo {
+            let weak_home = Arc::downgrade(self);
+            home_repo.set_token_refresher(Arc::new(move || {
+                let weak = weak_home.clone();
+                Box::pin(async move {
+                    let Some(d) = weak.upgrade() else {
+                        bail!("daemon stopped");
+                    };
+                    let boot = d
+                        .refresh_bootstrap_on_auth_error(|b| {
+                            Some(
+                                b.home_repo
+                                    .as_ref()
+                                    .unwrap_or(&b.skills_repo)
+                                    .token
+                                    .as_str(),
+                            )
+                        })
+                        .await?;
+                    Ok(boot.home_repo.unwrap_or(boot.skills_repo).token)
+                })
+            }));
+        }
 
         let weak_ws = Arc::downgrade(self);
         self.workspaces.set_token_refresher(Arc::new(move |ws_name| {
@@ -297,6 +367,26 @@ impl DaemonControl for DaemonInner {
     }
 
     async fn git_credential(&self, req: &GitCredentialRequest) -> GitCredentialResponse {
+        if let Some(home_repo) = &self.home_repo
+            && home_repo.matches_remote(&req.protocol, &req.host, &req.path)
+        {
+            if req.action == "erase" {
+                home_repo.invalidate_cached_token();
+                return GitCredentialResponse {
+                    matched: true,
+                    username: String::new(),
+                    password: String::new(),
+                };
+            }
+            if let Ok((username, password)) = home_repo.credential(false).await {
+                return GitCredentialResponse {
+                    matched: true,
+                    username,
+                    password,
+                };
+            }
+            return GitCredentialResponse::default();
+        }
         self.workspaces.handle_git_credential(req).await
     }
 }
@@ -315,6 +405,13 @@ fn resolve_daemon_paths(opts: &DaemonOptions) -> Result<ResolvedDaemonPaths> {
         Some(p) => p.clone(),
         None => servers_cache_dir()?,
     };
+    let snapshots_dir = match &opts.cache_dir {
+        Some(p) => p
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("servers-snapshots"),
+        None => servers_snapshots_dir()?,
+    };
     let worktrees_dir = match &opts.worktrees_dir {
         Some(p) => p.clone(),
         None => worktrees_root_dir()?,
@@ -323,6 +420,7 @@ fn resolve_daemon_paths(opts: &DaemonOptions) -> Result<ResolvedDaemonPaths> {
         abs_mount,
         socket_path,
         cache_dir,
+        snapshots_dir,
         worktrees_dir,
     })
 }
@@ -360,19 +458,56 @@ async fn bootstrap_daemon_inner(
         .context("initialize servers repo")?,
     );
 
-    let skills_repo = WritableGitRepo::open(WritableRepoSpec {
-        label: "skills".to_string(),
-        remote: boot.skills_repo.remote.clone(),
-        token: boot.skills_repo.token.clone(),
-        branch: "main".to_string(),
-        dir: paths.worktrees_dir.join("skills"),
-        debounce: opts.debounce,
-    })
-    .await
-    .context("initialize skills repo")?;
+    let (servers_publisher, skills_repo, home_repo, workspaces_root) = match opts.mode {
+        MountMode::Managed => {
+            let skills = WritableGitRepo::open(WritableRepoSpec {
+                label: "skills".to_string(),
+                remote: boot.skills_repo.remote.clone(),
+                token: boot.skills_repo.token.clone(),
+                branch: "main".to_string(),
+                dir: paths.worktrees_dir.join("skills"),
+                debounce: opts.debounce,
+            })
+            .await
+            .context("initialize skills repo")?;
+            (None, Some(skills), None, paths.worktrees_dir.join("workspaces"))
+        }
+        MountMode::Manual => {
+            ensure_not_legacy_nfs_mount(&paths.abs_mount)?;
+            let target_ws_dir = paths.abs_mount.join("workspace");
+            let migrated = migrate_legacy_worktrees_into_dir(
+                &paths.worktrees_dir.join("workspaces"),
+                &target_ws_dir,
+            )
+            .await?;
+            if !migrated.is_empty() {
+                tracing::info!("migrated legacy workspaces into {}: {:?}", target_ws_dir.display(), migrated);
+            }
+            let home_boot = boot.home_repo.as_ref().unwrap_or(&boot.skills_repo);
+            let home = GitWorkspace::open_home(GitHomeSpec {
+                remote: home_boot.remote.clone(),
+                token: home_boot.token.clone(),
+                expires_at: home_boot.expires_at.clone(),
+                default_branch: "main".to_string(),
+                root_dir: paths.abs_mount.clone(),
+                mcpfs_bin: None,
+            })
+            .await
+            .context("initialize manual home git repo")?;
+            let publisher = Arc::new(ServersSnapshotPublisher::new(
+                paths.abs_mount.clone(),
+                paths.snapshots_dir.clone(),
+            ));
+            publisher
+                .publish(&servers_repo)
+                .await
+                .context("publish read-only servers snapshot")?;
+            (Some(publisher), None, Some(home), target_ws_dir)
+        }
+    };
 
     let workspaces = Arc::new(WorkspaceRegistry::new(
-        paths.worktrees_dir.join("workspaces"),
+        workspaces_root,
         opts.debounce,
         Some(api_client.clone()),
     ));
@@ -381,12 +516,15 @@ async fn bootstrap_daemon_inner(
     let now_rfc3339 = chrono::Utc::now().to_rfc3339();
     let daemon = Arc::new(DaemonInner {
         opts: opts.clone(),
+        mode: opts.mode,
         abs_mount: paths.abs_mount.clone(),
         socket_path: paths.socket_path.clone(),
         worker_url,
         api_client,
         servers_repo,
+        servers_publisher,
         skills_repo,
+        home_repo,
         workspaces,
         started_at: now_rfc3339.clone(),
         state: StdMutex::new(RefreshState {
@@ -436,9 +574,42 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     let _ = std::env::set_current_dir("/");
     let daemon = bootstrap_daemon_inner(&opts, &paths).await?;
 
+    if opts.mode == MountMode::Manual {
+        let mut sock_server = ControlSocketServer::start(
+            paths.socket_path.clone(),
+            daemon.api_client.clone() as Arc<dyn RpcForwarder>,
+            daemon.clone() as Arc<dyn DaemonControl>,
+        )
+        .await?;
+
+        daemon.announce_ready(0);
+
+        let stop_refresh = Arc::new(Notify::new());
+        let mut refresh_handle =
+            spawn_refresh_loop(daemon.clone(), opts.refresh_interval, stop_refresh.clone());
+
+        wait_for_manual_shutdown(&paths.abs_mount).await;
+
+        stop_refresh.notify_waiters();
+        if tokio::time::timeout(SHUTDOWN_REFRESH_GRACE, &mut refresh_handle)
+            .await
+            .is_err()
+        {
+            refresh_handle.abort();
+        }
+        daemon.workspaces.close_all().await;
+        sock_server.close();
+        remove_daemon_record_if_pid(std::process::id());
+        return Ok(());
+    }
+
+    let skills_repo = daemon
+        .skills_repo
+        .clone()
+        .context("skills repo unavailable in managed mode")?;
     let vfs = UnifiedVolumeFS::new(
         daemon.servers_repo.clone(),
-        daemon.skills_repo.clone(),
+        skills_repo.clone(),
         daemon.workspaces.clone(),
     );
     let nfs_listener = NFSTcpListener::bind("127.0.0.1:0", vfs)
@@ -490,7 +661,7 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         nfs_task.abort();
     }
 
-    if let Err(e) = daemon.skills_repo.close().await {
+    if let Err(e) = skills_repo.close().await {
         tracing::warn!(
             "flush skills on shutdown failed: {}",
             redact_url_credentials(&format!("{e:#}"))
@@ -563,10 +734,22 @@ fn spawn_refresh_loop(
                             "background servers fetch failed: {}",
                             redact_url_credentials(&format!("{e:#}"))
                         );
+                    } else {
+                        daemon.publish_servers_if_manual().await;
                     }
-                    if let Err(e) = daemon.skills_repo.pull_if_clean().await {
+                    if let Some(skills_repo) = &daemon.skills_repo
+                        && let Err(e) = skills_repo.pull_if_clean().await
+                    {
                         tracing::warn!(
                             "background skills pull failed: {}",
+                            redact_url_credentials(&format!("{e:#}"))
+                        );
+                    }
+                    if let Some(home_repo) = &daemon.home_repo
+                        && let Err(e) = home_repo.fetch_remote().await
+                    {
+                        tracing::warn!(
+                            "background home fetch failed: {}",
                             redact_url_credentials(&format!("{e:#}"))
                         );
                     }
@@ -595,6 +778,23 @@ fn spawn_refresh_loop(
             }
         }
     })
+}
+
+async fn wait_for_manual_shutdown(abs_mount: &Path) {
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("received SIGINT, stopping manual-mode daemon for {}", abs_mount.display());
+        }
+        _ = async {
+            match &mut sigterm {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {
+            tracing::info!("received SIGTERM, stopping manual-mode daemon for {}", abs_mount.display());
+        }
+    }
 }
 
 /// Returns `true` if `nfs_task` is still running and should be aborted after unmount.

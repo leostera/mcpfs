@@ -16,6 +16,49 @@ pub const LAUNCH_AGENT_LABEL: &str = "dev.leostera.mcpfsd";
 pub const DEFAULT_DARWIN_MOUNTPOINT: &str = "/Users/Shared/mcpfs";
 pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.xyz";
 
+/// Local mount architecture mode.
+/// - `Managed`: legacy NFSv3 mount with daemon-managed auto-sync on `skills/`.
+/// - `Manual`: zero-NFSv3 local Git repository at `mount_point` (`./servers` atomic read-only
+///   symlink, `./workspace/<name>/<branch>` native Git worktrees, agent-owned Git everywhere).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MountMode {
+    #[default]
+    Managed,
+    Manual,
+}
+
+impl MountMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Managed)
+    }
+}
+
+impl std::fmt::Display for MountMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MountMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "managed" => Ok(Self::Managed),
+            "manual" => Ok(Self::Manual),
+            other => bail!("invalid mode {other:?}: expected \"managed\" or \"manual\""),
+        }
+    }
+}
+
 /// Non-secret CLI configuration stored at `~/.config/mcpfs/config.json` (mode 0600).
 /// Device credentials are NEVER written here; they live exclusively in `TokenStore`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,6 +76,8 @@ pub struct CliConfig {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_point: Option<String>,
+    #[serde(default, skip_serializing_if = "MountMode::is_default")]
+    pub mode: MountMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +473,10 @@ pub fn daemon_log_path() -> Result<PathBuf> {
 
 pub fn servers_cache_dir() -> Result<PathBuf> {
     Ok(config_root()?.join("cache").join("servers.git"))
+}
+
+pub fn servers_snapshots_dir() -> Result<PathBuf> {
+    Ok(config_root()?.join("cache").join("servers-snapshots"))
 }
 
 pub fn worktrees_root_dir() -> Result<PathBuf> {
