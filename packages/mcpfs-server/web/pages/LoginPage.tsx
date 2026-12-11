@@ -36,6 +36,13 @@ export function LoginPage({ search }: LoginPageProps) {
   const initialSuggested = initialParams.get("suggested")?.trim().toLowerCase() ?? "";
   const initialDesired = initialParams.get("username")?.trim().toLowerCase() ?? "";
 
+  const isPublicMcpfsHost = useMemo(() => {
+    const host = window.location.hostname.toLowerCase();
+    return host === "mcpfs.xyz" || host.endsWith(".mcpfs.xyz");
+  }, []);
+  const formatHandle = (handle: string): string =>
+    isPublicMcpfsHost ? `${handle}.mcpfs.xyz` : `@${handle}`;
+
   const tenantSubdomain = useMemo(() => {
     const host = window.location.hostname.toLowerCase();
     if (host.endsWith(".mcpfs.xyz")) {
@@ -102,7 +109,7 @@ export function LoginPage({ search }: LoginPageProps) {
           setStep("claim_start");
           setAvailability({
             state: "unavailable",
-            message: res.reason ?? `${initialDesired}.mcpfs.xyz is already taken`,
+            message: res.reason ?? `${formatHandle(initialDesired)} is already taken`,
           });
         }
       } catch {
@@ -139,11 +146,11 @@ export function LoginPage({ search }: LoginPageProps) {
         );
         if (cancelled) return;
         if (res.available) {
-          setAvailability({ state: "available", message: `${candidate}.mcpfs.xyz is available` });
+          setAvailability({ state: "available", message: `${formatHandle(candidate)} is available` });
         } else {
           setAvailability({
             state: "unavailable",
-            message: res.reason ?? `${candidate}.mcpfs.xyz is taken`,
+            message: res.reason ?? `${formatHandle(candidate)} is taken`,
           });
         }
       } catch {
@@ -404,7 +411,7 @@ export function LoginPage({ search }: LoginPageProps) {
                     value={desiredUsername}
                     onChange={(e) => setDesiredUsername(e.target.value.toLowerCase())}
                   />
-                  <span className="domain-suffix mono">.mcpfs.xyz</span>
+                  {isPublicMcpfsHost ? <span className="domain-suffix mono">.mcpfs.xyz</span> : null}
                 </div>
                 <button
                   type="submit"
@@ -430,7 +437,7 @@ export function LoginPage({ search }: LoginPageProps) {
             </h1>
             {desiredUsername ? (
               <div className="claimed-handle-row">
-                <code className="mono">{desiredUsername}.mcpfs.xyz</code>
+                <code className="mono">{formatHandle(desiredUsername)}</code>
                 <button
                   type="button"
                   className="btn-link"
@@ -475,7 +482,7 @@ export function LoginPage({ search }: LoginPageProps) {
             </p>
             {desiredUsername ? (
               <div className="claimed-handle-row">
-                <code className="mono">{desiredUsername}.mcpfs.xyz</code>
+                <code className="mono">{formatHandle(desiredUsername)}</code>
                 <span className="field-hint">Saved</span>
               </div>
             ) : null}
@@ -560,7 +567,7 @@ export function LoginPage({ search }: LoginPageProps) {
                     value={username}
                     onChange={(e) => setUsername(e.target.value.toLowerCase())}
                   />
-                  <span className="domain-suffix mono">.mcpfs.xyz</span>
+                  {isPublicMcpfsHost ? <span className="domain-suffix mono">.mcpfs.xyz</span> : null}
                 </div>
               </label>
               <button type="submit" className="btn-primary btn-full" disabled={busy}>

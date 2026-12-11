@@ -162,7 +162,9 @@ fn renders_valid_scaffold_with_domain_and_email() {
     ));
     assert!(cf_cfg.contains(r#"ASSETS: bindings.assets()"#));
     assert!(cf_cfg.contains(r#"htmlHandling: "none""#));
-    assert!(cf_cfg.contains(r#"notFoundHandling: "single-page-application""#));
+    assert!(cf_cfg.contains(r#"notFoundHandling: "none""#));
+    assert!(cf_cfg.contains(r#""/""#));
+    assert!(cf_cfg.contains(r#""/favicon.svg""#));
     assert!(cf_cfg.contains(r#"ARTIFACTS: bindings.artifacts({ namespace: "acme-mcpfs", dev: { remote: false } })"#));
     assert!(cf_cfg.contains(r#"ACCOUNTS: bindings.durableObject({ worker: "acme-mcpfs", exportName: "Account" })"#));
     assert!(cf_cfg.contains(r#"IDENTITIES: bindings.durableObject({ worker: "acme-mcpfs", exportName: "Identity" })"#));
@@ -185,11 +187,16 @@ fn renders_valid_scaffold_with_domain_and_email() {
     assert!(gitignore.contains(".dev.vars"));
     assert!(gitignore.contains(".env"));
 
-    // README.md must have exact 3 deploy commands
+    let vite_cfg = file_map("vite.config.ts");
+    assert!(vite_cfg.contains(r#"import { mcpfsAssets } from "@mcpfs/worker/vite";"#));
+    assert!(vite_cfg.contains("plugins: [mcpfsAssets(), cloudflare()]"));
+    assert_valid_typescript_syntax(vite_cfg, "vite.config.ts");
+
+    // README.md must have working cf deploy + secrets update commands
     let readme = file_map("README.md");
     assert!(readme.contains("pnpm install"));
-    assert!(readme.contains("pnpm exec cf secret put MCPFS_MASTER_KEY"));
     assert!(readme.contains("pnpm run deploy"));
+    assert!(readme.contains("pnpm exec cf workers secrets update MCPFS_MASTER_KEY"));
     assert!(readme.contains("https://mcpfs.lostera.me.cloudflare.dev"));
 
     assert_valid_typescript_syntax(cf_cfg, "cloudflare.config.ts");
@@ -355,8 +362,8 @@ fn cli_create_worker_non_interactive_end_to_end() {
     }
     let stdout = String::from_utf8_lossy(&default_run.stdout);
     assert!(stdout.contains("pnpm install"));
-    assert!(stdout.contains("pnpm exec cf secret put MCPFS_MASTER_KEY"));
     assert!(stdout.contains("pnpm run deploy"));
+    assert!(stdout.contains("pnpm exec cf workers secrets update MCPFS_MASTER_KEY"));
 
     // 3. Re-running on same non-empty dir without --force fails
     let second_run = Command::new(bin)

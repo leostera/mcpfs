@@ -22,12 +22,17 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "default": "./dist/vite.js"
     }
   },
   "scripts": {
     "dev": "cf dev",
     "build": "cf build",
-    "build:pkg": "tsc -b tsconfig.build.json",
+    "build:web": "vite build --config vite.web.config.ts",
+    "build:pkg": "tsc -b --force tsconfig.build.json && vite build --config vite.web.config.ts",
     "types": "cf workers types",
     "deploy": "cf deploy",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.web.json",

@@ -383,8 +383,23 @@ export default defineConfig(({{ mode }}) => {{
       triggers: local ? [] : [triggers.fetch({{ pattern: {wildcard_lit} }})],
       assets: {{
         htmlHandling: "none",
-        notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/api/*", "/auth/*", "/oauth/*", "/.well-known/*", "/mcp", "/health"],
+        notFoundHandling: "none",
+        runWorkerFirst: [
+          "/",
+          "/apps",
+          "/apps/",
+          "/api/*",
+          "/auth/click",
+          "/auth/session",
+          "/auth/mcp/*",
+          "/oauth/*",
+          "/mcp",
+          "/.well-known/*",
+          "/health",
+          "/favicon.svg",
+          "/setup.md",
+          "/privacy",
+        ],
       }},
       env: {{
         ASSETS: bindings.assets(),
@@ -424,8 +439,23 @@ export default defineConfig(() => ({{
     // triggers: [triggers.fetch({{ pattern: "*.mcpfs.example.com/*" }})],
     assets: {{
       htmlHandling: "none",
-      notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/api/*", "/auth/*", "/oauth/*", "/.well-known/*", "/mcp", "/health"],
+      notFoundHandling: "none",
+      runWorkerFirst: [
+        "/",
+        "/apps",
+        "/apps/",
+        "/api/*",
+        "/auth/click",
+        "/auth/session",
+        "/auth/mcp/*",
+        "/oauth/*",
+        "/mcp",
+        "/.well-known/*",
+        "/health",
+        "/favicon.svg",
+        "/setup.md",
+        "/privacy",
+      ],
     }},
     env: {{
       ASSETS: bindings.assets(),
@@ -529,11 +559,11 @@ Self-hosted `mcpfs` Cloudflare Worker.
 
 ```bash
 pnpm install
-pnpm exec cf secret put MCPFS_MASTER_KEY
 pnpm run deploy
+pnpm exec cf workers secrets update MCPFS_MASTER_KEY --text "$(openssl rand -base64 32)"
 ```
 
-Generate a 32-byte key for `MCPFS_MASTER_KEY` (for example with `openssl rand -base64 32`).
+Or pass a JSON/`.env` file on the initial deploy with `pnpm run deploy -- --secrets-file .secrets.json`.
 
 ## Local Development
 
@@ -563,7 +593,7 @@ pub fn render_scaffold_files(spec: &CreateWorkerSpec) -> Result<Vec<ScaffoldedFi
         },
         ScaffoldedFile {
             relative_path: "vite.config.ts",
-            contents: "import { cloudflare } from \"@cloudflare/vite-plugin\";\nimport { defineConfig } from \"vite\";\n\nexport default defineConfig({\n  plugins: [cloudflare()],\n});\n".to_string(),
+            contents: "import { cloudflare } from \"@cloudflare/vite-plugin\";\nimport { mcpfsAssets } from \"@mcpfs/worker/vite\";\nimport { defineConfig } from \"vite\";\n\nexport default defineConfig({\n  plugins: [mcpfsAssets(), cloudflare()],\n});\n".to_string(),
         },
         ScaffoldedFile {
             relative_path: "src/index.ts",
@@ -674,8 +704,8 @@ pub async fn run_create_worker(input: CreateWorkerInput) -> Result<ScaffoldResul
     ui.step("Next steps:");
     ui.remark(&format!("cd {}", result.target_dir.display()));
     ui.remark("pnpm install");
-    ui.remark("pnpm exec cf secret put MCPFS_MASTER_KEY");
     ui.remark("pnpm run deploy");
+    ui.remark("pnpm exec cf workers secrets update MCPFS_MASTER_KEY --text \"$(openssl rand -base64 32)\"");
     if interactive {
         ui.outro("Ready to deploy your self-hosted mcpfs Worker");
     }

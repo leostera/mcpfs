@@ -126,7 +126,9 @@ jobs:
             npm install -g pnpm
             pnpm install --frozen-lockfile
             pnpm --dir packages/mcpfs-server types
-            pnpm --dir packages/mcpfs-server exec tsc -b --force ../../tsconfig.build.json
+            pnpm --dir packages/mcpfs-server run build:pkg
+            test -f packages/mcpfs-server/dist/web/index.html
+            test -f packages/mcpfs-server/dist/vite.js
             (cd packages/mcpfs-server && npm publish --provenance --access public --loglevel=verbose)
           fi
   crates:
