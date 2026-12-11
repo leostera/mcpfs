@@ -13,6 +13,8 @@ const MAX_IMPORT_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_EXTERNAL_HTTP_BYTES = 16 * 1024 * 1024;
 const MAX_EXTERNAL_REDIRECTS = 5;
 const MAX_TREE_DEPTH = 64;
+const MAX_TREE_ENTRIES_VISITED = 2000;
+const SENSITIVE_QUERY_KEY_RE = /(?:^|[_-])(?:token|secret|key|auth|pass|password|pat|sig|signature)$/i;
 const EXTERNAL_FETCH_TIMEOUT_MS = 30_000;
 
 const lossyDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -344,6 +346,16 @@ export function parseExternalGitSource(params: {
 
   const parsed = assertSafeExternalUrl(normalizedInput);
   parsed.hash = "";
+  for (const key of parsed.searchParams.keys()) {
+    if (SENSITIVE_QUERY_KEY_RE.test(key)) {
+      throw new HttpError(
+        400,
+        "Pass credentials via the optional token field instead of query parameters",
+        undefined,
+        "invalid_url",
+      );
+    }
+  }
 
   const explicitBranch = normalizeOptionalBranch(params.branch);
   const explicitSubpath = normalizeOptionalSubpath(params.subpath);
@@ -362,10 +374,12 @@ export function parseExternalGitSource(params: {
     // When SKILL.md is at repo root (4 segments), infer from <repo> rather than <ref> ("main").
     const rawSlugSource =
       segs.length === 4 ? (segs[1] ?? "imported-skill") : (segs[segs.length - 2] ?? "imported-skill");
+    const cleanDisplay = new URL(parsed.toString());
+    cleanDisplay.search = "";
     return {
       kind: "raw-skill",
       cloneUrl: parsed.toString(),
-      displayUrl: parsed.toString(),
+      displayUrl: cleanDisplay.toString(),
       inferredName: sanitizeInferredSlug(rawSlugSource, "imported-skill", maxSlugLen),
     };
   }
@@ -386,7 +400,12 @@ export function parseExternalGitSource(params: {
     let urlSubpath: string | undefined;
 
     if ((pathParts[2] === "tree" || pathParts[2] === "blob") && pathParts.length >= 4) {
-      const candidateBranch = pathParts[3] ?? "";
+      let candidateBranch = pathParts[3] ?? "";
+      try {
+        candidateBranch = decodeURIComponent(candidateBranch);
+      } catch {
+        throw new HttpError(400, `Invalid branch "${candidateBranch}"`, undefined, "invalid_branch");
+      }
       if (candidateBranch && candidateBranch !== "HEAD") {
         urlBranch = normalizeOptionalBranch(candidateBranch);
       }
@@ -420,10 +439,12 @@ export function parseExternalGitSource(params: {
   }
   const repoSegment = (pathParts[pathParts.length - 1] ?? "imported").replace(/\.git$/i, "");
   const lastPart = explicitSubpath ? (explicitSubpath.split("/").pop() ?? repoSegment) : repoSegment;
+  const cleanDisplay = new URL(parsed.toString());
+  cleanDisplay.search = "";
   return {
     kind: "git",
     cloneUrl: parsed.toString(),
-    displayUrl: parsed.toString(),
+    displayUrl: cleanDisplay.toString(),
     inferredName: sanitizeInferredSlug(lastPart, "imported", maxSlugLen),
     ...(explicitBranch ? { branch: explicitBranch } : {}),
     ...(explicitSubpath ? { subpath: explicitSubpath } : {}),
@@ -753,6 +774,7 @@ async function extractTreeFilesFromGitDb(params: {
   const entries: ImportedFileEntry[] = [];
   const seenPaths = new Set<string>();
   let totalBytes = 0;
+  let visitedEntries = 0;
 
   async function walkTree(treeOid: string, relPrefix: string, depth: number): Promise<void> {
     if (depth > MAX_TREE_DEPTH) {
@@ -762,6 +784,15 @@ async function extractTreeFilesFromGitDb(params: {
     const sorted = [...tree].sort((a, b) => a.path.localeCompare(b.path));
 
     for (const item of sorted) {
+      visitedEntries += 1;
+      if (visitedEntries > MAX_TREE_ENTRIES_VISITED) {
+        throw new HttpError(
+          400,
+          `Repository tree exceeds maximum of ${MAX_TREE_ENTRIES_VISITED} entries`,
+          undefined,
+          "import_too_many_files",
+        );
+      }
       // Skip symlinks (mode 120000) and submodules/gitlinks (type commit / mode 160000)
       if (item.mode === "120000" || item.type === "commit" || item.mode === "160000") {
         continue;

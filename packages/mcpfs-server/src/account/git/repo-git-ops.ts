@@ -15,6 +15,7 @@ import { MemoryFS } from "../../projection/memory-fs.js";
 import type { AsyncMutex } from "../../sync-lock.js";
 import {
   HttpError,
+  isRecord,
   normalizeRepoRelativePath,
   parseWorkspaceName,
   type SkillImportInput,
@@ -76,8 +77,16 @@ const GIT_AUTHOR = {
 };
 
 function isNonFastForwardError(err: unknown): boolean {
+  if (
+    isRecord(err) &&
+    (err.code === "PushRejectedError" || err.code === "UpdateBranchError")
+  ) {
+    return true;
+  }
   const msg = err instanceof Error ? err.message : String(err);
-  return /non-fast-forward|rejected|fetch first|already exists|409/i.test(msg);
+  return /PushRejectedError|UpdateBranchError|non-fast-forward|not-fast-forward|rejected|fetch first|cannot lock ref|incorrect old value|one or more branches were not updated|already exists|409/i.test(
+    msg,
+  );
 }
 
 function hasNullByte(bytes: Uint8Array): boolean {

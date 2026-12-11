@@ -535,10 +535,15 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
   });
 
   app.post("/api/sessions/revoke-others", async (c) => {
-    const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
+    if (auth.authMode === "cloudflare-access") {
+      const result = await auth.stub.revokeAllSessions();
+      return Response.json({
+        revoked: result.revoked,
+        keptDeviceId: null,
+      });
+    }
     if (!auth.deviceId) {
       throw new HttpError(400, "Current session id is unavailable");
     }
@@ -552,7 +557,6 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
   app.delete("/api/sessions", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const result = await auth.stub.revokeAllSessions();
@@ -564,7 +568,13 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         publicDomain: resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
       });
     }
-    return Response.json(result, { headers });
+    return Response.json(
+      {
+        ...result,
+        ...(auth.authMode === "cloudflare-access" ? { logoutUrl: "/cdn-cgi/access/logout" } : {}),
+      },
+      { headers },
+    );
   });
 
   app.patch("/api/sessions/:deviceId", async (c) => {
@@ -742,6 +752,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         deleted: true,
         username: deleted.username,
         reposDeleted: deleted.reposDeleted,
+        ...(auth.authMode === "cloudflare-access" ? { logoutUrl: "/cdn-cgi/access/logout" } : {}),
       },
       { headers },
     );

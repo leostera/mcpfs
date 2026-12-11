@@ -19,6 +19,7 @@ import {
 import { assertNoSecretsInRepoContent } from "../../src/account/repo-files.js";
 import { SESSION_COOKIE_NAME } from "../../src/account/web-auth.js";
 import { handleWorkerRequest, type AccountStub } from "../../src/index.js";
+import { buildResourceChangedEvents } from "../../src/account/mcp/ws-events-hub.js";
 import {
   assertSafeExternalUrl,
   buildWorkspaceCloneCommand,
@@ -257,7 +258,10 @@ describe("SSRF, URL, branch, and subpath hardening", () => {
       // Non-443 ports
       "https://github.com:22/owner/repo.git",
       "https://github.com:8443/owner/repo.git",
-      // IPv4 special ranges
+      // IPv4 obfuscated (decimal/hex/octal) and special ranges
+      "https://2130706433/repo.git",
+      "https://0x7f000001/repo.git",
+      "https://0177.0.0.1/repo.git",
       "https://0.0.0.0/repo.git",
       "https://100.64.0.1/repo.git",
       "https://192.0.2.1/repo.git",
@@ -324,6 +328,25 @@ describe("SSRF, URL, branch, and subpath hardening", () => {
       rawUrl: "https://gitlab.com/org/my-repo.git#readme",
     });
     expect(withHash.cloneUrl).toBe("https://gitlab.com/org/my-repo.git");
+
+    // Sensitive query parameters are blocked; benign query strings are stripped from displayUrl
+    expect(() =>
+      parseExternalGitSource({ rawUrl: "https://gitlab.com/org/repo.git?private_token=glpat-123456" }),
+    ).toThrow();
+    expect(() =>
+      parseExternalGitSource({ rawUrl: "https://gitlab.com/org/repo.git?access_token=abc" }),
+    ).toThrow();
+    const benignQuery = parseExternalGitSource({
+      rawUrl: "https://gitlab.com/org/repo.git?ref=main",
+    });
+    expect(benignQuery.displayUrl).toBe("https://gitlab.com/org/repo.git");
+
+    // Percent-encoded GitHub branch names are decoded cleanly
+    const encodedBranch = parseExternalGitSource({
+      rawUrl: "https://github.com/leostera/skills/tree/feat%2Faccess-sso/ops",
+    });
+    expect(encodedBranch.branch).toBe("feat/access-sso");
+    expect(encodedBranch.subpath).toBe("ops");
   });
 
   it("percent-encodes shell metacharacters in buildWorkspaceCloneCommand", () => {
@@ -518,6 +541,47 @@ describe("Real-Git tree-direct clone (symlinks, subpath monorepo, binary secret 
     });
 
     expect(tree.files.map((f) => f.path)).toEqual(["check.txt", "SKILL.md"]);
+  });
+
+  it("rejects symlink-bomb Git trees exceeding MAX_TREE_ENTRIES_VISITED (2000)", async () => {
+    const gitServer = await startLocalGitHttpServer();
+    cleanups.push(() => gitServer.close());
+    const bare = gitServer.createBareRepo("symlink-bomb");
+
+    seedRemoteRepo(bare, (dir) => {
+      writeFileSync(join(dir, "README.md"), "# Bomb\n");
+      mkdirSync(join(dir, "links"), { recursive: true });
+      for (let i = 0; i < 2050; i++) {
+        symlinkSync("../README.md", join(dir, `links/l-${i}`));
+      }
+    });
+
+    await expect(
+      cloneExternalGitFiles({
+        source: {
+          kind: "git",
+          cloneUrl: `${gitServer.baseUrl}/symlink-bomb.git`,
+          displayUrl: "https://example.com/symlink-bomb",
+          inferredName: "symlink-bomb",
+        },
+        httpClient: createSafeExternalGitHttpClient({ allowUnsafeUrlsForTest: true }),
+      }),
+    ).rejects.toMatchObject({ status: 400, errorCode: "import_too_many_files" });
+  });
+
+  it("includes commit OID on skill import resource.changed WebSocket events", () => {
+    const events = buildResourceChangedEvents(
+      { scope: "skills", op: "import", input: { url: "owner/repo" } },
+      {
+        skill: "deploy",
+        sourceUrl: "https://github.com/owner/repo",
+        commit: "a".repeat(40),
+        fileCount: 1,
+        files: ["deploy/SKILL.md"],
+      },
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]?.commit).toBe("a".repeat(40));
   });
 
   it("blocks secrets hidden inside NUL-prefixed binary blobs for both workspace and skill imports", async () => {

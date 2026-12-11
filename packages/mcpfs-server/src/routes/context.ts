@@ -241,9 +241,44 @@ function assertAccessCsrf(request: Request, url: URL): void {
     throw new HttpError(403, "Cross-origin request blocked (CSRF protection)");
   }
   if (!MUTATING_HTTP_METHODS.has(request.method.toUpperCase())) return;
+
   const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
   if (secFetchSite === "cross-site") {
     throw new HttpError(403, "Cross-site mutation blocked (CSRF protection)");
+  }
+
+  let refererSameOrigin = false;
+  const referer = request.headers.get("Referer")?.trim();
+  if (referer) {
+    let refererOrigin: string;
+    try {
+      refererOrigin = new URL(referer).origin;
+    } catch {
+      throw new HttpError(403, "Invalid Referer header (CSRF protection)");
+    }
+    if (refererOrigin !== url.origin) {
+      throw new HttpError(403, "Cross-origin Referer blocked (CSRF protection)");
+    }
+    refererSameOrigin = true;
+  }
+
+  // When a browser carries the Cloudflare Access CF_Authorization cookie on a mutating
+  // request, require at least one positive same-origin proof so stripped-header cross-site
+  // form POSTs cannot forge mutations (while non-browser CLI JWT calls without cookies work).
+  const hasAccessCookie = Boolean(readCookieValue(request.headers.get("Cookie"), "CF_Authorization"));
+  if (hasAccessCookie) {
+    const csrfHeader = request.headers.get("X-Mcpfs-Csrf")?.trim();
+    const hasProof =
+      origin === url.origin ||
+      secFetchSite === "same-origin" ||
+      csrfHeader === "1" ||
+      refererSameOrigin;
+    if (!hasProof) {
+      throw new HttpError(
+        403,
+        "Missing same-origin Origin or X-Mcpfs-Csrf header (CSRF protection)",
+      );
+    }
   }
 }
 

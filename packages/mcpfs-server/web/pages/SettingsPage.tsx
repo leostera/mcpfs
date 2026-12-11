@@ -88,7 +88,14 @@ export function SettingsPage({
     setSigningOutAll(true);
     setError(null);
     try {
-      await apiRequest("DELETE", "/api/sessions");
+      const res = await apiRequest<{ readonly revoked?: number; readonly logoutUrl?: string }>(
+        "DELETE",
+        "/api/sessions",
+      );
+      if (typeof res?.logoutUrl === "string" && res.logoutUrl.startsWith("/")) {
+        window.location.assign(res.logoutUrl);
+        return;
+      }
       onSignedOut();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -134,7 +141,15 @@ export function SettingsPage({
     setDeletingAccount(true);
     setError(null);
     try {
-      await apiRequest("DELETE", "/api/account", { confirmUsername: me.username });
+      const res = await apiRequest<{ readonly deleted?: boolean; readonly logoutUrl?: string }>(
+        "DELETE",
+        "/api/account",
+        { confirmUsername: me.username },
+      );
+      if (typeof res?.logoutUrl === "string" && res.logoutUrl.startsWith("/")) {
+        window.location.assign(res.logoutUrl);
+        return;
+      }
       onSignedOut();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {

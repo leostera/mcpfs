@@ -550,6 +550,7 @@ export function buildResourceChangedEvents(
   }
 
   if (action.scope === "skills" && action.op === "import" && "files" in result && Array.isArray(result.files)) {
+    const commit = "commit" in result && typeof result.commit === "string" ? result.commit : undefined;
     return result.files.map((path) => ({
       type: "resource.changed",
       topic: "resources",
@@ -558,6 +559,7 @@ export function buildResourceChangedEvents(
       effect: "created",
       path,
       uri: encodeResourceUri("skills", undefined, path),
+      ...(commit !== undefined ? { commit } : {}),
     }));
   }
   return [];

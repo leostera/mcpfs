@@ -215,10 +215,22 @@ describe("Cloudflare Access zero-OTP SSO", () => {
       }
       const capturedSql = sql;
       return {
-        ownership: async (action: AccountOwnershipAction) => ({
-          ok: true as const,
-          value: executeAccountOwnershipAction(capturedSql, action),
-        }),
+        ownership: async (action: AccountOwnershipAction | { readonly type: "delete_account"; readonly username: string }) => {
+          if (action.type === "delete_account") {
+            return {
+              ok: true as const,
+              value: {
+                type: "delete_account" as const,
+                result: { username: action.username, email: "lostera@cloudflare.com", reposDeleted: 2 },
+              },
+            };
+          }
+          return {
+            ok: true as const,
+            value: executeAccountOwnershipAction(capturedSql, action),
+          };
+        },
+        revokeAllSessions: async (_keepDeviceId?: string) => ({ revoked: 2 }),
         listServers: async () => ({ servers: [] }),
         listWorkspaces: async (_userId: string, opts?: { includeTokens?: boolean }) => ({
           ok: true as const,
@@ -466,5 +478,110 @@ describe("Cloudflare Access zero-OTP SSO", () => {
     const wsCreateJson = (await wsCreateRes.json()) as Record<string, unknown>;
     expect(wsCreateJson.name).toBe("demo");
     expect(wsCreateJson).not.toHaveProperty("token");
+
+    // 10. Stripped-header browser Access cookie mutation & cross-origin Referer are blocked (CSRF)
+    const strippedCookieCsrf = await handleWorkerRequest(
+      new Request(`${origin}/api/sessions/revoke-others`, {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": jwt,
+          Cookie: `CF_Authorization=${jwt}`,
+        },
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(strippedCookieCsrf.status).toBe(403);
+
+    const badRefererCsrf = await handleWorkerRequest(
+      new Request(`${origin}/api/sessions/revoke-others`, {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": jwt,
+          Referer: "https://evil.example/form",
+        },
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(badRefererCsrf.status).toBe(403);
+
+    // 11. /api/auth/complete and /auth/click are also disabled (403) in Access-only mode
+    const completeRes = await handleWorkerRequest(
+      new Request(`${origin}/api/auth/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ step: "verify_code", email: "a@b.com", code: "123456" }),
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(completeRes.status).toBe(403);
+
+    const clickRes = await handleWorkerRequest(
+      new Request(`${origin}/auth/click?code=123456`),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(clickRes.status).toBe(403);
+
+    // 12. Settings actions under Access: revoke-others works, and delete sessions / delete account return logoutUrl
+    const revokeOthersRes = await handleWorkerRequest(
+      new Request(`${origin}/api/sessions/revoke-others`, {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": jwt,
+          Origin: origin,
+        },
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(revokeOthersRes.status).toBe(200);
+    expect(await revokeOthersRes.json()).toEqual({ revoked: 2, keptDeviceId: null });
+
+    const revokeAllRes = await handleWorkerRequest(
+      new Request(`${origin}/api/sessions`, {
+        method: "DELETE",
+        headers: {
+          "Cf-Access-Jwt-Assertion": jwt,
+          Origin: origin,
+        },
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(revokeAllRes.status).toBe(200);
+    expect(await revokeAllRes.json()).toMatchObject({
+      revoked: 2,
+      logoutUrl: "/cdn-cgi/access/logout",
+    });
+
+    const deleteAcctRes = await handleWorkerRequest(
+      new Request(`${origin}/api/account`, {
+        method: "DELETE",
+        headers: {
+          "Cf-Access-Jwt-Assertion": jwt,
+          Origin: origin,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ confirmUsername: "lostera" }),
+      }),
+      authEnv,
+      resolveAccountStub,
+      { resolveIdentityStub: resolveIdentity },
+    );
+    expect(deleteAcctRes.status).toBe(200);
+    expect(await deleteAcctRes.json()).toMatchObject({
+      deleted: true,
+      username: "lostera",
+      logoutUrl: "/cdn-cgi/access/logout",
+    });
   });
 });

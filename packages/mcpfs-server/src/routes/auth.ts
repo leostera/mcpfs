@@ -473,23 +473,31 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     return Response.json({ ok: true, deleted: result.deleted });
   });
 
+  const assertEmailOtpEnabled = (
+    authEnv: McpfsAppEnv["Variables"]["authEnv"],
+    options: WorkerRuntimeOptions | undefined,
+    url: URL,
+  ): void => {
+    if (hasCloudflareAccessConfig(authEnv) && !options?.emailSender && !isLoopbackHost(url.hostname)) {
+      throw new HttpError(
+        403,
+        "This instance uses Cloudflare Access sign-in; email sign-up is disabled",
+      );
+    }
+  };
+
   app.post("/api/auth/start", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
+    assertEmailOtpEnabled(authEnv, options, url);
     const body = await readJsonBody(c.req.raw);
     const input = parseAuthStartInput(body);
     const sharded = buildShardedAuthDeps(options, resolveAccountStub);
     const source: "cli" | "web" = input.web ? "web" : "cli";
     const fromAddr = authEnv.MCPFS_EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
     const isLoopback = isLoopbackHost(url.hostname);
-    if (hasCloudflareAccessConfig(authEnv) && !options?.emailSender && !isLoopback) {
-      throw new HttpError(
-        403,
-        "This instance uses Cloudflare Access sign-in; email sign-up is disabled",
-      );
-    }
 
     let isReturningUser = false;
     if (sharded) {
@@ -599,8 +607,10 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/auth/click", async (c) => {
     const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
+    assertEmailOtpEnabled(authEnv, options, url);
     const code = parseAuthCode(url.searchParams.get("code"));
     const rawCallback = url.searchParams.get("callback");
     const state = parseAuthState(url.searchParams.get("state"));
@@ -795,6 +805,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
+    assertEmailOtpEnabled(authEnv, options, url);
     const body = await readJsonBody(c.req.raw);
     const input = parseAuthCompleteInput(body);
     const sharded = buildShardedAuthDeps(options, resolveAccountStub);
