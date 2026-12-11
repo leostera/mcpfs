@@ -10,7 +10,7 @@ import { HttpError, parseRepoFileWriteInput, parseWorkspaceName } from "../types
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
-  authenticateDeviceOrWebCookie,
+  authenticateContextDeviceOrWebCookie,
   decodePathParam,
   readJsonBody,
   unwrapDoResult,
@@ -40,8 +40,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/skills", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     const data = unwrapDoResult(
       await auth.stub.repoFiles(auth.userId, { scope: "skills", op: "list" }, url.origin),
     );
@@ -57,8 +56,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/skills/history", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     const relPath = requireQueryPath(url);
     const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
     if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {
@@ -87,8 +85,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/skills/file", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     const relPath = requireQueryPath(url);
     const at = parseOptionalAtCommit(url);
     const commitHint = at ? undefined : normalizeCommitHint(url.searchParams.get("commit"));
@@ -119,8 +116,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
 
   app.put("/api/skills/file", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const input = parseRepoFileWriteInput(await readJsonBody(c.req.raw));
     const res = unwrapDoResult(
@@ -137,8 +133,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
 
   app.delete("/api/skills/file", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const relPath = requireQueryPath(url);
     const message = url.searchParams.get("message") ?? undefined;
@@ -155,8 +150,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/workspaces", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     const redactTokens = auth.authMode === "web-cookie" || isSessionScoped(auth);
     const allWorkspaces = unwrapDoResult(
       await auth.stub.listWorkspaces(auth.userId, {
@@ -187,7 +181,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     // Older pre-0.10.0 daemons accidentally called POST /api/workspaces/:name from
     // their background token refresher whenever a workspace was deleted remotely.
@@ -225,7 +219,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(unwrapDoResult(await auth.stub.deleteWorkspace(wsName)));
   });
@@ -234,7 +228,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
       throw new HttpError(
         403,
@@ -258,7 +252,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
       throw new HttpError(
         403,
@@ -290,7 +284,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     if (!isWorkspaceAllowed(auth.allowedWorkspaces, wsName)) {
       throw new HttpError(
         403,
@@ -324,7 +318,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const input = parseRepoFileWriteInput(await readJsonBody(c.req.raw));
     return Response.json(
@@ -342,7 +336,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const relPath = requireQueryPath(url);
     const message = url.searchParams.get("message") ?? undefined;

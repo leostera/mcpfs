@@ -7,7 +7,7 @@ import {
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
-  authenticateDeviceOrWebCookie,
+  authenticateContextDeviceOrWebCookie,
   decodePathParam,
   readJsonBody,
   unwrapDoResult,
@@ -19,8 +19,7 @@ export function createAgentsRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/agents", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(await auth.stub.agents(auth.userId, { op: "list" }, url.origin)),
@@ -29,8 +28,7 @@ export function createAgentsRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/agents", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const input = parseAgentCreateInput(await readJsonBody(c.req.raw));
     const created = unwrapDoResult(
@@ -49,7 +47,7 @@ export function createAgentsRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const id = decodePathParam(c.req.param("id"), "agent id");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const input = parseAgentUpdateInput(await readJsonBody(c.req.raw));
     return Response.json(
@@ -61,7 +59,7 @@ export function createAgentsRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const id = decodePathParam(c.req.param("id"), "agent id");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const input = parseAgentRunInput(await readJsonBody(c.req.raw));
     return Response.json(
@@ -73,7 +71,7 @@ export function createAgentsRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const id = decodePathParam(c.req.param("id"), "agent id");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(await auth.stub.agents(auth.userId, { op: "delete", id }, url.origin)),

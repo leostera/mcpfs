@@ -40,7 +40,7 @@ use mcpfs::config::{
     load_daemon_record, redact_url_credentials, remove_config, resolve_server_url, save_config,
     validate_name,
 };
-use mcpfs::create_worker::{CreateWorkerInput, run_create_worker};
+use mcpfs::create_worker::{AuthMode, CreateWorkerInput, run_create_worker};
 use mcpfs::keychain::{
     MemoryTokenStore, SecretToken, TokenStore, default_token_store, token_account_for_config,
 };
@@ -130,12 +130,21 @@ struct CreateWorkerCmdArgs {
     /// Cloudflare Worker name (defaults to directory name)
     #[arg(long)]
     name: Option<String>,
+    /// Authentication mode: "access" (Cloudflare Access SSO) or "public" (Email OTP)
+    #[arg(long, value_name = "access|public")]
+    auth: Option<String>,
     /// Custom domain for your Worker (e.g. mcpfs.example.com)
     #[arg(long)]
     domain: Option<String>,
-    /// Sender email address for passwordless sign-in emails
+    /// Sender email address for passwordless sign-in emails (--auth public)
     #[arg(long)]
     from_email: Option<String>,
+    /// Cloudflare Access team domain, e.g. myteam.cloudflareaccess.com (--auth access)
+    #[arg(long)]
+    access_team: Option<String>,
+    /// Cloudflare Access application AUD tag (--auth access)
+    #[arg(long)]
+    access_aud: Option<String>,
     /// Skip interactive prompts and use flags/defaults
     #[arg(long)]
     non_interactive: bool,
@@ -260,11 +269,15 @@ async fn dispatch(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Setup(args) => cmd_setup(args).await,
         Commands::CreateWorker(args) => {
+            let auth_mode = args.auth.as_deref().map(AuthMode::parse).transpose()?;
             run_create_worker(CreateWorkerInput {
                 dir: args.dir,
                 name: args.name,
+                auth_mode,
                 domain: args.domain,
                 from_email: args.from_email,
+                access_team: args.access_team,
+                access_aud: args.access_aud,
                 non_interactive: args.non_interactive,
                 force: args.force,
             })

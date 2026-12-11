@@ -5,7 +5,7 @@ import {
 } from "../account/mcp/ws-events-hub.js";
 import { HttpError } from "../types.js";
 import {
-  authenticateDeviceOrWebCookie,
+  authenticateContextDeviceOrWebCookie,
   type McpfsAppEnv,
 } from "./context.js";
 
@@ -22,15 +22,11 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
     }
 
     const url = c.get("reqUrl");
-    const auth = await authenticateDeviceOrWebCookie(
-      c.req.raw,
-      url,
-      c.get("resolveAccountStub"),
-    );
+    const auth = await authenticateContextDeviceOrWebCookie(c);
 
-    // Protect cookie-authenticated WebSocket handshakes against Cross-Site
+    // Protect cookie/Access-authenticated WebSocket handshakes against Cross-Site
     // WebSocket Hijacking (CSWSH): browsers always send Origin on WS upgrades.
-    if (auth.authMode === "web-cookie") {
+    if (auth.authMode === "web-cookie" || auth.authMode === "cloudflare-access") {
       const origin = c.req.raw.headers.get("Origin")?.trim();
       if (!origin || origin !== url.origin) {
         throw new HttpError(403, "Cross-origin WebSocket upgrade blocked");

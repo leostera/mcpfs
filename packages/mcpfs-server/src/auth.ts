@@ -22,6 +22,39 @@ export interface ControlPlaneAuthEnv {
 export interface ControlPlaneIdentity {
   readonly authMode: "cloudflare-access" | "bearer" | "local-dev";
   readonly user: string;
+  readonly email?: string;
+}
+
+export function hasCloudflareAccessConfig(env: ControlPlaneAuthEnv): boolean {
+  return Boolean(normalizeTeamDomain(env.CF_ACCESS_TEAM_DOMAIN) && parseAllowedAuds(env.CF_ACCESS_AUD).length > 0);
+}
+
+/**
+ * If Cloudflare Access is configured and the request carries `Cf-Access-Jwt-Assertion`,
+ * cryptographically verify the JWT and return the verified identity.
+ * Returns `null` if Access is not configured or no assertion header is present.
+ * Throws `401` if an assertion header is present but invalid or expired.
+ */
+export async function tryAuthenticateCloudflareAccess(
+  request: Request,
+  env: ControlPlaneAuthEnv,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ControlPlaneIdentity | null> {
+  const teamDomain = normalizeTeamDomain(env.CF_ACCESS_TEAM_DOMAIN);
+  const allowedAuds = parseAllowedAuds(env.CF_ACCESS_AUD);
+  if (!teamDomain || allowedAuds.length === 0) {
+    return null;
+  }
+  const assertion = request.headers.get("Cf-Access-Jwt-Assertion")?.trim();
+  if (!assertion) {
+    return null;
+  }
+  const claims = await verifyAccessJwt(assertion, teamDomain, allowedAuds, fetchImpl);
+  return {
+    authMode: "cloudflare-access",
+    user: claims.user,
+    ...(claims.email ? { email: claims.email } : {}),
+  };
 }
 
 interface JwksCacheEntry {
@@ -74,7 +107,11 @@ export async function authenticateControlPlane(
     const assertion = request.headers.get("Cf-Access-Jwt-Assertion")?.trim();
     if (assertion) {
       const claims = await verifyAccessJwt(assertion, teamDomain, allowedAuds, fetchImpl);
-      return { authMode: "cloudflare-access", user: claims.user };
+      return {
+        authMode: "cloudflare-access",
+        user: claims.user,
+        ...(claims.email ? { email: claims.email } : {}),
+      };
     }
   }
 
@@ -121,7 +158,7 @@ async function verifyAccessJwt(
   teamDomain: string,
   allowedAuds: readonly string[],
   fetchImpl: typeof fetch,
-): Promise<{ user: string }> {
+): Promise<{ user: string; email?: string }> {
   const parts = token.split(".");
   if (parts.length !== 3) {
     throw new HttpError(401, "Invalid Cloudflare Access JWT format");
@@ -148,13 +185,16 @@ async function verifyAccessJwt(
     throw new HttpError(401, "Invalid Cloudflare Access JWT signature");
   }
 
+  const email =
+    typeof payload.email === "string" && payload.email.trim().length > 0
+      ? payload.email.trim().toLowerCase()
+      : undefined;
   const user =
-    typeof payload.email === "string" && payload.email
-      ? payload.email
-      : typeof payload.sub === "string" && payload.sub
-        ? payload.sub
-        : "cloudflare-access-user";
-  return { user };
+    email ??
+    (typeof payload.sub === "string" && payload.sub
+      ? payload.sub
+      : "cloudflare-access-user");
+  return { user, ...(email ? { email } : {}) };
 }
 
 function validateJwtClaims(

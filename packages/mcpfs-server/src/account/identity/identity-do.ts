@@ -537,6 +537,71 @@ export class Identity extends DurableObject<McpfsDurableEnv> {
     return this.readState()?.username ?? null;
   }
 
+  /**
+   * Issue a short-lived username-claim token for an email that was already
+   * cryptographically verified by an upstream IdP (such as Cloudflare Access).
+   * Returns `existing_user` if the email is already linked to a handle.
+   */
+  async issueVerifiedClaimToken(rawEmail: string): Promise<DoResult<VerifyChallengeResult>> {
+    return this.authLock.runExclusive(async () => {
+      try {
+        const email = parseNormalizedEmail(rawEmail);
+        const now = Date.now();
+        let state = this.readState();
+        if (!state) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO identity_state (id, email, username, pending_username, created_at)
+             VALUES (1, ?, NULL, NULL, ?)`,
+            email,
+            new Date(now).toISOString(),
+          );
+          state = this.readState();
+        }
+        if (state && state.email !== email) {
+          throw new HttpError(409, "Identity shard email mismatch");
+        }
+        if (state?.username) {
+          return {
+            ok: true,
+            value: {
+              status: "existing_user",
+              email,
+              username: state.username,
+            },
+          };
+        }
+
+        const claimToken = generateClaimToken(email);
+        const tokenHash = await hashClaimToken(claimToken);
+        const claimExpires = now + CLAIM_TOKEN_TTL_MS;
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO username_claim (id, token_hash, expires_at_ms)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             token_hash = excluded.token_hash,
+             expires_at_ms = excluded.expires_at_ms`,
+          tokenHash,
+          claimExpires,
+        );
+
+        await this.armPruneAlarm(now);
+
+        return {
+          ok: true,
+          value: {
+            status: "needs_username",
+            email,
+            claimToken,
+            suggestedUsername: deriveBaseUsername(email),
+          },
+        };
+      } catch (err) {
+        return toDoError(err);
+      }
+    });
+  }
+
   async deleteIdentity(): Promise<DoResult<{ readonly deleted: true }>> {
     return this.authLock.runExclusive(async () => {
       try {

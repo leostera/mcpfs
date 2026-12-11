@@ -222,13 +222,92 @@ fn is_valid_email_local_byte(b: u8) -> bool {
         )
 }
 
+/// Authentication mode for a self-hosted mcpfs Cloudflare Worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Zero Trust SSO via Cloudflare Access (`Cf-Access-Jwt-Assertion`). No Email Sending required.
+    Access,
+    /// Public multi-user signups via passwordless Email OTP (requires custom domain + Email Sending).
+    Public,
+}
+
+impl AuthMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "access" | "cloudflare-access" | "cf-access" => Ok(Self::Access),
+            "public" | "email" => Ok(Self::Public),
+            other => bail!("invalid auth mode {other:?}: expected \"access\" or \"public\""),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Access => "access",
+            Self::Public => "public",
+        }
+    }
+}
+
+impl fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated Cloudflare Access team hostname (e.g. `myteam.cloudflareaccess.com`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessTeamDomain(String);
+
+impl AccessTeamDomain {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let stripped = raw
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let domain = CustomDomain::parse(stripped)
+            .with_context(|| format!("invalid Cloudflare Access team domain {raw:?}"))?;
+        Ok(Self(domain.as_str().to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Validated Cloudflare Access application AUD tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessAud(String);
+
+impl AccessAud {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            bail!("invalid Cloudflare Access AUD {raw:?}: expected a non-empty token with no whitespace");
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Raw CLI input before interactive prompting or domain parsing.
 #[derive(Debug, Clone, Default)]
 pub struct CreateWorkerInput {
     pub dir: Option<PathBuf>,
     pub name: Option<String>,
+    pub auth_mode: Option<AuthMode>,
     pub domain: Option<String>,
     pub from_email: Option<String>,
+    pub access_team: Option<String>,
+    pub access_aud: Option<String>,
     pub non_interactive: bool,
     pub force: bool,
 }
@@ -238,8 +317,11 @@ pub struct CreateWorkerInput {
 pub struct CreateWorkerSpec {
     pub target_dir: PathBuf,
     pub worker_name: WorkerName,
+    pub auth_mode: AuthMode,
     pub domain: Option<CustomDomain>,
     pub from_email: Option<EmailAddress>,
+    pub access_team: Option<AccessTeamDomain>,
+    pub access_aud: Option<AccessAud>,
     pub force: bool,
 }
 
@@ -250,6 +332,20 @@ impl CreateWorkerSpec {
             Some(raw) => WorkerName::parse(&raw)?,
             None => WorkerName::from_dir_path(&target_dir),
         };
+        let has_access_flags = input.access_team.is_some() || input.access_aud.is_some();
+        let has_public_flags = input.from_email.is_some();
+        let auth_mode = match input.auth_mode {
+            Some(mode) => mode,
+            None if has_access_flags => AuthMode::Access,
+            None if has_public_flags => AuthMode::Public,
+            None => AuthMode::Access,
+        };
+        if auth_mode == AuthMode::Access && has_public_flags {
+            bail!("--from-email is only used with --auth public (Cloudflare Access mode does not send sign-in emails)");
+        }
+        if auth_mode == AuthMode::Public && has_access_flags {
+            bail!("--access-team / --access-aud are only used with --auth access");
+        }
         let domain = match input.domain {
             Some(raw) => Some(CustomDomain::parse(&raw)?),
             None => None,
@@ -258,11 +354,22 @@ impl CreateWorkerSpec {
             Some(raw) => Some(EmailAddress::parse(&raw)?),
             None => None,
         };
+        let access_team = match input.access_team {
+            Some(raw) => Some(AccessTeamDomain::parse(&raw)?),
+            None => None,
+        };
+        let access_aud = match input.access_aud {
+            Some(raw) => Some(AccessAud::parse(&raw)?),
+            None => None,
+        };
         Ok(Self {
             target_dir,
             worker_name,
+            auth_mode,
             domain,
             from_email,
+            access_team,
+            access_aud,
             force: input.force,
         })
     }
@@ -288,6 +395,7 @@ pub struct ScaffoldedFile {
 pub struct ScaffoldResult {
     pub target_dir: PathBuf,
     pub worker_name: WorkerName,
+    pub auth_mode: AuthMode,
     pub domain: Option<CustomDomain>,
     pub from_email: Option<EmailAddress>,
     pub files: Vec<&'static str>,
@@ -325,33 +433,59 @@ pub fn render_package_json(spec: &CreateWorkerSpec) -> Result<String> {
 pub fn render_cloudflare_config(spec: &CreateWorkerSpec) -> Result<String> {
     let name_lit =
         serde_json::to_string(spec.worker_name.as_str()).context("encode worker name literal")?;
-    let email_line = render_email_env_line(spec)?;
+    let auth_env_lines = render_auth_env_lines(spec)?;
 
     match &spec.domain {
-        Some(domain) => render_cloudflare_config_with_domain(&name_lit, domain, &email_line),
+        Some(domain) => render_cloudflare_config_with_domain(&name_lit, domain, spec.auth_mode, &auth_env_lines),
         None => Ok(render_cloudflare_config_without_domain(
             &name_lit,
-            &email_line,
+            spec.auth_mode,
+            &auth_env_lines,
         )),
     }
 }
 
-fn render_email_env_line(spec: &CreateWorkerSpec) -> Result<String> {
-    match &spec.from_email {
-        Some(email) => {
-            let email_lit =
-                serde_json::to_string(email.as_str()).context("encode from_email literal")?;
-            Ok(format!("MCPFS_EMAIL_FROM: bindings.text({email_lit}),"))
+fn render_auth_env_lines(spec: &CreateWorkerSpec) -> Result<Vec<String>> {
+    match spec.auth_mode {
+        AuthMode::Access => {
+            let team_line = match &spec.access_team {
+                Some(team) => {
+                    let lit = serde_json::to_string(team.as_str())
+                        .context("encode access_team literal")?;
+                    format!("CF_ACCESS_TEAM_DOMAIN: bindings.text({lit}),")
+                }
+                None => "// CF_ACCESS_TEAM_DOMAIN: bindings.text(\"your-team.cloudflareaccess.com\"),".to_string(),
+            };
+            let aud_line = match &spec.access_aud {
+                Some(aud) => {
+                    let lit = serde_json::to_string(aud.as_str())
+                        .context("encode access_aud literal")?;
+                    format!("CF_ACCESS_AUD: bindings.text({lit}),")
+                }
+                None => "// CF_ACCESS_AUD: bindings.text(\"your-access-application-aud\"),".to_string(),
+            };
+            Ok(vec![team_line, aud_line])
         }
-        None => {
-            let example_domain = spec
-                .domain
-                .as_ref()
-                .map(CustomDomain::as_str)
-                .unwrap_or("mcpfs.example.com");
-            Ok(format!(
-                "// MCPFS_EMAIL_FROM: bindings.text(\"login@{example_domain}\"),"
-            ))
+        AuthMode::Public => {
+            let email_line = match &spec.from_email {
+                Some(email) => {
+                    let email_lit = serde_json::to_string(email.as_str())
+                        .context("encode from_email literal")?;
+                    format!("MCPFS_EMAIL_FROM: bindings.text({email_lit}),")
+                }
+                None => {
+                    let example_domain = spec
+                        .domain
+                        .as_ref()
+                        .map(CustomDomain::as_str)
+                        .unwrap_or("mcpfs.example.com");
+                    format!("// MCPFS_EMAIL_FROM: bindings.text(\"login@{example_domain}\"),")
+                }
+            };
+            Ok(vec![
+                "EMAIL: bindings.sendEmail(),".to_string(),
+                email_line,
+            ])
         }
     }
 }
@@ -359,14 +493,36 @@ fn render_email_env_line(spec: &CreateWorkerSpec) -> Result<String> {
 fn render_cloudflare_config_with_domain(
     name_lit: &str,
     domain: &CustomDomain,
-    email_line: &str,
+    auth_mode: AuthMode,
+    auth_env_lines: &[String],
 ) -> Result<String> {
     let domain_lit = serde_json::to_string(domain.as_str()).context("encode domain literal")?;
     let wildcard_lit = serde_json::to_string(&format!("*.{}/*", domain.as_str()))
         .context("encode wildcard route literal")?;
+    let indented_auth = auth_env_lines
+        .iter()
+        .map(|line| format!("        {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let public_domain_comment = match auth_mode {
+        AuthMode::Public => format!(
+            "\n        // Enable per-user subdomains (<username>.{domain}) only if wildcard DNS + TLS cover *.{domain}:\n        // MCPFS_PUBLIC_DOMAIN: bindings.text({domain_lit}),"
+        ),
+        AuthMode::Access => String::new(),
+    };
+    let (imports, triggers_line) = match auth_mode {
+        AuthMode::Public => (
+            "import { bindings, defineConfig, exports, triggers } from \"cf/config\";",
+            format!("\n      triggers: local ? [] : [triggers.fetch({{ pattern: {wildcard_lit} }})],"),
+        ),
+        AuthMode::Access => (
+            "import { bindings, defineConfig, exports } from \"cf/config\";",
+            String::new(),
+        ),
+    };
 
     Ok(format!(
-        r#"import {{ bindings, defineConfig, exports, triggers }} from "cf/config";
+        r#"{imports}
 import * as entrypoint from "./src/index.ts" with {{ type: "cf-worker" }};
 
 export default defineConfig(({{ mode }}) => {{
@@ -379,8 +535,7 @@ export default defineConfig(({{ mode }}) => {{
       compatibilityFlags: ["nodejs_compat"],
       workersDev: false,
       previewUrls: false,
-      domains: local ? [] : [{domain_lit}],
-      triggers: local ? [] : [triggers.fetch({{ pattern: {wildcard_lit} }})],
+      domains: local ? [] : [{domain_lit}],{triggers_line}
       assets: {{
         htmlHandling: "none",
         notFoundHandling: "none",
@@ -406,11 +561,8 @@ export default defineConfig(({{ mode }}) => {{
         ARTIFACTS: bindings.artifacts({{ namespace: {name_lit}, dev: {{ remote: false }} }}),
         ACCOUNTS: bindings.durableObject({{ worker: {name_lit}, exportName: "Account" }}),
         IDENTITIES: bindings.durableObject({{ worker: {name_lit}, exportName: "Identity" }}),
-        EMAIL: bindings.sendEmail(),
         MCPFS_MASTER_KEY: bindings.secret(),
-        {email_line}
-        // Enable per-user subdomains (<username>.{domain}) only if wildcard DNS + TLS cover *.{domain}:
-        // MCPFS_PUBLIC_DOMAIN: bindings.text({domain_lit}),
+{indented_auth}{public_domain_comment}
       }},
       exports: {{
         Account: exports.durableObject({{ storage: "sqlite" }}),
@@ -423,7 +575,22 @@ export default defineConfig(({{ mode }}) => {{
     ))
 }
 
-fn render_cloudflare_config_without_domain(name_lit: &str, email_line: &str) -> String {
+fn render_cloudflare_config_without_domain(
+    name_lit: &str,
+    auth_mode: AuthMode,
+    auth_env_lines: &[String],
+) -> String {
+    let workers_dev = if auth_mode == AuthMode::Access { "true" } else { "false" };
+    let domain_comment = match auth_mode {
+        AuthMode::Access => "// Optional: attach a custom domain protected by Cloudflare Access:\n    // domains: [\"mcpfs.example.com\"],",
+        AuthMode::Public => "// Configure your custom domain and wildcard tenant route before deploying:\n    // domains: [\"mcpfs.example.com\"],\n    // triggers: [triggers.fetch({ pattern: \"*.mcpfs.example.com/*\" })],",
+    };
+    let indented_auth = auth_env_lines
+        .iter()
+        .map(|line| format!("      {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
     format!(
         r#"import {{ bindings, defineConfig, exports }} from "cf/config";
 import * as entrypoint from "./src/index.ts" with {{ type: "cf-worker" }};
@@ -434,11 +601,9 @@ export default defineConfig(() => ({{
     entrypoint,
     compatibilityDate: "{WORKER_COMPATIBILITY_DATE}",
     compatibilityFlags: ["nodejs_compat"],
-    workersDev: false,
+    workersDev: {workers_dev},
     previewUrls: false,
-    // Configure your custom domain and wildcard tenant route before deploying:
-    // domains: ["mcpfs.example.com"],
-    // triggers: [triggers.fetch({{ pattern: "*.mcpfs.example.com/*" }})],
+    {domain_comment}
     assets: {{
       htmlHandling: "none",
       notFoundHandling: "none",
@@ -464,9 +629,8 @@ export default defineConfig(() => ({{
       ARTIFACTS: bindings.artifacts({{ namespace: {name_lit}, dev: {{ remote: false }} }}),
       ACCOUNTS: bindings.durableObject({{ worker: {name_lit}, exportName: "Account" }}),
       IDENTITIES: bindings.durableObject({{ worker: {name_lit}, exportName: "Identity" }}),
-      EMAIL: bindings.sendEmail(),
       MCPFS_MASTER_KEY: bindings.secret(),
-      {email_line}
+{indented_auth}
     }},
     exports: {{
       Account: exports.durableObject({{ storage: "sqlite" }}),
@@ -536,17 +700,39 @@ pub fn render_readme_md(spec: &CreateWorkerSpec) -> String {
         .as_ref()
         .map(CustomDomain::as_str)
         .unwrap_or("mcpfs.example.com");
-    let domain_section = match &spec.domain {
-        Some(domain) => format!(
+    let auth_section = match spec.auth_mode {
+        AuthMode::Access => {
+            let team_note = match &spec.access_team {
+                Some(team) => format!("- Cloudflare Access team: `{}` (`CF_ACCESS_TEAM_DOMAIN`)\n", team.as_str()),
+                None => "- Cloudflare Access team: set `CF_ACCESS_TEAM_DOMAIN` in `cloudflare.config.ts`.\n".to_string(),
+            };
+            let aud_note = match &spec.access_aud {
+                Some(aud) => format!("- Cloudflare Access AUD: `{}` (`CF_ACCESS_AUD`)\n", aud.as_str()),
+                None => "- Cloudflare Access AUD: set `CF_ACCESS_AUD` in `cloudflare.config.ts`.\n".to_string(),
+            };
+            format!("- Authentication: **Cloudflare Access** (Zero Trust SSO — no Email Sending required)\n{team_note}{aud_note}")
+        }
+        AuthMode::Public => {
+            let email_note = match &spec.from_email {
+                Some(email) => format!("- Sign-in sender: `{email}` (`MCPFS_EMAIL_FROM`)\n"),
+                None => format!(
+                    "- Sign-in sender: set `MCPFS_EMAIL_FROM` in `cloudflare.config.ts` (e.g. `login@{domain_hint}`).\n"
+                ),
+            };
+            format!("- Authentication: **Public signups (Email OTP)**\n{email_note}")
+        }
+    };
+    let domain_section = match (&spec.domain, spec.auth_mode) {
+        (Some(domain), AuthMode::Access) => format!("- Custom domain: `https://{domain}`\n"),
+        (Some(domain), AuthMode::Public) => format!(
             "- Custom domain: `https://{domain}` (wildcard tenant route `*.{domain}/*`)\n"
         ),
-        None => "- Custom domain: configure `domains` and `triggers` in `cloudflare.config.ts` before deploying.\n".to_string(),
+        (None, AuthMode::Access) => "- Domain: deploys to `workers.dev` (or add `domains` in `cloudflare.config.ts`).\n".to_string(),
+        (None, AuthMode::Public) => "- Custom domain: configure `domains` and `triggers` in `cloudflare.config.ts` before deploying.\n".to_string(),
     };
-    let email_section = match &spec.from_email {
-        Some(email) => format!("- Sign-in sender: `{email}` (`MCPFS_EMAIL_FROM`)\n"),
-        None => format!(
-            "- Sign-in sender: set `MCPFS_EMAIL_FROM` in `cloudflare.config.ts` (e.g. `login@{domain_hint}`).\n"
-        ),
+    let connect_cmd = match spec.auth_mode {
+        AuthMode::Access => format!("mcpfs login https://{domain_hint} --access"),
+        AuthMode::Public => format!("mcpfs setup --server https://{domain_hint}"),
     };
 
     format!(
@@ -556,7 +742,7 @@ Self-hosted `mcpfs` Cloudflare Worker.
 
 ## Configuration
 
-{domain_section}{email_section}
+{auth_section}{domain_section}
 ## Deploy
 
 ```bash
@@ -577,7 +763,7 @@ pnpm run typecheck
 ## Connect the CLI
 
 ```bash
-mcpfs setup --server https://{domain_hint}
+{connect_cmd}
 ```
 "#
     )
@@ -640,6 +826,7 @@ pub fn scaffold_worker_project(spec: &CreateWorkerSpec) -> Result<ScaffoldResult
     Ok(ScaffoldResult {
         target_dir: spec.target_dir.clone(),
         worker_name: spec.worker_name.clone(),
+        auth_mode: spec.auth_mode,
         domain: spec.domain.clone(),
         from_email: spec.from_email.clone(),
         files: written,
@@ -724,22 +911,73 @@ async fn prompt_create_worker_spec(input: CreateWorkerInput) -> Result<CreateWor
         Some(raw) => WorkerName::parse(&raw)?,
         None => prompt_worker_name(WorkerName::from_dir_path(&target_dir)).await?,
     };
+    let auth_mode = match input.auth_mode {
+        Some(mode) => mode,
+        None if input.access_team.is_some() || input.access_aud.is_some() => AuthMode::Access,
+        None if input.from_email.is_some() => AuthMode::Public,
+        None => prompt_auth_mode().await?,
+    };
+    if auth_mode == AuthMode::Access && input.from_email.is_some() {
+        bail!("--from-email is only used with --auth public (Cloudflare Access mode does not send sign-in emails)");
+    }
+    if auth_mode == AuthMode::Public && (input.access_team.is_some() || input.access_aud.is_some()) {
+        bail!("--access-team / --access-aud are only used with --auth access");
+    }
     let domain = match input.domain {
         Some(raw) => Some(CustomDomain::parse(&raw)?),
-        None => prompt_custom_domain().await?,
+        None => prompt_custom_domain(auth_mode).await?,
     };
-    let from_email = match input.from_email {
-        Some(raw) => Some(EmailAddress::parse(&raw)?),
-        None => prompt_from_email(domain.as_ref()).await?,
+    let (from_email, access_team, access_aud) = match auth_mode {
+        AuthMode::Access => {
+            let team = match input.access_team {
+                Some(raw) => Some(AccessTeamDomain::parse(&raw)?),
+                None => prompt_access_team().await?,
+            };
+            let aud = match input.access_aud {
+                Some(raw) => Some(AccessAud::parse(&raw)?),
+                None => prompt_access_aud().await?,
+            };
+            (None, team, aud)
+        }
+        AuthMode::Public => {
+            let email = match input.from_email {
+                Some(raw) => Some(EmailAddress::parse(&raw)?),
+                None => prompt_from_email(domain.as_ref()).await?,
+            };
+            (email, None, None)
+        }
     };
 
     Ok(CreateWorkerSpec {
         target_dir,
         worker_name,
+        auth_mode,
         domain,
         from_email,
+        access_team,
+        access_aud,
         force: input.force,
     })
+}
+
+async fn prompt_auth_mode() -> Result<AuthMode> {
+    tokio::task::spawn_blocking(|| {
+        cliclack::select("Authentication mode")
+            .item(
+                AuthMode::Access,
+                "Cloudflare Access (recommended)",
+                "Private / team Zero Trust SSO — no Email Sending setup needed",
+            )
+            .item(
+                AuthMode::Public,
+                "Public signups (Email OTP)",
+                "Multi-user instance — requires a custom domain with Email Sending",
+            )
+            .interact()
+            .map_err(|_| anyhow::anyhow!("scaffolding cancelled"))
+    })
+    .await
+    .context("join auth mode prompt")?
 }
 
 async fn prompt_target_dir() -> Result<PathBuf> {
@@ -771,9 +1009,13 @@ async fn prompt_worker_name(suggested: WorkerName) -> Result<WorkerName> {
     .context("join worker name prompt")?
 }
 
-async fn prompt_custom_domain() -> Result<Option<CustomDomain>> {
-    tokio::task::spawn_blocking(|| {
-        let raw: String = cliclack::input("Custom domain (optional)")
+async fn prompt_custom_domain(auth_mode: AuthMode) -> Result<Option<CustomDomain>> {
+    let prompt = match auth_mode {
+        AuthMode::Access => "Custom domain (optional — leave blank for workers.dev)",
+        AuthMode::Public => "Custom domain (required for Email Sending)",
+    };
+    tokio::task::spawn_blocking(move || {
+        let raw: String = cliclack::input(prompt)
             .placeholder("mcpfs.example.com")
             .required(false)
             .validate(|v: &String| validate_optional_domain_input(v))
@@ -787,6 +1029,42 @@ async fn prompt_custom_domain() -> Result<Option<CustomDomain>> {
     })
     .await
     .context("join custom domain prompt")?
+}
+
+async fn prompt_access_team() -> Result<Option<AccessTeamDomain>> {
+    tokio::task::spawn_blocking(|| {
+        let raw: String = cliclack::input("Cloudflare Access team domain (optional)")
+            .placeholder("your-team.cloudflareaccess.com")
+            .required(false)
+            .validate(|v: &String| validate_optional_access_team_input(v))
+            .interact()
+            .map_err(|_| anyhow::anyhow!("scaffolding cancelled"))?;
+        if raw.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(AccessTeamDomain::parse(&raw)?))
+        }
+    })
+    .await
+    .context("join access team domain prompt")?
+}
+
+async fn prompt_access_aud() -> Result<Option<AccessAud>> {
+    tokio::task::spawn_blocking(|| {
+        let raw: String = cliclack::input("Cloudflare Access Application AUD tag (optional)")
+            .placeholder("paste AUD from Zero Trust dashboard")
+            .required(false)
+            .validate(|v: &String| validate_optional_access_aud_input(v))
+            .interact()
+            .map_err(|_| anyhow::anyhow!("scaffolding cancelled"))?;
+        if raw.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(AccessAud::parse(&raw)?))
+        }
+    })
+    .await
+    .context("join access aud prompt")?
 }
 
 async fn prompt_from_email(domain: Option<&CustomDomain>) -> Result<Option<EmailAddress>> {
@@ -837,6 +1115,24 @@ fn validate_optional_email_input(val: &str) -> std::result::Result<(), String> {
         return Ok(());
     }
     EmailAddress::parse(val)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn validate_optional_access_team_input(val: &str) -> std::result::Result<(), String> {
+    if val.trim().is_empty() {
+        return Ok(());
+    }
+    AccessTeamDomain::parse(val)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn validate_optional_access_aud_input(val: &str) -> std::result::Result<(), String> {
+    if val.trim().is_empty() {
+        return Ok(());
+    }
+    AccessAud::parse(val)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }

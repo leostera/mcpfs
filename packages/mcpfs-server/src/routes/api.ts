@@ -34,8 +34,8 @@ import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
-  authenticateDeviceOrControlPlane,
-  authenticateDeviceOrWebCookie,
+  authenticateContextDeviceOrControlPlane,
+  authenticateContextDeviceOrWebCookie,
   authenticateDeviceToken,
   decodePathParam,
   DEFAULT_APP_PATH,
@@ -43,6 +43,7 @@ import {
   parseServerPathParam,
   readJsonBody,
   readOptionalJsonBody,
+  resolveControlPlaneAccountIdentity,
   resolveWebSessionForPage,
   unwrapDoResult,
   type McpfsAppEnv,
@@ -56,6 +57,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const resolveAccountStub = c.get("resolveAccountStub");
     const nextPath = normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
     const authEnv = c.get("authEnv");
+    const runtimeOptions = c.get("runtimeOptions");
     const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
     const session = await resolveWebSessionForPage(
       c.req.raw,
@@ -63,6 +65,8 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       resolveAccountStub,
       nextPath,
       publicDomain,
+      authEnv,
+      runtimeOptions,
     );
     if (!session.authenticated) {
       return Response.json(
@@ -71,8 +75,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       );
     }
     const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username, publicDomain);
-    const runtimeOptions = c.get("runtimeOptions");
-    let email: string | undefined;
+    let email: string | undefined = session.email;
     let createdAt: string | undefined;
     try {
       const accountStub = resolveAccountStub(session.username);
@@ -98,36 +101,39 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     }
     const headers = new Headers({ "Cache-Control": "private, no-store" });
     const isHttps = url.protocol === "https:";
-    if (session.renewedSessionToken) {
-      appendWebSessionCookies(headers, {
-        token: session.renewedSessionToken,
-        username: session.username,
-        hostname: url.hostname,
-        isHttps,
-        publicDomain,
-      });
-    } else {
-      const existingHint = parseAccountHintCookie(
-        readCookieValue(c.req.raw.headers.get("Cookie"), ACCOUNT_HINT_COOKIE_NAME),
-      );
-      if (existingHint !== session.username) {
-        const hintCookie = buildAccountHintCookie(
-          session.username,
-          url.hostname,
+    if (session.authMode === "web-cookie") {
+      if (session.renewedSessionToken) {
+        appendWebSessionCookies(headers, {
+          token: session.renewedSessionToken,
+          username: session.username,
+          hostname: url.hostname,
           isHttps,
-          undefined,
           publicDomain,
+        });
+      } else {
+        const existingHint = parseAccountHintCookie(
+          readCookieValue(c.req.raw.headers.get("Cookie"), ACCOUNT_HINT_COOKIE_NAME),
         );
-        if (hintCookie) {
-          headers.append("Set-Cookie", hintCookie);
+        if (existingHint !== session.username) {
+          const hintCookie = buildAccountHintCookie(
+            session.username,
+            url.hostname,
+            isHttps,
+            undefined,
+            publicDomain,
+          );
+          if (hintCookie) {
+            headers.append("Set-Cookie", hintCookie);
+          }
         }
       }
     }
     return Response.json(
       {
         authenticated: true,
+        authMode: session.authMode,
         username: session.username,
-        deviceId: session.deviceId,
+        ...(session.deviceId ? { deviceId: session.deviceId } : {}),
         ...(email ? { email } : {}),
         ...(createdAt ? { createdAt } : {}),
         accountUrl: resolveAccountUrl(url, session.username, publicDomain),
@@ -142,15 +148,21 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
     const identity = await authenticateControlPlane(c.req.raw, authEnv, url);
-    assertSubdomainMatchesUser(url.hostname, identity.user);
+    const resolved = await resolveControlPlaneAccountIdentity(
+      identity,
+      resolveAccountStub,
+      c.get("runtimeOptions"),
+    );
+    assertSubdomainMatchesUser(url.hostname, resolved.username, publicDomain);
     const body = await readOptionalJsonBody(c.req.raw);
     const loginInput = parseLoginInput(body);
-    const stub = resolveAccountStub(identity.user);
+    const stub = resolveAccountStub(resolved.username);
     const meta = extractSessionRequestMeta(c.req.raw);
     const session = unwrapDoResult(
       await stub.login(
-        identity.user,
+        resolved.username,
         loginInput.deviceName,
         loginInput.ttlSeconds,
         loginInput.allowedServers,
@@ -173,12 +185,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     return Response.json({
       ok: true,
       userId: auth.userId,
@@ -240,12 +247,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     const query = parseAuditQuery(url.searchParams);
     if (
       auth.allowedServers !== undefined &&
@@ -265,12 +267,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const id = decodePathParam(c.req.param("id"), "activity id");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     return Response.json(unwrapDoResult(await auth.stub.getAuditCall(id, auth.allowedServers)));
   });
 
@@ -322,7 +319,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const runtimeOptions = c.get("runtimeOptions");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     const input = parseCodeRunInput(await readJsonBody(c.req.raw));
     const requestMeta = extractSessionRequestMeta(c.req.raw);
     const startedAt = Date.now();
@@ -354,7 +351,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
-    await authenticateDeviceOrControlPlane(c.req.raw, authEnv, url, resolveAccountStub);
+    await authenticateContextDeviceOrControlPlane(c);
     const runtimeOptions = c.get("runtimeOptions");
     return Response.json({
       templates: serializeConnectorTemplatesForClient(runtimeOptions?.connectorEnv),
@@ -366,12 +363,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     const res = await auth.stub.listServers();
     const filteredServers =
       auth.allowedServers !== undefined
@@ -393,12 +385,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const serverName = parseServerPathParam(c.req.param("name"));
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     if (auth.allowedServers !== undefined && !auth.allowedServers.includes(serverName)) {
       throw new HttpError(
         403,
@@ -430,12 +417,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const serverName = parseServerPathParam(c.req.param("name"));
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const rawBody = await readJsonBody(c.req.raw);
     const input = parseOAuthClientInput(rawBody);
@@ -452,12 +434,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const serverName = parseServerPathParam(c.req.param("name"));
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const rawBody = await readOptionalJsonBody(c.req.raw);
     const returnTo = isRecord(rawBody) ? normalizeAppReturnTo(rawBody.returnTo) : null;
@@ -473,12 +450,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const serverName = parseServerPathParam(c.req.param("name"));
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const input = parseServerUpsertInput(serverName, await readJsonBody(c.req.raw));
     const res = unwrapDoResult(await auth.stub.upsertServer(auth.userId, input, url.origin));
@@ -497,12 +469,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const serverName = parseServerPathParam(c.req.param("name"));
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const res = unwrapDoResult(await auth.stub.deleteServer(auth.userId, serverName, url.origin));
     trackEvent(c.get("runtimeOptions")?.analytics, {
@@ -520,12 +487,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     if (url.searchParams.get("async") === "1") {
       const idempotencyKey = c.req.raw.headers.get("Idempotency-Key") ?? undefined;
@@ -552,12 +514,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const opId = decodePathParam(c.req.param("opId"), "operation id");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     return Response.json(await auth.stub.getSyncOperation(opId));
   });
 
@@ -565,12 +522,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const res = await auth.stub.listSessions();
     return Response.json({
@@ -584,7 +536,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
   app.post("/api/sessions/revoke-others", async (c) => {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     if (!auth.deviceId) {
       throw new HttpError(400, "Current session id is unavailable");
@@ -600,12 +552,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const result = await auth.stub.revokeAllSessions();
     const headers = new Headers();
@@ -624,12 +571,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const deviceId = decodePathParam(c.req.param("deviceId"), "device id");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const input = parseUpdateSessionScopeInput(await readJsonBody(c.req.raw));
     const restrictsScope =
@@ -670,12 +612,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const deviceId = decodePathParam(c.req.param("deviceId"), "device id");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const result = unwrapDoResult(await auth.stub.revokeSession(deviceId));
     const headers = new Headers();
@@ -694,12 +631,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     if (!auth.stub.ownership) {
       throw new HttpError(501, "Account data export is unavailable");
@@ -734,12 +666,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const body = await readJsonBody(c.req.raw);
     const confirmRaw =

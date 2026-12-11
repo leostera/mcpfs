@@ -1,4 +1,5 @@
 import {
+  deriveBaseUsername,
   extractEmailFromClaimToken,
   parseNormalizedEmail,
   parseUsername,
@@ -28,6 +29,7 @@ export type IdentityStub = Pick<
 > & {
   readonly deleteIdentity?: Identity["deleteIdentity"];
   readonly unlinkStaleUsername?: Identity["unlinkStaleUsername"];
+  readonly issueVerifiedClaimToken?: Identity["issueVerifiedClaimToken"];
 };
 
 export interface AccountOwnershipStub {
@@ -152,4 +154,89 @@ export async function resolveAccountProfileSharded(
     await account.ownership({ type: "get_profile", username }),
   );
   return out.type === "get_profile" ? out.profile : null;
+}
+
+const MAX_ACCESS_HANDLE_ATTEMPTS = 24;
+
+function buildAccessCandidateUsername(base: string, attempt: number): string {
+  if (attempt === 0) return base;
+  const suffix = `-${attempt + 1}`;
+  const trimmedBase = base.slice(0, Math.max(2, 32 - suffix.length)).replace(/-+$/, "");
+  return parseUsername(`${trimmedBase || "user"}${suffix}`);
+}
+
+/**
+ * Resolve or idempotently provision a sharded `Identity <-> Account` handle for
+ * an email cryptographically verified by Cloudflare Access.
+ *
+ * Fast path (already linked): 2 O(1) DO reads (`Identity` + `Account`), 0 writes.
+ * First visit: atomically claims `deriveBaseUsername(email)` (with numeric suffix
+ * fallback on collision) using the standard 2PC claim flow.
+ */
+export async function ensureAccessUserSharded(
+  rawEmail: string,
+  deps: ShardedAuthDeps,
+): Promise<ClaimUsernameResult> {
+  const email = parseNormalizedEmail(rawEmail);
+  const identity = deps.resolveIdentity(email);
+
+  const linked = await identity.getLinkedUsername();
+  if (linked !== null) {
+    const profile = await resolveAccountProfileSharded(linked, deps.resolveAccount(linked));
+    if (profile && profile.email === email) {
+      return { email, username: linked };
+    }
+    if (identity.unlinkStaleUsername) {
+      await identity.unlinkStaleUsername(linked);
+    } else {
+      throw new HttpError(403, "Account ownership could not be verified");
+    }
+  }
+
+  if (!identity.issueVerifiedClaimToken) {
+    throw new HttpError(501, "Cloudflare Access account provisioning is unavailable");
+  }
+
+  const issued = unwrapDoResult(await identity.issueVerifiedClaimToken(email));
+  if (issued.status === "existing_user") {
+    const profile = await resolveAccountProfileSharded(
+      issued.username,
+      deps.resolveAccount(issued.username),
+    );
+    if (profile && profile.email === email) {
+      return { email, username: issued.username };
+    }
+    throw new HttpError(403, "Account ownership could not be verified");
+  }
+
+  const base = deriveBaseUsername(email);
+  let claimToken = issued.claimToken;
+  for (let attempt = 0; attempt < MAX_ACCESS_HANDLE_ATTEMPTS; attempt++) {
+    const candidate = buildAccessCandidateUsername(base, attempt);
+    try {
+      return await claimUsernameSharded(claimToken, candidate, deps);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 409) {
+        const nowLinked = await identity.getLinkedUsername();
+        if (nowLinked !== null) {
+          const profile = await resolveAccountProfileSharded(
+            nowLinked,
+            deps.resolveAccount(nowLinked),
+          );
+          if (profile && profile.email === email) {
+            return { email, username: nowLinked };
+          }
+        }
+        const reissued = unwrapDoResult(await identity.issueVerifiedClaimToken(email));
+        if (reissued.status === "existing_user") {
+          return { email, username: reissued.username };
+        }
+        claimToken = reissued.claimToken;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new HttpError(409, "Could not allocate an available username for this Cloudflare Access email");
 }

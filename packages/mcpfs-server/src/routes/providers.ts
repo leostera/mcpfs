@@ -7,7 +7,7 @@ import {
 } from "../types.js";
 import {
   assertUnscopedDeviceSession,
-  authenticateDeviceOrWebCookie,
+  authenticateContextDeviceOrWebCookie,
   decodePathParam,
   readJsonBody,
   unwrapDoResult,
@@ -19,8 +19,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/providers", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(await auth.stub.providers(auth.userId, { op: "list" }, url.origin)),
@@ -29,8 +28,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/providers/openai/pair/start", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(
@@ -41,8 +39,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/providers/openai/pair/poll", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const { flowId } = parseProviderPairPollInput(await readJsonBody(c.req.raw));
     return Response.json(
@@ -58,8 +55,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/providers/claude/pair/start", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(
@@ -70,8 +66,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/providers/claude/pair/complete", async (c) => {
     const url = c.get("reqUrl");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const { flowId, code } = parseProviderPairCompleteInput(await readJsonBody(c.req.raw));
     return Response.json(
@@ -89,7 +84,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const id = parseAccountProviderId(decodePathParam(c.req.param("id"), "provider id"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const input = parseProviderUpsertInput(id, await readJsonBody(c.req.raw));
     return Response.json(
@@ -101,7 +96,7 @@ export function createProvidersRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const id = parseAccountProviderId(decodePathParam(c.req.param("id"), "provider id"));
-    const auth = await authenticateDeviceOrWebCookie(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     return Response.json(
       unwrapDoResult(await auth.stub.providers(auth.userId, { op: "delete", id }, url.origin)),

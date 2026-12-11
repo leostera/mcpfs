@@ -173,7 +173,14 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
 
     const authEnv = c.get("authEnv");
     const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
-    const auth = await readAuthenticatedWebCookie(c.req.raw, url, resolveAccountStub, publicDomain);
+    const auth = await readAuthenticatedWebCookie(
+      c.req.raw,
+      url,
+      resolveAccountStub,
+      publicDomain,
+      authEnv,
+      c.get("runtimeOptions"),
+    );
     if (!auth) {
       const html = renderOAuthSignInHtml({
         client,
@@ -245,7 +252,16 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
       );
     }
 
-    const auth = await readAuthenticatedWebCookie(c.req.raw, url, resolveAccountStub);
+    const authEnv = c.get("authEnv");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
+    const auth = await readAuthenticatedWebCookie(
+      c.req.raw,
+      url,
+      resolveAccountStub,
+      publicDomain,
+      authEnv,
+      c.get("runtimeOptions"),
+    );
     if (!auth) {
       return renderOAuthPage(
         401,

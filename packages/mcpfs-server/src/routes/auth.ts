@@ -23,7 +23,7 @@ import {
   THEME_COOKIE_NAME,
   WEB_SESSION_TTL_SECONDS,
 } from "../account/web-auth.js";
-import { authenticateControlPlane, isLoopbackHost } from "../auth.js";
+import { authenticateControlPlane, hasCloudflareAccessConfig, isLoopbackHost } from "../auth.js";
 import {
   buildMagicLinkUrl,
   buildSignInEmail,
@@ -68,7 +68,7 @@ import { HttpError } from "../types.js";
 import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
-  authenticateDeviceOrControlPlane,
+  authenticateContextDeviceOrControlPlane,
   DEFAULT_APP_PATH,
   normalizeAppReturnTo,
   readJsonBody,
@@ -484,6 +484,12 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const source: "cli" | "web" = input.web ? "web" : "cli";
     const fromAddr = authEnv.MCPFS_EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
     const isLoopback = isLoopbackHost(url.hostname);
+    if (hasCloudflareAccessConfig(authEnv) && !options?.emailSender && !isLoopback) {
+      throw new HttpError(
+        403,
+        "This instance uses Cloudflare Access sign-in; email sign-up is disabled",
+      );
+    }
 
     let isReturningUser = false;
     if (sharded) {
@@ -732,14 +738,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/auth/web-handoff", async (c) => {
     const url = c.get("reqUrl");
-    const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
     const result = unwrapDoResult(
       await auth.stub.webHandoff(auth.userId, {
@@ -757,20 +756,16 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
   app.post("/api/auth/logout", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
     const isHttps = url.protocol === "https:";
     const cookieToken = readCookieValue(c.req.raw.headers.get("Cookie"), SESSION_COOKIE_NAME);
     if (cookieToken && isDeviceTokenFormat(cookieToken)) {
       assertCookieCsrf(c.req.raw, url);
     }
+    let wasCloudflareAccess = false;
     try {
-      const auth = await authenticateDeviceOrControlPlane(
-        c.req.raw,
-        authEnv,
-        url,
-        resolveAccountStub,
-      );
+      const auth = await authenticateContextDeviceOrControlPlane(c);
       assertUnscopedDeviceSession(auth);
+      wasCloudflareAccess = auth.authMode === "cloudflare-access";
       if (auth.deviceId) {
         await auth.stub.revokeSession(auth.deviceId);
       }
@@ -785,7 +780,13 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       isHttps,
       publicDomain: resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
     });
-    return Response.json({ ok: true }, { headers });
+    return Response.json(
+      {
+        ok: true,
+        ...(wasCloudflareAccess ? { logoutUrl: "/cdn-cgi/access/logout" } : {}),
+      },
+      { headers },
+    );
   });
 
   app.post("/api/auth/complete", async (c) => {
@@ -1087,18 +1088,11 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/auth/mcp/status", async (c) => {
     const url = c.get("reqUrl");
-    const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
     const flowId = url.searchParams.get("flow")?.trim();
     if (!flowId) {
       throw new HttpError(400, "Missing flow query parameter");
     }
-    const auth = await authenticateDeviceOrControlPlane(
-      c.req.raw,
-      authEnv,
-      url,
-      resolveAccountStub,
-    );
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     return Response.json(
       unwrapDoResult(await auth.stub.getOAuthFlowStatus(flowId, auth.allowedServers)),
     );

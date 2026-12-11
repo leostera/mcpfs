@@ -6,7 +6,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use mcpfs::create_worker::{
-    CreateWorkerInput, CreateWorkerSpec, CustomDomain, DEFAULT_WORKER_DIR, EmailAddress,
+    AuthMode, CreateWorkerInput, CreateWorkerSpec, CustomDomain, DEFAULT_WORKER_DIR, EmailAddress,
     WorkerName, render_scaffold_files, scaffold_worker_project,
 };
 
@@ -101,8 +101,11 @@ fn renders_valid_scaffold_with_domain_and_email() {
     let spec = CreateWorkerSpec::from_raw(CreateWorkerInput {
         dir: Some("my-worker".into()),
         name: Some("acme-mcpfs".to_string()),
+        auth_mode: Some(AuthMode::Public),
         domain: Some("mcpfs.lostera.me.cloudflare.dev".to_string()),
         from_email: Some("login@mcpfs.lostera.me.cloudflare.dev".to_string()),
+        access_team: None,
+        access_aud: None,
         non_interactive: true,
         force: false,
     })
@@ -208,8 +211,11 @@ fn renders_valid_scaffold_without_optional_domain_or_email() {
     let spec = CreateWorkerSpec::from_raw(CreateWorkerInput {
         dir: None,
         name: None,
+        auth_mode: None,
         domain: None,
         from_email: None,
+        access_team: None,
+        access_aud: None,
         non_interactive: true,
         force: false,
     })
@@ -217,6 +223,7 @@ fn renders_valid_scaffold_without_optional_domain_or_email() {
 
     assert_eq!(spec.target_dir, Path::new(DEFAULT_WORKER_DIR));
     assert_eq!(spec.worker_name.as_str(), "mcpfs-worker");
+    assert_eq!(spec.auth_mode, AuthMode::Access);
 
     let files = render_scaffold_files(&spec).unwrap();
     let cf_cfg = &files
@@ -227,11 +234,57 @@ fn renders_valid_scaffold_without_optional_domain_or_email() {
 
     assert!(cf_cfg.contains(r#"import { bindings, defineConfig, exports } from "cf/config";"#));
     assert!(!cf_cfg.contains("import { bindings, defineConfig, exports, triggers }"));
-    assert!(cf_cfg.contains("workersDev: false"));
+    assert!(cf_cfg.contains("workersDev: true"));
     assert!(cf_cfg.contains("previewUrls: false"));
     assert!(cf_cfg.contains(r#"htmlHandling: "none""#));
-    assert!(cf_cfg.contains("// MCPFS_EMAIL_FROM:"));
+    assert!(!cf_cfg.contains("EMAIL: bindings.sendEmail()"));
+    assert!(cf_cfg.contains("CF_ACCESS_TEAM_DOMAIN"));
+    assert!(cf_cfg.contains("CF_ACCESS_AUD"));
     assert_valid_typescript_syntax(cf_cfg, "cloudflare.config.ts");
+
+    // Explicit Access mode with custom domain + team + AUD
+    let access_spec = CreateWorkerSpec::from_raw(CreateWorkerInput {
+        dir: Some("team-mcpfs".into()),
+        name: Some("mcpfs-lostera".to_string()),
+        auth_mode: Some(AuthMode::Access),
+        domain: Some("mcpfs.lostera.me.cloudflare.dev".to_string()),
+        from_email: None,
+        access_team: Some("cf-lostera-individual-account.cloudflareaccess.com".to_string()),
+        access_aud: Some("be1de71d1209b5e546996d09ff02c9b01bd948e1606afa4640a856fa5e96fa2b".to_string()),
+        non_interactive: true,
+        force: false,
+    })
+    .unwrap();
+    let access_files = render_scaffold_files(&access_spec).unwrap();
+    let access_cfg = &access_files
+        .iter()
+        .find(|f| f.relative_path == "cloudflare.config.ts")
+        .unwrap()
+        .contents;
+    assert!(access_cfg.contains(r#"domains: local ? [] : ["mcpfs.lostera.me.cloudflare.dev"]"#));
+    assert!(access_cfg.contains(
+        r#"CF_ACCESS_TEAM_DOMAIN: bindings.text("cf-lostera-individual-account.cloudflareaccess.com")"#
+    ));
+    assert!(access_cfg.contains(
+        r#"CF_ACCESS_AUD: bindings.text("be1de71d1209b5e546996d09ff02c9b01bd948e1606afa4640a856fa5e96fa2b")"#
+    ));
+    assert!(!access_cfg.contains("EMAIL: bindings.sendEmail()"));
+    assert_valid_typescript_syntax(access_cfg, "cloudflare.config.ts");
+
+    let access_readme = &access_files
+        .iter()
+        .find(|f| f.relative_path == "README.md")
+        .unwrap()
+        .contents;
+    assert!(access_readme.contains("mcpfs login https://mcpfs.lostera.me.cloudflare.dev --access"));
+
+    // Conflicting flags (--auth access + --from-email) must be rejected
+    assert!(CreateWorkerSpec::from_raw(CreateWorkerInput {
+        auth_mode: Some(AuthMode::Access),
+        from_email: Some("login@example.com".to_string()),
+        ..CreateWorkerInput::default()
+    })
+    .is_err());
 }
 
 #[test]
@@ -243,11 +296,7 @@ fn refuses_non_empty_dir_without_force_and_allows_empty_or_forced() {
     fs::create_dir(&empty_dir).unwrap();
     let spec = CreateWorkerSpec::from_raw(CreateWorkerInput {
         dir: Some(empty_dir.clone()),
-        name: None,
-        domain: None,
-        from_email: None,
-        non_interactive: true,
-        force: false,
+        ..CreateWorkerInput::default()
     })
     .unwrap();
     let res = scaffold_worker_project(&spec).unwrap();
@@ -263,11 +312,7 @@ fn refuses_non_empty_dir_without_force_and_allows_empty_or_forced() {
 
     let blocked_spec = CreateWorkerSpec::from_raw(CreateWorkerInput {
         dir: Some(occupied.clone()),
-        name: None,
-        domain: None,
-        from_email: None,
-        non_interactive: true,
-        force: false,
+        ..CreateWorkerInput::default()
     })
     .unwrap();
     let err = scaffold_worker_project(&blocked_spec).unwrap_err();
@@ -282,9 +327,8 @@ fn refuses_non_empty_dir_without_force_and_allows_empty_or_forced() {
         dir: Some(occupied.clone()),
         name: Some("forced-worker".to_string()),
         domain: Some("mcpfs.example.com".to_string()),
-        from_email: None,
-        non_interactive: true,
         force: true,
+        ..CreateWorkerInput::default()
     })
     .unwrap();
     scaffold_worker_project(&forced_spec).unwrap();
@@ -297,11 +341,8 @@ fn refuses_non_empty_dir_without_force_and_allows_empty_or_forced() {
     fs::write(&regular_file, "hello").unwrap();
     let file_spec = CreateWorkerSpec::from_raw(CreateWorkerInput {
         dir: Some(regular_file),
-        name: None,
-        domain: None,
-        from_email: None,
-        non_interactive: true,
         force: true,
+        ..CreateWorkerInput::default()
     })
     .unwrap();
     let err = scaffold_worker_project(&file_spec).unwrap_err();
@@ -322,8 +363,11 @@ fn cli_create_worker_non_interactive_end_to_end() {
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     for expected in [
         "--name",
+        "--auth",
         "--domain",
         "--from-email",
+        "--access-team",
+        "--access-aud",
         "--non-interactive",
         "--force",
     ] {

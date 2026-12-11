@@ -417,6 +417,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(authedMe.status).toBe(200);
     expect(await authedMe.json()).toEqual({
       authenticated: true,
+      authMode: "web-cookie",
       username: "alice",
       deviceId: "web-1",
       accountUrl: "https://alice.mcpfs.xyz",

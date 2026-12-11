@@ -164,13 +164,24 @@ export function AuthenticatedShell({
   }, [loadServers, showToast]);
 
   const handleSignOut = useCallback(async () => {
+    let logoutUrl: string | undefined;
     try {
-      await apiRequest("POST", "/api/auth/logout");
+      const res = await apiRequest<{ readonly ok?: boolean; readonly logoutUrl?: string }>(
+        "POST",
+        "/api/auth/logout",
+      );
+      if (typeof res?.logoutUrl === "string" && res.logoutUrl.startsWith("/")) {
+        logoutUrl = res.logoutUrl;
+      }
     } catch {
       // clear locally regardless
     }
     clearSwrCache();
     setServers([]);
+    if (logoutUrl) {
+      window.location.assign(logoutUrl);
+      return;
+    }
     onSignedOut();
   }, [onSignedOut]);
 

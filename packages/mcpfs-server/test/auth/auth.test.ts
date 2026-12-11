@@ -120,7 +120,11 @@ describe("control-plane authentication", () => {
       url,
       jwksFetch,
     );
-    expect(ok).toEqual({ authMode: "cloudflare-access", user: "real@example.com" });
+    expect(ok).toEqual({
+      authMode: "cloudflare-access",
+      user: "real@example.com",
+      email: "real@example.com",
+    });
 
     const expiredJwt = await signRs256Jwt(
       keyPair.privateKey,

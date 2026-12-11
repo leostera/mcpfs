@@ -6,7 +6,11 @@ import type {
   VerifyChallengeResult,
 } from "../account/identity/identity-do.js";
 import type { AccountOwnerProfile } from "../account/identity/ownership.js";
-import type { IdentityStub } from "../account/identity/sharded-auth.js";
+import {
+  ensureAccessUserSharded,
+  type IdentityStub,
+  type ShardedAuthDeps,
+} from "../account/identity/sharded-auth.js";
 import type { FlagshipEvaluator, SignupGateStub } from "../account/identity/signup-gate.js";
 import type { AnalyticsDatasetLike } from "../account/identity/analytics.js";
 import type { RegisteredOAuthClient } from "../account/mcp-oauth-as.js";
@@ -22,10 +26,13 @@ import {
   authenticateControlPlane,
   extractBearerToken,
   isSessionScoped,
+  tryAuthenticateCloudflareAccess,
   type ControlPlaneAuthEnv,
+  type ControlPlaneIdentity,
 } from "../auth.js";
 import {
   DEFAULT_PUBLIC_DOMAIN,
+  deriveBaseUsername,
   extractTenantSubdomain,
   isPublicDomainHost,
   resolvePublicDomain,
@@ -220,11 +227,82 @@ export async function authenticateWebCookie(
   };
 }
 
+const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function assertAccessCsrf(request: Request, url: URL): void {
+  const origin = request.headers.get("Origin")?.trim();
+  if (origin && origin !== url.origin) {
+    throw new HttpError(403, "Cross-origin request blocked (CSRF protection)");
+  }
+  if (!MUTATING_HTTP_METHODS.has(request.method.toUpperCase())) return;
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site") {
+    throw new HttpError(403, "Cross-site mutation blocked (CSRF protection)");
+  }
+}
+
+export async function resolveControlPlaneAccountIdentity(
+  identity: ControlPlaneIdentity,
+  resolveAccountStub: AccountStubResolver,
+  options?: WorkerRuntimeOptions,
+): Promise<{ readonly username: string; readonly email?: string }> {
+  if (identity.authMode !== "cloudflare-access" || !identity.email || !options?.resolveIdentityStub) {
+    return {
+      username: identity.user,
+      ...(identity.email ? { email: identity.email } : {}),
+    };
+  }
+  const probeStub = resolveAccountStub(deriveBaseUsername(identity.email));
+  if (typeof probeStub.ownership !== "function") {
+    return { username: identity.user, email: identity.email };
+  }
+  const shardedDeps: ShardedAuthDeps = {
+    resolveIdentity: options.resolveIdentityStub,
+    resolveAccount: (username) => {
+      const stub = resolveAccountStub(username);
+      return {
+        ownership: (action) => {
+          if (!stub.ownership) {
+            throw new HttpError(501, "Account ownership RPC is unavailable");
+          }
+          return stub.ownership(action);
+        },
+      };
+    },
+  };
+  const resolved = await ensureAccessUserSharded(identity.email, shardedDeps);
+  return { username: resolved.username, email: resolved.email };
+}
+
+async function tryAuthenticateAccessContext(
+  request: Request,
+  authEnv: ControlPlaneAuthEnv | undefined,
+  url: URL,
+  resolveAccountStub: AccountStubResolver,
+  publicDomain: string,
+  options?: WorkerRuntimeOptions,
+): Promise<(AuthenticatedContext & { readonly email?: string }) | null> {
+  if (!authEnv) return null;
+  const identity = await tryAuthenticateCloudflareAccess(request, authEnv);
+  if (!identity) return null;
+  assertAccessCsrf(request, url);
+  const resolved = await resolveControlPlaneAccountIdentity(identity, resolveAccountStub, options);
+  assertSubdomainMatchesUser(url.hostname, resolved.username, publicDomain);
+  return {
+    userId: resolved.username,
+    authMode: "cloudflare-access",
+    stub: resolveAccountStub(resolved.username),
+    ...(resolved.email ? { email: resolved.email } : {}),
+  };
+}
+
 export async function authenticateDeviceOrWebCookie(
   request: Request,
   url: URL,
   resolveAccountStub: AccountStubResolver,
   publicDomain = DEFAULT_PUBLIC_DOMAIN,
+  authEnv?: ControlPlaneAuthEnv,
+  options?: WorkerRuntimeOptions,
 ): Promise<AuthenticatedContext> {
   const bearer = extractBearerToken(request);
   if (bearer && isDeviceTokenFormat(bearer)) {
@@ -234,6 +312,17 @@ export async function authenticateDeviceOrWebCookie(
   if (cookieToken && isDeviceTokenFormat(cookieToken)) {
     return authenticateWebCookie(request, cookieToken, url, resolveAccountStub, publicDomain);
   }
+  const accessAuth = await tryAuthenticateAccessContext(
+    request,
+    authEnv,
+    url,
+    resolveAccountStub,
+    publicDomain,
+    options,
+  );
+  if (accessAuth) {
+    return accessAuth;
+  }
   throw new HttpError(401, "Missing mcpfs device token or web session");
 }
 
@@ -242,6 +331,7 @@ export async function authenticateDeviceOrControlPlane(
   authEnv: ControlPlaneAuthEnv,
   url: URL,
   resolveAccountStub: AccountStubResolver,
+  options?: WorkerRuntimeOptions,
 ): Promise<AuthenticatedContext> {
   const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
   const bearer = extractBearerToken(request);
@@ -253,12 +343,42 @@ export async function authenticateDeviceOrControlPlane(
     return authenticateWebCookie(request, cookieToken, url, resolveAccountStub, publicDomain);
   }
   const identity = await authenticateControlPlane(request, authEnv, url);
-  assertSubdomainMatchesUser(url.hostname, identity.user, publicDomain);
+  if (identity.authMode === "cloudflare-access") {
+    assertAccessCsrf(request, url);
+  }
+  const resolved = await resolveControlPlaneAccountIdentity(identity, resolveAccountStub, options);
+  assertSubdomainMatchesUser(url.hostname, resolved.username, publicDomain);
   return {
-    userId: identity.user,
+    userId: resolved.username,
     authMode: identity.authMode,
-    stub: resolveAccountStub(identity.user),
+    stub: resolveAccountStub(resolved.username),
   };
+}
+
+export function authenticateContextDeviceOrWebCookie(
+  c: Context<McpfsAppEnv>,
+): Promise<AuthenticatedContext> {
+  const authEnv = c.get("authEnv");
+  return authenticateDeviceOrWebCookie(
+    c.req.raw,
+    c.get("reqUrl"),
+    c.get("resolveAccountStub"),
+    resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
+    authEnv,
+    c.get("runtimeOptions"),
+  );
+}
+
+export function authenticateContextDeviceOrControlPlane(
+  c: Context<McpfsAppEnv>,
+): Promise<AuthenticatedContext> {
+  return authenticateDeviceOrControlPlane(
+    c.req.raw,
+    c.get("authEnv"),
+    c.get("reqUrl"),
+    c.get("resolveAccountStub"),
+    c.get("runtimeOptions"),
+  );
 }
 
 export async function readAuthenticatedWebCookie(
@@ -266,32 +386,45 @@ export async function readAuthenticatedWebCookie(
   url: URL,
   resolveAccountStub: AccountStubResolver,
   publicDomain = DEFAULT_PUBLIC_DOMAIN,
+  authEnv?: ControlPlaneAuthEnv,
+  options?: WorkerRuntimeOptions,
 ): Promise<AuthenticatedContext | null> {
   const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
-  if (!cookieToken || !isDeviceTokenFormat(cookieToken)) return null;
-  const parsed = parseDeviceToken(cookieToken);
-  if (!parsed) return null;
-  const tenant = extractTenantSubdomain(url.hostname, publicDomain);
-  if (tenant !== null && tenant !== parsed.userId) return null;
-  const stub = resolveAccountStub(parsed.userId);
-  const meta = extractSessionRequestMeta(request);
-  const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
-  if (!verified || isSessionScoped(verified)) return null;
-  assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
-  return {
-    userId: verified.userId,
-    authMode: "web-cookie",
-    deviceId: verified.deviceId,
-    stub,
-  };
+  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
+    const parsed = parseDeviceToken(cookieToken);
+    if (!parsed) return null;
+    const tenant = extractTenantSubdomain(url.hostname, publicDomain);
+    if (tenant !== null && tenant !== parsed.userId) return null;
+    const stub = resolveAccountStub(parsed.userId);
+    const meta = extractSessionRequestMeta(request);
+    const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
+    if (!verified || isSessionScoped(verified)) return null;
+    assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
+    return {
+      userId: verified.userId,
+      authMode: "web-cookie",
+      deviceId: verified.deviceId,
+      stub,
+    };
+  }
+  return tryAuthenticateAccessContext(
+    request,
+    authEnv,
+    url,
+    resolveAccountStub,
+    publicDomain,
+    options,
+  );
 }
 
 export type ResolvedWebSession =
   | { readonly authenticated: false }
   | {
       readonly authenticated: true;
+      readonly authMode: "web-cookie" | "cloudflare-access";
       readonly username: string;
-      readonly deviceId: string;
+      readonly deviceId?: string;
+      readonly email?: string;
       readonly handoffRedirectUrl: string | null;
       readonly renewedSessionToken?: string;
     };
@@ -302,48 +435,73 @@ export async function resolveWebSessionForPage(
   resolveAccountStub: AccountStubResolver,
   nextPath: string,
   publicDomain = DEFAULT_PUBLIC_DOMAIN,
+  authEnv?: ControlPlaneAuthEnv,
+  options?: WorkerRuntimeOptions,
 ): Promise<ResolvedWebSession> {
   const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
-  if (!cookieToken || !isDeviceTokenFormat(cookieToken)) {
-    return { authenticated: false };
-  }
-  const parsed = parseDeviceToken(cookieToken);
-  if (!parsed) return { authenticated: false };
-  const tenant = extractTenantSubdomain(url.hostname, publicDomain);
-  if (tenant !== null && tenant !== parsed.userId) {
-    return { authenticated: false };
-  }
-  const stub = resolveAccountStub(parsed.userId);
-  const meta = extractSessionRequestMeta(request);
-  const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
-  if (!verified || isSessionScoped(verified)) {
-    return { authenticated: false };
-  }
-  assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
-  let handoffRedirectUrl: string | null = null;
-  if (tenant === null && isPublicDomainHost(url.hostname, publicDomain)) {
-    const handoff = unwrapDoResult(
-      await stub.webHandoff(verified.userId, {
-        mode: "create",
-        selfOrigin: url.origin,
-        hostname: url.hostname,
-      }),
-    );
-    if ("webLoginUrl" in handoff) {
-      const target = new URL(handoff.webLoginUrl);
-      if (nextPath !== DEFAULT_APP_PATH) {
-        target.searchParams.set("next", nextPath);
-      }
-      handoffRedirectUrl = target.toString();
+  if (cookieToken && isDeviceTokenFormat(cookieToken)) {
+    const parsed = parseDeviceToken(cookieToken);
+    if (!parsed) return { authenticated: false };
+    const tenant = extractTenantSubdomain(url.hostname, publicDomain);
+    if (tenant !== null && tenant !== parsed.userId) {
+      return { authenticated: false };
     }
+    const stub = resolveAccountStub(parsed.userId);
+    const meta = extractSessionRequestMeta(request);
+    const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
+    if (!verified || isSessionScoped(verified)) {
+      return { authenticated: false };
+    }
+    assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
+    let handoffRedirectUrl: string | null = null;
+    if (tenant === null && isPublicDomainHost(url.hostname, publicDomain)) {
+      const handoff = unwrapDoResult(
+        await stub.webHandoff(verified.userId, {
+          mode: "create",
+          selfOrigin: url.origin,
+          hostname: url.hostname,
+        }),
+      );
+      if ("webLoginUrl" in handoff) {
+        const target = new URL(handoff.webLoginUrl);
+        if (nextPath !== DEFAULT_APP_PATH) {
+          target.searchParams.set("next", nextPath);
+        }
+        handoffRedirectUrl = target.toString();
+      }
+    }
+    return {
+      authenticated: true,
+      authMode: "web-cookie",
+      username: verified.userId,
+      deviceId: verified.deviceId,
+      handoffRedirectUrl,
+      ...(verified.renewedExpiresAtMs !== undefined ? { renewedSessionToken: parsed.fullToken } : {}),
+    };
   }
-  return {
-    authenticated: true,
-    username: verified.userId,
-    deviceId: verified.deviceId,
-    handoffRedirectUrl,
-    ...(verified.renewedExpiresAtMs !== undefined ? { renewedSessionToken: parsed.fullToken } : {}),
-  };
+
+  try {
+    const accessAuth = await tryAuthenticateAccessContext(
+      request,
+      authEnv,
+      url,
+      resolveAccountStub,
+      publicDomain,
+      options,
+    );
+    if (!accessAuth) {
+      return { authenticated: false };
+    }
+    return {
+      authenticated: true,
+      authMode: "cloudflare-access",
+      username: accessAuth.userId,
+      ...(accessAuth.email ? { email: accessAuth.email } : {}),
+      handoffRedirectUrl: null,
+    };
+  } catch {
+    return { authenticated: false };
+  }
 }
 
 export function buildLoginRedirectUrl(nextPath: string): string {

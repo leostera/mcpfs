@@ -434,6 +434,8 @@ function buildHonoApp(
         resolveAccountStub,
         DEFAULT_APP_PATH,
         publicDomain,
+        authEnv,
+        options,
       );
       if (session.authenticated) {
         return new Response(null, {
@@ -564,6 +566,24 @@ function buildHonoApp(
       trackEvent(options?.analytics, { event: "app_page_view", routeTemplate: "/auth/login" });
       const nextTarget =
         normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
+      const session = await resolveWebSessionForPage(
+        c.req.raw,
+        url,
+        resolveAccountStub,
+        nextTarget,
+        publicDomain,
+        authEnv,
+        options,
+      );
+      if (session.authenticated) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: session.handoffRedirectUrl ?? nextTarget,
+            "Cache-Control": "private, no-store",
+          },
+        });
+      }
       const apexRedirect = resolveApexAccountRedirectUrl(
         c.req.raw,
         url,
