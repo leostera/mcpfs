@@ -104,6 +104,25 @@ importers:
         specifier: ^8.3.0
         version: 8.4.1(@types/node@26.6.11)(esbuild@0.28.2)
 
+  sites/mcpfs.xyz:
+    dependencies:
+      '@mcpfs/worker':
+        specifier: workspace:*
+        version: link:../../packages/mcpfs-server
+    devDependencies:
+      '@cloudflare/vite-plugin':
+        specifier: ^2.0.0
+        version: 2.0.0(@types/node@26.6.11)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))(workerd@1.20261207.1)
+      cf:
+        specifier: ^1.0.0
+        version: 1.0.0(@types/node@26.6.11)
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vite:
+        specifier: ^7.3.8
+        version: 7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)
+
 packages:
 
   '@babel/code-frame@7.29.17':

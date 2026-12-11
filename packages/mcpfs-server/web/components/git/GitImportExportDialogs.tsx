@@ -3,7 +3,6 @@ import {
   DialogBackdrop,
   DialogClose,
   DialogContent,
-  DialogDescription,
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import { CheckIcon, CopyIcon, DownloadIcon, UploadIcon, XIcon } from "lucide-react";
@@ -15,20 +14,25 @@ import {
   type WorkspaceExportResponse,
   type WorkspaceImportResponse,
 } from "../../api";
+import { GitHubRepoPicker, type GitHubSelection } from "./GitHubRepoPicker";
+
+type ImportSourceTab = "github" | "url";
 
 interface WorkspaceImportDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly onImported: (result: WorkspaceImportResponse) => void;
   readonly onSignedOut: () => void;
+  readonly onImported: (result: WorkspaceImportResponse) => void;
 }
 
 export function WorkspaceImportDialog({
   open,
   onOpenChange,
-  onImported,
   onSignedOut,
+  onImported,
 }: WorkspaceImportDialogProps) {
+  const [tab, setTab] = useState<ImportSourceTab>("github");
+  const [ghSelection, setGhSelection] = useState<GitHubSelection | null>(null);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [branch, setBranch] = useState("");
@@ -39,33 +43,51 @@ export function WorkspaceImportDialog({
 
   useEffect(() => {
     if (!open) {
+      setError(null);
+      setSubmitting(false);
       setToken("");
       return;
     }
     setError(null);
   }, [open]);
 
-  async function handleSubmit(e: FormEvent) {
+  const handleGitHubSelect = (sel: GitHubSelection | null) => {
+    setGhSelection(sel);
+    if (sel) {
+      setName(sel.suggestedName);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!url.trim()) {
-      setError("Repository URL is required");
+    const targetUrl = tab === "github" ? (ghSelection?.fullName ?? "") : url.trim();
+    if (!targetUrl) {
+      setError(tab === "github" ? "Select a GitHub repository first" : "Enter a repository URL");
       return;
     }
+    const targetBranch = tab === "github" ? ghSelection?.branch : branch.trim() || undefined;
+    const targetSubpath = tab === "github" ? ghSelection?.subpath || undefined : subpath.trim() || undefined;
+
     setSubmitting(true);
     setError(null);
     try {
-      const res = await apiRequest<WorkspaceImportResponse>("POST", "/api/workspaces/import", {
-        url: url.trim(),
-        ...(name.trim() ? { name: name.trim() } : {}),
-        ...(branch.trim() ? { branch: branch.trim() } : {}),
-        ...(subpath.trim() ? { subpath: subpath.trim() } : {}),
-        ...(token.trim() ? { token: token.trim() } : {}),
-      });
+      const payload: Record<string, string> = { url: targetUrl };
+      if (name.trim()) payload.name = name.trim();
+      if (targetBranch) payload.branch = targetBranch;
+      if (targetSubpath) payload.subpath = targetSubpath;
+      if (tab === "url" && token.trim()) payload.token = token.trim();
+
+      const res = await apiRequest<WorkspaceImportResponse>(
+        "POST",
+        "/api/workspaces/import",
+        payload,
+      );
       setUrl("");
       setName("");
       setBranch("");
       setSubpath("");
       setToken("");
+      setGhSelection(null);
       onOpenChange(false);
       onImported(res);
     } catch (err) {
@@ -73,101 +95,131 @@ export function WorkspaceImportDialog({
         onSignedOut();
         return;
       }
-      setError(err instanceof Error ? err.message : "Failed to import repository");
+      setError(err instanceof Error ? err.message : "Failed to import workspace");
     } finally {
       setSubmitting(false);
     }
-  }
+  };
+
+  const canSubmit = tab === "github" ? Boolean(ghSelection) : Boolean(url.trim());
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogBackdrop className="dialog-backdrop" />
-      <DialogContent className="dialog-content">
+      <DialogContent className="dialog-content" style={{ maxWidth: 540 }}>
         <div className="dialog-header">
-          <div>
-            <DialogTitle className="dialog-title">Import workspace from Git</DialogTitle>
-            <DialogDescription className="sr-only">
-              Import a public or private Git repository into a new workspace
-            </DialogDescription>
-          </div>
+          <DialogTitle className="dialog-title">
+            <DownloadIcon size={16} aria-hidden="true" style={{ marginRight: 8, verticalAlign: -2 }} />
+            Import workspace
+          </DialogTitle>
           <DialogClose className="icon-btn" aria-label="Close">
             <XIcon size={16} aria-hidden="true" />
           </DialogClose>
         </div>
 
         <form className="form-stack" onSubmit={(e) => void handleSubmit(e)}>
-          <label className="field">
-            <span className="field-label">Repository URL</span>
-            <input
-              id="ws-import-url"
-              type="text"
-              className="field-input mono"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="owner/repo or https://github.com/owner/repo"
-              autoFocus
-              required
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-
-          <label className="field">
-            <span className="field-label">Workspace name</span>
-            <input
-              id="ws-import-name"
-              type="text"
-              className="field-input mono"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Optional (defaults to repo name)"
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            <label className="field">
-              <span className="field-label">Branch</span>
-              <input
-                id="ws-import-branch"
-                type="text"
-                className="field-input mono"
-                value={branch}
-                onChange={(e) => setBranch(e.target.value)}
-                placeholder="Default branch"
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </label>
-
-            <label className="field">
-              <span className="field-label">Subpath</span>
-              <input
-                id="ws-import-subpath"
-                type="text"
-                className="field-input mono"
-                value={subpath}
-                onChange={(e) => setSubpath(e.target.value)}
-                placeholder="Optional subdir"
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </label>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className={tab === "github" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+              onClick={() => setTab("github")}
+            >
+              GitHub
+            </button>
+            <button
+              type="button"
+              className={tab === "url" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+              onClick={() => setTab("url")}
+            >
+              Any Git URL
+            </button>
           </div>
 
-          <label className="field">
-            <span className="field-label">Access token (private repos)</span>
-            <input
-              id="ws-import-token"
-              type="password"
-              className="field-input mono"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder="Used once, never stored"
-              autoComplete="off"
+          {tab === "github" ? (
+            <GitHubRepoPicker
+              mode="workspace"
+              returnPath="/workspaces"
+              onSignedOut={onSignedOut}
+              onSelect={handleGitHubSelect}
             />
-          </label>
+          ) : (
+            <>
+              <label className="field">
+                <span className="field-label">Repository URL</span>
+                <input
+                  id="ws-import-url"
+                  type="text"
+                  className="field-input mono"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://gitlab.com/org/repo.git"
+                  autoFocus
+                  required
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+              </label>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <label className="field">
+                  <span className="field-label">Branch</span>
+                  <input
+                    id="ws-import-branch"
+                    type="text"
+                    className="field-input mono"
+                    value={branch}
+                    onChange={(e) => setBranch(e.target.value)}
+                    placeholder="Default branch"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Subpath</span>
+                  <input
+                    id="ws-import-subpath"
+                    type="text"
+                    className="field-input mono"
+                    value={subpath}
+                    onChange={(e) => setSubpath(e.target.value)}
+                    placeholder="Optional subdir"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+              </div>
+
+              <label className="field">
+                <span className="field-label">Access token (private repos)</span>
+                <input
+                  id="ws-import-token"
+                  type="password"
+                  className="field-input mono"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder="Used once, never stored"
+                  autoComplete="off"
+                />
+              </label>
+            </>
+          )}
+
+          {tab === "url" || ghSelection ? (
+            <label className="field">
+              <span className="field-label">Workspace name</span>
+              <input
+                id="ws-import-name"
+                type="text"
+                className="field-input mono"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="auth-migration"
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </label>
+          ) : null}
 
           {error ? (
             <div className="alert-banner alert-error" role="alert">
@@ -176,10 +228,11 @@ export function WorkspaceImportDialog({
           ) : null}
 
           <div className="dialog-actions">
-            <DialogClose className="btn-secondary">Cancel</DialogClose>
-            <button type="submit" className="btn-primary" disabled={submitting}>
-              <DownloadIcon size={14} aria-hidden="true" />
-              <span>{submitting ? "Importing…" : "Import workspace"}</span>
+            <DialogClose className="btn" disabled={submitting}>
+              Cancel
+            </DialogClose>
+            <button type="submit" className="btn btn-primary" disabled={submitting || !canSubmit}>
+              {submitting ? "Importing…" : "Import workspace"}
             </button>
           </div>
         </form>
@@ -216,59 +269,59 @@ export function WorkspaceExportDialog({
       setData(null);
       setError(null);
       setCopied(false);
+      setAccess("read");
       return;
     }
     let cancelled = false;
-    async function mint() {
-      setLoading(true);
-      setError(null);
-      setCopied(false);
-      try {
-        const res = await apiRequest<WorkspaceExportResponse>(
-          "POST",
-          `/api/workspaces/${encodeURIComponent(workspace ?? "")}/export`,
-          { access, ttlSeconds: 3600 },
-        );
+    setLoading(true);
+    setError(null);
+    setCopied(false);
+    void apiRequest<WorkspaceExportResponse>(
+      "POST",
+      `/api/workspaces/${encodeURIComponent(workspace)}/export`,
+      { access, ttlSeconds: 3600 },
+    )
+      .then((res) => {
         if (!cancelled) setData(res);
-      } catch (err) {
+      })
+      .catch((err) => {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 401) {
           onSignedOut();
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to mint clone token");
-      } finally {
+      })
+      .finally(() => {
         if (!cancelled) setLoading(false);
-      }
-    }
-    void mint();
+      });
+
     return () => {
       cancelled = true;
     };
   }, [workspace, access, onSignedOut]);
 
-  async function handleCopyCommand() {
-    if (!data) return;
+  const handleCopy = async () => {
+    if (!data?.cloneCommand) return;
     try {
       await navigator.clipboard.writeText(data.cloneCommand);
       setCopied(true);
-      onNotify("Copied git clone command");
+      onNotify("Clone command copied");
+      window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      onNotify("Copy failed");
+      setError("Clipboard unavailable — select and copy the command manually");
     }
-  }
+  };
 
   return (
-    <Dialog open={workspace !== null} onOpenChange={(next) => (!next ? onClose() : undefined)}>
+    <Dialog open={workspace !== null} onOpenChange={(next) => !next && onClose()}>
       <DialogBackdrop className="dialog-backdrop" />
-      <DialogContent className="dialog-content">
+      <DialogContent className="dialog-content" style={{ maxWidth: 520 }}>
         <div className="dialog-header">
-          <div>
-            <DialogTitle className="dialog-title">Export {workspace ?? "workspace"}</DialogTitle>
-            <DialogDescription className="sr-only">
-              Mint a temporary Git clone command for this workspace
-            </DialogDescription>
-          </div>
+          <DialogTitle className="dialog-title">
+            <UploadIcon size={16} aria-hidden="true" style={{ marginRight: 8, verticalAlign: -2 }} />
+            Export {workspace ?? ""}
+          </DialogTitle>
           <DialogClose className="icon-btn" aria-label="Close">
             <XIcon size={16} aria-hidden="true" />
           </DialogClose>
@@ -280,7 +333,7 @@ export function WorkspaceExportDialog({
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 type="button"
-                className={access === "read" ? "btn-primary" : "btn-secondary"}
+                className={access === "read" ? "btn btn-primary btn-sm" : "btn btn-sm"}
                 disabled={loading}
                 onClick={() => setAccess("read")}
               >
@@ -288,7 +341,7 @@ export function WorkspaceExportDialog({
               </button>
               <button
                 type="button"
-                className={access === "write" ? "btn-primary" : "btn-secondary"}
+                className={access === "write" ? "btn btn-primary btn-sm" : "btn btn-sm"}
                 disabled={loading}
                 onClick={() => setAccess("write")}
               >
@@ -316,22 +369,16 @@ export function WorkspaceExportDialog({
             />
           </label>
 
-          {data ? (
-            <div className="muted-sm mono">
-              Expires {new Date(data.expiresAt).toLocaleTimeString()} · {data.access}
-            </div>
-          ) : null}
-
           <div className="dialog-actions">
-            <DialogClose className="btn-secondary">Close</DialogClose>
+            <DialogClose className="btn">Close</DialogClose>
             <button
               type="button"
-              className="btn-primary"
+              className="btn btn-primary"
               disabled={loading || !data}
-              onClick={() => void handleCopyCommand()}
+              onClick={() => void handleCopy()}
             >
               {copied ? <CheckIcon size={14} aria-hidden="true" /> : <CopyIcon size={14} aria-hidden="true" />}
-              <span>{copied ? "Copied" : "Copy clone command"}</span>
+              <span>{copied ? "Copied" : "Copy git clone"}</span>
             </button>
           </div>
         </div>
@@ -343,16 +390,18 @@ export function WorkspaceExportDialog({
 interface SkillImportDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly onImported: (result: SkillImportResponse) => void;
   readonly onSignedOut: () => void;
+  readonly onImported: (result: SkillImportResponse) => void;
 }
 
 export function SkillImportDialog({
   open,
   onOpenChange,
-  onImported,
   onSignedOut,
+  onImported,
 }: SkillImportDialogProps) {
+  const [tab, setTab] = useState<ImportSourceTab>("github");
+  const [ghSelection, setGhSelection] = useState<GitHubSelection | null>(null);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [branch, setBranch] = useState("");
@@ -363,33 +412,47 @@ export function SkillImportDialog({
 
   useEffect(() => {
     if (!open) {
+      setError(null);
+      setSubmitting(false);
       setToken("");
       return;
     }
     setError(null);
   }, [open]);
 
-  async function handleSubmit(e: FormEvent) {
+  const handleGitHubSelect = (sel: GitHubSelection | null) => {
+    setGhSelection(sel);
+    if (sel) {
+      setName(sel.suggestedName);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!url.trim()) {
-      setError("Git URL or SKILL.md URL is required");
+    const targetUrl = tab === "github" ? (ghSelection?.fullName ?? "") : url.trim();
+    if (!targetUrl) {
+      setError(tab === "github" ? "Select a GitHub repository first" : "Enter a GitHub or SKILL.md URL");
       return;
     }
+    const targetBranch = tab === "github" ? ghSelection?.branch : branch.trim() || undefined;
+    const targetSubpath = tab === "github" ? ghSelection?.subpath || undefined : subpath.trim() || undefined;
+
     setSubmitting(true);
     setError(null);
     try {
-      const res = await apiRequest<SkillImportResponse>("POST", "/api/skills/import", {
-        url: url.trim(),
-        ...(name.trim() ? { name: name.trim() } : {}),
-        ...(branch.trim() ? { branch: branch.trim() } : {}),
-        ...(subpath.trim() ? { subpath: subpath.trim() } : {}),
-        ...(token.trim() ? { token: token.trim() } : {}),
-      });
+      const payload: Record<string, string> = { url: targetUrl };
+      if (name.trim()) payload.name = name.trim();
+      if (targetBranch) payload.branch = targetBranch;
+      if (targetSubpath) payload.subpath = targetSubpath;
+      if (tab === "url" && token.trim()) payload.token = token.trim();
+
+      const res = await apiRequest<SkillImportResponse>("POST", "/api/skills/import", payload);
       setUrl("");
       setName("");
       setBranch("");
       setSubpath("");
       setToken("");
+      setGhSelection(null);
       onOpenChange(false);
       onImported(res);
     } catch (err) {
@@ -401,97 +464,127 @@ export function SkillImportDialog({
     } finally {
       setSubmitting(false);
     }
-  }
+  };
+
+  const canSubmit = tab === "github" ? Boolean(ghSelection) : Boolean(url.trim());
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogBackdrop className="dialog-backdrop" />
-      <DialogContent className="dialog-content">
+      <DialogContent className="dialog-content" style={{ maxWidth: 540 }}>
         <div className="dialog-header">
-          <div>
-            <DialogTitle className="dialog-title">Import skill from Git</DialogTitle>
-            <DialogDescription className="sr-only">
-              Import a SKILL.md folder from GitHub or a Git URL
-            </DialogDescription>
-          </div>
+          <DialogTitle className="dialog-title">
+            <DownloadIcon size={16} aria-hidden="true" style={{ marginRight: 8, verticalAlign: -2 }} />
+            Import skill
+          </DialogTitle>
           <DialogClose className="icon-btn" aria-label="Close">
             <XIcon size={16} aria-hidden="true" />
           </DialogClose>
         </div>
 
         <form className="form-stack" onSubmit={(e) => void handleSubmit(e)}>
-          <label className="field">
-            <span className="field-label">GitHub URL or SKILL.md URL</span>
-            <input
-              id="skill-import-url"
-              type="text"
-              className="field-input mono"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="github.com/owner/repo/tree/main/skills/my-skill"
-              autoFocus
-              required
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-
-          <label className="field">
-            <span className="field-label">Skill name</span>
-            <input
-              id="skill-import-name"
-              type="text"
-              className="field-input mono"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Optional (defaults to folder name)"
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            <label className="field">
-              <span className="field-label">Branch</span>
-              <input
-                id="skill-import-branch"
-                type="text"
-                className="field-input mono"
-                value={branch}
-                onChange={(e) => setBranch(e.target.value)}
-                placeholder="Default branch"
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </label>
-
-            <label className="field">
-              <span className="field-label">Subpath</span>
-              <input
-                id="skill-import-subpath"
-                type="text"
-                className="field-input mono"
-                value={subpath}
-                onChange={(e) => setSubpath(e.target.value)}
-                placeholder="Optional subdir"
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </label>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className={tab === "github" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+              onClick={() => setTab("github")}
+            >
+              GitHub
+            </button>
+            <button
+              type="button"
+              className={tab === "url" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+              onClick={() => setTab("url")}
+            >
+              Any Git / SKILL.md URL
+            </button>
           </div>
 
-          <label className="field">
-            <span className="field-label">Access token (private repos)</span>
-            <input
-              id="skill-import-token"
-              type="password"
-              className="field-input mono"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder="Used once, never stored"
-              autoComplete="off"
+          {tab === "github" ? (
+            <GitHubRepoPicker
+              mode="skill"
+              returnPath="/skills"
+              onSignedOut={onSignedOut}
+              onSelect={handleGitHubSelect}
             />
-          </label>
+          ) : (
+            <>
+              <label className="field">
+                <span className="field-label">Git URL or raw SKILL.md URL</span>
+                <input
+                  id="skill-import-url"
+                  type="text"
+                  className="field-input mono"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://raw.githubusercontent.com/owner/repo/main/SKILL.md"
+                  autoFocus
+                  required
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+              </label>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <label className="field">
+                  <span className="field-label">Branch</span>
+                  <input
+                    id="skill-import-branch"
+                    type="text"
+                    className="field-input mono"
+                    value={branch}
+                    onChange={(e) => setBranch(e.target.value)}
+                    placeholder="Default branch"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Subpath</span>
+                  <input
+                    id="skill-import-subpath"
+                    type="text"
+                    className="field-input mono"
+                    value={subpath}
+                    onChange={(e) => setSubpath(e.target.value)}
+                    placeholder="Optional subdir"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+              </div>
+
+              <label className="field">
+                <span className="field-label">Access token (private repos)</span>
+                <input
+                  id="skill-import-token"
+                  type="password"
+                  className="field-input mono"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder="Used once, never stored"
+                  autoComplete="off"
+                />
+              </label>
+            </>
+          )}
+
+          {tab === "url" || ghSelection ? (
+            <label className="field">
+              <span className="field-label">Skill name</span>
+              <input
+                id="skill-import-name"
+                type="text"
+                className="field-input mono"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="release-checklist"
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </label>
+          ) : null}
 
           {error ? (
             <div className="alert-banner alert-error" role="alert">
@@ -500,10 +593,11 @@ export function SkillImportDialog({
           ) : null}
 
           <div className="dialog-actions">
-            <DialogClose className="btn-secondary">Cancel</DialogClose>
-            <button type="submit" className="btn-primary" disabled={submitting}>
-              <UploadIcon size={14} aria-hidden="true" />
-              <span>{submitting ? "Importing…" : "Import skill"}</span>
+            <DialogClose className="btn" disabled={submitting}>
+              Cancel
+            </DialogClose>
+            <button type="submit" className="btn btn-primary" disabled={submitting || !canSubmit}>
+              {submitting ? "Importing…" : "Import skill"}
             </button>
           </div>
         </form>

@@ -14,6 +14,13 @@ import {
   parseWorkspaceImportInput,
   parseWorkspaceName,
 } from "../types.js";
+import {
+  buildGitHubOAuthStateCookie,
+  buildGitHubRedirectLocation,
+  clearGitHubOAuthStateCookie,
+  resolveGitHubCallbackUrl,
+  verifyGitHubOAuthCallbackState,
+} from "../account/git/github-http.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
@@ -428,6 +435,168 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
             op: "delete",
             path: relPath,
             ...(message ? { message } : {}),
+          },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/github/status", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    return Response.json(
+      unwrapDoResult(await auth.stub.repoFiles(auth.userId, { scope: "github", op: "status" }, url.origin)),
+    );
+  });
+
+  app.post("/api/github/oauth/start", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    let returnTo = "/workspaces";
+    try {
+      const raw = await readJsonBody(c.req.raw);
+      if (raw && typeof raw === "object" && "returnTo" in raw && typeof raw.returnTo === "string") {
+        returnTo = raw.returnTo;
+      }
+    } catch {
+      // Optional JSON body
+    }
+    const publicDomain = c.get("authEnv").MCPFS_PUBLIC_DOMAIN;
+    const callbackUrl = resolveGitHubCallbackUrl(url, publicDomain);
+    const started = unwrapDoResult(
+      await auth.stub.repoFiles(
+        auth.userId,
+        {
+          scope: "github",
+          op: "oauthStart",
+          returnTo,
+          origin: url.origin,
+          callbackUrl,
+        },
+        url.origin,
+      ),
+    );
+    if (!("authorizeUrl" in started) || !("state" in started)) {
+      throw new HttpError(500, "Unexpected GitHub OAuth start response");
+    }
+    return new Response(JSON.stringify({ authorizeUrl: started.authorizeUrl }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Set-Cookie": buildGitHubOAuthStateCookie(started.state, url, publicDomain),
+      },
+    });
+  });
+
+  app.get("/api/github/callback", async (c) => {
+    const url = c.get("reqUrl");
+    const publicDomain = c.get("authEnv").MCPFS_PUBLIC_DOMAIN;
+    const clearCookie = clearGitHubOAuthStateCookie(url, publicDomain);
+    const ghError = url.searchParams.get("error");
+    const state = url.searchParams.get("state")?.trim() ?? "";
+    const code = url.searchParams.get("code")?.trim() ?? "";
+
+    if (ghError) {
+      const desc = url.searchParams.get("error_description") ?? ghError;
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: buildGitHubRedirectLocation({
+            returnOrigin: url.origin,
+            returnTo: "/workspaces",
+            status: "error",
+            detail: desc,
+          }),
+          "Cache-Control": "no-store",
+          "Set-Cookie": clearCookie,
+        },
+      });
+    }
+
+    const { userId } = verifyGitHubOAuthCallbackState(c.req.raw, state);
+    if (!code) {
+      throw new HttpError(400, "Missing GitHub OAuth code", undefined, "missing_code");
+    }
+    const stub = c.get("resolveAccountStub")(userId);
+    const callbackUrl = resolveGitHubCallbackUrl(url, publicDomain);
+    const completed = unwrapDoResult(
+      await stub.repoFiles(
+        userId,
+        { scope: "github", op: "oauthComplete", state, code, callbackUrl },
+        url.origin,
+      ),
+    );
+    if (!("returnOrigin" in completed) || !("returnTo" in completed)) {
+      throw new HttpError(500, "Unexpected GitHub OAuth complete response");
+    }
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: buildGitHubRedirectLocation({
+          returnOrigin: completed.returnOrigin,
+          returnTo: completed.returnTo,
+          status: "connected",
+        }),
+        "Cache-Control": "no-store",
+        "Set-Cookie": clearCookie,
+      },
+    });
+  });
+
+  app.delete("/api/github/connection", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    return Response.json(
+      unwrapDoResult(await auth.stub.repoFiles(auth.userId, { scope: "github", op: "disconnect" }, url.origin)),
+    );
+  });
+
+  app.get("/api/github/repos", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const query = url.searchParams.get("q")?.trim() || undefined;
+    const rawPage = url.searchParams.get("page");
+    const page = rawPage ? Number.parseInt(rawPage, 10) : undefined;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "github",
+            op: "listRepos",
+            ...(query ? { query } : {}),
+            ...(page && Number.isFinite(page) ? { page } : {}),
+          },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/github/inspect", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const repo = url.searchParams.get("repo")?.trim() ?? "";
+    if (!repo) {
+      throw new HttpError(400, "Missing required query param 'repo'", undefined, "invalid_repo");
+    }
+    const branch = url.searchParams.get("branch")?.trim() || undefined;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "github",
+            op: "inspectRepo",
+            repo,
+            ...(branch ? { branch } : {}),
           },
           url.origin,
         ),

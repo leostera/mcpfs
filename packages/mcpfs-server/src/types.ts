@@ -23,6 +23,9 @@ export interface McpfsDurableEnv {
   readonly MCPFS_ENABLE_FIXTURE?: string;
   readonly CF_ACCESS_TEAM_DOMAIN?: string;
   readonly CF_ACCESS_AUD?: string;
+  readonly GITHUB_CLIENT_ID?: string;
+  readonly GITHUB_CLIENT_SECRET?: string;
+  readonly GITHUB_OAUTH_REDIRECT_URI?: string;
 }
 
 export interface ConnectorCustomToolInput {
@@ -917,6 +920,69 @@ export interface SkillImportResult {
   readonly files: readonly string[];
 }
 
+export interface GitHubConnectionStatus {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly login?: string;
+  readonly name?: string;
+  readonly avatarUrl?: string;
+  readonly scope?: string;
+  readonly connectedAt?: string;
+}
+
+export interface GitHubOAuthStartResult {
+  readonly authorizeUrl: string;
+  readonly state: string;
+}
+
+export interface GitHubOAuthCompleteResult {
+  readonly login: string;
+  readonly returnOrigin: string;
+  readonly returnTo: string;
+}
+
+export interface GitHubDisconnectResult {
+  readonly disconnected: true;
+}
+
+export interface GitHubRepoSummary {
+  readonly fullName: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string;
+  readonly updatedAt: string;
+  readonly htmlUrl: string;
+}
+
+export interface GitHubReposListResult {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly login?: string;
+  readonly repos: readonly GitHubRepoSummary[];
+}
+
+export interface GitHubDiscoveredSkill {
+  readonly name: string;
+  readonly subpath: string;
+  readonly skillMdPath: string;
+}
+
+export interface GitHubRepoInspectResult {
+  readonly fullName: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string;
+  readonly branch: string;
+  readonly branches: readonly string[];
+  readonly directories: readonly string[];
+  readonly skills: readonly GitHubDiscoveredSkill[];
+  readonly truncated: boolean;
+}
+
 export type RepoFileAction =
   | { readonly scope: "skills"; readonly op: "list" }
   | {
@@ -977,6 +1043,29 @@ export type RepoFileAction =
       readonly workspace: string;
       readonly op: "import";
       readonly input: WorkspaceImportInput;
+    }
+  | { readonly scope: "github"; readonly op: "status" }
+  | {
+      readonly scope: "github";
+      readonly op: "oauthStart";
+      readonly returnTo: string;
+      readonly origin: string;
+      readonly callbackUrl: string;
+    }
+  | {
+      readonly scope: "github";
+      readonly op: "oauthComplete";
+      readonly state: string;
+      readonly code: string;
+      readonly callbackUrl: string;
+    }
+  | { readonly scope: "github"; readonly op: "disconnect" }
+  | { readonly scope: "github"; readonly op: "listRepos"; readonly query?: string; readonly page?: number }
+  | {
+      readonly scope: "github";
+      readonly op: "inspectRepo";
+      readonly repo: string;
+      readonly branch?: string;
     };
 
 export type RepoFileActionResult =
@@ -988,7 +1077,13 @@ export type RepoFileActionResult =
   | RepoFileDeleteResult
   | WorkspaceExportResult
   | WorkspaceImportResult
-  | SkillImportResult;
+  | SkillImportResult
+  | GitHubConnectionStatus
+  | GitHubOAuthStartResult
+  | GitHubOAuthCompleteResult
+  | GitHubDisconnectResult
+  | GitHubReposListResult
+  | GitHubRepoInspectResult;
 
 const WorkspaceExportBodySchema = z.object({
   access: z.enum(["read", "write"]).optional(),

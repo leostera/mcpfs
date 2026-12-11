@@ -252,6 +252,54 @@ export interface SkillImportResponse {
   readonly files: readonly string[];
 }
 
+export interface GitHubConnectionStatusResponse {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly login?: string;
+  readonly name?: string;
+  readonly avatarUrl?: string;
+  readonly scope?: string;
+  readonly connectedAt?: string;
+}
+
+export interface GitHubRepoSummary {
+  readonly fullName: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string;
+  readonly updatedAt: string;
+  readonly htmlUrl: string;
+}
+
+export interface GitHubReposListResponse {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly login?: string;
+  readonly repos: readonly GitHubRepoSummary[];
+}
+
+export interface GitHubDiscoveredSkill {
+  readonly name: string;
+  readonly subpath: string;
+  readonly skillMdPath: string;
+}
+
+export interface GitHubRepoInspectResponse {
+  readonly fullName: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string;
+  readonly branch: string;
+  readonly branches: readonly string[];
+  readonly directories: readonly string[];
+  readonly skills: readonly GitHubDiscoveredSkill[];
+  readonly truncated: boolean;
+}
+
 export interface WorkspaceTreeResponse {
   readonly workspace: string;
   readonly repo: string;

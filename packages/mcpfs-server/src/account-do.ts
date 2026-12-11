@@ -1586,7 +1586,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     action: RepoFileAction,
     selfOrigin: string,
   ): Promise<DoResult<RepoFileActionResult>> {
-    const repoLockKey = action.scope === "skills" ? "skills" : `ws:${action.workspace}`;
+    const repoLockKey =
+      action.scope === "skills"
+        ? "skills"
+        : action.scope === "github"
+          ? "github"
+          : `ws:${action.workspace}`;
     const res = await captureDoResult(() =>
       executeAccountRepoFileAction({
         storage: this.ctx.storage,

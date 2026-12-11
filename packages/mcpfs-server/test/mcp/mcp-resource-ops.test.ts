@@ -179,6 +179,9 @@ function makeStatefulStub(
     ensureWorkspace: unimplemented,
     deleteWorkspace: unimplemented,
     repoFiles: async (_userId, action) => {
+      if (action.scope === "github") {
+        return { ok: false, status: 501, error: "unused" };
+      }
       try {
         const filesMap =
           action.scope === "skills" ? skills : workspaces.get(action.workspace);

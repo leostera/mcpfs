@@ -247,7 +247,7 @@ function makeRepoBackedStub(token: string, fixture: InMemoryRepoFixture): Accoun
               },
             };
           }
-        } else {
+        } else if (action.scope === "workspace") {
           const ws = fixture.workspaces.get(action.workspace);
           if (!ws) {
             return {

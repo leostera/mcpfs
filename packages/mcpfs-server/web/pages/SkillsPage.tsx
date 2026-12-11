@@ -247,6 +247,24 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   const historySeqRef = useRef(0);
 
   const commits = fileCommits;
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ghStatus = params.get("github");
+    const ghError = params.get("github_error");
+    if (!ghStatus && !ghError) return;
+    params.delete("github");
+    params.delete("github_error");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", nextUrl);
+    if (ghStatus === "connected") {
+      setImportSkillOpen(true);
+      onNotify("GitHub connected");
+    } else if (ghError) {
+      setEditorError({ message: ghError });
+    }
+  }, [onNotify]);
+
   const latestFileCommitOid = commits[0]?.oid ?? null;
   const viewingCommit = useMemo<RepoCommitEntry | null>(() => {
     if (!selectedCommitOid) return null;

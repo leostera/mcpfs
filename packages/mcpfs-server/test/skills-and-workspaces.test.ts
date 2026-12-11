@@ -138,6 +138,9 @@ function makeInMemoryFilesAccountStub(options?: {
       return { ok: true, value: { deleted: true } };
     },
     repoFiles: async (_userId, action) => {
+      if (action.scope === "github") {
+        return { ok: false, status: 501, error: "unused" };
+      }
       try {
         const filesMap =
           action.scope === "skills" ? skillFiles : workspaces.get(action.workspace);

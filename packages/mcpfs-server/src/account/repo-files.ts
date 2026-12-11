@@ -18,6 +18,15 @@ import {
   type RepoSummaryRecord,
 } from "../projection/artifacts-cache.js";
 import {
+  completeGitHubOAuth,
+  disconnectGitHub,
+  getGitHubConnectionStatus,
+  inspectGitHubRepo,
+  listConnectedGitHubRepos,
+  readConnectedGitHubAccessToken,
+  startGitHubOAuth,
+} from "./git/github.js";
+import {
   exportWorkspaceRepo,
   importSkillFromGit,
   importWorkspaceFromGit,
@@ -29,6 +38,7 @@ import {
   isRecord,
   normalizeRepoRelativePath,
   parseWorkspaceName,
+  type McpfsDurableEnv,
   type RepoCommitEntry,
   type RepoDeletePrecondition,
   type RepoFileAction,
@@ -1348,9 +1358,23 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+function isLikelyGitHubImportUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return trimmed.includes("/") && !trimmed.includes("://");
+  }
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host === "github.com" || host === "www.github.com" || host === "raw.githubusercontent.com";
+  } catch {
+    return false;
+  }
+}
+
 export async function executeAccountRepoFileAction(params: {
   readonly storage: CoreReposStorageLike;
-  readonly env: { readonly ARTIFACTS: Artifacts; readonly MCPFS_MASTER_KEY?: string };
+  readonly env: McpfsDurableEnv;
   readonly repoInitLock: AsyncMutex;
   readonly repoWriteLock: AsyncMutex;
   readonly userId: string;
@@ -1360,21 +1384,83 @@ export async function executeAccountRepoFileAction(params: {
 }): Promise<RepoFileActionResult> {
   const { storage, env, repoInitLock, repoWriteLock, userId, action, selfOrigin, cache } = params;
 
+  if (action.scope === "github") {
+    if (action.op === "status") {
+      return getGitHubConnectionStatus({ storage, env });
+    }
+    if (action.op === "oauthStart") {
+      return startGitHubOAuth({
+        storage,
+        env,
+        userId,
+        returnTo: action.returnTo,
+        origin: action.origin,
+        callbackUrl: action.callbackUrl,
+      });
+    }
+    if (action.op === "oauthComplete") {
+      return completeGitHubOAuth({
+        storage,
+        env,
+        userId,
+        selfOrigin,
+        state: action.state,
+        code: action.code,
+        callbackUrl: action.callbackUrl,
+      });
+    }
+    if (action.op === "disconnect") {
+      return disconnectGitHub({ storage });
+    }
+    if (action.op === "listRepos") {
+      return listConnectedGitHubRepos({
+        storage,
+        env,
+        userId,
+        selfOrigin,
+        ...(action.query !== undefined ? { query: action.query } : {}),
+        ...(action.page !== undefined ? { page: action.page } : {}),
+      });
+    }
+    return inspectGitHubRepo({
+      storage,
+      env,
+      userId,
+      selfOrigin,
+      repo: action.repo,
+      ...(action.branch !== undefined ? { branch: action.branch } : {}),
+    });
+  }
+
   // Handle Git import actions before workspace-existence lookup (imported workspace is brand new).
   if (action.op === "import") {
+    const connectedGitHubToken = await readConnectedGitHubAccessToken({
+      storage,
+      env,
+      userId,
+      selfOrigin,
+    }).catch(() => null);
+    const effectiveToken =
+      action.input.token ??
+      (connectedGitHubToken && isLikelyGitHubImportUrl(action.input.url)
+        ? connectedGitHubToken
+        : undefined);
+    const effectiveInput = effectiveToken ? { ...action.input, token: effectiveToken } : action.input;
     const gitDeps = {
       ensureAccountMeta: () => ensureAccountMetaRow(storage.sql, userId),
       ensureCoreRepos: () =>
         ensureAccountCoreRepos(storage, env, repoInitLock, userId, ensureAccountMetaRow),
-      collectSecretPatterns: () =>
-        collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin),
+      collectSecretPatterns: async () => {
+        const stored = await collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin);
+        return connectedGitHubToken ? [...stored, connectedGitHubToken] : stored;
+      },
       assertNoSecrets: assertNoSecretsInRepoContent,
     };
     if (action.scope === "skills") {
       return importSkillFromGit({
         env,
         repoWriteLock,
-        input: action.input,
+        input: effectiveInput,
         deps: gitDeps,
         ...(cache ? { cache } : {}),
       });
@@ -1384,7 +1470,7 @@ export async function executeAccountRepoFileAction(params: {
       env,
       repoWriteLock,
       userId,
-      input: action.input,
+      input: effectiveInput,
       deps: gitDeps,
       ...(cache ? { cache } : {}),
     });

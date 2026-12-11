@@ -16,6 +16,8 @@ minimumReleaseAgeExclude:
   - '@cloudflare/runtime-types@1.0.0'
   - '@cloudflare/vite-plugin@2.0.0'
   - cf@1.0.0
+  - spock-cli@0.15.0
+  - vitest-spock@0.15.0
 allowBuilds:
   esbuild: true
   workerd: true

@@ -122,6 +122,24 @@ export function WorkspacesPage({
   }, [loadWorkspaces]);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ghStatus = params.get("github");
+    const ghError = params.get("github_error");
+    if (!ghStatus && !ghError) return;
+    params.delete("github");
+    params.delete("github_error");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", nextUrl);
+    if (ghStatus === "connected") {
+      setImportOpen(true);
+      onNotify("GitHub connected");
+    } else if (ghError) {
+      setError(ghError);
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target;

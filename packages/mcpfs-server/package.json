@@ -34,7 +34,6 @@
     "build:web": "vite build --config vite.web.config.ts",
     "build:pkg": "tsc -b --force tsconfig.build.json && vite build --config vite.web.config.ts",
     "types": "cf workers types",
-    "deploy": "cf deploy",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run"
   },

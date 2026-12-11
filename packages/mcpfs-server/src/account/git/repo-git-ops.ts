@@ -248,6 +248,7 @@ export async function importWorkspaceFromGit(params: {
     let finalCommit = seeded.commit;
     let finalRemote = seeded.remote;
     if (!seeded.created) {
+      assertNoSecretsInProjectedFiles(projected, accountSecrets);
       const pushed = await pushProjectionToArtifacts({
         artifacts: params.env.ARTIFACTS,
         repoName,

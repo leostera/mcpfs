@@ -9,7 +9,7 @@
     "build:packages": "pnpm --dir packages/mcpfs-server types && pnpm --dir packages/mcpfs-server exec tsc -b --force ../../tsconfig.build.json",
     "publish:npm": "bun scripts/publish-npm.ts",
     "types": "pnpm --dir packages/mcpfs-server types",
-    "deploy": "pnpm --dir packages/mcpfs-server deploy",
+    "deploy": "pnpm --dir packages/mcpfs-server build:pkg && pnpm --dir sites/mcpfs.xyz deploy",
     "typecheck": "pnpm --dir packages/mcpfs-server typecheck",
     "test": "pnpm --dir packages/mcpfs-server test",
     "spock:check": "spock check specs",
