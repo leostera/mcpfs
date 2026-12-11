@@ -16,7 +16,7 @@ import {
 import {
   emptyAnalyticsDashboard,
   fetchAnalyticsDashboard,
-  runAnalyticsEngineSql,
+  runAnalyticsSqlBinding,
   validateReadOnlyAnalyticsSql,
 } from "../src/analytics.ts";
 import { createAdminApp } from "../src/app.ts";
@@ -191,53 +191,55 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
 }
 
 describe("validateReadOnlyAnalyticsSql", () => {
-  test("accepts SELECT from mcpfs_events and normalizes LIMIT + FORMAT JSON", () => {
-    const res = validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE timestamp >= NOW() - INTERVAL '1' DAY;");
+  test("accepts mcpfs_events or FQN, rewrites to events.analyticsEngine.mcpfs_events, and strips FORMAT", () => {
+    const res = validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE timestamp >= NOW() - INTERVAL '1' DAY FORMAT JSON;");
     expect(res.ok).toBe(true);
     if (res.ok) {
+      expect(res.sql).toContain("FROM events.analyticsEngine.mcpfs_events");
       expect(res.sql).toContain("LIMIT 200");
-      expect(res.sql).toEndWith("FORMAT JSON");
+      expect(res.sql).not.toContain("FORMAT JSON");
     }
   });
 
-  test("rejects writes, comments, multi-statement, and foreign datasets", () => {
+  test("rejects writes, comments, multi-statement, tenancy predicates, and foreign datasets", () => {
     expect(validateReadOnlyAnalyticsSql("DELETE FROM mcpfs_events").ok).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT * FROM other_dataset").ok).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT 1 FROM mcpfs_events; DROP TABLE x").ok).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events -- comment").ok).toBe(false);
+    expect(validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE accountTag = 'abc'").ok).toBe(false);
     expect(validateReadOnlyAnalyticsSql("SELECT 1").ok).toBe(false);
   });
 });
 
-describe("Analytics Engine HTTP runner", () => {
-  test("executes validated SQL and parses meta + rows", async () => {
-    const mockFetch: typeof fetch = async (_input, init) => {
-      expect(String(init?.body ?? "")).toContain("FORMAT JSON");
-      return new Response(
-        JSON.stringify({
-          meta: [{ name: "event", type: "String" }, { name: "total", type: "Float64" }],
+describe("Analytics SQL binding runner", () => {
+  test("executes validated SQL via ANALYTICS_SQL binding without API tokens", async () => {
+    const seenQueries: string[] = [];
+    const mockBinding = {
+      async query(req: { readonly query: string }) {
+        seenQueries.push(req.query);
+        return {
           data: [{ event: "account_created", total: 7 }],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+          rows: 1,
+          statistics: { elapsed_ms: 9, rows_read: 42, bytes_read: 1024 },
+        };
+      },
     };
-    const res = await runAnalyticsEngineSql({
-      accountId: "acct-1",
-      apiToken: "tok-1",
-      sql: "SELECT blob1 AS event, COUNT() AS total FROM mcpfs_events GROUP BY event",
-      fetchFn: mockFetch,
+    const res = await runAnalyticsSqlBinding({
+      binding: mockBinding,
+      sql: "SELECT blob1 AS event, SUM(double1) AS total FROM mcpfs_events WHERE timestamp >= NOW() - INTERVAL '1' DAY GROUP BY event",
     });
+    expect(seenQueries[0]).toContain("FROM events.analyticsEngine.mcpfs_events");
     expect(res.columns).toEqual(["event", "total"]);
     expect(res.rows).toEqual([{ event: "account_created", total: 7 }]);
+    expect(res.durationMs).toBe(9);
 
     const dash = await fetchAnalyticsDashboard({
       window: "7d",
-      accountId: "acct-1",
-      apiToken: "tok-1",
-      fetchFn: mockFetch,
+      binding: mockBinding,
     });
     expect(dash.configured).toBe(true);
     expect(dash.summary.length).toBe(1);
+    expect(seenQueries.length).toBe(8);
   });
 });
 

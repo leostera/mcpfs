@@ -1,9 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  DEFAULT_ACCOUNT_ID,
   emptyAnalyticsDashboard,
   fetchAnalyticsDashboard,
-  runAnalyticsEngineSql,
+  runAnalyticsSqlBinding,
 } from "./analytics.ts";
 import {
   deleteSavedQueryInSql,
@@ -30,7 +29,7 @@ import type {
 
 /**
  * SQLite-backed Admin Durable Object for admin.mcpfs.xyz.
- * Holds admin OTP + sessions, caches Analytics Engine query batches, and persists saved SQL queries.
+ * Holds admin OTP + sessions, caches Analytics SQL query batches, and persists saved SQL queries.
  */
 export class Admin extends DurableObject<AdminWorkerEnv> {
   constructor(ctx: DurableObjectState, env: AdminWorkerEnv) {
@@ -61,12 +60,11 @@ export class Admin extends DurableObject<AdminWorkerEnv> {
     window: TimeWindow,
     opts?: { readonly forceRefresh?: boolean },
   ): Promise<AnalyticsDashboard> {
-    const apiToken = this.env.CF_ANALYTICS_API_TOKEN?.trim() ?? "";
-    if (!apiToken) {
+    if (!this.env.ANALYTICS_SQL) {
       return emptyAnalyticsDashboard(
         window,
         false,
-        "CF_ANALYTICS_API_TOKEN is not configured (set a read-only Account Analytics token).",
+        "ANALYTICS_SQL binding is not attached to this worker.",
       );
     }
 
@@ -75,38 +73,31 @@ export class Admin extends DurableObject<AdminWorkerEnv> {
       if (cached) return cached;
     }
 
-    const accountId = this.env.CF_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
     try {
       const fresh = await fetchAnalyticsDashboard({
         window,
-        accountId,
-        apiToken,
-        ...(this.env.CF_API_BASE ? { apiBase: this.env.CF_API_BASE } : {}),
+        binding: this.env.ANALYTICS_SQL,
       });
       writeCachedDashboardInSql(this.ctx.storage.sql, fresh);
       return fresh;
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to query Analytics Engine";
+      const message = err instanceof Error ? err.message : "Failed to query Analytics SQL";
       return emptyAnalyticsDashboard(window, true, message);
     }
   }
 
   async runSql(sql: string): Promise<DoResult<SqlQueryResult>> {
-    const apiToken = this.env.CF_ANALYTICS_API_TOKEN?.trim() ?? "";
-    if (!apiToken) {
+    if (!this.env.ANALYTICS_SQL) {
       return {
         ok: false,
         status: 503,
-        error: "CF_ANALYTICS_API_TOKEN is not configured",
+        error: "ANALYTICS_SQL binding is not attached to this worker",
       };
     }
-    const accountId = this.env.CF_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
     try {
-      const result = await runAnalyticsEngineSql({
-        accountId,
-        apiToken,
+      const result = await runAnalyticsSqlBinding({
+        binding: this.env.ANALYTICS_SQL,
         sql,
-        ...(this.env.CF_API_BASE ? { apiBase: this.env.CF_API_BASE } : {}),
       });
       return { ok: true, value: result };
     } catch (err) {

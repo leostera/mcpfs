@@ -112,14 +112,27 @@ export interface SendEmailBinding {
   }): Promise<unknown>;
 }
 
+export interface AnalyticsSqlBindingLike {
+  query(request: {
+    readonly query: string;
+    readonly params?: Readonly<Record<string, string | number | boolean | null>>;
+  }): Promise<{
+    readonly data: readonly Record<string, unknown>[];
+    readonly rows: number;
+    readonly statistics: {
+      readonly elapsed_ms: number;
+      readonly rows_read: number;
+      readonly bytes_read: number;
+    };
+  }>;
+}
+
 export interface AdminWorkerEnv {
   readonly ADMIN: NamedNamespace<AdminStub>;
   readonly SIGNUP_GATE: NamedNamespace<SignupGateStub>;
+  readonly ANALYTICS_SQL?: AnalyticsSqlBindingLike;
   readonly EMAIL?: SendEmailBinding;
   readonly ADMIN_EMAILS?: string;
   readonly ADMIN_API_TOKEN?: string;
-  readonly CF_ACCOUNT_ID?: string;
-  readonly CF_ANALYTICS_API_TOKEN?: string;
-  readonly CF_API_BASE?: string;
   readonly AUTH_FROM_EMAIL?: string;
 }

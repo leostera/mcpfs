@@ -26,6 +26,7 @@ export default defineConfig(({ mode }) => {
       env: {
         ADMIN: bindings.durableObject({ worker: "mcpfs-admin", exportName: "Admin" }),
         SIGNUP_GATE: bindings.durableObject({ worker: "mcpfs", exportName: "SignupGate" }),
+        ANALYTICS_SQL: bindings.analyticsSql(),
         EMAIL: bindings.sendEmail(),
       },
       exports: {
