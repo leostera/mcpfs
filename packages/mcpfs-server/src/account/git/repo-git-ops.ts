@@ -62,6 +62,7 @@ export interface RepoGitOpsDeps {
   readonly cloneExternal?: (params: {
     readonly source: ParsedExternalGitSource;
     readonly token?: string;
+    readonly authUsername?: string;
   }) => Promise<ImportedGitTree>;
   readonly nowMs?: () => number;
 }
@@ -157,6 +158,7 @@ export async function importWorkspaceFromGit(params: {
   readonly repoWriteLock: AsyncMutex;
   readonly userId: string;
   readonly input: WorkspaceImportInput;
+  readonly authUsername?: string;
   readonly deps: RepoGitOpsDeps;
   readonly cache?: ArtifactsCacheContext;
 }): Promise<WorkspaceImportResult> {
@@ -196,6 +198,7 @@ export async function importWorkspaceFromGit(params: {
   const imported = await cloneFn({
     source,
     ...(params.input.token ? { token: params.input.token } : {}),
+    ...(params.authUsername ? { authUsername: params.authUsername } : {}),
   });
 
   const accountSecrets = await params.deps.collectSecretPatterns();
@@ -434,6 +437,7 @@ export async function importSkillFromGit(params: {
   readonly env: { readonly ARTIFACTS: Artifacts };
   readonly repoWriteLock: AsyncMutex;
   readonly input: SkillImportInput;
+  readonly authUsername?: string;
   readonly deps: RepoGitOpsDeps;
   readonly cache?: ArtifactsCacheContext;
 }): Promise<SkillImportResult> {
@@ -450,6 +454,7 @@ export async function importSkillFromGit(params: {
   const imported = await cloneFn({
     source,
     ...(params.input.token ? { token: params.input.token } : {}),
+    ...(params.authUsername ? { authUsername: params.authUsername } : {}),
   });
 
   // Require a SKILL.md (or single markdown file automatically mapped to SKILL.md)

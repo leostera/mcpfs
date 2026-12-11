@@ -28,6 +28,7 @@ import { workspacesSwrCache } from "../cache-slots";
 import {
   WorkspaceExportDialog,
   WorkspaceImportDialog,
+  type ImportSourceTab,
 } from "../components/git/GitImportExportDialogs";
 import { subscribeAccountEvents } from "../events-client";
 
@@ -70,6 +71,7 @@ export function WorkspacesPage({
   const [creating, setCreating] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [importInitialTab, setImportInitialTab] = useState<ImportSourceTab | undefined>(undefined);
   const [exportWorkspace, setExportWorkspace] = useState<string | null>(null);
 
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -125,17 +127,28 @@ export function WorkspacesPage({
     const params = new URLSearchParams(window.location.search);
     const ghStatus = params.get("github");
     const ghError = params.get("github_error");
-    if (!ghStatus && !ghError) return;
+    const glStatus = params.get("gitlab");
+    const glError = params.get("gitlab_error");
+    if (!ghStatus && !ghError && !glStatus && !glError) return;
     params.delete("github");
     params.delete("github_error");
+    params.delete("gitlab");
+    params.delete("gitlab_error");
     const nextSearch = params.toString();
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", nextUrl);
     if (ghStatus === "connected") {
+      setImportInitialTab("github");
       setImportOpen(true);
       onNotify("GitHub connected");
+    } else if (glStatus === "connected") {
+      setImportInitialTab("gitlab");
+      setImportOpen(true);
+      onNotify("GitLab connected");
     } else if (ghError) {
       setError(ghError);
+    } else if (glError) {
+      setError(glError);
     }
   }, [onNotify]);
 
@@ -495,6 +508,7 @@ export function WorkspacesPage({
 
       <WorkspaceImportDialog
         open={importOpen}
+        {...(importInitialTab ? { initialTab: importInitialTab } : {})}
         onOpenChange={setImportOpen}
         onSignedOut={onSignedOut}
         onImported={(res) => {

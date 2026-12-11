@@ -18,44 +18,81 @@ import {
   type GitHubRepoInspectResponse,
   type GitHubRepoSummary,
   type GitHubReposListResponse,
+  type GitLabRepoInspectResponse,
+  type GitLabReposListResponse,
 } from "../../api";
 
-export interface GitHubSelection {
+export type GitRepoProvider = "github" | "gitlab";
+
+export interface GitRepoSelection {
   readonly fullName: string;
+  readonly importUrl: string;
   readonly branch: string;
   readonly subpath: string;
   readonly suggestedName: string;
+}
+
+export type GitHubSelection = GitRepoSelection;
+
+interface GitProviderRepoPickerProps {
+  readonly provider: GitRepoProvider;
+  readonly mode: "workspace" | "skill";
+  readonly returnPath: string;
+  readonly onSignedOut: () => void;
+  readonly onSelect: (selection: GitRepoSelection | null) => void;
 }
 
 interface GitHubRepoPickerProps {
   readonly mode: "workspace" | "skill";
   readonly returnPath: string;
   readonly onSignedOut: () => void;
-  readonly onSelect: (selection: GitHubSelection | null) => void;
+  readonly onSelect: (selection: GitRepoSelection | null) => void;
 }
 
-function sanitizeSuggestedName(raw: string): string {
+function sanitizeSuggestedName(raw: string, mode: "workspace" | "skill"): string {
+  const maxLen = mode === "workspace" ? 32 : 64;
   const cleaned = raw
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
-    .slice(0, 64);
-  return cleaned || "workspace";
+    .slice(0, maxLen)
+    .replace(/[^a-z0-9]+$/g, "");
+  return cleaned || (mode === "workspace" ? "workspace" : "skill");
 }
 
-function inferNameFromPath(repoName: string, subpath: string): string {
-  if (!subpath) return sanitizeSuggestedName(repoName);
+function inferNameFromPath(repoName: string, subpath: string, mode: "workspace" | "skill"): string {
+  if (!subpath) return sanitizeSuggestedName(repoName, mode);
   const parts = subpath.split("/").filter(Boolean);
-  return sanitizeSuggestedName(parts[parts.length - 1] ?? repoName);
+  return sanitizeSuggestedName(parts[parts.length - 1] ?? repoName, mode);
 }
 
-export function GitHubRepoPicker({
+function formatHostLabel(baseUrl: string | undefined): string | null {
+  if (!baseUrl) return null;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "gitlab.com" ? null : host;
+  } catch {
+    return null;
+  }
+}
+
+type CombinedRepoInspect = GitHubRepoInspectResponse & {
+  readonly baseUrl?: string;
+  readonly cloneUrl?: string;
+};
+
+export function GitProviderRepoPicker({
+  provider,
   mode,
   returnPath,
   onSignedOut,
   onSelect,
-}: GitHubRepoPickerProps) {
-  const [status, setStatus] = useState<GitHubConnectionStatusResponse | null>(null);
+}: GitProviderRepoPickerProps) {
+  const apiPrefix = provider === "gitlab" ? "/api/gitlab" : "/api/github";
+  const providerLabel = provider === "gitlab" ? "GitLab" : "GitHub";
+  const reauthCode = provider === "gitlab" ? "gitlab_reauth_required" : "github_reauth_required";
+
+  const [status, setStatus] = useState<(GitHubConnectionStatusResponse & { readonly baseUrl?: string }) | null>(null);
   const [repos, setRepos] = useState<readonly GitHubRepoSummary[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(true);
   const [connecting, setConnecting] = useState(false);
@@ -63,7 +100,7 @@ export function GitHubRepoPicker({
   const [repoQuery, setRepoQuery] = useState("");
   const [directRepoInput, setDirectRepoInput] = useState("");
 
-  const [inspected, setInspected] = useState<GitHubRepoInspectResponse | null>(null);
+  const [inspected, setInspected] = useState<CombinedRepoInspect | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [selectedSubpath, setSelectedSubpath] = useState("");
   const [dirFilter, setDirFilter] = useState("");
@@ -75,29 +112,51 @@ export function GitHubRepoPicker({
       setError(null);
       try {
         const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
-        const res = await apiRequest<GitHubReposListResponse>("GET", `/api/github/repos${qs}`);
+        const res = await apiRequest<GitHubReposListResponse | GitLabReposListResponse>(
+          "GET",
+          `${apiPrefix}/repos${qs}`,
+        );
+        const baseUrl = "baseUrl" in res ? res.baseUrl : undefined;
         setStatus({
           configured: res.configured,
           connected: res.connected,
           ...(res.login ? { login: res.login } : {}),
+          ...(baseUrl ? { baseUrl } : {}),
         });
         setRepos(res.repos);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401 && err.code !== "github_reauth_required") {
+        if (err instanceof ApiError && err.status === 401 && err.code !== reauthCode) {
           onSignedOut();
           return;
         }
-        setError(err instanceof Error ? err.message : "Failed to load GitHub repositories");
+        setError(err instanceof Error ? err.message : `Failed to load ${providerLabel} repositories`);
       } finally {
         setLoadingRepos(false);
       }
     },
-    [onSignedOut],
+    [apiPrefix, onSignedOut, providerLabel, reauthCode],
   );
 
   useEffect(() => {
+    setInspected(null);
+    setSelectedSubpath("");
+    setDirFilter("");
+    setDirectRepoInput("");
+    setRepoQuery("");
     void loadRepos();
   }, [loadRepos]);
+
+  const toImportUrl = useCallback(
+    (data: CombinedRepoInspect): string => {
+      if (data.cloneUrl) return data.cloneUrl;
+      if (provider === "gitlab") {
+        const base = (data.baseUrl ?? status?.baseUrl ?? "https://gitlab.com").replace(/\/+$/, "");
+        return `${base}/${data.fullName}.git`;
+      }
+      return data.fullName;
+    },
+    [provider, status?.baseUrl],
+  );
 
   const inspectRepo = useCallback(
     async (repoSpec: string, branch?: string) => {
@@ -108,22 +167,26 @@ export function GitHubRepoPicker({
       try {
         const params = new URLSearchParams({ repo: target });
         if (branch?.trim()) params.set("branch", branch.trim());
-        const data = await apiRequest<GitHubRepoInspectResponse>(
+        const data = await apiRequest<GitHubRepoInspectResponse | GitLabRepoInspectResponse>(
           "GET",
-          `/api/github/inspect?${params.toString()}`,
+          `${apiPrefix}/inspect?${params.toString()}`,
         );
-        setInspected(data);
+        const combined: CombinedRepoInspect = data;
+        setInspected(combined);
         setDirFilter("");
 
-        if (mode === "skill" && data.skills.length > 0) {
-          const first = data.skills[0];
+        const importUrl = toImportUrl(combined);
+
+        if (mode === "skill" && combined.skills.length > 0) {
+          const first = combined.skills[0];
           if (first) {
             setSelectedSubpath(first.subpath);
             onSelect({
-              fullName: data.fullName,
-              branch: data.branch,
+              fullName: combined.fullName,
+              importUrl,
+              branch: combined.branch,
               subpath: first.subpath,
-              suggestedName: first.name,
+              suggestedName: sanitizeSuggestedName(first.name, mode),
             });
             return;
           }
@@ -131,13 +194,14 @@ export function GitHubRepoPicker({
 
         setSelectedSubpath("");
         onSelect({
-          fullName: data.fullName,
-          branch: data.branch,
+          fullName: combined.fullName,
+          importUrl,
+          branch: combined.branch,
           subpath: "",
-          suggestedName: sanitizeSuggestedName(data.name),
+          suggestedName: sanitizeSuggestedName(combined.name, mode),
         });
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && err.status === 401 && err.code !== reauthCode) {
           onSignedOut();
           return;
         }
@@ -146,23 +210,25 @@ export function GitHubRepoPicker({
         setInspecting(false);
       }
     },
-    [mode, onSelect, onSignedOut],
+    [apiPrefix, mode, onSelect, onSignedOut, reauthCode, toImportUrl],
   );
 
   const handleConnect = async () => {
     setConnecting(true);
     setError(null);
     try {
-      const res = await apiRequest<{ authorizeUrl: string }>("POST", "/api/github/oauth/start", {
-        returnTo: returnPath,
-      });
+      const res = await apiRequest<{ authorizeUrl: string }>(
+        "POST",
+        `${apiPrefix}/oauth/start`,
+        { returnTo: returnPath },
+      );
       window.location.assign(res.authorizeUrl);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
       }
-      setError(err instanceof Error ? err.message : "Could not start GitHub sign-in");
+      setError(err instanceof Error ? err.message : `Could not start ${providerLabel} sign-in`);
       setConnecting(false);
     }
   };
@@ -171,7 +237,7 @@ export function GitHubRepoPicker({
     setDisconnecting(true);
     setError(null);
     try {
-      await apiRequest("DELETE", "/api/github/connection");
+      await apiRequest("DELETE", `${apiPrefix}/connection`);
       setInspected(null);
       onSelect(null);
       await loadRepos();
@@ -180,7 +246,7 @@ export function GitHubRepoPicker({
         onSignedOut();
         return;
       }
-      setError(err instanceof Error ? err.message : "Failed to disconnect GitHub");
+      setError(err instanceof Error ? err.message : `Failed to disconnect ${providerLabel}`);
     } finally {
       setDisconnecting(false);
     }
@@ -210,15 +276,26 @@ export function GitHubRepoPicker({
     setSelectedSubpath(subpath);
     onSelect({
       fullName: inspected.fullName,
+      importUrl: toImportUrl(inspected),
       branch: inspected.branch,
       subpath,
-      suggestedName: customName ?? inferNameFromPath(inspected.name, subpath),
+      suggestedName: customName
+        ? sanitizeSuggestedName(customName, mode)
+        : inferNameFromPath(inspected.name, subpath, mode),
     });
   };
 
+  const hostBadge = provider === "gitlab" ? formatHostLabel(status?.baseUrl) : null;
+  const directPlaceholder =
+    provider === "gitlab"
+      ? hostBadge
+        ? `group/project or ${hostBadge}/group/project`
+        : "group/project or gitlab.com/group/project"
+      : "owner/repo or github.com/owner/repo";
+
   return (
     <div className="form-stack" style={{ gap: 12 }}>
-      {/* GitHub connection bar */}
+      {/* Provider connection bar */}
       <div
         style={{
           display: "flex",
@@ -236,6 +313,9 @@ export function GitHubRepoPicker({
           <>
             <span className="mono" style={{ fontWeight: 600 }}>
               @{status.login}
+              {hostBadge ? (
+                <span style={{ color: "var(--muted)", fontWeight: 400 }}> · {hostBadge}</span>
+              ) : null}
             </span>
             <button
               type="button"
@@ -250,7 +330,9 @@ export function GitHubRepoPicker({
         ) : (
           <>
             <span style={{ color: "var(--muted)" }}>
-              {status?.configured ? "Connect GitHub for private repos" : "Public GitHub repos"}
+              {status?.configured
+                ? `Connect ${hostBadge ?? providerLabel} for private repos`
+                : `Public ${hostBadge ?? providerLabel} repos`}
             </span>
             {status?.configured ? (
               <button
@@ -259,7 +341,7 @@ export function GitHubRepoPicker({
                 disabled={connecting}
                 onClick={() => void handleConnect()}
               >
-                {connecting ? "Redirecting…" : "Connect GitHub"}
+                {connecting ? "Redirecting…" : `Connect ${providerLabel}`}
               </button>
             ) : null}
           </>
@@ -430,7 +512,7 @@ export function GitHubRepoPicker({
           ) : null}
         </div>
       ) : (
-        /* Step 1: Browse connected repos or open any public owner/repo */
+        /* Step 1: Browse connected repos or open any public project */
         <div className="form-stack" style={{ gap: 10 }}>
           <div style={{ display: "flex", gap: 8 }}>
             <input
@@ -444,7 +526,7 @@ export function GitHubRepoPicker({
                   void inspectRepo(directRepoInput);
                 }
               }}
-              placeholder="owner/repo or github.com/owner/repo"
+              placeholder={directPlaceholder}
               spellCheck={false}
               autoComplete="off"
             />
@@ -479,7 +561,7 @@ export function GitHubRepoPicker({
                     style={{ paddingLeft: 30 }}
                     value={repoQuery}
                     onChange={(e) => setRepoQuery(e.target.value)}
-                    placeholder="Filter your repositories…"
+                    placeholder={`Filter your ${providerLabel} ${provider === "gitlab" ? "projects" : "repositories"}…`}
                   />
                 </div>
                 <button
@@ -504,11 +586,11 @@ export function GitHubRepoPicker({
               >
                 {loadingRepos ? (
                   <div style={{ padding: 12, fontSize: 13, color: "var(--muted)" }}>
-                    Loading repositories…
+                    Loading {provider === "gitlab" ? "projects" : "repositories"}…
                   </div>
                 ) : filteredRepos.length === 0 ? (
                   <div style={{ padding: 12, fontSize: 13, color: "var(--muted)" }}>
-                    No matching repositories
+                    No matching {provider === "gitlab" ? "projects" : "repositories"}
                   </div>
                 ) : (
                   filteredRepos.map((repo) => (
@@ -567,4 +649,12 @@ export function GitHubRepoPicker({
       )}
     </div>
   );
+}
+
+export function GitHubRepoPicker(props: GitHubRepoPickerProps) {
+  return <GitProviderRepoPicker provider="github" {...props} />;
+}
+
+export function GitLabRepoPicker(props: GitHubRepoPickerProps) {
+  return <GitProviderRepoPicker provider="gitlab" {...props} />;
 }

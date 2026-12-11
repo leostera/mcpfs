@@ -138,7 +138,7 @@ function makeInMemoryFilesAccountStub(options?: {
       return { ok: true, value: { deleted: true } };
     },
     repoFiles: async (_userId, action) => {
-      if (action.scope === "github") {
+      if (action.scope === "github" || action.scope === "gitlab") {
         return { ok: false, status: 501, error: "unused" };
       }
       try {

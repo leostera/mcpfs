@@ -14,12 +14,13 @@ import {
   type WorkspaceExportResponse,
   type WorkspaceImportResponse,
 } from "../../api";
-import { GitHubRepoPicker, type GitHubSelection } from "./GitHubRepoPicker";
+import { GitProviderRepoPicker, type GitRepoSelection } from "./GitHubRepoPicker";
 
-type ImportSourceTab = "github" | "url";
+export type ImportSourceTab = "github" | "gitlab" | "url";
 
 interface WorkspaceImportDialogProps {
   readonly open: boolean;
+  readonly initialTab?: ImportSourceTab;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSignedOut: () => void;
   readonly onImported: (result: WorkspaceImportResponse) => void;
@@ -27,12 +28,13 @@ interface WorkspaceImportDialogProps {
 
 export function WorkspaceImportDialog({
   open,
+  initialTab,
   onOpenChange,
   onSignedOut,
   onImported,
 }: WorkspaceImportDialogProps) {
-  const [tab, setTab] = useState<ImportSourceTab>("github");
-  const [ghSelection, setGhSelection] = useState<GitHubSelection | null>(null);
+  const [tab, setTab] = useState<ImportSourceTab>(initialTab ?? "github");
+  const [providerSelection, setProviderSelection] = useState<GitRepoSelection | null>(null);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [branch, setBranch] = useState("");
@@ -48,25 +50,39 @@ export function WorkspaceImportDialog({
       setToken("");
       return;
     }
+    if (initialTab) {
+      setTab(initialTab);
+      setProviderSelection(null);
+    }
     setError(null);
-  }, [open]);
+  }, [open, initialTab]);
 
-  const handleGitHubSelect = (sel: GitHubSelection | null) => {
-    setGhSelection(sel);
+  const handleProviderSelect = (sel: GitRepoSelection | null) => {
+    setProviderSelection(sel);
     if (sel) {
       setName(sel.suggestedName);
     }
   };
 
+  const isProviderTab = tab === "github" || tab === "gitlab";
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const targetUrl = tab === "github" ? (ghSelection?.fullName ?? "") : url.trim();
+    const targetUrl = isProviderTab ? (providerSelection?.importUrl ?? "") : url.trim();
     if (!targetUrl) {
-      setError(tab === "github" ? "Select a GitHub repository first" : "Enter a repository URL");
+      setError(
+        tab === "github"
+          ? "Select a GitHub repository first"
+          : tab === "gitlab"
+            ? "Select a GitLab project first"
+            : "Enter a repository URL",
+      );
       return;
     }
-    const targetBranch = tab === "github" ? ghSelection?.branch : branch.trim() || undefined;
-    const targetSubpath = tab === "github" ? ghSelection?.subpath || undefined : subpath.trim() || undefined;
+    const targetBranch = isProviderTab ? providerSelection?.branch : branch.trim() || undefined;
+    const targetSubpath = isProviderTab
+      ? providerSelection?.subpath || undefined
+      : subpath.trim() || undefined;
 
     setSubmitting(true);
     setError(null);
@@ -87,7 +103,7 @@ export function WorkspaceImportDialog({
       setBranch("");
       setSubpath("");
       setToken("");
-      setGhSelection(null);
+      setProviderSelection(null);
       onOpenChange(false);
       onImported(res);
     } catch (err) {
@@ -101,7 +117,7 @@ export function WorkspaceImportDialog({
     }
   };
 
-  const canSubmit = tab === "github" ? Boolean(ghSelection) : Boolean(url.trim());
+  const canSubmit = isProviderTab ? Boolean(providerSelection) : Boolean(url.trim());
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -122,25 +138,42 @@ export function WorkspaceImportDialog({
             <button
               type="button"
               className={tab === "github" ? "btn btn-primary btn-sm" : "btn btn-sm"}
-              onClick={() => setTab("github")}
+              onClick={() => {
+                setTab("github");
+                setProviderSelection(null);
+              }}
             >
               GitHub
             </button>
             <button
               type="button"
+              className={tab === "gitlab" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+              onClick={() => {
+                setTab("gitlab");
+                setProviderSelection(null);
+              }}
+            >
+              GitLab
+            </button>
+            <button
+              type="button"
               className={tab === "url" ? "btn btn-primary btn-sm" : "btn btn-sm"}
-              onClick={() => setTab("url")}
+              onClick={() => {
+                setTab("url");
+                setProviderSelection(null);
+              }}
             >
               Any Git URL
             </button>
           </div>
 
-          {tab === "github" ? (
-            <GitHubRepoPicker
+          {tab === "github" || tab === "gitlab" ? (
+            <GitProviderRepoPicker
+              provider={tab}
               mode="workspace"
               returnPath="/workspaces"
               onSignedOut={onSignedOut}
-              onSelect={handleGitHubSelect}
+              onSelect={handleProviderSelect}
             />
           ) : (
             <>
@@ -205,7 +238,7 @@ export function WorkspaceImportDialog({
             </>
           )}
 
-          {tab === "url" || ghSelection ? (
+          {tab === "url" || providerSelection ? (
             <label className="field">
               <span className="field-label">Workspace name</span>
               <input
@@ -389,6 +422,7 @@ export function WorkspaceExportDialog({
 
 interface SkillImportDialogProps {
   readonly open: boolean;
+  readonly initialTab?: ImportSourceTab;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSignedOut: () => void;
   readonly onImported: (result: SkillImportResponse) => void;
@@ -396,12 +430,13 @@ interface SkillImportDialogProps {
 
 export function SkillImportDialog({
   open,
+  initialTab,
   onOpenChange,
   onSignedOut,
   onImported,
 }: SkillImportDialogProps) {
-  const [tab, setTab] = useState<ImportSourceTab>("github");
-  const [ghSelection, setGhSelection] = useState<GitHubSelection | null>(null);
+  const [tab, setTab] = useState<ImportSourceTab>(initialTab ?? "github");
+  const [providerSelection, setProviderSelection] = useState<GitRepoSelection | null>(null);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [branch, setBranch] = useState("");
@@ -417,25 +452,39 @@ export function SkillImportDialog({
       setToken("");
       return;
     }
+    if (initialTab) {
+      setTab(initialTab);
+      setProviderSelection(null);
+    }
     setError(null);
-  }, [open]);
+  }, [open, initialTab]);
 
-  const handleGitHubSelect = (sel: GitHubSelection | null) => {
-    setGhSelection(sel);
+  const handleProviderSelect = (sel: GitRepoSelection | null) => {
+    setProviderSelection(sel);
     if (sel) {
       setName(sel.suggestedName);
     }
   };
 
+  const isProviderTab = tab === "github" || tab === "gitlab";
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const targetUrl = tab === "github" ? (ghSelection?.fullName ?? "") : url.trim();
+    const targetUrl = isProviderTab ? (providerSelection?.importUrl ?? "") : url.trim();
     if (!targetUrl) {
-      setError(tab === "github" ? "Select a GitHub repository first" : "Enter a GitHub or SKILL.md URL");
+      setError(
+        tab === "github"
+          ? "Select a GitHub repository first"
+          : tab === "gitlab"
+            ? "Select a GitLab project first"
+            : "Enter a Git or SKILL.md URL",
+      );
       return;
     }
-    const targetBranch = tab === "github" ? ghSelection?.branch : branch.trim() || undefined;
-    const targetSubpath = tab === "github" ? ghSelection?.subpath || undefined : subpath.trim() || undefined;
+    const targetBranch = isProviderTab ? providerSelection?.branch : branch.trim() || undefined;
+    const targetSubpath = isProviderTab
+      ? providerSelection?.subpath || undefined
+      : subpath.trim() || undefined;
 
     setSubmitting(true);
     setError(null);
@@ -452,7 +501,7 @@ export function SkillImportDialog({
       setBranch("");
       setSubpath("");
       setToken("");
-      setGhSelection(null);
+      setProviderSelection(null);
       onOpenChange(false);
       onImported(res);
     } catch (err) {
@@ -466,7 +515,7 @@ export function SkillImportDialog({
     }
   };
 
-  const canSubmit = tab === "github" ? Boolean(ghSelection) : Boolean(url.trim());
+  const canSubmit = isProviderTab ? Boolean(providerSelection) : Boolean(url.trim());
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -487,25 +536,42 @@ export function SkillImportDialog({
             <button
               type="button"
               className={tab === "github" ? "btn btn-primary btn-sm" : "btn btn-sm"}
-              onClick={() => setTab("github")}
+              onClick={() => {
+                setTab("github");
+                setProviderSelection(null);
+              }}
             >
               GitHub
             </button>
             <button
               type="button"
+              className={tab === "gitlab" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+              onClick={() => {
+                setTab("gitlab");
+                setProviderSelection(null);
+              }}
+            >
+              GitLab
+            </button>
+            <button
+              type="button"
               className={tab === "url" ? "btn btn-primary btn-sm" : "btn btn-sm"}
-              onClick={() => setTab("url")}
+              onClick={() => {
+                setTab("url");
+                setProviderSelection(null);
+              }}
             >
               Any Git / SKILL.md URL
             </button>
           </div>
 
-          {tab === "github" ? (
-            <GitHubRepoPicker
+          {tab === "github" || tab === "gitlab" ? (
+            <GitProviderRepoPicker
+              provider={tab}
               mode="skill"
               returnPath="/skills"
               onSignedOut={onSignedOut}
-              onSelect={handleGitHubSelect}
+              onSelect={handleProviderSelect}
             />
           ) : (
             <>
@@ -570,7 +636,7 @@ export function SkillImportDialog({
             </>
           )}
 
-          {tab === "url" || ghSelection ? (
+          {tab === "url" || providerSelection ? (
             <label className="field">
               <span className="field-label">Skill name</span>
               <input

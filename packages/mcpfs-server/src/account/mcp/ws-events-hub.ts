@@ -509,7 +509,7 @@ export function buildResourceChangedEvents(
   result: RepoFileActionResult,
   at = new Date().toISOString(),
 ): ResourceChangedEvent[] {
-  if (action.scope === "github") return [];
+  if (action.scope === "github" || action.scope === "gitlab") return [];
   const workspace = action.scope === "workspace" ? action.workspace : undefined;
   if (action.op === "write" && "changed" in result && "size" in result && result.changed) {
     const revision = result.sha256 ? `sha256:${result.sha256}` : undefined;

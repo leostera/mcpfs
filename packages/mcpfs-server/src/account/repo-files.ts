@@ -17,6 +17,7 @@ import {
   type ArtifactsCacheContext,
   type RepoSummaryRecord,
 } from "../projection/artifacts-cache.js";
+import { parseExternalGitSource } from "../projection/git-import.js";
 import {
   completeGitHubOAuth,
   disconnectGitHub,
@@ -26,6 +27,15 @@ import {
   readConnectedGitHubAccessToken,
   startGitHubOAuth,
 } from "./git/github.js";
+import {
+  completeGitLabOAuth,
+  disconnectGitLab,
+  getGitLabConnectionStatus,
+  inspectGitLabRepo,
+  listConnectedGitLabRepos,
+  readConnectedGitLabAccessToken,
+  startGitLabOAuth,
+} from "./git/gitlab.js";
 import {
   exportWorkspaceRepo,
   importSkillFromGit,
@@ -1358,18 +1368,45 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-function isLikelyGitHubImportUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  if (!/^https?:\/\//i.test(trimmed)) {
-    return trimmed.includes("/") && !trimmed.includes("://");
-  }
+function resolveConnectedProviderTokenForImport(params: {
+  readonly rawUrl: string;
+  readonly allowRawSkillFile: boolean;
+  readonly githubToken: string | null;
+  readonly gitlabCred: { readonly accessToken: string; readonly baseUrl: string } | null;
+}): { readonly token?: string; readonly authUsername?: string } {
+  let cloneUrl: string;
   try {
-    const host = new URL(trimmed).hostname.toLowerCase();
-    return host === "github.com" || host === "www.github.com" || host === "raw.githubusercontent.com";
+    cloneUrl = parseExternalGitSource({
+      rawUrl: params.rawUrl,
+      allowRawSkillFile: params.allowRawSkillFile,
+    }).cloneUrl;
   } catch {
-    return false;
+    return {};
   }
+  let parsed: URL;
+  try {
+    parsed = new URL(cloneUrl);
+  } catch {
+    return {};
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    params.githubToken &&
+    (host === "github.com" || host === "www.github.com" || host === "raw.githubusercontent.com")
+  ) {
+    return { token: params.githubToken, authUsername: "x-access-token" };
+  }
+  if (params.gitlabCred) {
+    try {
+      const gitlabOrigin = new URL(params.gitlabCred.baseUrl).origin;
+      if (parsed.origin === gitlabOrigin) {
+        return { token: params.gitlabCred.accessToken, authUsername: "oauth2" };
+      }
+    } catch {
+      // ignore malformed baseUrl
+    }
+  }
+  return {};
 }
 
 export async function executeAccountRepoFileAction(params: {
@@ -1432,19 +1469,79 @@ export async function executeAccountRepoFileAction(params: {
     });
   }
 
-  // Handle Git import actions before workspace-existence lookup (imported workspace is brand new).
-  if (action.op === "import") {
-    const connectedGitHubToken = await readConnectedGitHubAccessToken({
+  if (action.scope === "gitlab") {
+    if (action.op === "status") {
+      return getGitLabConnectionStatus({ storage, env });
+    }
+    if (action.op === "oauthStart") {
+      return startGitLabOAuth({
+        storage,
+        env,
+        userId,
+        returnTo: action.returnTo,
+        origin: action.origin,
+        callbackUrl: action.callbackUrl,
+      });
+    }
+    if (action.op === "oauthComplete") {
+      return completeGitLabOAuth({
+        storage,
+        env,
+        userId,
+        selfOrigin,
+        state: action.state,
+        code: action.code,
+        callbackUrl: action.callbackUrl,
+      });
+    }
+    if (action.op === "disconnect") {
+      return disconnectGitLab({ storage });
+    }
+    if (action.op === "listRepos") {
+      return listConnectedGitLabRepos({
+        storage,
+        env,
+        userId,
+        selfOrigin,
+        ...(action.query !== undefined ? { query: action.query } : {}),
+        ...(action.page !== undefined ? { page: action.page } : {}),
+      });
+    }
+    return inspectGitLabRepo({
       storage,
       env,
       userId,
       selfOrigin,
-    }).catch(() => null);
-    const effectiveToken =
-      action.input.token ??
-      (connectedGitHubToken && isLikelyGitHubImportUrl(action.input.url)
-        ? connectedGitHubToken
-        : undefined);
+      repo: action.repo,
+      ...(action.branch !== undefined ? { branch: action.branch } : {}),
+    });
+  }
+
+  // Handle Git import actions before workspace-existence lookup (imported workspace is brand new).
+  if (action.op === "import") {
+    const [connectedGitHubToken, connectedGitLabCred] = await Promise.all([
+      readConnectedGitHubAccessToken({
+        storage,
+        env,
+        userId,
+        selfOrigin,
+      }).catch(() => null),
+      readConnectedGitLabAccessToken({
+        storage,
+        env,
+        userId,
+        selfOrigin,
+      }).catch(() => null),
+    ]);
+    const matchedCred = action.input.token
+      ? {}
+      : resolveConnectedProviderTokenForImport({
+          rawUrl: action.input.url,
+          allowRawSkillFile: action.scope === "skills",
+          githubToken: connectedGitHubToken,
+          gitlabCred: connectedGitLabCred,
+        });
+    const effectiveToken = action.input.token ?? matchedCred.token;
     const effectiveInput = effectiveToken ? { ...action.input, token: effectiveToken } : action.input;
     const gitDeps = {
       ensureAccountMeta: () => ensureAccountMetaRow(storage.sql, userId),
@@ -1452,7 +1549,10 @@ export async function executeAccountRepoFileAction(params: {
         ensureAccountCoreRepos(storage, env, repoInitLock, userId, ensureAccountMetaRow),
       collectSecretPatterns: async () => {
         const stored = await collectStoredAccountSecretPatterns(storage.sql, env, userId, selfOrigin);
-        return connectedGitHubToken ? [...stored, connectedGitHubToken] : stored;
+        const extras: string[] = [];
+        if (connectedGitHubToken) extras.push(connectedGitHubToken);
+        if (connectedGitLabCred?.accessToken) extras.push(connectedGitLabCred.accessToken);
+        return extras.length > 0 ? [...stored, ...extras] : stored;
       },
       assertNoSecrets: assertNoSecretsInRepoContent,
     };
@@ -1461,6 +1561,7 @@ export async function executeAccountRepoFileAction(params: {
         env,
         repoWriteLock,
         input: effectiveInput,
+        ...(matchedCred.authUsername ? { authUsername: matchedCred.authUsername } : {}),
         deps: gitDeps,
         ...(cache ? { cache } : {}),
       });
@@ -1471,6 +1572,7 @@ export async function executeAccountRepoFileAction(params: {
       repoWriteLock,
       userId,
       input: effectiveInput,
+      ...(matchedCred.authUsername ? { authUsername: matchedCred.authUsername } : {}),
       deps: gitDeps,
       ...(cache ? { cache } : {}),
     });

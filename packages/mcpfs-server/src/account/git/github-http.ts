@@ -79,7 +79,11 @@ export function buildGitHubRedirectLocation(params: {
   readonly status: "connected" | "error";
   readonly detail?: string;
 }): string {
-  const target = new URL(params.returnTo.startsWith("/") ? params.returnTo : "/workspaces", params.returnOrigin);
+  const safePath =
+    params.returnTo.startsWith("/") && !params.returnTo.startsWith("//")
+      ? params.returnTo
+      : "/workspaces";
+  const target = new URL(safePath, params.returnOrigin);
   if (params.status === "connected") {
     target.searchParams.set("github", "connected");
   } else {

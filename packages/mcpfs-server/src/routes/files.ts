@@ -21,6 +21,13 @@ import {
   resolveGitHubCallbackUrl,
   verifyGitHubOAuthCallbackState,
 } from "../account/git/github-http.js";
+import {
+  buildGitLabOAuthStateCookie,
+  buildGitLabRedirectLocation,
+  clearGitLabOAuthStateCookie,
+  resolveGitLabCallbackUrl,
+  verifyGitLabOAuthCallbackState,
+} from "../account/git/gitlab-http.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertUnscopedDeviceSession,
@@ -594,6 +601,168 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
           auth.userId,
           {
             scope: "github",
+            op: "inspectRepo",
+            repo,
+            ...(branch ? { branch } : {}),
+          },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/gitlab/status", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    return Response.json(
+      unwrapDoResult(await auth.stub.repoFiles(auth.userId, { scope: "gitlab", op: "status" }, url.origin)),
+    );
+  });
+
+  app.post("/api/gitlab/oauth/start", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    let returnTo = "/workspaces";
+    try {
+      const raw = await readJsonBody(c.req.raw);
+      if (raw && typeof raw === "object" && "returnTo" in raw && typeof raw.returnTo === "string") {
+        returnTo = raw.returnTo;
+      }
+    } catch {
+      // Optional JSON body
+    }
+    const publicDomain = c.get("authEnv").MCPFS_PUBLIC_DOMAIN;
+    const callbackUrl = resolveGitLabCallbackUrl(url, publicDomain);
+    const started = unwrapDoResult(
+      await auth.stub.repoFiles(
+        auth.userId,
+        {
+          scope: "gitlab",
+          op: "oauthStart",
+          returnTo,
+          origin: url.origin,
+          callbackUrl,
+        },
+        url.origin,
+      ),
+    );
+    if (!("authorizeUrl" in started) || !("state" in started)) {
+      throw new HttpError(500, "Unexpected GitLab OAuth start response");
+    }
+    return new Response(JSON.stringify({ authorizeUrl: started.authorizeUrl }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Set-Cookie": buildGitLabOAuthStateCookie(started.state, url, publicDomain),
+      },
+    });
+  });
+
+  app.get("/api/gitlab/callback", async (c) => {
+    const url = c.get("reqUrl");
+    const publicDomain = c.get("authEnv").MCPFS_PUBLIC_DOMAIN;
+    const clearCookie = clearGitLabOAuthStateCookie(url, publicDomain);
+    const glError = url.searchParams.get("error");
+    const state = url.searchParams.get("state")?.trim() ?? "";
+    const code = url.searchParams.get("code")?.trim() ?? "";
+
+    if (glError) {
+      const desc = url.searchParams.get("error_description") ?? glError;
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: buildGitLabRedirectLocation({
+            returnOrigin: url.origin,
+            returnTo: "/workspaces",
+            status: "error",
+            detail: desc,
+          }),
+          "Cache-Control": "no-store",
+          "Set-Cookie": clearCookie,
+        },
+      });
+    }
+
+    const { userId } = verifyGitLabOAuthCallbackState(c.req.raw, state);
+    if (!code) {
+      throw new HttpError(400, "Missing GitLab OAuth code", undefined, "missing_code");
+    }
+    const stub = c.get("resolveAccountStub")(userId);
+    const callbackUrl = resolveGitLabCallbackUrl(url, publicDomain);
+    const completed = unwrapDoResult(
+      await stub.repoFiles(
+        userId,
+        { scope: "gitlab", op: "oauthComplete", state, code, callbackUrl },
+        url.origin,
+      ),
+    );
+    if (!("returnOrigin" in completed) || !("returnTo" in completed)) {
+      throw new HttpError(500, "Unexpected GitLab OAuth complete response");
+    }
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: buildGitLabRedirectLocation({
+          returnOrigin: completed.returnOrigin,
+          returnTo: completed.returnTo,
+          status: "connected",
+        }),
+        "Cache-Control": "no-store",
+        "Set-Cookie": clearCookie,
+      },
+    });
+  });
+
+  app.delete("/api/gitlab/connection", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    return Response.json(
+      unwrapDoResult(await auth.stub.repoFiles(auth.userId, { scope: "gitlab", op: "disconnect" }, url.origin)),
+    );
+  });
+
+  app.get("/api/gitlab/repos", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const query = url.searchParams.get("q")?.trim() || undefined;
+    const rawPage = url.searchParams.get("page");
+    const page = rawPage ? Number.parseInt(rawPage, 10) : undefined;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "gitlab",
+            op: "listRepos",
+            ...(query ? { query } : {}),
+            ...(page && Number.isFinite(page) ? { page } : {}),
+          },
+          url.origin,
+        ),
+      ),
+    );
+  });
+
+  app.get("/api/gitlab/inspect", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    const repo = url.searchParams.get("repo")?.trim() ?? "";
+    if (!repo) {
+      throw new HttpError(400, "Missing required query param 'repo'", undefined, "invalid_repo");
+    }
+    const branch = url.searchParams.get("branch")?.trim() || undefined;
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.repoFiles(
+          auth.userId,
+          {
+            scope: "gitlab",
             op: "inspectRepo",
             repo,
             ...(branch ? { branch } : {}),

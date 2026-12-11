@@ -437,6 +437,78 @@ export function parseExternalGitSource(params: {
   if (pathParts.length === 0) {
     throw new HttpError(400, "Git repository URL must include a repository path", undefined, "invalid_url");
   }
+
+  // GitLab web URLs (gitlab.com and self-hosted GitLab):
+  // /<group>[/<subgroups>...]/<repo>/-/(tree|blob|raw)/<branch>[/<subpath>]
+  const gitlabDashIdx = pathParts.indexOf("-");
+  if (gitlabDashIdx >= 2 && pathParts.length > gitlabDashIdx + 2) {
+    const mode = pathParts[gitlabDashIdx + 1];
+    if (mode === "tree" || mode === "blob" || mode === "raw") {
+      const projectParts = pathParts.slice(0, gitlabDashIdx);
+      const repoRaw = (projectParts[projectParts.length - 1] ?? "").replace(/\.git$/i, "");
+      if (!repoRaw || projectParts.some((seg) => seg === "." || seg === "..")) {
+        throw new HttpError(400, "Invalid GitLab repository path", undefined, "invalid_url");
+      }
+      const normalizedProjectPath = [...projectParts.slice(0, -1), repoRaw].join("/");
+
+      let candidateBranch = pathParts[gitlabDashIdx + 2] ?? "";
+      try {
+        candidateBranch = decodeURIComponent(candidateBranch);
+      } catch {
+        throw new HttpError(400, `Invalid branch "${candidateBranch}"`, undefined, "invalid_branch");
+      }
+      const urlBranch =
+        candidateBranch && candidateBranch !== "HEAD"
+          ? normalizeOptionalBranch(candidateBranch)
+          : undefined;
+      const restParts = pathParts.slice(gitlabDashIdx + 3);
+
+      // Direct raw single-file SKILL.md on GitLab
+      if (
+        mode === "raw" &&
+        params.allowRawSkillFile === true &&
+        parsed.pathname.toLowerCase().endsWith(".md") &&
+        restParts.length > 0
+      ) {
+        const rawSlugSource =
+          restParts.length === 1 ? repoRaw : (restParts[restParts.length - 2] ?? repoRaw);
+        const cleanDisplay = new URL(parsed.toString());
+        cleanDisplay.search = "";
+        return {
+          kind: "raw-skill",
+          cloneUrl: parsed.toString(),
+          displayUrl: cleanDisplay.toString(),
+          inferredName: sanitizeInferredSlug(rawSlugSource, "imported-skill", maxSlugLen),
+        };
+      }
+
+      let urlSubpath: string | undefined;
+      if ((mode === "blob" || mode === "raw") && restParts.length > 0) {
+        const parentParts = restParts.slice(0, -1);
+        urlSubpath =
+          parentParts.length > 0 ? normalizeOptionalSubpath(parentParts.join("/")) : undefined;
+      } else if (restParts.length > 0) {
+        urlSubpath = normalizeOptionalSubpath(restParts.join("/"));
+      }
+
+      const finalSubpath = explicitSubpath ?? urlSubpath;
+      const finalBranch = explicitBranch ?? urlBranch;
+      const lastPart = finalSubpath ? (finalSubpath.split("/").pop() ?? repoRaw) : repoRaw;
+      const cloneUrl = `${parsed.origin}/${normalizedProjectPath}.git`;
+      const displayUrl = finalSubpath
+        ? `${parsed.origin}/${normalizedProjectPath}/${finalSubpath}`
+        : `${parsed.origin}/${normalizedProjectPath}`;
+      return {
+        kind: "git",
+        cloneUrl,
+        displayUrl,
+        inferredName: sanitizeInferredSlug(lastPart, "imported", maxSlugLen),
+        ...(finalBranch ? { branch: finalBranch } : {}),
+        ...(finalSubpath ? { subpath: finalSubpath } : {}),
+      };
+    }
+  }
+
   const repoSegment = (pathParts[pathParts.length - 1] ?? "imported").replace(/\.git$/i, "");
   const lastPart = explicitSubpath ? (explicitSubpath.split("/").pop() ?? repoSegment) : repoSegment;
   const cleanDisplay = new URL(parsed.toString());
@@ -886,6 +958,7 @@ async function extractTreeFilesFromGitDb(params: {
 export async function cloneExternalGitFiles(params: {
   readonly source: ParsedExternalGitSource;
   readonly token?: string;
+  readonly authUsername?: string;
   readonly httpClient?: HttpClient;
   readonly fetchImpl?: ExternalFetchImpl;
 }): Promise<ImportedGitTree> {
@@ -953,10 +1026,21 @@ export async function cloneExternalGitFiles(params: {
       ...(source.branch ? { ref: source.branch } : {}),
       ...(cleanToken
         ? {
-            onAuth: () => ({
-              username: "x-access-token",
-              password: cleanToken,
-            }),
+            onAuth: () => {
+              let defaultUser = "x-access-token";
+              try {
+                const host = new URL(source.cloneUrl).hostname.toLowerCase();
+                if (host === "gitlab.com" || host.startsWith("gitlab.")) {
+                  defaultUser = "oauth2";
+                }
+              } catch {
+                // ignore
+              }
+              return {
+                username: params.authUsername ?? defaultUser,
+                password: cleanToken,
+              };
+            },
           }
         : {}),
     });

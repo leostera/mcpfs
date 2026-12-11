@@ -1589,8 +1589,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     const repoLockKey =
       action.scope === "skills"
         ? "skills"
-        : action.scope === "github"
-          ? "github"
+        : action.scope === "github" || action.scope === "gitlab"
+          ? action.scope
           : `ws:${action.workspace}`;
     const res = await captureDoResult(() =>
       executeAccountRepoFileAction({

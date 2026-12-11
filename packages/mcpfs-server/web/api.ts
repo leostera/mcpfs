@@ -300,6 +300,27 @@ export interface GitHubRepoInspectResponse {
   readonly truncated: boolean;
 }
 
+export interface GitLabConnectionStatusResponse extends GitHubConnectionStatusResponse {
+  readonly baseUrl: string;
+}
+
+export interface GitLabRepoSummary extends GitHubRepoSummary {
+  readonly cloneUrl: string;
+}
+
+export interface GitLabReposListResponse {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly baseUrl: string;
+  readonly login?: string;
+  readonly repos: readonly GitLabRepoSummary[];
+}
+
+export interface GitLabRepoInspectResponse extends GitHubRepoInspectResponse {
+  readonly baseUrl: string;
+  readonly cloneUrl: string;
+}
+
 export interface WorkspaceTreeResponse {
   readonly workspace: string;
   readonly repo: string;

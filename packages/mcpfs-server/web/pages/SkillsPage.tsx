@@ -32,7 +32,7 @@ import {
   type SkillSummary,
 } from "../api";
 import { RepoFileEditor } from "../components/RepoFileEditor";
-import { SkillImportDialog } from "../components/git/GitImportExportDialogs";
+import { SkillImportDialog, type ImportSourceTab } from "../components/git/GitImportExportDialogs";
 
 interface SkillsPageProps {
   readonly onSignedOut: () => void;
@@ -206,6 +206,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
 
   const [newSkillOpen, setNewSkillOpen] = useState(false);
   const [importSkillOpen, setImportSkillOpen] = useState(false);
+  const [importSkillInitialTab, setImportSkillInitialTab] = useState<ImportSourceTab | undefined>(undefined);
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillDesc, setNewSkillDesc] = useState("");
   const [creatingSkill, setCreatingSkill] = useState(false);
@@ -251,17 +252,28 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     const params = new URLSearchParams(window.location.search);
     const ghStatus = params.get("github");
     const ghError = params.get("github_error");
-    if (!ghStatus && !ghError) return;
+    const glStatus = params.get("gitlab");
+    const glError = params.get("gitlab_error");
+    if (!ghStatus && !ghError && !glStatus && !glError) return;
     params.delete("github");
     params.delete("github_error");
+    params.delete("gitlab");
+    params.delete("gitlab_error");
     const nextSearch = params.toString();
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", nextUrl);
     if (ghStatus === "connected") {
+      setImportSkillInitialTab("github");
       setImportSkillOpen(true);
       onNotify("GitHub connected");
+    } else if (glStatus === "connected") {
+      setImportSkillInitialTab("gitlab");
+      setImportSkillOpen(true);
+      onNotify("GitLab connected");
     } else if (ghError) {
       setEditorError({ message: ghError });
+    } else if (glError) {
+      setEditorError({ message: glError });
     }
   }, [onNotify]);
 
@@ -848,6 +860,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
 
       <SkillImportDialog
         open={importSkillOpen}
+        {...(importSkillInitialTab ? { initialTab: importSkillInitialTab } : {})}
         onOpenChange={setImportSkillOpen}
         onSignedOut={onSignedOut}
         onImported={(res) => {

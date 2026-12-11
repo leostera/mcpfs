@@ -26,6 +26,10 @@ export interface McpfsDurableEnv {
   readonly GITHUB_CLIENT_ID?: string;
   readonly GITHUB_CLIENT_SECRET?: string;
   readonly GITHUB_OAUTH_REDIRECT_URI?: string;
+  readonly GITLAB_CLIENT_ID?: string;
+  readonly GITLAB_CLIENT_SECRET?: string;
+  readonly GITLAB_BASE_URL?: string;
+  readonly GITLAB_OAUTH_REDIRECT_URI?: string;
 }
 
 export interface ConnectorCustomToolInput {
@@ -983,6 +987,68 @@ export interface GitHubRepoInspectResult {
   readonly truncated: boolean;
 }
 
+export interface GitLabConnectionStatus {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly baseUrl: string;
+  readonly login?: string;
+  readonly name?: string;
+  readonly avatarUrl?: string;
+  readonly scope?: string;
+  readonly connectedAt?: string;
+}
+
+export interface GitLabOAuthStartResult {
+  readonly authorizeUrl: string;
+  readonly state: string;
+}
+
+export interface GitLabOAuthCompleteResult {
+  readonly login: string;
+  readonly returnOrigin: string;
+  readonly returnTo: string;
+}
+
+export interface GitLabDisconnectResult {
+  readonly disconnected: true;
+}
+
+export interface GitLabRepoSummary {
+  readonly fullName: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string;
+  readonly updatedAt: string;
+  readonly htmlUrl: string;
+  readonly cloneUrl: string;
+}
+
+export interface GitLabReposListResult {
+  readonly configured: boolean;
+  readonly connected: boolean;
+  readonly baseUrl: string;
+  readonly login?: string;
+  readonly repos: readonly GitLabRepoSummary[];
+}
+
+export interface GitLabRepoInspectResult {
+  readonly fullName: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string;
+  readonly branch: string;
+  readonly branches: readonly string[];
+  readonly directories: readonly string[];
+  readonly skills: readonly GitHubDiscoveredSkill[];
+  readonly truncated: boolean;
+  readonly baseUrl: string;
+  readonly cloneUrl: string;
+}
+
 export type RepoFileAction =
   | { readonly scope: "skills"; readonly op: "list" }
   | {
@@ -1066,6 +1132,29 @@ export type RepoFileAction =
       readonly op: "inspectRepo";
       readonly repo: string;
       readonly branch?: string;
+    }
+  | { readonly scope: "gitlab"; readonly op: "status" }
+  | {
+      readonly scope: "gitlab";
+      readonly op: "oauthStart";
+      readonly returnTo: string;
+      readonly origin: string;
+      readonly callbackUrl: string;
+    }
+  | {
+      readonly scope: "gitlab";
+      readonly op: "oauthComplete";
+      readonly state: string;
+      readonly code: string;
+      readonly callbackUrl: string;
+    }
+  | { readonly scope: "gitlab"; readonly op: "disconnect" }
+  | { readonly scope: "gitlab"; readonly op: "listRepos"; readonly query?: string; readonly page?: number }
+  | {
+      readonly scope: "gitlab";
+      readonly op: "inspectRepo";
+      readonly repo: string;
+      readonly branch?: string;
     };
 
 export type RepoFileActionResult =
@@ -1083,7 +1172,13 @@ export type RepoFileActionResult =
   | GitHubOAuthCompleteResult
   | GitHubDisconnectResult
   | GitHubReposListResult
-  | GitHubRepoInspectResult;
+  | GitHubRepoInspectResult
+  | GitLabConnectionStatus
+  | GitLabOAuthStartResult
+  | GitLabOAuthCompleteResult
+  | GitLabDisconnectResult
+  | GitLabReposListResult
+  | GitLabRepoInspectResult;
 
 const WorkspaceExportBodySchema = z.object({
   access: z.enum(["read", "write"]).optional(),

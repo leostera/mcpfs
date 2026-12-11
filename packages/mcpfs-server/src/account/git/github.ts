@@ -269,7 +269,7 @@ async function fetchGitHubJson(url: string, token: string | null): Promise<{
   const res = await fetch(url, {
     method: "GET",
     headers: buildGitHubHeaders(token),
-    redirect: "follow",
+    redirect: "error",
     signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
   });
   let body: unknown = null;
