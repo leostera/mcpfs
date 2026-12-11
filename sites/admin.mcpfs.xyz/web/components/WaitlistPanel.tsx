@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Check, Search, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import type {
   WaitlistKeystoneMetrics,
   WaitlistLeadRecord,
@@ -24,8 +25,14 @@ const FILTER_OPTIONS: ReadonlyArray<{
   { value: "admitted", label: "Admitted" },
 ];
 
-function formatEpochMs(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+function formatDate(ts: number): string {
+  return new Date(ts).toISOString().slice(0, 16).replace("T", " ");
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function WaitlistPanel({
@@ -36,14 +43,57 @@ export function WaitlistPanel({
   keystone,
   error,
 }: WaitlistPanelProps) {
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [busyEmail, setBusyEmail] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return leads;
+    return leads.filter(
+      (lead) =>
+        lead.email.toLowerCase().includes(needle) ||
+        (lead.desiredUsername ?? "").toLowerCase().includes(needle),
+    );
+  }, [leads, query]);
+
+  const waitlistedInView = useMemo(
+    () => filtered.filter((l) => l.status === "waitlisted"),
+    [filtered],
+  );
+
+  function toggleSelect(email: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(email)) {
+        next.delete(email);
+      } else {
+        next.add(email);
+      }
+      return next;
+    });
+  }
+
+  function toggleAllWaitlisted() {
+    if (waitlistedInView.length > 0 && waitlistedInView.every((l) => selected.has(l.email))) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(waitlistedInView.map((l) => l.email)));
+    }
+  }
 
   async function handleAdmit(email: string) {
     setBusyEmail(email);
     setActionError(null);
     try {
       await admitLeads([email]);
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.delete(email);
+        return next;
+      });
       await onMutated();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to admit lead");
@@ -52,12 +102,33 @@ export function WaitlistPanel({
     }
   }
 
+  async function handleBulkAdmit() {
+    const emails = Array.from(selected);
+    if (emails.length === 0) return;
+    setBulkBusy(true);
+    setActionError(null);
+    try {
+      await admitLeads(emails);
+      setSelected(new Set());
+      await onMutated();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to admit leads");
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
   async function handleDelete(email: string) {
-    if (!window.confirm(`Delete waitlist lead ${email}?`)) return;
+    if (!window.confirm(`Delete waitlist record for ${email}?`)) return;
     setBusyEmail(email);
     setActionError(null);
     try {
       await deleteLead(email);
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.delete(email);
+        return next;
+      });
       await onMutated();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to delete lead");
@@ -66,12 +137,14 @@ export function WaitlistPanel({
     }
   }
 
+  const displayError = actionError ?? error;
+
   return (
     <section className="panel">
       <div className="panel-hd">
         <div className="panel-hd-left">
           <span className="panel-title">Waitlist</span>
-          <div className="lead-tabs" role="tablist">
+          <div className="segmented" role="tablist">
             {FILTER_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -83,72 +156,119 @@ export function WaitlistPanel({
               </button>
             ))}
           </div>
+          <div className="search-box">
+            <Search size={13} className="search-icon" />
+            <input
+              type="search"
+              placeholder="Search email or @handle..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search waitlist"
+            />
+          </div>
         </div>
-        <span className="panel-meta">
-          {keystone
-            ? `KeystoneDB · ${keystone.shardCount} ${keystone.shardCount === 1 ? "shard" : "shards"} · ${keystone.totalRows} keys · `
-            : ""}
-          {leads.length} shown
-        </span>
+        <div className="panel-hd-right">
+          {selected.size > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkAdmit()}
+            >
+              <Check size={12} />
+              <span>{bulkBusy ? "Admitting..." : `Admit ${selected.size}`}</span>
+            </button>
+          )}
+          <span className="panel-meta">
+            {keystone
+              ? `KeystoneDB · ${keystone.shardCount} ${keystone.shardCount === 1 ? "shard" : "shards"} · ${keystone.totalRows} keys · ${formatBytes(keystone.totalLiveBytes)} · `
+              : ""}
+            {filtered.length} shown
+          </span>
+        </div>
       </div>
-      {(error || actionError) && (
-        <div className="panel-body">
-          <div className="err-text">{error ?? actionError}</div>
-        </div>
-      )}
-      <div className="panel-body tight">
-        {leads.length === 0 ? (
+
+      {displayError && <div className="panel-alert">{displayError}</div>}
+
+      <div className="table-scroll">
+        {filtered.length === 0 ? (
           <div className="empty">No data</div>
         ) : (
           <table>
             <thead>
               <tr>
+                <th style={{ width: 32 }}>
+                  {waitlistedInView.length > 0 && (
+                    <input
+                      type="checkbox"
+                      aria-label="Select all waitlisted"
+                      checked={waitlistedInView.every((l) => selected.has(l.email))}
+                      onChange={toggleAllWaitlisted}
+                    />
+                  )}
+                </th>
                 <th>Email</th>
+                <th>Handle</th>
                 <th>Status</th>
-                <th>Username</th>
                 <th>Source</th>
+                <th>Created</th>
                 <th className="num">Attempts</th>
-                <th>Created (UTC)</th>
-                <th />
+                <th className="num">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {leads.map((lead) => {
-                const badgeClass = lead.status === "admitted" ? "badge-ok" : "badge-warn";
-                const busy = busyEmail === lead.email;
-                return (
-                  <tr key={lead.email}>
-                    <td className="mono">{lead.email}</td>
-                    <td>
-                      <span className={`badge ${badgeClass}`}>{lead.status}</span>
-                    </td>
-                    <td className="mono">{lead.desiredUsername ?? "—"}</td>
-                    <td className="mono">{lead.source}</td>
-                    <td className="num">{lead.attempts}</td>
-                    <td className="mono">{formatEpochMs(lead.createdAt)}</td>
-                    <td className="actions">
+              {filtered.map((lead) => (
+                <tr key={lead.email}>
+                  <td>
+                    {lead.status === "waitlisted" && (
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${lead.email}`}
+                        checked={selected.has(lead.email)}
+                        onChange={() => toggleSelect(lead.email)}
+                      />
+                    )}
+                  </td>
+                  <td className="mono">{lead.email}</td>
+                  <td className="mono">
+                    {lead.desiredUsername ? `@${lead.desiredUsername}` : "—"}
+                  </td>
+                  <td>
+                    <span className={`pill ${lead.status === "admitted" ? "ok" : "warn"}`}>
+                      {lead.status}
+                    </span>
+                  </td>
+                  <td>
+                    <span className="pill neutral">{lead.source}</span>
+                  </td>
+                  <td className="mono muted">{formatDate(lead.createdAt)}</td>
+                  <td className="num">{lead.attempts}</td>
+                  <td className="num">
+                    <div className="row-actions">
                       {lead.status !== "admitted" && (
                         <button
                           type="button"
-                          className="btn btn-accent btn-sm"
-                          disabled={busy}
-                          onClick={() => handleAdmit(lead.email)}
+                          className="btn btn-sm btn-primary"
+                          disabled={busyEmail === lead.email}
+                          onClick={() => void handleAdmit(lead.email)}
                         >
-                          Admit
+                          <Check size={12} />
+                          <span>Admit</span>
                         </button>
                       )}
                       <button
                         type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={busy}
-                        onClick={() => handleDelete(lead.email)}
+                        className="btn btn-sm btn-danger"
+                        disabled={busyEmail === lead.email}
+                        onClick={() => void handleDelete(lead.email)}
                       >
-                        Delete
+                        <Trash2 size={12} />
+                        <span>Delete</span>
                       </button>
-                    </td>
-                  </tr>
-                );
-              })}
+                    </div>
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         )}

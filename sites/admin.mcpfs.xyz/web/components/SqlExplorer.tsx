@@ -121,8 +121,8 @@ export function SqlExplorer({ queries, onQueriesChanged, inputRef }: SqlExplorer
           onKeyDown={handleKeyDown}
         />
 
-        <div className="sql-bar">
-          <div className="sql-bar-left">
+        <div className="sql-toolbar">
+          <div className="panel-hd-left">
             <button
               type="button"
               className="btn btn-primary"
@@ -130,7 +130,7 @@ export function SqlExplorer({ queries, onQueriesChanged, inputRef }: SqlExplorer
               onClick={() => void execute(sql)}
             >
               <Play size={12} />
-              Run SQL
+              <span>Run SQL</span>
             </button>
             <button
               type="button"
@@ -139,14 +139,14 @@ export function SqlExplorer({ queries, onQueriesChanged, inputRef }: SqlExplorer
               onClick={() => void handleCopyJson()}
             >
               <Copy size={12} />
-              Copy JSON
+              <span>Copy JSON</span>
             </button>
             {statusText && <span className="panel-meta">{statusText}</span>}
           </div>
 
-          <div className="save-row">
+          <div className="sql-save-group">
             <input
-              className="save-input"
+              className="text-input"
               type="text"
               placeholder="Save query as..."
               maxLength={80}
@@ -160,16 +160,20 @@ export function SqlExplorer({ queries, onQueriesChanged, inputRef }: SqlExplorer
               onClick={() => void handleSave()}
             >
               <Save size={12} />
-              Save
+              <span>Save</span>
             </button>
           </div>
         </div>
 
-        {error && <div className="err-text">{error}</div>}
+        {error && (
+          <div className="banner-err" style={{ marginTop: 10, marginBottom: 0 }}>
+            {error}
+          </div>
+        )}
       </div>
 
       {result && (
-        <div className="panel-body tight">
+        <div className="table-scroll" style={{ borderTop: "1px solid var(--hair)" }}>
           <DataTable rows={result.rows} columns={result.columns} />
         </div>
       )}

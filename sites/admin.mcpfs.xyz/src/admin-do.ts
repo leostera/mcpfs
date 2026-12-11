@@ -5,18 +5,23 @@ import {
   runAnalyticsSqlBinding,
 } from "./analytics.ts";
 import {
+  createApiTokenInSql,
   deleteSavedQueryInSql,
   ensureAdminSchema,
   issueAdminOtpInSql,
+  listApiTokensInSql,
   listSavedQueriesInSql,
   readCachedDashboardInSql,
   revokeAdminSessionInSql,
+  revokeApiTokenInSql,
   saveQueryInSql,
   validateAdminSessionInSql,
+  validateApiTokenInSql,
   verifyAdminOtpInSql,
   writeCachedDashboardInSql,
 } from "./admin-store.ts";
 import type {
+  AdminApiTokenRecord,
   AdminOtpIssueResult,
   AdminSessionInfo,
   AdminWorkerEnv,
@@ -123,5 +128,24 @@ export class Admin extends DurableObject<AdminWorkerEnv> {
 
   async deleteSavedQuery(id: string): Promise<DoResult<{ readonly deleted: boolean }>> {
     return deleteSavedQueryInSql(this.ctx.storage.sql, id);
+  }
+
+  async createApiToken(
+    name: string,
+    createdBy: string,
+  ): Promise<DoResult<{ readonly record: AdminApiTokenRecord; readonly token: string }>> {
+    return createApiTokenInSql(this.ctx.storage.sql, name, createdBy);
+  }
+
+  async listApiTokens(): Promise<readonly AdminApiTokenRecord[]> {
+    return listApiTokensInSql(this.ctx.storage.sql);
+  }
+
+  async revokeApiToken(id: string): Promise<DoResult<{ readonly revoked: boolean }>> {
+    return revokeApiTokenInSql(this.ctx.storage.sql, id);
+  }
+
+  async validateApiToken(token: string): Promise<AdminSessionInfo | null> {
+    return validateApiTokenInSql(this.ctx.storage.sql, token);
   }
 }

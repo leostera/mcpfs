@@ -11,6 +11,7 @@ import {
   sha256Hex,
 } from "./auth.ts";
 import type {
+  AdminApiTokenRecord,
   AdminOtpIssueResult,
   AdminSessionInfo,
   AnalyticsDashboard,
@@ -55,6 +56,16 @@ export function ensureAdminSchema(sql: SqlStorageLike): void {
       name TEXT NOT NULL,
       sql TEXT NOT NULL,
       created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS admin_api_tokens (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      token_prefix TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT,
+      revoked_at TEXT
     );
   `);
 }
@@ -321,4 +332,127 @@ export function deleteSavedQueryInSql(
   }
   sql.exec("DELETE FROM saved_queries WHERE id = ?", trimmed);
   return { ok: true, value: { deleted: true } };
+}
+
+function readOptionalStr(row: Record<string, unknown>, key: string): string | null {
+  const val = row[key];
+  return typeof val === "string" && val.length > 0 ? val : null;
+}
+
+export async function createApiTokenInSql(
+  sql: SqlStorageLike,
+  rawName: string,
+  createdBy: string,
+  nowMs = Date.now(),
+): Promise<DoResult<{ readonly record: AdminApiTokenRecord; readonly token: string }>> {
+  const name = rawName.trim().slice(0, 80);
+  if (!name) {
+    return { ok: false, status: 400, error: "Token name is required" };
+  }
+  const id = `tok_${randomTokenHex(8)}`;
+  const rawSecret = randomTokenHex(24);
+  const token = `mcpfs_adm_${rawSecret}`;
+  const tokenPrefix = `${token.slice(0, 16)}…`;
+  const tokenHash = await sha256Hex(token);
+  const createdAt = new Date(nowMs).toISOString();
+  sql.exec(
+    `INSERT INTO admin_api_tokens
+       (id, name, token_prefix, token_hash, created_by, created_at, last_used_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
+    id,
+    name,
+    tokenPrefix,
+    tokenHash,
+    createdBy,
+    createdAt,
+  );
+  return {
+    ok: true,
+    value: {
+      token,
+      record: {
+        id,
+        name,
+        tokenPrefix,
+        createdBy,
+        createdAt,
+        lastUsedAt: null,
+        revokedAt: null,
+      },
+    },
+  };
+}
+
+export function listApiTokensInSql(sql: SqlStorageLike): readonly AdminApiTokenRecord[] {
+  const rows = sql
+    .exec(
+      `SELECT id, name, token_prefix, created_by, created_at, last_used_at, revoked_at
+       FROM admin_api_tokens
+       ORDER BY created_at DESC
+       LIMIT 100`,
+    )
+    .toArray();
+  return rows.map((row) => ({
+    id: readStr(row, "id"),
+    name: readStr(row, "name"),
+    tokenPrefix: readStr(row, "token_prefix"),
+    createdBy: readStr(row, "created_by"),
+    createdAt: readStr(row, "created_at"),
+    lastUsedAt: readOptionalStr(row, "last_used_at"),
+    revokedAt: readOptionalStr(row, "revoked_at"),
+  }));
+}
+
+export function revokeApiTokenInSql(
+  sql: SqlStorageLike,
+  id: string,
+  nowMs = Date.now(),
+): DoResult<{ readonly revoked: boolean }> {
+  const trimmed = id.trim();
+  if (!trimmed) {
+    return { ok: false, status: 400, error: "Token id is required" };
+  }
+  const row = sql
+    .exec("SELECT id, revoked_at FROM admin_api_tokens WHERE id = ?", trimmed)
+    .toArray()[0];
+  if (!row) {
+    return { ok: true, value: { revoked: false } };
+  }
+  if (readOptionalStr(row, "revoked_at")) {
+    return { ok: true, value: { revoked: false } };
+  }
+  sql.exec(
+    "UPDATE admin_api_tokens SET revoked_at = ? WHERE id = ?",
+    new Date(nowMs).toISOString(),
+    trimmed,
+  );
+  return { ok: true, value: { revoked: true } };
+}
+
+export async function validateApiTokenInSql(
+  sql: SqlStorageLike,
+  token: string,
+  nowMs = Date.now(),
+): Promise<AdminSessionInfo | null> {
+  if (!token || !token.startsWith("mcpfs_adm_") || token.length < 32) {
+    return null;
+  }
+  const tokenHash = await sha256Hex(token);
+  const row = sql
+    .exec(
+      "SELECT id, name, created_by, revoked_at FROM admin_api_tokens WHERE token_hash = ?",
+      tokenHash,
+    )
+    .toArray()[0];
+  if (!row) return null;
+  if (readOptionalStr(row, "revoked_at")) return null;
+  sql.exec(
+    "UPDATE admin_api_tokens SET last_used_at = ? WHERE id = ?",
+    new Date(nowMs).toISOString(),
+    readStr(row, "id"),
+  );
+  return {
+    email: `token:${readStr(row, "name")}`,
+    expiresAt: "",
+  };
 }

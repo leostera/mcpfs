@@ -1,14 +1,18 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
+  createApiTokenInSql,
   deleteSavedQueryInSql,
   ensureAdminSchema,
   issueAdminOtpInSql,
+  listApiTokensInSql,
   listSavedQueriesInSql,
   readCachedDashboardInSql,
   revokeAdminSessionInSql,
+  revokeApiTokenInSql,
   saveQueryInSql,
   validateAdminSessionInSql,
+  validateApiTokenInSql,
   verifyAdminOtpInSql,
   writeCachedDashboardInSql,
   type SqlStorageLike,
@@ -146,6 +150,10 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
     listSavedQueries: async () => listSavedQueriesInSql(sql),
     saveQuery: async (name, query) => saveQueryInSql(sql, name, query),
     deleteSavedQuery: async (id) => deleteSavedQueryInSql(sql, id),
+    createApiToken: (name, createdBy) => createApiTokenInSql(sql, name, createdBy),
+    listApiTokens: async () => listApiTokensInSql(sql),
+    revokeApiToken: async (id) => revokeApiTokenInSql(sql, id),
+    validateApiToken: (token) => validateApiTokenInSql(sql, token),
   };
 
   const waitlistStub: WaitlistStub = {
@@ -451,5 +459,173 @@ describe("Admin Worker HTTP routes", () => {
       authenticated: true,
       email: "leo@example.com",
     });
+
+    // Unknown /api/* returns clean 404 JSON
+    const missingApi = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/does-not-exist", {
+        headers: { Cookie: cookiePair },
+      }),
+      env,
+    );
+    expect(missingApi.status).toBe(404);
+  });
+});
+
+describe("Admin MCP server & Bearer tokens", () => {
+  test("fails closed on unauthenticated /mcp, mints token via API, runs MCP tools/resources, and revokes cleanly", async () => {
+    const app = createAdminApp();
+    const { env, sentEmails, leads } = makeTestEnv();
+
+    // 1. Unauthenticated /mcp is rejected with 401
+    const unauth = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      }),
+      env,
+    );
+    expect(unauth.status).toBe(401);
+
+    // 2. Log in via OTP to mint a personal Admin MCP Bearer token
+    await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/auth/request", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ email: "leo@example.com" }),
+      }),
+      env,
+    );
+    const code = /(\d{6})/.exec(sentEmails[0]?.text ?? "")?.[1] ?? "";
+    const verifyRes = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/auth/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ email: "leo@example.com", code }),
+      }),
+      env,
+    );
+    const cookiePair = (verifyRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    const mintRes = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/tokens", {
+        method: "POST",
+        headers: {
+          Cookie: cookiePair,
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ name: "pi-macbook" }),
+      }),
+      env,
+    );
+    expect(mintRes.status).toBe(201);
+    const mintedRaw: unknown = await mintRes.json();
+    const minted =
+      typeof mintedRaw === "object" && mintedRaw !== null
+        ? Object.fromEntries(Object.entries(mintedRaw))
+        : {};
+    const token = typeof minted.token === "string" ? minted.token : "";
+    const record =
+      typeof minted.record === "object" && minted.record !== null
+        ? Object.fromEntries(Object.entries(minted.record))
+        : {};
+    const tokenId = typeof record.id === "string" ? record.id : "";
+    expect(token.startsWith("mcpfs_adm_")).toBe(true);
+
+    async function callMcp(body: Record<string, unknown>, bearer = token) {
+      return app.fetch(
+        new Request("https://admin.mcpfs.xyz/mcp", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+        }),
+        env,
+      );
+    }
+
+    // 3. initialize + notifications/initialized + tools/list + resources/list
+    const initRes = await callMcp({ id: 1, method: "initialize" });
+    expect(initRes.status).toBe(200);
+    expect(await initRes.json()).toMatchObject({
+      result: {
+        protocolVersion: "2025-03-26",
+        serverInfo: { name: "mcpfs-admin" },
+      },
+    });
+
+    const notifRes = await callMcp({ method: "notifications/initialized" });
+    expect(notifRes.status).toBe(202);
+
+    const listToolsRes = await callMcp({ id: 2, method: "tools/list" });
+    expect(listToolsRes.status).toBe(200);
+    const toolsPayload: unknown = await listToolsRes.json();
+    expect(JSON.stringify(toolsPayload)).toContain("waitlist_admit");
+    expect(JSON.stringify(toolsPayload)).toContain("analytics_query");
+
+    // 4. Call waitlist_list, waitlist_admit, analytics_query, and read analytics/schema resource
+    const listRes = await callMcp({
+      id: 3,
+      method: "tools/call",
+      params: { name: "waitlist_list", arguments: { query: "alice" } },
+    });
+    expect(listRes.status).toBe(200);
+    expect(JSON.stringify(await listRes.json())).toContain("alice@example.com");
+
+    const admitRes = await callMcp({
+      id: 4,
+      method: "tools/call",
+      params: { name: "waitlist_admit", arguments: { emails: ["alice@example.com"] } },
+    });
+    expect(admitRes.status).toBe(200);
+    expect(leads[0]?.status).toBe("admitted");
+
+    const sqlRes = await callMcp({
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "analytics_query",
+        arguments: { sql: "SELECT blob1 FROM mcpfs_events LIMIT 5" },
+      },
+    });
+    expect(sqlRes.status).toBe(200);
+    expect(JSON.stringify(await sqlRes.json())).toContain("account_created");
+
+    const schemaRes = await callMcp({
+      id: 6,
+      method: "resources/read",
+      params: { uri: "mcpfs-admin://analytics/schema" },
+    });
+    expect(schemaRes.status).toBe(200);
+    expect(JSON.stringify(await schemaRes.json())).toContain("events.analyticsEngine.mcpfs_events");
+
+    // 5. Revoke token -> immediate 401 on /mcp
+    const revokeRes = await app.fetch(
+      new Request(`https://admin.mcpfs.xyz/api/tokens/${encodeURIComponent(tokenId)}`, {
+        method: "DELETE",
+        headers: {
+          Cookie: cookiePair,
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+      }),
+      env,
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const revokedCall = await callMcp({ id: 7, method: "ping" });
+    expect(revokedCall.status).toBe(401);
   });
 });

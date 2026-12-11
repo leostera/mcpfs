@@ -13,6 +13,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
 } from "./auth.ts";
+import { ADMIN_MCP_RESOURCES, handleAdminMcpRequest, listAdminMcpToolSummaries } from "./mcp.ts";
 import type {
   AdminSessionInfo,
   AdminStub,
@@ -48,6 +49,10 @@ const SaveQuerySchema = z.object({
   sql: z.string().trim().min(1).max(4000),
 });
 
+const CreateTokenSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+});
+
 function getAdminStub(env: AdminWorkerEnv): AdminStub {
   return env.ADMIN.get(env.ADMIN.idFromName(ADMIN_DO_SINGLETON));
 }
@@ -74,16 +79,27 @@ function extractBearerToken(req: Request): string | null {
   return match?.[1]?.trim() || null;
 }
 
+async function resolveBearerAdminAuth(
+  req: Request,
+  env: AdminWorkerEnv,
+  admin: AdminStub,
+): Promise<AdminSessionInfo | null> {
+  const bearer = extractBearerToken(req);
+  if (!bearer) return null;
+  const apiToken = env.ADMIN_API_TOKEN?.trim() ?? "";
+  if (apiToken && constantTimeEqual(bearer, apiToken)) {
+    return { email: "api-token", expiresAt: "" };
+  }
+  return admin.validateApiToken(bearer);
+}
+
 async function resolveAdminAuth(
   req: Request,
   env: AdminWorkerEnv,
   admin: AdminStub,
 ): Promise<AdminSessionInfo | null> {
-  const apiToken = env.ADMIN_API_TOKEN?.trim() ?? "";
-  const bearer = extractBearerToken(req);
-  if (apiToken && bearer && constantTimeEqual(bearer, apiToken)) {
-    return { email: "api-token", expiresAt: "" };
-  }
+  const bearerSession = await resolveBearerAdminAuth(req, env, admin);
+  if (bearerSession) return bearerSession;
 
   const cookieToken = readCookie(req.headers.get("cookie"), SESSION_COOKIE_NAME);
   if (!cookieToken) return null;
@@ -136,6 +152,27 @@ export function createAdminApp(
   });
 
   app.get("/health", (c) => c.json({ ok: true, service: "mcpfs-admin" }));
+
+  app.all("/mcp", async (c) => {
+    const admin = getAdminStub(c.env);
+    const session = await resolveBearerAdminAuth(c.req.raw, c.env, admin);
+    if (!session) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32001, message: "Unauthorized: Bearer token required" },
+        },
+        401,
+        { "WWW-Authenticate": 'Bearer realm="mcpfs-admin"' },
+      );
+    }
+    return handleAdminMcpRequest({
+      req: c.req.raw,
+      admin,
+      waitlist: resolveWaitlist(c.env),
+    });
+  });
 
   app.get("/api/me", async (c) => {
     const allowlist = parseAdminAllowlist(c.env.ADMIN_EMAILS);
@@ -367,9 +404,56 @@ export function createAdminApp(
     return c.json(res.value);
   });
 
+  app.get("/api/mcp/info", (c) => {
+    const origin = new URL(c.req.url).origin;
+    return c.json({
+      endpoint: `${origin}/mcp`,
+      tools: listAdminMcpToolSummaries(),
+      resources: ADMIN_MCP_RESOURCES,
+    });
+  });
+
+  app.get("/api/tokens", async (c) => {
+    const admin = getAdminStub(c.env);
+    const tokens = await admin.listApiTokens();
+    return c.json({ tokens });
+  });
+
+  app.post("/api/tokens", async (c) => {
+    const body = await parseBody(c.req.raw, CreateTokenSchema);
+    if (!body) {
+      return c.json({ error: "Token name is required" }, 400);
+    }
+    const admin = getAdminStub(c.env);
+    const session = await resolveAdminAuth(c.req.raw, c.env, admin);
+    const createdBy = session?.email ?? "admin";
+    const res = await admin.createApiToken(body.name, createdBy);
+    if (!res.ok) {
+      return c.json({ error: res.error }, 400);
+    }
+    return c.json(res.value, 201);
+  });
+
+  app.delete("/api/tokens/:id", async (c) => {
+    const id = decodeURIComponent(c.req.param("id"));
+    const admin = getAdminStub(c.env);
+    const res = await admin.revokeApiToken(id);
+    if (!res.ok) {
+      return c.json({ error: res.error }, 400);
+    }
+    return c.json(res.value);
+  });
+
+  app.all("/api/*", (c) => c.json({ error: "Not found" }, 404));
+
   app.all("*", async (c) => {
     if (c.env.ASSETS) {
-      return c.env.ASSETS.fetch(c.req.raw);
+      const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers: new Headers(assetRes.headers),
+      });
     }
     return c.json({ error: "Not found" }, 404);
   });

@@ -48,9 +48,24 @@ export function LoginView({ configured, onAuthenticated }: LoginViewProps) {
   return (
     <main className="login-shell">
       <section className="login-card">
-        <div className="brand" style={{ marginBottom: 16 }}>
-          <span className="dot" />
-          <span>mcpfs admin</span>
+        <div className="sidebar-brand" style={{ marginBottom: 18 }}>
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+              <rect
+                x="3"
+                y="4"
+                width="18"
+                height="16"
+                rx="3"
+                stroke="currentColor"
+                strokeWidth="1.9"
+              />
+              <path d="M3 9.5H21" stroke="currentColor" strokeWidth="1.9" />
+              <path d="M9.5 9.5V20" stroke="currentColor" strokeWidth="1.9" />
+            </svg>
+          </span>
+          <span className="brand-wordmark">mcpfs</span>
+          <span className="brand-badge">admin</span>
         </div>
         <h1>Sign in</h1>
         {!configured && (

@@ -49,6 +49,30 @@ export interface SqlQueryResult {
   readonly sql: string;
 }
 
+export type AdminSectionId = "overview" | "activity" | "users" | "waitlist" | "sql" | "mcp";
+
+export interface AdminApiTokenRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly tokenPrefix: string;
+  readonly createdBy: string;
+  readonly createdAt: string;
+  readonly lastUsedAt: string | null;
+  readonly revokedAt: string | null;
+}
+
+export interface AdminMcpToolInfo {
+  readonly name: string;
+  readonly description: string;
+}
+
+export interface AdminMcpResourceInfo {
+  readonly uri: string;
+  readonly name: string;
+  readonly description: string;
+  readonly mimeType: string;
+}
+
 export interface AnalyticsDashboard {
   readonly window: TimeWindow;
   readonly configured: boolean;

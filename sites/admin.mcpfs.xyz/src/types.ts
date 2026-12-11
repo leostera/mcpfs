@@ -1,5 +1,8 @@
 import type { KeystoneRouterDO, KeystoneShardDO } from "keystonedb/server";
 import type {
+  AdminApiTokenRecord,
+  AdminMcpResourceInfo,
+  AdminMcpToolInfo,
   AnalyticsDashboard,
   AnalyticsRow,
   SavedQuery,
@@ -12,6 +15,9 @@ import type {
 } from "../shared/types.ts";
 
 export type {
+  AdminApiTokenRecord,
+  AdminMcpResourceInfo,
+  AdminMcpToolInfo,
   AnalyticsDashboard,
   AnalyticsRow,
   SavedQuery,
@@ -66,6 +72,13 @@ export interface AdminStub {
   listSavedQueries(): Promise<readonly SavedQuery[]>;
   saveQuery(name: string, sql: string): Promise<DoResult<SavedQuery>>;
   deleteSavedQuery(id: string): Promise<DoResult<{ readonly deleted: boolean }>>;
+  createApiToken(
+    name: string,
+    createdBy: string,
+  ): Promise<DoResult<{ readonly record: AdminApiTokenRecord; readonly token: string }>>;
+  listApiTokens(): Promise<readonly AdminApiTokenRecord[]>;
+  revokeApiToken(id: string): Promise<DoResult<{ readonly revoked: boolean }>>;
+  validateApiToken(token: string): Promise<AdminSessionInfo | null>;
 }
 
 export interface NamedNamespace<TStub> {

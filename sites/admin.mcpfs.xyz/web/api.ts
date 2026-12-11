@@ -1,5 +1,8 @@
 import { z } from "zod";
 import type {
+  AdminApiTokenRecord,
+  AdminMcpResourceInfo,
+  AdminMcpToolInfo,
   AnalyticsDashboard,
   AnalyticsRow,
   SavedQuery,
@@ -99,6 +102,44 @@ const SavedQuerySchema = z.object({
 const QueriesResponseSchema = z.object({
   queries: z.array(SavedQuerySchema),
 });
+
+const AdminApiTokenRecordSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  tokenPrefix: z.string(),
+  createdBy: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+
+const TokensResponseSchema = z.object({
+  tokens: z.array(AdminApiTokenRecordSchema),
+});
+
+const CreateTokenResponseSchema = z.object({
+  record: AdminApiTokenRecordSchema,
+  token: z.string(),
+});
+
+const McpInfoResponseSchema = z.object({
+  endpoint: z.string(),
+  tools: z.array(z.object({ name: z.string(), description: z.string() })),
+  resources: z.array(
+    z.object({
+      uri: z.string(),
+      name: z.string(),
+      description: z.string(),
+      mimeType: z.string(),
+    }),
+  ),
+});
+
+export interface McpInfoResponse {
+  readonly endpoint: string;
+  readonly tools: readonly AdminMcpToolInfo[];
+  readonly resources: readonly AdminMcpResourceInfo[];
+}
 
 const SqlResultSchema = z.object({
   columns: z.array(z.string()),
@@ -215,6 +256,31 @@ export function runSqlQuery(sql: string): Promise<SqlQueryResult> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sql }),
+  });
+}
+
+export function fetchMcpInfo(): Promise<McpInfoResponse> {
+  return requestJson("/api/mcp/info", McpInfoResponseSchema);
+}
+
+export async function fetchApiTokens(): Promise<readonly AdminApiTokenRecord[]> {
+  const res = await requestJson("/api/tokens", TokensResponseSchema);
+  return res.tokens;
+}
+
+export function createApiToken(
+  name: string,
+): Promise<{ readonly record: AdminApiTokenRecord; readonly token: string }> {
+  return requestJson("/api/tokens", CreateTokenResponseSchema, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function revokeApiToken(id: string): Promise<{ readonly revoked: boolean }> {
+  return requestJson(`/api/tokens/${encodeURIComponent(id)}`, z.object({ revoked: z.boolean() }), {
+    method: "DELETE",
   });
 }
 

@@ -26,7 +26,7 @@ export default defineConfig(({ mode }) => {
         : [triggers.fetch({ pattern: "admin.mcpfs.xyz/*", zone: "mcpfs.xyz" })],
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/api/*", "/health"],
+        runWorkerFirst: ["/api/*", "/mcp", "/health"],
       },
       env: {
         ASSETS: bindings.assets(),
