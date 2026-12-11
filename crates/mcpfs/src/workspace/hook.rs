@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::gitrepo::run_git;
+use super::git_exec::run_git;
 use crate::secretscan::{SecretFinding, format_findings, scan_content};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";

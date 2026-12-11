@@ -312,14 +312,17 @@ async fn runtime_trace_unified_daemon_conforms_to_volume_mount_spec() {
         json!({ "ws_state": "Ready", "ws_provision_count": 1 }),
     );
 
-    let (note_fid, _) = vfs
-        .create(demo_ws_id, &b"notes.md"[..].into(), empty_sattr())
-        .await
-        .unwrap();
-    vfs.write(note_fid, 0, b"workspace notes\n").await.unwrap();
+    let main_id = vfs.lookup(demo_ws_id, &b"main"[..].into()).await.unwrap();
+    let main_dir = PathBuf::from(String::from_utf8(vfs.readlink(main_id).await.unwrap().0).unwrap());
+    std::fs::write(main_dir.join("notes.md"), b"workspace notes\n").unwrap();
     trace.step("ws_write_clean", (), json!({ "ws_dirty": 1 }));
 
-    ws_mgr.flush_all().await;
+    run_git_sync(&main_dir, &["add", "notes.md"]);
+    run_git_sync(
+        &main_dir,
+        &["-c", "user.name=Test", "-c", "user.email=t@test", "commit", "-m", "notes"],
+    );
+    run_git_sync(&main_dir, &["push", "-u", "origin", "main"]);
     let ws_bare = tmp.path().join("remotes/ws-demo.git");
     let ws_tree = run_git_sync(&ws_bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
     assert!(ws_tree.contains("notes.md"));

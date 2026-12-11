@@ -10,9 +10,8 @@ use futures_core_future::BoxFuture;
 use tokio::sync::Mutex as TokioMutex;
 use url::Url;
 
-use crate::gitrepo::{
-    is_corrupt_repo_error, is_git_auth_error, redact_url_credentials, run_git,
-};
+use super::git_exec::{is_corrupt_repo_error, is_git_auth_error, run_git};
+use crate::config::redact_url_credentials;
 
 mod futures_core_future {
     use std::future::Future;

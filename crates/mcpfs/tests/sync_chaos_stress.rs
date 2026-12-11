@@ -741,14 +741,9 @@ async fn chaos_cross_workspace_rename_returns_xdev_not_rofs() {
     let ws_root = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
     let (alpha_id, _) = vfs.mkdir(ws_root, &b"alpha"[..].into()).await.unwrap();
     let (beta_id, _) = vfs.mkdir(ws_root, &b"beta"[..].into()).await.unwrap();
-    let (fid, _) = vfs
-        .create(alpha_id, &b"doc.md"[..].into(), empty_sattr())
-        .await
-        .unwrap();
-    vfs.write(fid, 0, b"move me\n").await.unwrap();
 
     let err = vfs
-        .rename(alpha_id, &b"doc.md"[..].into(), beta_id, &b"doc.md"[..].into())
+        .rename(alpha_id, &b"main"[..].into(), beta_id, &b"main"[..].into())
         .await
         .unwrap_err();
     assert_eq!(
@@ -806,15 +801,13 @@ async fn chaos_rmdir_nonempty_workspace_must_fail_with_notempty_and_failed_delet
 
     let ws_root = vfs.lookup(vfs.root_dir(), &b"workspace"[..].into()).await.unwrap();
     let (proj_id, _) = vfs.mkdir(ws_root, &b"proj"[..].into()).await.unwrap();
-    let (fid, _) = vfs
-        .create(proj_id, &b"precious.txt"[..].into(), empty_sattr())
-        .await
-        .unwrap();
-    vfs.write(fid, 0, b"do not destroy on rmdir\n").await.unwrap();
+    let main_id = vfs.lookup(proj_id, &b"main"[..].into()).await.unwrap();
+    let main_dir = PathBuf::from(String::from_utf8(vfs.readlink(main_id).await.unwrap().0).unwrap());
+    std::fs::write(main_dir.join("precious.txt"), b"do not destroy on rmdir\n").unwrap();
 
     // (a) Calling NFS remove (rmdir) on a NON-EMPTY workspace directory MUST return NFS3ERR_NOTEMPTY!
     let rmdir_res = vfs.remove(ws_root, &b"proj"[..].into()).await;
-    let dir_still_on_disk = tmp.path().join("wt/ws/proj/precious.txt").exists();
+    let dir_still_on_disk = tmp.path().join("wt/ws/proj/main/precious.txt").exists();
     assert!(
         matches!(rmdir_res, Err(nfsstat3::NFS3ERR_NOTEMPTY)) && dir_still_on_disk,
         "BUG(P0 DATA LOSS): rmdir on non-empty workspace returned {rmdir_res:?} and local precious.txt exists={dir_still_on_disk} (remove_workspace ran remove_dir_all BEFORE checking emptiness AND BEFORE remote delete_workspace succeeded)!"

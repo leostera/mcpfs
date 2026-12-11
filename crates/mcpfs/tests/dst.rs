@@ -226,12 +226,13 @@ async fn dst_concurrent_workspace_mkdir_storm_provisions_once_per_name() {
         handles.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
             let (ws_id, _) = vfs_c.mkdir(ws_root, &name.as_bytes().into()).await.unwrap();
+            let main_id = vfs_c.lookup(ws_id, &b"main"[..].into()).await.unwrap();
+            let main_dir =
+                PathBuf::from(String::from_utf8(vfs_c.readlink(main_id).await.unwrap().0).unwrap());
             let fname = format!("task-{i}.txt");
-            let (fid, _) = vfs_c
-                .create(ws_id, &fname.as_bytes().into(), empty_sattr())
+            tokio::fs::write(main_dir.join(fname), format!("ok-{i}\n"))
                 .await
                 .unwrap();
-            vfs_c.write(fid, 0, format!("ok-{i}\n").as_bytes()).await.unwrap();
         }));
     }
 
@@ -258,8 +259,17 @@ async fn dst_concurrent_workspace_mkdir_storm_provisions_once_per_name() {
         }
     }
 
-    ws_mgr.flush_all().await;
+    // Workspaces are Git-native (never auto-committed); verify all 6 files exist cleanly on disk
+    // and push cleanly with real git commands.
     for name in targets {
+        let ws = ws_mgr.get(name).unwrap();
+        let main_dir = ws.main_dir();
+        run_git_sync(main_dir, &["add", "-A"]);
+        run_git_sync(
+            main_dir,
+            &["-c", "user.name=Test", "-c", "user.email=t@test", "commit", "-m", "storm"],
+        );
+        run_git_sync(main_dir, &["push", "-u", "origin", "main"]);
         let bare = tmp.path().join(format!("remotes/ws-{name}.git"));
         let files = run_git_sync(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
         let count = files.lines().count();
@@ -410,12 +420,14 @@ async fn dst_workspace_provision_transient_failure_and_retry_storm() {
             loop {
                 match vfs_c.mkdir(ws_root, &name.as_bytes().into()).await {
                     Ok((ws_id, _)) => {
+                        let main_id = vfs_c.lookup(ws_id, &b"main"[..].into()).await.unwrap();
+                        let main_dir = PathBuf::from(
+                            String::from_utf8(vfs_c.readlink(main_id).await.unwrap().0).unwrap(),
+                        );
                         let fname = format!("item-{i}.txt");
-                        let (fid, _) = vfs_c
-                            .create(ws_id, &fname.as_bytes().into(), empty_sattr())
+                        tokio::fs::write(main_dir.join(fname), format!("ok-{i}\n"))
                             .await
                             .unwrap();
-                        vfs_c.write(fid, 0, format!("ok-{i}\n").as_bytes()).await.unwrap();
                         break;
                     }
                     Err(_) => {
@@ -434,7 +446,6 @@ async fn dst_workspace_provision_transient_failure_and_retry_storm() {
         h.await.unwrap();
     }
 
-    ws_reg.close_all().await;
     let attempts = provisioner.attempts_by_name.lock().unwrap().clone();
     for name in targets {
         assert_eq!(
@@ -442,10 +453,19 @@ async fn dst_workspace_provision_transient_failure_and_retry_storm() {
             Some(2),
             "expected exactly 1 failed + 1 succeeded attempt for {name}"
         );
+        let ws = ws_reg.get(name).unwrap();
+        let main_dir = ws.main_dir();
+        run_git_sync(main_dir, &["add", "-A"]);
+        run_git_sync(
+            main_dir,
+            &["-c", "user.name=Test", "-c", "user.email=t@test", "commit", "-m", "retry"],
+        );
+        run_git_sync(main_dir, &["push", "-u", "origin", "main"]);
         let bare = tmp.path().join(format!("remotes/ws-{name}.git"));
         let files = run_git_sync(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
         assert_eq!(files.lines().count(), 6);
     }
+    ws_reg.close_all().await;
 }
 
 #[tokio::test(start_paused = true)]

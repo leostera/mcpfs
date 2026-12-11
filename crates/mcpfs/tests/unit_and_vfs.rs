@@ -268,26 +268,42 @@ async fn unified_vfs_ro_servers_rw_skills_and_lazy_workspace() {
     ));
     assert_eq!(provisioner.calls.load(Ordering::SeqCst), 0);
 
-    // 6. mkdir /workspace/demo lazily calls POST /api/workspaces/demo and mounts its own repo!
+    // 6. mkdir /workspace/demo lazily calls POST /api/workspaces/demo and mounts its own repo
+    //    as a Git-native branch symlink (`workspace/demo/main -> local git checkout`).
     let (demo_ws_id, demo_attr) = vfs.mkdir(ws_root_id, &b"demo"[..].into()).await.unwrap();
     assert!(matches!(demo_attr.ftype, ftype3::NF3DIR));
     assert_eq!(provisioner.calls.load(Ordering::SeqCst), 1);
 
-    let (notes_id, _) = vfs
-        .create(demo_ws_id, &b"notes.txt"[..].into(), empty_sattr())
-        .await
-        .unwrap();
-    vfs.write(notes_id, 0, b"hello workspace\n").await.unwrap();
+    // Direct file creation inside workspace/<name>/ is ROFS (agents work inside <name>/<branch>).
+    assert!(matches!(
+        vfs.create(demo_ws_id, &b"notes.txt"[..].into(), empty_sattr()).await,
+        Err(nfsstat3::NFS3ERR_ROFS)
+    ));
 
-    // Rename inside workspace works
-    vfs.rename(demo_ws_id, &b"notes.txt"[..].into(), demo_ws_id, &b"README.md"[..].into())
-        .await
-        .unwrap();
-    let readme_id = vfs.lookup(demo_ws_id, &b"README.md"[..].into()).await.unwrap();
-    let (readme_bytes, _) = vfs.read(readme_id, 0, 1024).await.unwrap();
-    assert_eq!(readme_bytes, b"hello workspace\n");
+    // Resolve `workspace/demo/main` symlink and use real Git commands directly on the native checkout.
+    let main_id = vfs.lookup(demo_ws_id, &b"main"[..].into()).await.unwrap();
+    let main_attr = vfs.getattr(main_id).await.unwrap();
+    assert!(matches!(main_attr.ftype, ftype3::NF3LNK));
+    let main_target = PathBuf::from(String::from_utf8(vfs.readlink(main_id).await.unwrap().0).unwrap());
+    assert!(main_target.join(".git").is_dir());
 
-    ws_mgr.flush_all().await;
+    std::fs::write(main_target.join("notes.txt"), b"hello workspace\n").unwrap();
+    std::fs::rename(main_target.join("notes.txt"), main_target.join("README.md")).unwrap();
+    assert_eq!(std::fs::read(main_target.join("README.md")).unwrap(), b"hello workspace\n");
+
+    for args in [
+        &["add", "README.md"][..],
+        &["-c", "user.name=Test", "-c", "user.email=t@test", "commit", "-m", "add README"][..],
+        &["push", "-u", "origin", "main"][..],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&main_target)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
     let ws_bare = tmp.path().join("remotes/ws-demo.git");
     let ws_tree = Command::new("git")
         .args(["--git-dir", &ws_bare.to_string_lossy(), "ls-tree", "-r", "--name-only", "refs/heads/main"])
