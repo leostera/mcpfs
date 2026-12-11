@@ -10,6 +10,7 @@ import {
   HttpError,
   parseRepoFileWriteInput,
   parseSkillImportInput,
+  parseWorkspaceBranchName,
   parseWorkspaceExportInput,
   parseWorkspaceImportInput,
   parseWorkspaceName,
@@ -45,6 +46,12 @@ function requireQueryPath(url: URL): string {
     throw new HttpError(400, "Missing required query param 'path'", undefined, "invalid_path");
   }
   return path;
+}
+
+function parseOptionalWorkspaceBranch(url: URL): string | undefined {
+  const raw = url.searchParams.get("branch");
+  if (raw === null || !raw.trim()) return undefined;
+  return parseWorkspaceBranchName(raw);
 }
 
 function parseOptionalAtCommit(url: URL): string | undefined {
@@ -329,11 +336,17 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
         "scoped_workspace_forbidden",
       );
     }
+    const branch = parseOptionalWorkspaceBranch(url);
     return Response.json(
       unwrapDoResult(
         await auth.stub.repoFiles(
           auth.userId,
-          { scope: "workspace", workspace: wsName, op: "tree" },
+          {
+            scope: "workspace",
+            workspace: wsName,
+            op: "tree",
+            ...(branch ? { branch } : {}),
+          },
           url.origin,
         ),
       ),
@@ -354,6 +367,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
       );
     }
     const relPath = requireQueryPath(url);
+    const branch = parseOptionalWorkspaceBranch(url);
     const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
     return Response.json(
       unwrapDoResult(
@@ -364,6 +378,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
             workspace: wsName,
             op: "history",
             path: relPath,
+            ...(branch ? { branch } : {}),
             ...(commitHint ? { commitHint } : {}),
           },
           url.origin,
@@ -386,6 +401,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
       );
     }
     const relPath = requireQueryPath(url);
+    const branch = parseOptionalWorkspaceBranch(url);
     const at = parseOptionalAtCommit(url);
     const commitHint = at ? undefined : normalizeCommitHint(url.searchParams.get("commit"));
     return Response.json(
@@ -397,6 +413,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
             workspace: wsName,
             op: "read",
             path: relPath,
+            ...(branch ? { branch } : {}),
             ...(at ? { at } : {}),
             ...(commitHint ? { commitHint } : {}),
           },
@@ -412,12 +429,19 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const wsName = parseWorkspaceName(decodePathParam(c.req.param("name"), "workspace name"));
     const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
+    const branch = parseOptionalWorkspaceBranch(url);
     const input = parseRepoFileWriteInput(await readJsonBody(c.req.raw));
     return Response.json(
       unwrapDoResult(
         await auth.stub.repoFiles(
           auth.userId,
-          { scope: "workspace", workspace: wsName, op: "write", input },
+          {
+            scope: "workspace",
+            workspace: wsName,
+            op: "write",
+            input,
+            ...(branch ? { branch } : {}),
+          },
           url.origin,
         ),
       ),
@@ -431,6 +455,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     const auth = await authenticateContextDeviceOrWebCookie(c);
     assertUnscopedDeviceSession(auth);
     const relPath = requireQueryPath(url);
+    const branch = parseOptionalWorkspaceBranch(url);
     const message = url.searchParams.get("message") ?? undefined;
     return Response.json(
       unwrapDoResult(
@@ -441,6 +466,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
             workspace: wsName,
             op: "delete",
             path: relPath,
+            ...(branch ? { branch } : {}),
             ...(message ? { message } : {}),
           },
           url.origin,

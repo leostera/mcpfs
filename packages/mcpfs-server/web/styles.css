@@ -4852,6 +4852,30 @@ button:disabled {
   white-space: nowrap;
 }
 
+.ide-branch-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--bg-soft);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.ide-branch-select {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 1px 2px;
+  cursor: pointer;
+  outline: none;
+  max-width: 180px;
+}
+
 .ide-breadcrumbs {
   display: inline-flex;
   align-items: center;

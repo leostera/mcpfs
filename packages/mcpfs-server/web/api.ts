@@ -332,6 +332,8 @@ export interface GitLabRepoInspectResponse extends GitHubRepoInspectResponse {
 export interface WorkspaceTreeResponse {
   readonly workspace: string;
   readonly repo: string;
+  readonly branch?: string;
+  readonly branches?: readonly string[];
   readonly commit: string | null;
   readonly files: readonly RepoFileEntry[];
   readonly commits: readonly RepoCommitEntry[];

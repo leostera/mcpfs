@@ -13,6 +13,7 @@ import {
   EyeIcon,
   FilePlus2Icon,
   FolderGit2Icon,
+  GitBranchIcon,
   GitCommitHorizontalIcon,
   PanelLeftIcon,
   SaveIcon,
@@ -76,15 +77,29 @@ function pickInitialFile(res: WorkspaceTreeResponse): string | null {
   return candidate?.path ?? null;
 }
 
+function readBranchFromLocation(): string | undefined {
+  const raw = new URLSearchParams(window.location.search).get("branch")?.trim();
+  return raw ? raw : undefined;
+}
+
 export function WorkspaceIdePage({
   workspaceName,
   onNavigate,
   onSignedOut,
   onNotify,
 }: WorkspaceIdePageProps) {
+  const [selectedBranch, setSelectedBranch] = useState<string | undefined>(() =>
+    readBranchFromLocation(),
+  );
   const [tree, setTree] = useState<WorkspaceTreeResponse | null>(null);
   const treeCommitRef = useRef<string | null>(null);
   treeCommitRef.current = tree?.commit ?? null;
+  const activeBranch = selectedBranch ?? tree?.branch ?? "main";
+  const branches = useMemo(() => {
+    const list = tree?.branches && tree.branches.length > 0 ? [...tree.branches] : [activeBranch];
+    if (!list.includes(activeBranch)) list.push(activeBranch);
+    return list;
+  }, [tree?.branches, activeBranch]);
   const [treeLoading, setTreeLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
 
@@ -137,9 +152,10 @@ export function WorkspaceIdePage({
         const latestCommit = treeCommitRef.current;
         const commitQuery =
           !forceReload && latestCommit ? `&commit=${encodeURIComponent(latestCommit)}` : "";
+        const branchQuery = selectedBranch ? `&branch=${encodeURIComponent(selectedBranch)}` : "";
         const res = await apiRequest<RepoFileReadResponse>(
           "GET",
-          `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}${commitQuery}`,
+          `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}${branchQuery}${commitQuery}`,
         );
         const text = res.content ?? "";
         setBuffers((prev) => ({
@@ -170,7 +186,7 @@ export function WorkspaceIdePage({
         });
       }
     },
-    [workspaceName, onSignedOut],
+    [workspaceName, selectedBranch, onSignedOut],
   );
 
   const openFile = useCallback(
@@ -190,9 +206,10 @@ export function WorkspaceIdePage({
       setTreeLoading(true);
       setNotFound(false);
       try {
+        const branchQuery = selectedBranch ? `?branch=${encodeURIComponent(selectedBranch)}` : "";
         const res = await apiRequest<WorkspaceTreeResponse>(
           "GET",
-          `/api/workspaces/${encodeURIComponent(workspaceName)}/tree`,
+          `/api/workspaces/${encodeURIComponent(workspaceName)}/tree${branchQuery}`,
         );
         setTree(res);
         if (autoOpenFirst) {
@@ -205,6 +222,14 @@ export function WorkspaceIdePage({
           return;
         }
         if (err instanceof ApiError && err.status === 404) {
+          if (selectedBranch && err.code === "branch_not_found") {
+            setSelectedBranch(undefined);
+            setEditorError({
+              message: `Branch "${selectedBranch}" was not found; switched to default branch`,
+              code: err.code,
+            });
+            return;
+          }
           setNotFound(true);
           return;
         }
@@ -215,8 +240,12 @@ export function WorkspaceIdePage({
         setTreeLoading(false);
       }
     },
-    [workspaceName, onSignedOut, openFile],
+    [workspaceName, selectedBranch, onSignedOut, openFile],
   );
+
+  useEffect(() => {
+    setSelectedBranch(readBranchFromLocation());
+  }, [workspaceName]);
 
   useEffect(() => {
     setTree(null);
@@ -226,7 +255,7 @@ export function WorkspaceIdePage({
     setEditorError(null);
     setPreviewMode(false);
     void loadTree(true);
-  }, [workspaceName, loadTree]);
+  }, [workspaceName, selectedBranch, loadTree]);
 
   const dirtyPaths = useMemo(() => {
     const dirty = new Set<string>();
@@ -255,9 +284,10 @@ export function WorkspaceIdePage({
     const savedContent = activeBuffer.draft;
     const msg = commitMessage.trim();
     try {
+      const branchQuery = selectedBranch ? `?branch=${encodeURIComponent(selectedBranch)}` : "";
       const res = await apiRequest<RepoFileWriteResponse>(
         "PUT",
-        `/api/workspaces/${encodeURIComponent(workspaceName)}/file`,
+        `/api/workspaces/${encodeURIComponent(workspaceName)}/file${branchQuery}`,
         {
           path: activePath,
           content: savedContent,
@@ -292,7 +322,17 @@ export function WorkspaceIdePage({
     } finally {
       setSaving(false);
     }
-  }, [activePath, activeBuffer, saving, commitMessage, workspaceName, loadTree, onNotify, onSignedOut]);
+  }, [
+    activePath,
+    activeBuffer,
+    saving,
+    commitMessage,
+    workspaceName,
+    selectedBranch,
+    loadTree,
+    onNotify,
+    onSignedOut,
+  ]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -328,9 +368,10 @@ export function WorkspaceIdePage({
     setDeletingPath(relPath);
     setEditorError(null);
     try {
+      const branchQuery = selectedBranch ? `&branch=${encodeURIComponent(selectedBranch)}` : "";
       await apiRequest<RepoFileDeleteResponse>(
         "DELETE",
-        `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}`,
+        `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}${branchQuery}`,
       );
       setBuffers((prev) => {
         const next = { ...prev };
@@ -366,9 +407,10 @@ export function WorkspaceIdePage({
     setCreatingItem(true);
     setCreateError(null);
     try {
+      const branchQuery = selectedBranch ? `?branch=${encodeURIComponent(selectedBranch)}` : "";
       await apiRequest<RepoFileWriteResponse>(
         "PUT",
-        `/api/workspaces/${encodeURIComponent(workspaceName)}/file`,
+        `/api/workspaces/${encodeURIComponent(workspaceName)}/file${branchQuery}`,
         {
           path: targetPath,
           content: "",
@@ -475,6 +517,40 @@ export function WorkspaceIdePage({
             <FolderGit2Icon size={14} aria-hidden="true" />
             <span>{workspaceName}</span>
           </span>
+
+          <label className="ide-branch-picker" aria-label="Workspace branch">
+            <GitBranchIcon size={13} aria-hidden="true" />
+            <select
+              className="ide-branch-select mono"
+              aria-label="Select branch"
+              value={activeBranch}
+              disabled={treeLoading}
+              onChange={(e) => {
+                const nextBranch = e.target.value;
+                if (nextBranch === activeBranch) return;
+                if (
+                  dirtyPaths.size > 0 &&
+                  !window.confirm("You have unsaved changes. Switch branches anyway?")
+                ) {
+                  return;
+                }
+                setSelectedBranch(nextBranch);
+                const nextUrl = new URL(window.location.href);
+                if (nextBranch === "main") {
+                  nextUrl.searchParams.delete("branch");
+                } else {
+                  nextUrl.searchParams.set("branch", nextBranch);
+                }
+                window.history.replaceState(null, "", `${nextUrl.pathname}${nextUrl.search}`);
+              }}
+            >
+              {branches.map((br) => (
+                <option key={br} value={br}>
+                  {br}
+                </option>
+              ))}
+            </select>
+          </label>
 
           {breadcrumbs.length > 0 ? (
             <div className="ide-breadcrumbs mono" aria-label="Current file path">

@@ -812,6 +812,8 @@ export interface SkillsListResult {
 export interface WorkspaceTreeResult {
   readonly workspace: string;
   readonly repo: string;
+  readonly branch?: string;
+  readonly branches?: readonly string[];
   readonly commit: string | null;
   readonly files: readonly RepoFileEntry[];
   readonly commits: readonly RepoCommitEntry[];
@@ -1083,12 +1085,13 @@ export type RepoFileAction =
       readonly precondition?: RepoDeletePrecondition;
     }
   | { readonly scope: "skills"; readonly op: "import"; readonly input: SkillImportInput }
-  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "tree" }
+  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "tree"; readonly branch?: string }
   | {
       readonly scope: "workspace";
       readonly workspace: string;
       readonly op: "read";
       readonly path: string;
+      readonly branch?: string;
       readonly commitHint?: string;
       readonly at?: string;
     }
@@ -1097,14 +1100,22 @@ export type RepoFileAction =
       readonly workspace: string;
       readonly op: "history";
       readonly path: string;
+      readonly branch?: string;
       readonly commitHint?: string;
     }
-  | { readonly scope: "workspace"; readonly workspace: string; readonly op: "write"; readonly input: RepoFileWriteInput }
+  | {
+      readonly scope: "workspace";
+      readonly workspace: string;
+      readonly op: "write";
+      readonly input: RepoFileWriteInput;
+      readonly branch?: string;
+    }
   | {
       readonly scope: "workspace";
       readonly workspace: string;
       readonly op: "delete";
       readonly path: string;
+      readonly branch?: string;
       readonly message?: string;
       readonly precondition?: RepoDeletePrecondition;
     }
@@ -1202,6 +1213,42 @@ const GitImportBodySchema = z.object({
   subpath: z.string().trim().min(1).max(512).optional(),
   token: z.string().trim().min(1).max(512).optional(),
 });
+
+const WORKSPACE_BRANCH_INVALID_RE = /[\u0000-\u001f\u007f\s~^:?*[\]\\]/;
+
+/**
+ * Strictly validates a Git branch name for workspace operations (blocks ref traversal,
+ * `refs/` prefixes, `..`, `@{`, `.lock`, leading/trailing `/` or `.`, and control/glob chars).
+ */
+export function parseWorkspaceBranchName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new HttpError(400, "Invalid branch name", undefined, "invalid_branch");
+  }
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("refs/") ||
+    trimmed === "HEAD" ||
+    trimmed === "@" ||
+    trimmed.includes("//") ||
+    trimmed.includes("..") ||
+    trimmed.includes("@{") ||
+    trimmed.endsWith(".lock") ||
+    WORKSPACE_BRANCH_INVALID_RE.test(trimmed)
+  ) {
+    throw new HttpError(400, `Invalid branch name "${trimmed}"`, undefined, "invalid_branch");
+  }
+  for (const seg of trimmed.split("/")) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".") || seg.endsWith(".lock")) {
+      throw new HttpError(400, `Invalid branch name "${trimmed}"`, undefined, "invalid_branch");
+    }
+  }
+  return trimmed;
+}
 
 export function parseWorkspaceExportInput(raw: unknown): WorkspaceExportInput {
   if (raw === undefined || raw === null) return {};

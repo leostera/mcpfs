@@ -18,8 +18,10 @@ as ordinary local files under `/Users/Shared/mcpfs/`.
 │       ├── index.ts           # default export with every tool on <server>
 │       └── <tool>.ts          # typed inputs, outputs, and docstring for one tool
 ├── skills/                    # read-write folder for reusable scripts and SKILL.md files
-└── workspace/                 # read-write isolated folders per task
+└── workspace/                 # Git-native workspaces per task (branch worktrees)
     └── <task>/
+        ├── main/              # default Git checkout (commit & push explicitly)
+        └── <branch>/          # optional sibling worktree (`git worktree add ../<branch>`)
 ```
 
 If `/Users/Shared/mcpfs` is not present, check `mcpfs status` or ask the user to
@@ -71,17 +73,27 @@ Store scripts or `SKILL.md` guides you want to reuse across sessions in
 Never write API keys, tokens, private keys, or credentials into `/Users/Shared/mcpfs/skills/`
 or `/Users/Shared/mcpfs/workspace/` — secret scanning blocks commits that contain them.
 
-### 5. Use isolated workspaces for task outputs
+### 5. Use isolated Git-native workspaces for task outputs
 
-Create a fresh workspace directory with plain `mkdir`:
+Create a fresh workspace with plain `mkdir`:
 
 ```sh
 mkdir /Users/Shared/mcpfs/workspace/<task>
+cd /Users/Shared/mcpfs/workspace/<task>/main
 ```
 
-Write intermediate JSON dumps, reports, generated code, or scratch scripts inside
-`/Users/Shared/mcpfs/workspace/<task>/`. Use lowercase letters, digits, underscores,
-and hyphens for workspace names.
+Workspaces are real Git repositories (never auto-committed). Commit and push
+explicitly when your changes are ready (`git add`, `git commit`, `git push`).
+For parallel agents or feature branches, add sibling worktrees beside `main`:
+
+```sh
+git worktree add -b feat-1 ../feat-1
+# now accessible at /Users/Shared/mcpfs/workspace/<task>/feat-1
+```
+
+A `pre-push` hook automatically blocks pushing commits that contain leaked
+secrets or escaping symlinks. Use lowercase letters, digits, underscores, and
+hyphens for workspace names.
 
 ## CLI reference
 

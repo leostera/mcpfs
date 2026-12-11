@@ -47,6 +47,7 @@ import {
   HttpError,
   isRecord,
   normalizeRepoRelativePath,
+  parseWorkspaceBranchName,
   parseWorkspaceName,
   type McpfsDurableEnv,
   type RepoCommitEntry,
@@ -391,7 +392,18 @@ interface ResolvedRepoHead {
   readonly auth: () => { username: string; password: string };
   readonly headOid: string | null;
   readonly branch: string;
+  readonly branches: readonly string[];
   readonly fromCache: boolean;
+}
+
+function sortBranchNames(branches: Iterable<string>): string[] {
+  const unique = Array.from(new Set(branches));
+  unique.sort((a, b) => {
+    if (a === "main") return -1;
+    if (b === "main") return 1;
+    return a.localeCompare(b);
+  });
+  return unique;
 }
 
 async function resolveReadAccess(
@@ -412,58 +424,109 @@ async function resolveReadAccess(
 async function fetchDefaultHeadRef(
   remote: string,
   auth: () => { username: string; password: string },
-): Promise<{ readonly headOid: string | null; readonly branch: string }> {
+  requestedBranch?: string,
+): Promise<{
+  readonly headOid: string | null;
+  readonly branch: string;
+  readonly branches: readonly string[];
+}> {
   const refs = await git.listServerRefs({
     http,
     url: remote,
     symrefs: true,
     onAuth: auth,
   });
-  const mainRef = refs.find((r) => r.ref === "refs/heads/main" && Boolean(r.oid));
+  const branchEntries = refs.filter((r) => r.ref.startsWith("refs/heads/") && Boolean(r.oid));
+  const branches = sortBranchNames(branchEntries.map((r) => r.ref.slice("refs/heads/".length)));
+
+  if (requestedBranch) {
+    const normalized = parseWorkspaceBranchName(requestedBranch);
+    const matched = branchEntries.find((r) => r.ref === `refs/heads/${normalized}`);
+    if (matched?.oid) {
+      return { headOid: matched.oid, branch: normalized, branches };
+    }
+    if (branches.length === 0 && normalized === "main") {
+      return { headOid: null, branch: "main", branches: ["main"] };
+    }
+    throw new HttpError(404, `Branch "${normalized}" not found`, undefined, "branch_not_found");
+  }
+
+  const mainRef = branchEntries.find((r) => r.ref === "refs/heads/main");
   if (mainRef?.oid) {
-    return { headOid: mainRef.oid, branch: "main" };
+    return { headOid: mainRef.oid, branch: "main", branches };
   }
   const headSym = refs.find((r) => r.ref === "HEAD");
   if (headSym?.target?.startsWith("refs/heads/")) {
     const targetBranch = headSym.target.slice("refs/heads/".length);
-    const targetRef = refs.find((r) => r.ref === headSym.target && Boolean(r.oid));
+    const targetRef = branchEntries.find((r) => r.ref === headSym.target);
     if (targetRef?.oid) {
-      return { headOid: targetRef.oid, branch: targetBranch };
+      return { headOid: targetRef.oid, branch: targetBranch, branches };
     }
     if (headSym.oid) {
-      return { headOid: headSym.oid, branch: targetBranch };
+      return {
+        headOid: headSym.oid,
+        branch: targetBranch,
+        branches: branches.length > 0 ? branches : [targetBranch],
+      };
     }
   }
-  const firstBranch = refs.find((r) => r.ref.startsWith("refs/heads/") && Boolean(r.oid));
+  const firstBranch = branchEntries[0];
   if (firstBranch?.oid) {
     return {
       headOid: firstBranch.oid,
       branch: firstBranch.ref.slice("refs/heads/".length),
+      branches,
     };
   }
-  return { headOid: null, branch: "main" };
+  return { headOid: null, branch: "main", branches: ["main"] };
 }
 
 async function resolveReadHead(
   artifacts: Artifacts,
   repoName: string,
   cache?: ArtifactsCacheContext,
+  requestedBranch?: string,
 ): Promise<ResolvedRepoHead> {
   const access = await resolveReadAccess(artifacts, repoName, cache);
   const auth = () => ({ username: "x", password: access.token });
   try {
-    const { headOid, branch } = await fetchDefaultHeadRef(access.remote, auth);
-    return { remote: access.remote, auth, headOid, branch, fromCache: access.fromCache };
+    const { headOid, branch, branches } = await fetchDefaultHeadRef(
+      access.remote,
+      auth,
+      requestedBranch,
+    );
+    return { remote: access.remote, auth, headOid, branch, branches, fromCache: access.fromCache };
   } catch (err) {
     if (access.fromCache && cache?.readTokens && isAuthHttpError(err)) {
       cache.readTokens.invalidate(repoName);
       const fresh = await resolveReadAccess(artifacts, repoName, cache);
       const freshAuth = () => ({ username: "x", password: fresh.token });
-      const { headOid, branch } = await fetchDefaultHeadRef(fresh.remote, freshAuth);
-      return { remote: fresh.remote, auth: freshAuth, headOid, branch, fromCache: false };
+      const { headOid, branch, branches } = await fetchDefaultHeadRef(
+        fresh.remote,
+        freshAuth,
+        requestedBranch,
+      );
+      return { remote: fresh.remote, auth: freshAuth, headOid, branch, branches, fromCache: false };
     }
     throw err;
   }
+}
+
+async function listWorkspaceBranchNamesBestEffort(
+  artifacts: Artifacts,
+  repoName: string,
+  fallbackBranch: string,
+  cache?: ArtifactsCacheContext,
+): Promise<readonly string[]> {
+  try {
+    const resolved = await resolveReadHead(artifacts, repoName, cache);
+    if (resolved.branches.length > 0) {
+      return resolved.branches;
+    }
+  } catch {
+    // Fall back to the active branch when smart-HTTP ref listing isn't available.
+  }
+  return [fallbackBranch];
 }
 
 async function cloneFromResolvedHead(params: {
@@ -508,7 +571,12 @@ async function cloneFromResolvedHead(params: {
       isAuthHttpError(err)
     ) {
       params.cache.readTokens.invalidate(params.repoName);
-      const fresh = await resolveReadHead(params.artifacts, params.repoName, params.cache);
+      const fresh = await resolveReadHead(
+        params.artifacts,
+        params.repoName,
+        params.cache,
+        params.resolved.branch,
+      );
       return runClone(fresh);
     }
     throw err;
@@ -519,6 +587,7 @@ async function cloneMainIntoMemory(params: {
   artifacts: Artifacts;
   repoName: string;
   scope: "read" | "write";
+  branch?: string;
   depth?: number;
 }): Promise<{
   fs: MemoryFS;
@@ -534,7 +603,7 @@ async function cloneMainIntoMemory(params: {
     const fs = new MemoryFS();
     const dir = "/repo";
 
-    const { headOid, branch } = await fetchDefaultHeadRef(minted.remote, auth);
+    const { headOid, branch } = await fetchDefaultHeadRef(minted.remote, auth, params.branch);
     if (!headOid) {
       await git.init({ fs, dir, defaultBranch: branch || "main" });
       return { fs, dir, remote: minted.remote, branch: branch || "main", auth, headCommit: null };
@@ -577,8 +646,8 @@ async function readWorkspaceRepoSummaryCached(params: {
     let resolved: ResolvedRepoHead;
     if (params.ws.token) {
       const auth = () => ({ username: "x", password: params.ws.token });
-      const { headOid, branch } = await fetchDefaultHeadRef(params.ws.remote, auth);
-      resolved = { remote: params.ws.remote, auth, headOid, branch, fromCache: false };
+      const { headOid, branch, branches } = await fetchDefaultHeadRef(params.ws.remote, auth);
+      resolved = { remote: params.ws.remote, auth, headOid, branch, branches, fromCache: false };
     } else if (params.artifacts) {
       resolved = await resolveReadHead(params.artifacts, params.ws.repo, params.cache);
     } else {
@@ -843,6 +912,7 @@ async function tryListWorkspaceTreeNative(
   workspace: string,
   repoName: string,
   cache?: ArtifactsCacheContext,
+  requestedBranch?: string,
 ): Promise<WorkspaceTreeResult | null> {
   let repo: ArtifactsRepo | null = null;
   try {
@@ -851,13 +921,28 @@ async function tryListWorkspaceTreeNative(
       return null;
     }
     const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
-    const ref = info?.defaultBranch || "HEAD";
-    const logEntries = await repo.log({ ref, limit: MAX_COMMIT_LOG });
+    const defaultBranch = info?.defaultBranch || "main";
+    const activeBranch = requestedBranch ? parseWorkspaceBranchName(requestedBranch) : defaultBranch;
+    const ref = requestedBranch ? activeBranch : info?.defaultBranch || "HEAD";
+    const [logEntries, branches] = await Promise.all([
+      repo.log({ ref, limit: MAX_COMMIT_LOG }),
+      listWorkspaceBranchNamesBestEffort(artifacts, repoName, defaultBranch, cache),
+    ]);
     const head = logEntries[0];
     if (!head) {
+      if (requestedBranch && !(branches.length <= 1 && activeBranch === defaultBranch)) {
+        throw new HttpError(
+          404,
+          `Branch "${activeBranch}" not found`,
+          undefined,
+          "branch_not_found",
+        );
+      }
       return {
         workspace,
         repo: repoName,
+        branch: activeBranch,
+        branches,
         commit: null,
         files: [],
         commits: [],
@@ -865,7 +950,15 @@ async function tryListWorkspaceTreeNative(
     }
 
     const cached = await readCachedWorkspaceTree(cache, repoName, head.hash);
-    if (cached) return cached;
+    if (cached) {
+      return {
+        ...cached,
+        branch: activeBranch,
+        branches: branches.includes(activeBranch)
+          ? branches
+          : sortBranchNames([...branches, activeBranch]),
+      };
+    }
 
     const files: RepoFileEntry[] = [];
     const queue: Array<{ readonly hash: string; readonly prefix: string }> = [
@@ -912,6 +1005,10 @@ async function tryListWorkspaceTreeNative(
     const result: WorkspaceTreeResult = {
       workspace,
       repo: repoName,
+      branch: activeBranch,
+      branches: branches.includes(activeBranch)
+        ? branches
+        : sortBranchNames([...branches, activeBranch]),
       commit: head.hash,
       files,
       commits,
@@ -926,7 +1023,8 @@ async function tryListWorkspaceTreeNative(
       fileCount: files.filter((f) => f.path !== ".gitkeep").length,
     });
     return result;
-  } catch {
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
     return null;
   } finally {
     try {
@@ -941,6 +1039,7 @@ async function tryReadRepoFileNative(params: {
   readonly artifacts: Artifacts;
   readonly repoName: string;
   readonly relPath: string;
+  readonly branch?: string;
   readonly commitOid?: string;
   readonly cache?: ArtifactsCacheContext;
 }): Promise<RepoFileReadResult | null> {
@@ -970,10 +1069,15 @@ async function tryReadRepoFileNative(params: {
       headCommit = params.commitOid;
     } else {
       const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
-      const ref = info?.defaultBranch || "HEAD";
+      const ref = params.branch
+        ? parseWorkspaceBranchName(params.branch)
+        : info?.defaultBranch || "HEAD";
       const commits = await repo.log({ ref, limit: 1 });
       const head = commits[0];
       if (!head) {
+        if (params.branch) {
+          throw new HttpError(404, `Branch "${ref}" not found`, undefined, "branch_not_found");
+        }
         throw new HttpError(404, `File "${params.relPath}" not found`, undefined, "file_not_found");
       }
       headCommit = head.hash;
@@ -1020,14 +1124,28 @@ export async function listWorkspaceRepoTree(
   workspace: string,
   repoName: string,
   cache?: ArtifactsCacheContext,
+  requestedBranch?: string,
 ): Promise<WorkspaceTreeResult> {
-  const nativeTree = await tryListWorkspaceTreeNative(artifacts, workspace, repoName, cache);
+  const normalizedBranch = requestedBranch ? parseWorkspaceBranchName(requestedBranch) : undefined;
+  const nativeTree = await tryListWorkspaceTreeNative(
+    artifacts,
+    workspace,
+    repoName,
+    cache,
+    normalizedBranch,
+  );
   if (nativeTree) return nativeTree;
 
-  const resolved = await resolveReadHead(artifacts, repoName, cache);
+  const resolved = await resolveReadHead(artifacts, repoName, cache, normalizedBranch);
   if (resolved.headOid) {
     const cached = await readCachedWorkspaceTree(cache, repoName, resolved.headOid);
-    if (cached) return cached;
+    if (cached) {
+      return {
+        ...cached,
+        branch: resolved.branch,
+        branches: resolved.branches,
+      };
+    }
   }
   const { fs, dir, headCommit } = await cloneFromResolvedHead({
     resolved,
@@ -1043,6 +1161,8 @@ export async function listWorkspaceRepoTree(
   const result: WorkspaceTreeResult = {
     workspace,
     repo: repoName,
+    branch: resolved.branch,
+    branches: resolved.branches,
     commit: headCommit,
     files,
     commits,
@@ -1173,11 +1293,13 @@ export async function readArtifactsRepoFile(
   rawPath: string,
   options?: {
     readonly cache?: ArtifactsCacheContext;
+    readonly branch?: string;
     readonly commitHint?: string;
     readonly at?: string;
   },
 ): Promise<RepoFileReadResult> {
   const relPath = normalizeRepoRelativePath(rawPath);
+  const normalizedBranch = options?.branch ? parseWorkspaceBranchName(options.branch) : undefined;
   if (options?.at) {
     return readArtifactsRepoFileAtCommit(artifacts, repoName, relPath, options.at, options.cache);
   }
@@ -1190,11 +1312,12 @@ export async function readArtifactsRepoFile(
     artifacts,
     repoName,
     relPath,
+    ...(normalizedBranch ? { branch: normalizedBranch } : {}),
     ...(options?.cache ? { cache: options.cache } : {}),
   });
   if (nativeRead) return nativeRead;
 
-  const resolved = await resolveReadHead(artifacts, repoName, options?.cache);
+  const resolved = await resolveReadHead(artifacts, repoName, options?.cache, normalizedBranch);
   if (resolved.headOid) {
     const cached = await readCachedRepoFile(options?.cache, repoName, resolved.headOid, relPath);
     if (cached) return cached;
@@ -1234,10 +1357,12 @@ export async function listArtifactsRepoFileHistory(
   rawPath: string,
   options?: {
     readonly cache?: ArtifactsCacheContext;
+    readonly branch?: string;
     readonly commitHint?: string;
   },
 ): Promise<RepoFileHistoryResult> {
   const relPath = normalizeRepoRelativePath(rawPath);
+  const normalizedBranch = options?.branch ? parseWorkspaceBranchName(options.branch) : undefined;
   if (options?.commitHint && isValidCommitOid(options.commitHint)) {
     const hinted = await readCachedRepoFileHistory(
       options.cache,
@@ -1248,7 +1373,7 @@ export async function listArtifactsRepoFileHistory(
     if (hinted) return hinted;
   }
 
-  const resolved = await resolveReadHead(artifacts, repoName, options?.cache);
+  const resolved = await resolveReadHead(artifacts, repoName, options?.cache, normalizedBranch);
   if (!resolved.headOid) {
     return { path: relPath, commit: null, commits: [] };
   }
@@ -1299,10 +1424,12 @@ export async function writeArtifactsRepoFile(params: {
   artifacts: Artifacts;
   repoName: string;
   input: RepoFileWriteInput;
+  branch?: string;
   accountSecretPatterns: readonly string[];
   cache?: ArtifactsCacheContext;
 }): Promise<RepoFileWriteResult> {
   const relPath = normalizeRepoRelativePath(params.input.path);
+  const normalizedBranch = params.branch ? parseWorkspaceBranchName(params.branch) : undefined;
   const { bytes, scanText } = decodeWriteBytes(params.input);
   assertNoSecretsInRepoContent(relPath, scanText, params.accountSecretPatterns);
 
@@ -1312,6 +1439,7 @@ export async function writeArtifactsRepoFile(params: {
     relPath,
     bytes,
     message: params.input.message ?? `Update ${relPath}`,
+    ...(normalizedBranch ? { branch: normalizedBranch } : {}),
     ...(params.input.precondition ? { precondition: params.input.precondition } : {}),
     ...(params.cache ? { cache: params.cache } : {}),
     attempt: 1,
@@ -1324,6 +1452,7 @@ async function runWriteAttempt(params: {
   relPath: string;
   bytes: Uint8Array;
   message: string;
+  branch?: string;
   precondition?: RepoWritePrecondition;
   cache?: ArtifactsCacheContext;
   attempt: number;
@@ -1332,6 +1461,7 @@ async function runWriteAttempt(params: {
     artifacts: params.artifacts,
     repoName: params.repoName,
     scope: "write",
+    ...(params.branch ? { branch: params.branch } : {}),
     depth: 1,
   });
 
@@ -1459,6 +1589,7 @@ export async function deleteArtifactsRepoPath(params: {
   artifacts: Artifacts;
   repoName: string;
   rawPath: string;
+  branch?: string;
   message?: string;
   precondition?: RepoDeletePrecondition;
   cache?: ArtifactsCacheContext;
@@ -1467,12 +1598,14 @@ export async function deleteArtifactsRepoPath(params: {
   const relPath = normalizeRepoRelativePath(params.rawPath, {
     allowTrailingSlash: params.precondition === undefined,
   });
+  const normalizedBranch = params.branch ? parseWorkspaceBranchName(params.branch) : undefined;
   return runDeleteAttempt({
     artifacts: params.artifacts,
     repoName: params.repoName,
     relPath,
     isExplicitDir,
     message: params.message?.trim() || `Delete ${relPath}`,
+    ...(normalizedBranch ? { branch: normalizedBranch } : {}),
     ...(params.precondition ? { precondition: params.precondition } : {}),
     ...(params.cache ? { cache: params.cache } : {}),
     attempt: 1,
@@ -1485,6 +1618,7 @@ async function runDeleteAttempt(params: {
   relPath: string;
   isExplicitDir: boolean;
   message: string;
+  branch?: string;
   precondition?: RepoDeletePrecondition;
   cache?: ArtifactsCacheContext;
   attempt: number;
@@ -1493,6 +1627,7 @@ async function runDeleteAttempt(params: {
     artifacts: params.artifacts,
     repoName: params.repoName,
     scope: "write",
+    ...(params.branch ? { branch: params.branch } : {}),
     depth: 1,
   });
 
@@ -1844,6 +1979,13 @@ export async function executeAccountRepoFileAction(params: {
     repoName = ws.repo;
   }
 
+  const validatedBranch =
+    action.scope === "workspace" &&
+    "branch" in action &&
+    action.branch !== undefined
+      ? parseWorkspaceBranchName(action.branch)
+      : undefined;
+
   if (action.op === "export") {
     return exportWorkspaceRepo({
       artifacts: env.ARTIFACTS,
@@ -1861,11 +2003,13 @@ export async function executeAccountRepoFileAction(params: {
       validatedWorkspace ?? parseWorkspaceName(action.workspace),
       repoName,
       cache,
+      validatedBranch,
     );
   }
   if (action.op === "read") {
     return readArtifactsRepoFile(env.ARTIFACTS, repoName, action.path, {
       ...(cache ? { cache } : {}),
+      ...(validatedBranch ? { branch: validatedBranch } : {}),
       ...(action.at ? { at: action.at } : {}),
       ...(action.commitHint ? { commitHint: action.commitHint } : {}),
     });
@@ -1873,6 +2017,7 @@ export async function executeAccountRepoFileAction(params: {
   if (action.op === "history") {
     return listArtifactsRepoFileHistory(env.ARTIFACTS, repoName, action.path, {
       ...(cache ? { cache } : {}),
+      ...(validatedBranch ? { branch: validatedBranch } : {}),
       ...(action.commitHint ? { commitHint: action.commitHint } : {}),
     });
   }
@@ -1882,6 +2027,7 @@ export async function executeAccountRepoFileAction(params: {
         artifacts: env.ARTIFACTS,
         repoName,
         input: action.input,
+        ...(validatedBranch ? { branch: validatedBranch } : {}),
         accountSecretPatterns: accountSecrets,
         ...(cache ? { cache } : {}),
       }),
@@ -1892,6 +2038,7 @@ export async function executeAccountRepoFileAction(params: {
       artifacts: env.ARTIFACTS,
       repoName,
       rawPath: action.path,
+      ...(validatedBranch ? { branch: validatedBranch } : {}),
       ...(action.message ? { message: action.message } : {}),
       ...(action.precondition ? { precondition: action.precondition } : {}),
       ...(cache ? { cache } : {}),
