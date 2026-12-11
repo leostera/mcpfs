@@ -55,7 +55,7 @@ export const BUILTIN_PRESET_QUERIES: ReadonlyArray<{
     sql: `SELECT blob1 AS event, blob4 AS source, blob5 AS status, SUM(double1) AS total
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE timestamp >= NOW() - INTERVAL '24' HOUR
-GROUP BY event, source, status
+GROUP BY blob1, blob4, blob5
 ORDER BY total DESC
 LIMIT 50`,
   },
@@ -68,8 +68,8 @@ LIMIT 50`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 IN ('username_check', 'signup_attempt', 'account_created')
   AND timestamp >= NOW() - INTERVAL '7' DAY
-GROUP BY day, event, source, outcome
-ORDER BY day DESC, total DESC
+GROUP BY day, blob1, blob4, blob5
+ORDER BY total DESC
 LIMIT 100`,
   },
   {
@@ -81,7 +81,7 @@ LIMIT 100`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 = 'tool_call'
   AND timestamp >= NOW() - INTERVAL '7' DAY
-GROUP BY server, tool, transport, status
+GROUP BY blob2, blob3, blob4, blob5
 ORDER BY calls DESC
 LIMIT 50`,
   },
@@ -92,7 +92,7 @@ LIMIT 50`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 IN ('site_view', 'app_page_view')
   AND timestamp >= NOW() - INTERVAL '7' DAY
-GROUP BY event, route
+GROUP BY blob1, blob2
 ORDER BY views DESC
 LIMIT 50`,
   },
@@ -104,7 +104,7 @@ LIMIT 50`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 = 'feature_use'
   AND timestamp >= NOW() - INTERVAL '7' DAY
-GROUP BY feature, kind, status
+GROUP BY blob2, blob3, blob5
 ORDER BY total DESC
 LIMIT 50`,
   },
@@ -116,7 +116,7 @@ LIMIT 50`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 = 'guard_event'
   AND timestamp >= NOW() - INTERVAL '7' DAY
-GROUP BY guard_kind, route
+GROUP BY blob2, blob3
 ORDER BY total DESC
 LIMIT 50`,
   },
@@ -128,7 +128,7 @@ LIMIT 50`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 = 'device_event'
   AND timestamp >= NOW() - INTERVAL '7' DAY
-GROUP BY action, client_kind
+GROUP BY blob2, blob4
 ORDER BY total DESC
 LIMIT 50`,
   },
@@ -270,15 +270,15 @@ export function buildDashboardQueries(window: TimeWindow): {
     summary: `SELECT blob1 AS event, SUM(double1) AS total
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE timestamp >= NOW() - ${interval}
-GROUP BY event
+GROUP BY blob1
 ORDER BY total DESC
 LIMIT 30`,
     funnel: `SELECT blob1 AS event, blob4 AS source, blob5 AS outcome, SUM(double1) AS total
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 IN ('username_check', 'signup_attempt', 'account_created')
   AND timestamp >= NOW() - ${interval}
-GROUP BY event, source, outcome
-ORDER BY event ASC, total DESC
+GROUP BY blob1, blob4, blob5
+ORDER BY total DESC
 LIMIT 40`,
     timeseries: `SELECT toStartOfInterval(timestamp, ${bucket}) AS bucket,
        blob1 AS event,
@@ -286,7 +286,7 @@ LIMIT 40`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 IN ('account_created', 'signup_attempt', 'site_view', 'app_page_view', 'tool_call')
   AND timestamp >= NOW() - ${interval}
-GROUP BY bucket, event
+GROUP BY bucket, blob1
 ORDER BY bucket ASC
 LIMIT 400`,
     topTools: `SELECT blob2 AS server, blob3 AS tool, blob5 AS status,
@@ -295,31 +295,44 @@ LIMIT 400`,
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 = 'tool_call'
   AND timestamp >= NOW() - ${interval}
-GROUP BY server, tool, status
+GROUP BY blob2, blob3, blob5
 ORDER BY calls DESC
 LIMIT 30`,
     pages: `SELECT blob1 AS event, blob2 AS route, SUM(double1) AS total
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 IN ('site_view', 'app_page_view')
   AND timestamp >= NOW() - ${interval}
-GROUP BY event, route
+GROUP BY blob1, blob2
 ORDER BY total DESC
 LIMIT 30`,
     features: `SELECT blob2 AS feature, blob3 AS kind, blob5 AS status, SUM(double1) AS total
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 IN ('feature_use', 'server_lifecycle', 'sync_run', 'run_code')
   AND timestamp >= NOW() - ${interval}
-GROUP BY feature, kind, status
+GROUP BY blob2, blob3, blob5
 ORDER BY total DESC
 LIMIT 40`,
     guards: `SELECT blob2 AS kind, blob3 AS route, SUM(double1) AS total
 FROM ${ANALYTICS_DATASET_FQN}
 WHERE blob1 = 'guard_event'
   AND timestamp >= NOW() - ${interval}
-GROUP BY kind, route
+GROUP BY blob2, blob3
 ORDER BY total DESC
 LIMIT 30`,
   };
+}
+
+function unwrapSettledRows(
+  name: string,
+  settled: PromiseSettledResult<SqlQueryResult>,
+  errors: string[],
+): readonly AnalyticsRow[] {
+  if (settled.status === "fulfilled") {
+    return settled.value.rows;
+  }
+  const msg = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+  errors.push(`${name}: ${msg}`);
+  return [];
 }
 
 export async function fetchAnalyticsDashboard(params: {
@@ -333,29 +346,39 @@ export async function fetchAnalyticsDashboard(params: {
       sql,
     });
 
-  const [summary, funnel, timeseries, topTools, pages, features, guards] = await Promise.all([
-    run(queries.summary),
-    run(queries.funnel),
-    run(queries.timeseries),
-    run(queries.topTools),
-    run(queries.pages),
-    run(queries.features),
-    run(queries.guards),
-  ]);
+  const [summaryRes, funnelRes, timeseriesRes, topToolsRes, pagesRes, featuresRes, guardsRes] =
+    await Promise.allSettled([
+      run(queries.summary),
+      run(queries.funnel),
+      run(queries.timeseries),
+      run(queries.topTools),
+      run(queries.pages),
+      run(queries.features),
+      run(queries.guards),
+    ]);
+
+  const errors: string[] = [];
+  const summary = unwrapSettledRows("summary", summaryRes, errors);
+  const funnel = unwrapSettledRows("funnel", funnelRes, errors);
+  const timeseries = unwrapSettledRows("timeseries", timeseriesRes, errors);
+  const topTools = unwrapSettledRows("topTools", topToolsRes, errors);
+  const pages = unwrapSettledRows("pages", pagesRes, errors);
+  const features = unwrapSettledRows("features", featuresRes, errors);
+  const guards = unwrapSettledRows("guards", guardsRes, errors);
 
   return {
     window: params.window,
     configured: true,
     cached: false,
     fetchedAt: new Date().toISOString(),
-    error: null,
-    summary: summary.rows,
-    funnel: funnel.rows,
-    timeseries: timeseries.rows,
-    topTools: topTools.rows,
-    pages: pages.rows,
-    features: features.rows,
-    guards: guards.rows,
+    error: errors.length > 0 ? errors.join(" · ") : null,
+    summary,
+    funnel,
+    timeseries,
+    topTools,
+    pages,
+    features,
+    guards,
   };
 }
 

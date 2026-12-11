@@ -209,6 +209,7 @@ ${SHARED_CSS}
 .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
 .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--subtle); font-weight: 600; }
 .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; margin-top: 2px; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.kpi-val.is-empty { font-size: 16px; font-weight: 500; color: var(--subtle); padding-top: 6px; }
 .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
@@ -222,8 +223,8 @@ th { text-align: left; font-size: 11px; font-weight: 600; color: var(--subtle); 
 td { padding: 7px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 tr:last-child td { border-bottom: 0; }
 td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.empty { padding: 18px 14px; color: var(--subtle); font-size: 12px; }
-.chart-wrap { width: 100%; height: 170px; }
+.empty { padding: 24px 14px; color: var(--subtle); font-size: 12px; font-family: var(--mono); text-align: center; }
+.chart-wrap { width: 100%; height: 170px; display: flex; align-items: center; justify-content: center; }
 .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
 .legend-item { display: inline-flex; align-items: center; gap: 5px; }
 .swatch { width: 9px; height: 9px; border-radius: 2px; }
@@ -272,12 +273,12 @@ textarea#sql-input:focus { outline: 2px solid var(--accent); outline-offset: -1p
     <div id="analytics-notice" class="notice"></div>
 
     <section class="kpis" id="kpis">
-      <div class="kpi"><div class="kpi-label">Admitted accounts</div><div class="kpi-val" id="kpi-admitted">—</div><div class="kpi-sub" id="kpi-admitted-sub">loading</div></div>
-      <div class="kpi"><div class="kpi-label">Today's cap</div><div class="kpi-val" id="kpi-today">—</div><div class="kpi-sub" id="kpi-today-sub">loading</div></div>
-      <div class="kpi"><div class="kpi-label">Waitlisted</div><div class="kpi-val" id="kpi-waitlist">—</div><div class="kpi-sub" id="kpi-waitlist-sub">loading</div></div>
-      <div class="kpi"><div class="kpi-label">Accounts created</div><div class="kpi-val" id="kpi-created">—</div><div class="kpi-sub" id="kpi-created-sub">window</div></div>
-      <div class="kpi"><div class="kpi-label">Site + app views</div><div class="kpi-val" id="kpi-views">—</div><div class="kpi-sub" id="kpi-views-sub">window</div></div>
-      <div class="kpi"><div class="kpi-label">Tool &amp; code runs</div><div class="kpi-val" id="kpi-tools">—</div><div class="kpi-sub" id="kpi-tools-sub">window</div></div>
+      <div class="kpi"><div class="kpi-label">Admitted accounts</div><div class="kpi-val is-empty" id="kpi-admitted">No data</div><div class="kpi-sub" id="kpi-admitted-sub">—</div></div>
+      <div class="kpi"><div class="kpi-label">Today's cap</div><div class="kpi-val is-empty" id="kpi-today">No data</div><div class="kpi-sub" id="kpi-today-sub">—</div></div>
+      <div class="kpi"><div class="kpi-label">Waitlisted</div><div class="kpi-val is-empty" id="kpi-waitlist">No data</div><div class="kpi-sub" id="kpi-waitlist-sub">—</div></div>
+      <div class="kpi"><div class="kpi-label">Accounts created</div><div class="kpi-val is-empty" id="kpi-created">No data</div><div class="kpi-sub" id="kpi-created-sub">—</div></div>
+      <div class="kpi"><div class="kpi-label">Site + app views</div><div class="kpi-val is-empty" id="kpi-views">No data</div><div class="kpi-sub" id="kpi-views-sub">—</div></div>
+      <div class="kpi"><div class="kpi-label">Tool &amp; code runs</div><div class="kpi-val is-empty" id="kpi-tools">No data</div><div class="kpi-sub" id="kpi-tools-sub">—</div></div>
     </section>
 
     <section class="panel">
@@ -397,9 +398,23 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function setKpi(valId, subId, value, sub, hasData) {
+  const valEl = document.getElementById(valId);
+  const subEl = document.getElementById(subId);
+  if (!hasData) {
+    valEl.textContent = "No data";
+    valEl.classList.add("is-empty");
+    subEl.textContent = sub || "—";
+    return;
+  }
+  valEl.textContent = value;
+  valEl.classList.remove("is-empty");
+  subEl.textContent = sub || "";
+}
+
 function renderSimpleTable(el, rows, cols) {
   if (!rows || rows.length === 0) {
-    el.innerHTML = '<div class="empty">No rows in this window.</div>';
+    el.innerHTML = '<div class="empty">No data</div>';
     return;
   }
   const keys = cols || Object.keys(rows[0]);
@@ -422,7 +437,7 @@ function renderChart(rows) {
   const wrap = document.getElementById("chart");
   const legend = document.getElementById("chart-legend");
   if (!rows || rows.length === 0) {
-    wrap.innerHTML = '<div class="empty">No time-series data in this window.</div>';
+    wrap.innerHTML = '<div class="empty">No data</div>';
     legend.innerHTML = "";
     return;
   }
@@ -503,12 +518,13 @@ async function loadOverview(forceRefresh = false) {
     const an = data.analytics;
 
     if (sg) {
-      document.getElementById("kpi-admitted").textContent = fmtNum(sg.admittedCount);
-      document.getElementById("kpi-admitted-sub").textContent = fmtNum(sg.totalLeads) + " total leads";
-      document.getElementById("kpi-today").textContent = fmtNum(sg.admittedToday) + " / " + fmtNum(sg.dailyLimit);
-      document.getElementById("kpi-today-sub").textContent = fmtNum(sg.remainingToday) + " left (" + sg.dayUtc + ")";
-      document.getElementById("kpi-waitlist").textContent = fmtNum(sg.waitlistedCount);
-      document.getElementById("kpi-waitlist-sub").textContent = fmtNum(sg.blockedCount) + " blocked";
+      setKpi("kpi-admitted", "kpi-admitted-sub", fmtNum(sg.admittedCount), fmtNum(sg.totalLeads) + " total leads", true);
+      setKpi("kpi-today", "kpi-today-sub", fmtNum(sg.admittedToday) + " / " + fmtNum(sg.dailyLimit), fmtNum(sg.remainingToday) + " left (" + sg.dayUtc + ")", true);
+      setKpi("kpi-waitlist", "kpi-waitlist-sub", fmtNum(sg.waitlistedCount), fmtNum(sg.blockedCount) + " blocked", true);
+    } else {
+      setKpi("kpi-admitted", "kpi-admitted-sub", "", "SignupGate unavailable", false);
+      setKpi("kpi-today", "kpi-today-sub", "", "SignupGate unavailable", false);
+      setKpi("kpi-waitlist", "kpi-waitlist-sub", "", "SignupGate unavailable", false);
     }
 
     const notice = document.getElementById("analytics-notice");
@@ -520,16 +536,32 @@ async function loadOverview(forceRefresh = false) {
     }
 
     const summary = an ? an.summary : [];
-    document.getElementById("kpi-created").textContent = fmtNum(sumEvent(summary, "account_created"));
-    document.getElementById("kpi-created-sub").textContent = fmtNum(sumEvent(summary, "signup_attempt")) + " attempts (" + state.window + ")";
+    const hasSummary = Boolean(an && an.configured && summary.length > 0);
+    setKpi(
+      "kpi-created",
+      "kpi-created-sub",
+      fmtNum(sumEvent(summary, "account_created")),
+      fmtNum(sumEvent(summary, "signup_attempt")) + " attempts (" + state.window + ")",
+      hasSummary,
+    );
     const siteViews = sumEvent(summary, "site_view");
     const appViews = sumEvent(summary, "app_page_view");
-    document.getElementById("kpi-views").textContent = fmtNum(siteViews + appViews);
-    document.getElementById("kpi-views-sub").textContent = fmtNum(siteViews) + " site · " + fmtNum(appViews) + " app";
+    setKpi(
+      "kpi-views",
+      "kpi-views-sub",
+      fmtNum(siteViews + appViews),
+      fmtNum(siteViews) + " site · " + fmtNum(appViews) + " app",
+      hasSummary,
+    );
     const toolCalls = sumEvent(summary, "tool_call");
     const codeRuns = sumEvent(summary, "run_code");
-    document.getElementById("kpi-tools").textContent = fmtNum(toolCalls + codeRuns);
-    document.getElementById("kpi-tools-sub").textContent = fmtNum(toolCalls) + " tools · " + fmtNum(codeRuns) + " run_code";
+    setKpi(
+      "kpi-tools",
+      "kpi-tools-sub",
+      fmtNum(toolCalls + codeRuns),
+      fmtNum(toolCalls) + " tools · " + fmtNum(codeRuns) + " run_code",
+      hasSummary,
+    );
 
     const cacheLabel = an && an.fetchedAt
       ? (an.cached ? "cached " : "fresh ") + an.fetchedAt.slice(11, 19) + " UTC"
@@ -560,7 +592,7 @@ async function loadLeads() {
     const leads = data.leads || [];
     document.getElementById("leads-meta").textContent = leads.length + " shown";
     if (leads.length === 0) {
-      el.innerHTML = '<div class="empty">No leads match this filter.</div>';
+      el.innerHTML = '<div class="empty">No data</div>';
       return;
     }
     const rows = leads.map((lead) => {
@@ -579,7 +611,7 @@ async function loadLeads() {
           '<button class="btn btn-danger btn-sm" data-del-lead="' + esc(lead.email) + '">Delete</button>' +
         "</td></tr>";
     }).join("");
-    el.innerHTML = "<table><thead><tr><th>Email</th><th>Status</th><th>Username</th><th>Source</th><th class=\"num\">Attempts</th><th>Created (UTC)</th><th></th></tr></thead><tbody>" + rows + "</tbody></table>";
+    el.innerHTML = '<table><thead><tr><th>Email</th><th>Status</th><th>Username</th><th>Source</th><th class="num">Attempts</th><th>Created (UTC)</th><th></th></tr></thead><tbody>' + rows + "</tbody></table>";
   } catch (err) {
     el.innerHTML = '<div class="empty err-text">' + esc(err) + "</div>";
   }

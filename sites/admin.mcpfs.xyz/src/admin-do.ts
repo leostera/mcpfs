@@ -78,7 +78,9 @@ export class Admin extends DurableObject<AdminWorkerEnv> {
         window,
         binding: this.env.ANALYTICS_SQL,
       });
-      writeCachedDashboardInSql(this.ctx.storage.sql, fresh);
+      if (!fresh.error) {
+        writeCachedDashboardInSql(this.ctx.storage.sql, fresh);
+      }
       return fresh;
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to query Analytics SQL";

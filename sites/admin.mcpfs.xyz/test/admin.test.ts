@@ -20,6 +20,7 @@ import {
   validateReadOnlyAnalyticsSql,
 } from "../src/analytics.ts";
 import { createAdminApp } from "../src/app.ts";
+import { renderDashboardPage, renderLoginPage } from "../src/ui.ts";
 import type {
   AdminStub,
   AdminWorkerEnv,
@@ -416,5 +417,18 @@ describe("Admin Worker HTTP routes", () => {
       env,
     );
     expect(bearerRes.status).toBe(200);
+  });
+
+  test("rendered login and dashboard pages contain syntactically valid JS", () => {
+    for (const html of [
+      renderLoginPage({ configured: true }),
+      renderDashboardPage({ email: "leo@example.com" }),
+    ]) {
+      const match = /<script>([\s\S]*?)<\/script>/.exec(html);
+      expect(match).not.toBeNull();
+      const source = match?.[1] ?? "";
+      const fn = new Function(source);
+      expect(typeof fn).toBe("function");
+    }
   });
 });
