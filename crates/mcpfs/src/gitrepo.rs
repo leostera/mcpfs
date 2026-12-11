@@ -18,6 +18,7 @@ use crate::sync_core::{
     DirtyFlushCoordinator, FlushCompletion, FlushOutcome, ProvisionDecision, RemoveDecision,
     SnapshotSlot, WorkspaceProvisionCoordinator,
 };
+use crate::workspace::{GitCredentialResponse, GitWorkspace, GitWorkspaceSpec};
 
 pub const DEFAULT_WRITE_DEBOUNCE: Duration = Duration::from_millis(750);
 
@@ -1342,12 +1343,16 @@ impl WritableGitRepo {
 
 type NamedTokenRefresher = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String>> + Send + Sync>;
 
-/// Coordinates per-folder Artifacts repos mounted under `/Users/Shared/mcpfs/workspace/<name>/`.
+/// Coordinates Git-native workspaces exposed under `/Users/Shared/mcpfs/workspace/<name>/<branch>`.
+///
+/// Each workspace is a real Git repository at `<root_dir>/<name>/main/` (with sibling worktrees
+/// such as `<root_dir>/<name>/feat-1/` created directly via `git worktree` / `git twig`).
 pub struct WorkspaceRegistry {
     root_dir: PathBuf,
     debounce: Duration,
     provisioner: Option<Arc<dyn WorkspaceProvisioner>>,
-    coordinator: WorkspaceProvisionCoordinator<Arc<WritableGitRepo>>,
+    mcpfs_bin: Option<PathBuf>,
+    coordinator: WorkspaceProvisionCoordinator<Arc<GitWorkspace>>,
     waiters: StdMutex<HashMap<String, Arc<Notify>>>,
     token_refresher: StdRwLock<Option<NamedTokenRefresher>>,
 }
@@ -1377,10 +1382,16 @@ impl WorkspaceRegistry {
             root_dir,
             debounce,
             provisioner,
+            mcpfs_bin: None,
             coordinator: WorkspaceProvisionCoordinator::new(),
             waiters: StdMutex::new(HashMap::new()),
             token_refresher: StdRwLock::new(None),
         }
+    }
+
+    pub fn with_mcpfs_bin(mut self, bin: PathBuf) -> Self {
+        self.mcpfs_bin = Some(bin);
+        self
     }
 
     pub fn set_token_refresher(&self, refresher: NamedTokenRefresher) {
@@ -1403,10 +1414,8 @@ impl WorkspaceRegistry {
             active_names.insert(ws.name.as_str());
             match self.coordinator.begin_ensure(&ws.name) {
                 ProvisionDecision::Existing(existing) => {
-                    if !ws.token.is_empty()
-                        && let Err(e) = existing.update_token(&ws.token).await
-                    {
-                        tracing::warn!("update workspace {} token failed: {}", ws.name, e);
+                    if !ws.token.is_empty() {
+                        existing.update_token(&ws.token);
                     }
                 }
                 ProvisionDecision::InFlight => {
@@ -1444,25 +1453,28 @@ impl WorkspaceRegistry {
             RemoveDecision::Proceed(repo) => repo,
             RemoveDecision::InFlight => return,
         };
-        if let Some(repo) = existing {
-            repo.shutdown_without_flush();
-            if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
-                tracing::warn!("unmount workspace dir {}: {}", repo.dir().display(), e);
-            }
+        if let Some(repo) = existing
+            && let Err(e) = tokio::fs::remove_dir_all(repo.container_dir()).await
+        {
+            tracing::warn!(
+                "unmount workspace dir {}: {}",
+                repo.container_dir().display(),
+                e
+            );
         }
         self.coordinator.finish_remove(name);
         self.wake_waiters(name);
     }
 
-    async fn open_workspace_repo(&self, ws: &WorkspaceBootstrap) -> Result<Arc<WritableGitRepo>> {
-        let dir = self.root_dir.join(&ws.name);
-        let repo = WritableGitRepo::open(WritableRepoSpec {
-            label: format!("workspace/{}", ws.name),
+    async fn open_workspace_repo(&self, ws: &WorkspaceBootstrap) -> Result<Arc<GitWorkspace>> {
+        let container_dir = self.root_dir.join(&ws.name);
+        let repo = GitWorkspace::open(GitWorkspaceSpec {
+            name: ws.name.clone(),
             remote: ws.remote.clone(),
             token: ws.token.clone(),
-            branch: "main".to_string(),
-            dir,
-            debounce: self.debounce,
+            default_branch: "main".to_string(),
+            container_dir,
+            mcpfs_bin: self.mcpfs_bin.clone(),
         })
         .await?;
 
@@ -1473,16 +1485,42 @@ impl WorkspaceRegistry {
         Ok(repo)
     }
 
-    pub fn register_local(&self, name: impl Into<String>, repo: Arc<WritableGitRepo>) {
+    pub fn register_local(&self, name: impl Into<String>, repo: Arc<GitWorkspace>) {
         self.coordinator.insert_ready(name.into(), repo);
     }
 
-    pub fn get(&self, name: &str) -> Option<Arc<WritableGitRepo>> {
+    pub fn get(&self, name: &str) -> Option<Arc<GitWorkspace>> {
         self.coordinator.get(name)
     }
 
     pub fn names(&self) -> Vec<String> {
         self.coordinator.names()
+    }
+
+    /// Resolves a short-lived Git credential ONLY when `(host, path)` matches a mounted workspace.
+    pub async fn credential_for_remote(&self, host: &str, path: &str) -> GitCredentialResponse {
+        for entry in self.coordinator.values() {
+            if entry.value.matches_remote(host, path) {
+                match entry.value.credential(false).await {
+                    Ok((username, password)) => {
+                        return GitCredentialResponse {
+                            matched: true,
+                            username,
+                            password,
+                        };
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "workspace/{} credential lookup failed: {}",
+                            entry.name,
+                            redact_url_credentials(&format!("{err:#}"))
+                        );
+                        return GitCredentialResponse::default();
+                    }
+                }
+            }
+        }
+        GitCredentialResponse::default()
     }
 
     async fn wait_until_not_busy(&self, name: &str) {
@@ -1512,7 +1550,7 @@ impl WorkspaceRegistry {
 
     /// Idempotently provisions `workspace/<name>/` via `POST /api/workspaces/:name`
     /// with single-flight coalescing across concurrent `mkdir` and `remove` calls.
-    pub async fn ensure_workspace(&self, name: &str) -> Result<Arc<WritableGitRepo>> {
+    pub async fn ensure_workspace(&self, name: &str) -> Result<Arc<GitWorkspace>> {
         validate_name(ResourceKind::Workspace, name)?;
 
         loop {
@@ -1540,7 +1578,7 @@ impl WorkspaceRegistry {
         }
     }
 
-    async fn provision_and_mount(&self, name: &str) -> Result<Arc<WritableGitRepo>> {
+    async fn provision_and_mount(&self, name: &str) -> Result<Arc<GitWorkspace>> {
         let ws = if let Some(prov) = &self.provisioner {
             let mut ws = prov.create_workspace(name).await?;
             if ws.name.is_empty() {
@@ -1558,14 +1596,14 @@ impl WorkspaceRegistry {
                 created: Some(true),
             }
         };
-        let dir = self.root_dir.join(&ws.name);
-        let repo = WritableGitRepo::open(WritableRepoSpec {
-            label: format!("workspace/{}", ws.name),
+        let container_dir = self.root_dir.join(&ws.name);
+        let repo = GitWorkspace::open(GitWorkspaceSpec {
+            name: ws.name.clone(),
             remote: ws.remote.clone(),
             token: ws.token.clone(),
-            branch: "main".to_string(),
-            dir,
-            debounce: self.debounce,
+            default_branch: "main".to_string(),
+            container_dir,
+            mcpfs_bin: self.mcpfs_bin.clone(),
         })
         .await?;
         if let Some(refresher) = self.token_refresher.read().expect("ws refresher").clone() {
@@ -1596,11 +1634,14 @@ impl WorkspaceRegistry {
             return Err(err);
         }
 
-        if let Some(repo) = existing {
-            let _ = repo.close().await;
-            if let Err(e) = tokio::fs::remove_dir_all(repo.dir()).await {
-                tracing::warn!("remove workspace dir {}: {}", repo.dir().display(), e);
-            }
+        if let Some(repo) = existing
+            && let Err(e) = tokio::fs::remove_dir_all(repo.container_dir()).await
+        {
+            tracing::warn!(
+                "remove workspace dir {}: {}",
+                repo.container_dir().display(),
+                e
+            );
         }
 
         self.coordinator.finish_remove(name);
@@ -1608,29 +1649,25 @@ impl WorkspaceRegistry {
         Ok(())
     }
 
+    /// Safely runs `git fetch --prune origin` on all mounted workspaces without touching
+    /// any working trees, index, or `HEAD`.
     pub async fn pull_all(&self) {
         for entry in self.coordinator.values() {
-            if let Err(e) = entry.value.pull_if_clean().await {
-                tracing::warn!("pull workspace/{} failed: {e}", entry.name);
+            if let Err(e) = entry.value.fetch_remote().await {
+                tracing::warn!(
+                    "fetch workspace/{} failed: {}",
+                    entry.name,
+                    redact_url_credentials(&format!("{e:#}"))
+                );
             }
         }
     }
 
-    pub async fn flush_all(&self) {
-        for entry in self.coordinator.values() {
-            if let Err(e) = entry.value.flush_now().await {
-                tracing::warn!("flush workspace/{} failed: {e}", entry.name);
-            }
-        }
-    }
+    /// No-op for Git-native workspaces (agents own commits and pushes explicitly).
+    pub async fn flush_all(&self) {}
 
-    pub async fn close_all(&self) {
-        for entry in self.coordinator.values() {
-            if let Err(e) = entry.value.close().await {
-                tracing::warn!("close workspace/{} failed: {e}", entry.name);
-            }
-        }
-    }
+    /// No-op for Git-native workspaces (no background auto-commit flusher).
+    pub async fn close_all(&self) {}
 }
 
 pub use crate::config::redact_url_credentials;

@@ -579,7 +579,7 @@ async fn dst_concurrent_workspace_ensure_and_remove_never_resurrect_or_race() {
     }
     let repo = reprov.await.unwrap();
     assert!(ws_reg.get("demo").is_some());
-    assert!(repo.dir().exists());
+    assert!(repo.main_dir().exists());
     assert_eq!(provisioner.total_calls.load(Ordering::SeqCst), 2);
 }
 

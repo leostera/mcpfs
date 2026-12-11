@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
 use crate::config::{ResourceKind, validate_name};
 use crate::gitrepo::redact_url_credentials;
+use crate::workspace::{GitCredentialRequest, GitCredentialResponse};
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;
@@ -63,6 +64,9 @@ pub trait DaemonControl: Send + Sync {
     async fn status(&self) -> DaemonStatus;
     async fn refresh(&self) -> Result<DaemonStatus>;
     async fn ensure_workspace(&self, name: &str) -> Result<WorkspaceStatus>;
+    async fn git_credential(&self, _req: &GitCredentialRequest) -> GitCredentialResponse {
+        GitCredentialResponse::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +256,22 @@ async fn route_socket_request(
         };
     }
 
+    if path == "/git-credential" {
+        if *method != Method::POST {
+            return json_error_response(405, "method not allowed");
+        }
+        return match serde_json::from_slice::<GitCredentialRequest>(body) {
+            Ok(req) => {
+                let resp = control.git_credential(&req).await;
+                RpcResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&resp).unwrap_or_default(),
+                }
+            }
+            Err(e) => json_error_response(400, &format!("invalid json: {e}")),
+        };
+    }
+
     if let Some(raw_name) = path.strip_prefix("/workspaces/") {
         if *method != Method::POST {
             return json_error_response(405, "method not allowed");
@@ -399,6 +419,24 @@ impl SocketClient {
     pub async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let payload = serde_json::to_vec(req)?;
         self.request(Method::POST, "/rpc", Some(payload)).await
+    }
+
+    pub async fn git_credential(
+        &self,
+        req: &GitCredentialRequest,
+    ) -> Result<GitCredentialResponse> {
+        let payload = serde_json::to_vec(req)?;
+        let resp = self
+            .request(Method::POST, "/git-credential", Some(payload))
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            bail!(
+                "socket /git-credential HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        Ok(serde_json::from_slice(&resp.body)?)
     }
 }
 

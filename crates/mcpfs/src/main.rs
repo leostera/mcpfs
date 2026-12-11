@@ -239,6 +239,27 @@ enum Commands {
     },
     /// Show background service logs
     Logs,
+    /// Git credential helper invoked by workspace repositories
+    #[command(hide = true)]
+    GitCredential {
+        /// Git credential action: get, store, or erase
+        action: String,
+        /// Optional override for the daemon Unix socket path
+        #[arg(long, env = "MCPFS_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Git hook runner invoked by workspace repositories
+    #[command(hide = true)]
+    GitHook {
+        /// Hook name (currently: pre-push)
+        hook: String,
+        /// Remote name passed by Git
+        #[arg(default_value = "origin")]
+        remote_name: String,
+        /// Remote URL passed by Git
+        #[arg(default_value = "")]
+        _remote_url: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -334,6 +355,24 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             cmd_skill(mode)
         }
         Commands::Logs => cmd_logs(),
+        Commands::GitCredential { action, socket } => {
+            let socket_path = match socket {
+                Some(p) => p,
+                None => default_socket_path()?,
+            };
+            mcpfs::workspace::run_git_credential_helper(&action, &socket_path).await
+        }
+        Commands::GitHook {
+            hook,
+            remote_name,
+            _remote_url,
+        } => {
+            if hook != "pre-push" {
+                bail!("unsupported git hook: {hook}");
+            }
+            let cwd = std::env::current_dir().context("resolve current directory")?;
+            mcpfs::workspace::run_pre_push_hook(&cwd, &remote_name).await
+        }
     }
 }
 

@@ -302,6 +302,26 @@ fn current_owner() -> PosixOwner {
     }
 }
 
+fn symlink_fattr(fid: fileid3, target_len: u64, mtime: SystemTime) -> fattr3 {
+    let owner = current_owner();
+    let ts = sys_time_to_nfs(mtime);
+    fattr3 {
+        ftype: ftype3::NF3LNK,
+        mode: 0o777,
+        nlink: 1,
+        uid: owner.uid,
+        gid: owner.gid,
+        size: target_len,
+        used: target_len,
+        rdev: specdata3::default(),
+        fsid: 0,
+        fileid: fid,
+        atime: ts,
+        mtime: ts,
+        ctime: ts,
+    }
+}
+
 fn dir_fattr(fid: fileid3, mode: u32, mtime: SystemTime) -> fattr3 {
     let owner = current_owner();
     let ts = sys_time_to_nfs(mtime);
@@ -430,12 +450,23 @@ impl UnifiedVolumeFS {
     fn resolve_writable_repo(&self, zone: &PathZone) -> Result<Arc<WritableGitRepo>, nfsstat3> {
         match zone {
             PathZone::Skills { .. } => Ok(self.skills_repo.clone()),
-            PathZone::Workspace { name, .. } => {
-                self.workspaces.get(name).ok_or(nfsstat3::NFS3ERR_NOENT)
-            }
-            PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
-                Err(nfsstat3::NFS3ERR_ROFS)
-            }
+            PathZone::Root
+            | PathZone::ReadOnly
+            | PathZone::WorkspaceRoot
+            | PathZone::Workspace { .. } => Err(nfsstat3::NFS3ERR_ROFS),
+        }
+    }
+
+    fn resolve_workspace_branch_target(&self, ws_name: &str, branch: &str) -> Option<PathBuf> {
+        if branch.is_empty() || branch.contains('/') || branch.starts_with('.') {
+            return None;
+        }
+        let ws = self.workspaces.get(ws_name)?;
+        let candidate = ws.container_dir().join(branch);
+        if candidate.is_dir() {
+            Some(candidate)
+        } else {
+            None
         }
     }
 
@@ -466,8 +497,21 @@ impl UnifiedVolumeFS {
                 self.stat_writable(fid, &self.skills_repo, &sub_rel).await
             }
             PathZone::Workspace { name, sub_rel } => {
-                let repo = self.workspaces.get(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-                self.stat_writable(fid, &repo, &sub_rel).await
+                let ws = self.workspaces.get(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                if sub_rel.is_empty() {
+                    let mtime = std::fs::metadata(ws.container_dir())
+                        .and_then(|m| m.modified())
+                        .unwrap_or(self.started_at);
+                    return Ok(dir_fattr(fid, 0o755, mtime));
+                }
+                let target = self
+                    .resolve_workspace_branch_target(&name, &sub_rel)
+                    .ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                let mtime = std::fs::metadata(&target)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(self.started_at);
+                let target_len = target.as_os_str().len() as u64;
+                Ok(symlink_fattr(fid, target_len, mtime))
             }
         }
     }
@@ -495,8 +539,29 @@ impl UnifiedVolumeFS {
                     .await
             }
             PathZone::Workspace { name, sub_rel } => {
-                let repo = self.workspaces.get(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-                self.list_writable_entries(clean, &repo, &sub_rel).await
+                let ws = self.workspaces.get(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                if !sub_rel.is_empty() {
+                    return Err(nfsstat3::NFS3ERR_NOTDIR);
+                }
+                let mut entries = Vec::new();
+                for (branch_name, target_path) in ws.list_worktree_dirs() {
+                    let child_path = format!("{clean}/{branch_name}");
+                    let fid = self.id_for_path(&child_path);
+                    self.inodes
+                        .write()
+                        .expect("inode lock")
+                        .check_or_record_type(fid, false);
+                    let mtime = std::fs::metadata(&target_path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(self.started_at);
+                    let target_len = target_path.as_os_str().len() as u64;
+                    entries.push(DirEntry {
+                        fileid: fid,
+                        name: branch_name.as_bytes().into(),
+                        attr: symlink_fattr(fid, target_len, mtime),
+                    });
+                }
+                Ok(entries)
             }
         }
     }
@@ -556,7 +621,7 @@ impl UnifiedVolumeFS {
             let mtime = self
                 .workspaces
                 .get(&name)
-                .and_then(|r| std::fs::metadata(r.dir()).ok())
+                .and_then(|r| std::fs::metadata(r.container_dir()).ok())
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(self.started_at);
             entries.push(DirEntry {
@@ -655,38 +720,11 @@ impl UnifiedVolumeFS {
                     from_sub: from_sub.as_str(),
                     to_sub: to_sub.as_str(),
                 }),
-                // Cross-repo move (e.g. skills/ -> workspace/<ws>/): return EXDEV so POSIX
-                // `mv` falls back cleanly to copy + unlink instead of failing with EROFS.
-                PathZone::Workspace { sub_rel, .. } if !sub_rel.is_empty() => {
-                    Err(nfsstat3::NFS3ERR_XDEV)
-                }
+                PathZone::Workspace { .. } => Err(nfsstat3::NFS3ERR_XDEV),
                 _ => Err(nfsstat3::NFS3ERR_ROFS),
             },
-            PathZone::Workspace {
-                name: from_ws,
-                sub_rel: from_sub,
-            } if !from_sub.is_empty() => match to_zone {
-                PathZone::Workspace {
-                    name: to_ws,
-                    sub_rel: to_sub,
-                } if !to_sub.is_empty() => {
-                    if from_ws != to_ws {
-                        return Err(nfsstat3::NFS3ERR_XDEV);
-                    }
-                    let repo = self.workspaces.get(from_ws).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-                    Ok(RenameTarget {
-                        repo,
-                        from_sub: from_sub.as_str(),
-                        to_sub: to_sub.as_str(),
-                    })
-                }
-                PathZone::Skills { sub_rel } if !sub_rel.is_empty() => {
-                    Err(nfsstat3::NFS3ERR_XDEV)
-                }
-                _ => Err(nfsstat3::NFS3ERR_ROFS),
-            },
+            PathZone::Workspace { .. } => Err(nfsstat3::NFS3ERR_XDEV),
             PathZone::Skills { .. }
-            | PathZone::Workspace { .. }
             | PathZone::Root
             | PathZone::ReadOnly
             | PathZone::WorkspaceRoot => Err(nfsstat3::NFS3ERR_ROFS),
@@ -721,11 +759,8 @@ impl NFSFileSystem for UnifiedVolumeFS {
         let child_path = join_clean(&parent, name)?;
         let zone = route_path(&child_path);
         match &zone {
-            PathZone::Skills { sub_rel } | PathZone::Workspace { sub_rel, .. }
-                if !sub_rel.is_empty() =>
-            {
-                let repo = self.resolve_writable_repo(&zone)?;
-                let abs = safe_worktree_abs(&repo, sub_rel)?;
+            PathZone::Skills { sub_rel } if !sub_rel.is_empty() => {
+                let abs = safe_worktree_abs(&self.skills_repo, sub_rel)?;
                 verify_exact_case_on_disk(&abs, name)?;
             }
             _ => {}
@@ -1002,10 +1037,13 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 name: ws_name,
                 sub_rel,
             } => {
+                if !sub_rel.is_empty() {
+                    return Err(nfsstat3::NFS3ERR_ROFS);
+                }
                 if validate_name(ResourceKind::Workspace, ws_name).is_err() {
                     return Err(nfsstat3::NFS3ERR_ACCES);
                 }
-                let repo = self
+                let _ws = self
                     .workspaces
                     .ensure_workspace(ws_name)
                     .await
@@ -1013,14 +1051,6 @@ impl NFSFileSystem for UnifiedVolumeFS {
                         tracing::error!("lazy workspace provision {} failed: {}", ws_name, e);
                         nfsstat3::NFS3ERR_IO
                     })?;
-                if !sub_rel.is_empty() {
-                    let _wt_guard = repo.lock_worktree_io().await;
-                    let abs = safe_worktree_abs(&repo, sub_rel)?;
-                    tokio::fs::create_dir(&abs)
-                        .await
-                        .map_err(|e| io_err_to_nfs(&e))?;
-                    repo.mark_dirty();
-                }
                 let fid = self.id_for_path(&child_path);
                 self.inodes
                     .write()
@@ -1057,28 +1087,26 @@ impl NFSFileSystem for UnifiedVolumeFS {
                 name: ws_name,
                 sub_rel,
             } => {
-                if sub_rel.is_empty() {
-                    let Some(repo) = self.workspaces.get(ws_name) else {
-                        return Err(nfsstat3::NFS3ERR_NOENT);
-                    };
-                    // Enforce POSIX RMDIR semantics: refuse removing a non-empty workspace
-                    // directory so accidental `rmdir` never destroys user files.
-                    if workspace_dir_has_visible_entries(repo.dir()).await? {
-                        return Err(nfsstat3::NFS3ERR_NOTEMPTY);
-                    }
-                    self.workspaces
-                        .remove_workspace(ws_name)
-                        .await
-                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-                    self.invalidate_inode_prefix(&child_path);
-                    return Ok(());
+                if !sub_rel.is_empty() {
+                    return Err(nfsstat3::NFS3ERR_ROFS);
                 }
-                let repo = self.resolve_writable_repo(&zone)?;
-                let _wt_guard = repo.lock_worktree_io().await;
-                let abs = safe_worktree_abs(&repo, sub_rel)?;
-                remove_file_or_empty_dir(&abs).await?;
+                let Some(ws) = self.workspaces.get(ws_name) else {
+                    return Err(nfsstat3::NFS3ERR_NOENT);
+                };
+                // Enforce POSIX RMDIR semantics: refuse removing a workspace that has user
+                // files or sibling worktrees so accidental `rmdir` never destroys local work.
+                if ws
+                    .has_visible_content()
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                {
+                    return Err(nfsstat3::NFS3ERR_NOTEMPTY);
+                }
+                self.workspaces
+                    .remove_workspace(ws_name)
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
                 self.invalidate_inode_prefix(&child_path);
-                repo.mark_dirty();
                 Ok(())
             }
             PathZone::Root | PathZone::ReadOnly | PathZone::WorkspaceRoot => {
@@ -1168,21 +1196,18 @@ impl NFSFileSystem for UnifiedVolumeFS {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
-    async fn readlink(&self, _id: fileid3) -> Result<nfspath3, nfsstat3> {
-        Err(nfsstat3::NFS3ERR_NOTSUPP)
-    }
-}
-
-async fn workspace_dir_has_visible_entries(dir: &Path) -> Result<bool, nfsstat3> {
-    let mut rd = tokio::fs::read_dir(dir)
-        .await
-        .map_err(|e| io_err_to_nfs(&e))?;
-    while let Some(entry) = rd.next_entry().await.map_err(|e| io_err_to_nfs(&e))? {
-        if !entry.file_name().eq_ignore_ascii_case(".git") {
-            return Ok(true);
+    async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
+        let clean = self.path_for_id(id)?;
+        match route_path(&clean) {
+            PathZone::Workspace { name, sub_rel } if !sub_rel.is_empty() => {
+                let target = self
+                    .resolve_workspace_branch_target(&name, &sub_rel)
+                    .ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                Ok(target.as_os_str().as_encoded_bytes().into())
+            }
+            _ => Err(nfsstat3::NFS3ERR_INVAL),
         }
     }
-    Ok(false)
 }
 
 async fn remove_file_or_empty_dir(path: &Path) -> Result<(), nfsstat3> {

@@ -26,6 +26,7 @@ use crate::gitrepo::{
 };
 use crate::keychain::{default_token_store, token_account_for_config};
 use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
+use crate::workspace::{GitCredentialRequest, GitCredentialResponse};
 
 const PROACTIVE_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const BOOTSTRAP_SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -288,10 +289,17 @@ impl DaemonControl for DaemonInner {
                 .abs_mount
                 .join("workspace")
                 .join(name)
+                .join(repo.default_branch())
                 .to_string_lossy()
                 .to_string(),
-            commit: repo.head(),
+            commit: repo.commit(),
         })
+    }
+
+    async fn git_credential(&self, req: &GitCredentialRequest) -> GitCredentialResponse {
+        self.workspaces
+            .credential_for_remote(&req.host, &req.path)
+            .await
     }
 }
 
