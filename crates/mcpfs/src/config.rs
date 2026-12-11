@@ -21,6 +21,7 @@ pub const DEFAULT_SERVER_URL: &str = "https://mcpfs.xyz";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CliConfig {
+    #[serde(alias = "server")]
     pub worker_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_url: Option<String>,
@@ -36,6 +37,16 @@ pub struct CliConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerOrigin<'a>(pub &'a str);
+
+/// Returns the server URL from `~/.config/mcpfs/config.json` (`server` or `workerUrl`),
+/// falling back to `DEFAULT_SERVER_URL` (`https://mcpfs.xyz`) if unconfigured.
+pub fn configured_default_server() -> String {
+    load_config()
+        .ok()
+        .map(|cfg| cfg.worker_url.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())
+}
 
 /// Resolves an absolute or root-relative URL returned by the server against its origin.
 pub fn resolve_server_url(origin: ServerOrigin<'_>, raw: &str) -> String {

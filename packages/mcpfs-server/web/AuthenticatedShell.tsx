@@ -23,6 +23,9 @@ const WorkspacesPage = lazy(() =>
 const WorkspaceIdePage = lazy(() =>
   import("./pages/WorkspaceIdePage").then((m) => ({ default: m.WorkspaceIdePage })),
 );
+const GitImportPage = lazy(() =>
+  import("./pages/GitImportPage").then((m) => ({ default: m.GitImportPage })),
+);
 const AccessPage = lazy(() =>
   import("./pages/AccessPage").then((m) => ({ default: m.AccessPage })),
 );
@@ -209,8 +212,26 @@ export function AuthenticatedShell({
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
             />
+          ) : pathname === "/skills/import" ? (
+            <GitImportPage
+              mode="skill"
+              onNavigate={(to) => onNavigate(to)}
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNotify={showToast}
+            />
           ) : pathname === "/skills" || pathname.startsWith("/skills/") ? (
-            <SkillsPage onSignedOut={() => onSignedOut(`${pathname}${search}`)} onNotify={showToast} />
+            <SkillsPage
+              onNavigate={(to) => onNavigate(to)}
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNotify={showToast}
+            />
+          ) : pathname === "/workspaces/import" ? (
+            <GitImportPage
+              mode="workspace"
+              onNavigate={(to) => onNavigate(to)}
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNotify={showToast}
+            />
           ) : pathname === "/workspaces" || pathname.startsWith("/workspaces/") ? (
             <WorkspacesPage
               onNavigate={(to) => onNavigate(to)}

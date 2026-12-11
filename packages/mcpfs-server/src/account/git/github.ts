@@ -29,6 +29,7 @@ import {
   type GitHubReposListResult,
   type McpfsDurableEnv,
 } from "../../types.js";
+import { findConnectedGitHubMcpServer, readGitHubTokenFromMcpServer } from "./mcp-token-fallback.js";
 import type { RepoGitOpsStorageLike } from "./repo-git-ops.js";
 
 const GITHUB_API_HOST = "api.github.com";
@@ -357,21 +358,24 @@ export async function readConnectedGitHubAccessToken(params: {
       "SELECT github_user_id, login, name, avatar_url, scope, access_token_enc, connected_at FROM github_connection WHERE id = 1",
     )
     .toArray()[0];
-  if (!row) return null;
+  if (row) {
+    const masterKeyMaterial = resolveMasterKeyMaterial(
+      params.env.MCPFS_MASTER_KEY,
+      resolveHostnameFromOrigin(params.selfOrigin),
+    );
+    const decrypted = await decryptJsonEnvelope({
+      envelopeJson: row.access_token_enc,
+      purpose: "github_oauth",
+      accountId: params.userId,
+      serverName: "github",
+      masterKeyMaterial,
+    });
+    const parsed = GitHubTokenEnvelopeSchema.safeParse(decrypted);
+    if (parsed.success) return parsed.data.accessToken;
+  }
 
-  const masterKeyMaterial = resolveMasterKeyMaterial(
-    params.env.MCPFS_MASTER_KEY,
-    resolveHostnameFromOrigin(params.selfOrigin),
-  );
-  const decrypted = await decryptJsonEnvelope({
-    envelopeJson: row.access_token_enc,
-    purpose: "github_oauth",
-    accountId: params.userId,
-    serverName: "github",
-    masterKeyMaterial,
-  });
-  const parsed = GitHubTokenEnvelopeSchema.safeParse(decrypted);
-  return parsed.success ? parsed.data.accessToken : null;
+  const mcpCred = await readGitHubTokenFromMcpServer(params);
+  return mcpCred?.accessToken ?? null;
 }
 
 export function getGitHubConnectionStatus(params: {
@@ -386,18 +390,31 @@ export function getGitHubConnectionStatus(params: {
     )
     .toArray()[0];
 
-  if (!row) {
-    return { configured: cfg.configured, connected: false };
+  if (row) {
+    return {
+      configured: cfg.configured,
+      connected: true,
+      source: "oauth",
+      login: row.login,
+      ...(row.name ? { name: row.name } : {}),
+      ...(row.avatar_url ? { avatarUrl: row.avatar_url } : {}),
+      scope: row.scope,
+      connectedAt: row.connected_at,
+    };
   }
-  return {
-    configured: cfg.configured,
-    connected: true,
-    login: row.login,
-    ...(row.name ? { name: row.name } : {}),
-    ...(row.avatar_url ? { avatarUrl: row.avatar_url } : {}),
-    scope: row.scope,
-    connectedAt: row.connected_at,
-  };
+
+  const mcpServer = findConnectedGitHubMcpServer(params.storage);
+  if (mcpServer) {
+    return {
+      configured: cfg.configured,
+      connected: true,
+      source: "mcp_server",
+      mcpServerName: mcpServer.serverName,
+      connectedAt: mcpServer.updatedAt,
+    };
+  }
+
+  return { configured: cfg.configured, connected: false };
 }
 
 export function startGitHubOAuth(params: {
@@ -611,6 +628,8 @@ export async function listConnectedGitHubRepos(params: {
         return {
           configured: status.configured,
           connected: true,
+          ...(status.source ? { source: status.source } : {}),
+          ...(status.mcpServerName ? { mcpServerName: status.mcpServerName } : {}),
           login: status.login,
           repos: parsed.data.items.map(mapRepoSummary),
         };
@@ -650,6 +669,8 @@ export async function listConnectedGitHubRepos(params: {
   return {
     configured: status.configured,
     connected: true,
+    ...(status.source ? { source: status.source } : {}),
+    ...(status.mcpServerName ? { mcpServerName: status.mcpServerName } : {}),
     ...(status.login ? { login: status.login } : {}),
     repos: filtered.map(mapRepoSummary),
   };

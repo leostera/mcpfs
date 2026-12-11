@@ -7,13 +7,13 @@ import {
   type ProjectedFile,
 } from "../types.js";
 
-const MAX_IMPORT_FILES = 250;
-const MAX_IMPORT_FILE_BYTES = 512 * 1024;
-const MAX_IMPORT_TOTAL_BYTES = 8 * 1024 * 1024;
-const MAX_EXTERNAL_HTTP_BYTES = 16 * 1024 * 1024;
+export const MAX_IMPORT_FILES = 10_000;
+export const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_IMPORT_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_EXTERNAL_HTTP_BYTES = 64 * 1024 * 1024;
 const MAX_EXTERNAL_REDIRECTS = 5;
 const MAX_TREE_DEPTH = 64;
-const MAX_TREE_ENTRIES_VISITED = 2000;
+export const MAX_TREE_ENTRIES_VISITED = 50_000;
 const SENSITIVE_QUERY_KEY_RE = /(?:^|[_-])(?:token|secret|key|auth|pass|password|pat|sig|signature)$/i;
 const EXTERNAL_FETCH_TIMEOUT_MS = 30_000;
 
@@ -821,8 +821,12 @@ async function extractTreeFilesFromGitDb(params: {
   readonly dir: string;
   readonly commitOid: string;
   readonly subpath?: string;
+  readonly maxFiles?: number;
+  readonly maxTreeEntriesVisited?: number;
 }): Promise<ImportedFileEntry[]> {
   const { fs, dir, commitOid, subpath } = params;
+  const maxFiles = params.maxFiles ?? MAX_IMPORT_FILES;
+  const maxTreeEntriesVisited = params.maxTreeEntriesVisited ?? MAX_TREE_ENTRIES_VISITED;
   const commit = await git.readCommit({ fs, dir, oid: commitOid });
   let rootTreeOid = commit.commit.tree;
 
@@ -857,10 +861,10 @@ async function extractTreeFilesFromGitDb(params: {
 
     for (const item of sorted) {
       visitedEntries += 1;
-      if (visitedEntries > MAX_TREE_ENTRIES_VISITED) {
+      if (visitedEntries > maxTreeEntriesVisited) {
         throw new HttpError(
           400,
-          `Repository tree exceeds maximum of ${MAX_TREE_ENTRIES_VISITED} entries`,
+          `Repository tree exceeds maximum of ${maxTreeEntriesVisited} entries`,
           undefined,
           "import_too_many_files",
         );
@@ -895,10 +899,10 @@ async function extractTreeFilesFromGitDb(params: {
       }
       seenPaths.add(normalized);
 
-      if (entries.length >= MAX_IMPORT_FILES) {
+      if (entries.length >= maxFiles) {
         throw new HttpError(
           400,
-          `Import exceeds maximum of ${MAX_IMPORT_FILES} files`,
+          `Import exceeds maximum of ${maxFiles} files`,
           undefined,
           "import_too_many_files",
         );
@@ -961,6 +965,10 @@ export async function cloneExternalGitFiles(params: {
   readonly authUsername?: string;
   readonly httpClient?: HttpClient;
   readonly fetchImpl?: ExternalFetchImpl;
+  readonly limits?: {
+    readonly maxFiles?: number;
+    readonly maxTreeEntriesVisited?: number;
+  };
 }): Promise<ImportedGitTree> {
   const { source, token } = params;
   const cleanToken = token?.trim();
@@ -985,7 +993,7 @@ export async function cloneExternalGitFiles(params: {
     const bytes = await readBoundedResponseBytes(
       res,
       MAX_IMPORT_FILE_BYTES,
-      "Imported skill file exceeds 512 KB",
+      `Imported skill file exceeds maximum size of ${MAX_IMPORT_FILE_BYTES} bytes`,
       "file_too_large",
     );
     if (bytes.byteLength === 0) {
@@ -1072,6 +1080,10 @@ export async function cloneExternalGitFiles(params: {
     dir,
     commitOid: sourceCommit,
     ...(source.subpath ? { subpath: source.subpath } : {}),
+    ...(params.limits?.maxFiles !== undefined ? { maxFiles: params.limits.maxFiles } : {}),
+    ...(params.limits?.maxTreeEntriesVisited !== undefined
+      ? { maxTreeEntriesVisited: params.limits.maxTreeEntriesVisited }
+      : {}),
   });
 
   return {

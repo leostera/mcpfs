@@ -6,7 +6,9 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   FileTextIcon,
+  GitBranchIcon,
   LogOutIcon,
+  UnlinkIcon,
   PaletteIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
@@ -18,6 +20,8 @@ import {
   ApiError,
   apiRequest,
   type AuthenticatedMe,
+  type GitHubConnectionStatusResponse,
+  type GitLabConnectionStatusResponse,
 } from "../api";
 import { ThemeSegmentedControl } from "../components/ThemeToggle";
 
@@ -47,12 +51,100 @@ export function SettingsPage({
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [githubStatus, setGithubStatus] = useState<GitHubConnectionStatusResponse | null>(null);
+  const [gitlabStatus, setGitlabStatus] = useState<GitLabConnectionStatusResponse | null>(null);
+  const [gitBusy, setGitBusy] = useState<"github" | "gitlab" | null>(null);
 
   useEffect(() => {
     if (!copiedField) return;
     const timer = window.setTimeout(() => setCopiedField(null), 1800);
     return () => window.clearTimeout(timer);
   }, [copiedField]);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([
+      apiRequest<GitHubConnectionStatusResponse>("GET", "/api/github/status").catch(() => null),
+      apiRequest<GitLabConnectionStatusResponse>("GET", "/api/gitlab/status").catch(() => null),
+    ]).then(([gh, gl]) => {
+      if (!active) return;
+      if (gh) setGithubStatus(gh);
+      if (gl) setGitlabStatus(gl);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ghStatus = params.get("github");
+    const ghError = params.get("github_error");
+    const glStatus = params.get("gitlab");
+    const glError = params.get("gitlab_error");
+    if (!ghStatus && !ghError && !glStatus && !glError) return;
+    params.delete("github");
+    params.delete("github_error");
+    params.delete("gitlab");
+    params.delete("gitlab_error");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", nextUrl);
+    if (ghStatus === "connected") {
+      onNotify("GitHub connected");
+    } else if (glStatus === "connected") {
+      onNotify("GitLab connected");
+    } else if (ghError) {
+      setError(ghError);
+    } else if (glError) {
+      setError(glError);
+    }
+  }, [onNotify]);
+
+  const handleConnectGit = async (provider: "github" | "gitlab") => {
+    setGitBusy(provider);
+    setError(null);
+    try {
+      const res = await apiRequest<{ authorizeUrl: string }>(
+        "POST",
+        `/api/${provider}/oauth/start`,
+        { returnTo: "/settings" },
+      );
+      window.location.assign(res.authorizeUrl);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : `Failed to connect ${provider}`);
+      setGitBusy(null);
+    }
+  };
+
+  const handleDisconnectGit = async (provider: "github" | "gitlab") => {
+    setGitBusy(provider);
+    setError(null);
+    try {
+      await apiRequest("DELETE", `/api/${provider}/connection`);
+      if (provider === "github") {
+        const next = await apiRequest<GitHubConnectionStatusResponse>("GET", "/api/github/status");
+        setGithubStatus(next);
+        onNotify("GitHub disconnected");
+      } else {
+        const next = await apiRequest<GitLabConnectionStatusResponse>("GET", "/api/gitlab/status");
+        setGitlabStatus(next);
+        onNotify("GitLab disconnected");
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : `Failed to disconnect ${provider}`);
+    } finally {
+      setGitBusy(null);
+    }
+  };
 
   const handleCopy = async (field: "account" | "mcp", value: string) => {
     try {
@@ -243,6 +335,172 @@ export function SettingsPage({
               )}
               <span>{copiedField === "mcp" ? "Copied" : "Copy"}</span>
             </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card" aria-labelledby="settings-git-heading">
+        <div className="settings-card-head">
+          <GitBranchIcon size={15} aria-hidden="true" />
+          <h2 id="settings-git-heading" className="settings-card-title">
+            Git accounts
+          </h2>
+        </div>
+
+        <div className="settings-rows">
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">GitHub</span>
+              <span className="settings-desc">
+                {githubStatus === null
+                  ? "Checking connection…"
+                  : githubStatus.connected && githubStatus.source === "oauth"
+                    ? `Connected as @${githubStatus.login ?? "github"}`
+                    : githubStatus.connected && githubStatus.source === "mcp_server"
+                      ? `Connected via "${githubStatus.mcpServerName ?? "github"}" MCP server`
+                      : "Not connected — connect OAuth or add the GitHub MCP server for private repo imports."}
+              </span>
+            </div>
+            <div className="settings-row-actions">
+              {githubStatus?.connected && githubStatus.source === "oauth" ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={gitBusy === "github"}
+                  onClick={() => void handleDisconnectGit("github")}
+                >
+                  <UnlinkIcon size={13} aria-hidden="true" />
+                  <span>{gitBusy === "github" ? "Disconnecting…" : "Disconnect"}</span>
+                </button>
+              ) : (
+                <>
+                  {githubStatus?.source === "mcp_server" ? (
+                    <a
+                      href="/mcp_servers"
+                      className="btn btn-sm"
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                        e.preventDefault();
+                        onNavigate("/mcp_servers");
+                      }}
+                    >
+                      <span>MCP server</span>
+                      <ArrowRightIcon size={13} aria-hidden="true" />
+                    </a>
+                  ) : null}
+                  {githubStatus?.configured ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={gitBusy === "github"}
+                      onClick={() => void handleConnectGit("github")}
+                    >
+                      <span>
+                        {gitBusy === "github"
+                          ? "Redirecting…"
+                          : githubStatus.source === "mcp_server"
+                            ? "Connect OAuth"
+                            : "Connect GitHub"}
+                      </span>
+                    </button>
+                  ) : !githubStatus?.connected ? (
+                    <a
+                      href="/mcp_servers"
+                      className="btn btn-sm"
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                        e.preventDefault();
+                        onNavigate("/mcp_servers");
+                      }}
+                    >
+                      <span>Add MCP server</span>
+                      <ArrowRightIcon size={13} aria-hidden="true" />
+                    </a>
+                  ) : null}
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">
+                GitLab
+                {gitlabStatus?.baseUrl && gitlabStatus.baseUrl !== "https://gitlab.com" ? (
+                  <span className="mono" style={{ fontWeight: 400, color: "var(--ink-3)", marginLeft: 6 }}>
+                    {new URL(gitlabStatus.baseUrl).hostname}
+                  </span>
+                ) : null}
+              </span>
+              <span className="settings-desc">
+                {gitlabStatus === null
+                  ? "Checking connection…"
+                  : gitlabStatus.connected && gitlabStatus.source === "oauth"
+                    ? `Connected as @${gitlabStatus.login ?? "gitlab"}`
+                    : gitlabStatus.connected && gitlabStatus.source === "mcp_server"
+                      ? `Connected via "${gitlabStatus.mcpServerName ?? "gitlab"}" MCP server`
+                      : "Not connected — connect OAuth or add a GitLab MCP server for private repo imports."}
+              </span>
+            </div>
+            <div className="settings-row-actions">
+              {gitlabStatus?.connected && gitlabStatus.source === "oauth" ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={gitBusy === "gitlab"}
+                  onClick={() => void handleDisconnectGit("gitlab")}
+                >
+                  <UnlinkIcon size={13} aria-hidden="true" />
+                  <span>{gitBusy === "gitlab" ? "Disconnecting…" : "Disconnect"}</span>
+                </button>
+              ) : (
+                <>
+                  {gitlabStatus?.source === "mcp_server" ? (
+                    <a
+                      href="/mcp_servers"
+                      className="btn btn-sm"
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                        e.preventDefault();
+                        onNavigate("/mcp_servers");
+                      }}
+                    >
+                      <span>MCP server</span>
+                      <ArrowRightIcon size={13} aria-hidden="true" />
+                    </a>
+                  ) : null}
+                  {gitlabStatus?.configured ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={gitBusy === "gitlab"}
+                      onClick={() => void handleConnectGit("gitlab")}
+                    >
+                      <span>
+                        {gitBusy === "gitlab"
+                          ? "Redirecting…"
+                          : gitlabStatus.source === "mcp_server"
+                            ? "Connect OAuth"
+                            : "Connect GitLab"}
+                      </span>
+                    </button>
+                  ) : !gitlabStatus?.connected ? (
+                    <a
+                      href="/mcp_servers"
+                      className="btn btn-sm"
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                        e.preventDefault();
+                        onNavigate("/mcp_servers");
+                      }}
+                    >
+                      <span>Add MCP server</span>
+                      <ArrowRightIcon size={13} aria-hidden="true" />
+                    </a>
+                  ) : null}
+                </>
+              )}
+            </div>
           </div>
         </div>
       </section>

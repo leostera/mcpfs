@@ -23,6 +23,7 @@ export default defineConfig({
             "export class DurableObject {}",
             "export class RpcTarget {}",
             "export class WorkerEntrypoint {}",
+            "export const exports = {};",
           ].join("\n");
         }
         return undefined;
@@ -35,7 +36,7 @@ export default defineConfig({
     hookTimeout: 45_000,
     server: {
       deps: {
-        inline: [/keystonedb/],
+        inline: [/keystonedb/, /durability/],
       },
     },
   },

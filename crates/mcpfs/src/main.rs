@@ -35,7 +35,7 @@ use mcpfs::client::{
     WorkspaceProvisioner, fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
-    CliConfig, DEFAULT_SERVER_URL, ResourceKind, ServerOrigin, dashboard_url_for_config,
+    CliConfig, ResourceKind, ServerOrigin, configured_default_server, dashboard_url_for_config,
     default_account_url, default_mount_point, default_socket_path, is_daemon_alive, load_config,
     load_daemon_record, redact_url_credentials, remove_config, resolve_server_url, save_config,
     validate_name,
@@ -66,9 +66,9 @@ struct Cli {
 
 #[derive(Args)]
 struct SetupArgs {
-    /// Server URL (defaults to https://mcpfs.xyz)
-    #[arg(long, env = "MCPFS_SERVER", default_value = DEFAULT_SERVER_URL)]
-    server: String,
+    /// Server URL (defaults to config.json server/workerUrl, then https://mcpfs.xyz)
+    #[arg(long, env = "MCPFS_SERVER")]
+    server: Option<String>,
     /// Email address to sign in with
     #[arg(long)]
     email: Option<String>,
@@ -164,7 +164,9 @@ enum Commands {
     CreateWorker(CreateWorkerCmdArgs),
     /// Sign in to a self-hosted mcpfs server
     Login {
-        server_url: String,
+        /// Server URL (defaults to config.json server/workerUrl, then https://mcpfs.xyz)
+        #[arg(env = "MCPFS_SERVER")]
+        server_url: Option<String>,
         #[arg(long)]
         access: bool,
         #[arg(long, env = "MCPFS_ADMIN_TOKEN")]
@@ -292,8 +294,14 @@ async fn dispatch(cmd: Commands) -> Result<()> {
             mountpoint,
             no_mount,
         } => {
+            let resolved_url = server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(configured_default_server);
             cmd_login(
-                &server_url,
+                &resolved_url,
                 access,
                 admin_token,
                 device_name,
@@ -953,7 +961,14 @@ async fn cmd_setup(mut args: SetupArgs) -> Result<()> {
     let ui = CliUi::detect();
     ui.intro("mcpfs");
 
-    let server_origin = validate_server_url(&args.server)?;
+    let raw_server = args
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(configured_default_server);
+    let server_origin = validate_server_url(&raw_server)?;
     if try_reuse_existing_session(ui, &args, &server_origin).await? {
         return Ok(());
     }

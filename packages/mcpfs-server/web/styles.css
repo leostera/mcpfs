@@ -5808,6 +5808,371 @@ button:disabled {
   gap: 8px;
 }
 
+.settings-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Full-page Git import flow (/workspaces/import, /skills/import) */
+.git-import-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 1040px;
+}
+
+.git-import-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.git-import-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.git-import-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  text-decoration: none;
+  width: fit-content;
+}
+
+.git-import-back:hover {
+  color: var(--ink);
+}
+
+.git-import-header-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.git-import-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 820px) {
+  .git-import-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.git-import-card {
+  border-radius: 12px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.git-import-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 460px;
+}
+
+.git-import-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.git-import-pane-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-import-pane-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.git-import-connect-hint {
+  padding: 10px 14px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  border-bottom: 1px solid var(--hair);
+  background: color-mix(in srgb, var(--surface) 60%, var(--bg));
+  line-height: 1.45;
+}
+
+.git-import-connect-hint a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.git-import-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hair);
+}
+
+.git-import-search-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.git-import-search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--ink-3);
+  pointer-events: none;
+}
+
+.git-import-search-input {
+  padding-left: 30px !important;
+  height: 32px;
+  font-size: 13px;
+}
+
+.git-import-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+.git-import-repo-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.git-import-repo-row:last-child {
+  border-bottom: 0;
+}
+
+.git-import-repo-row:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+
+.git-import-repo-row[data-active="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.git-import-repo-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.git-import-repo-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-import-repo-time {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.git-import-repo-desc {
+  font-size: 12px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-import-empty,
+.git-import-placeholder {
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ink-3);
+  line-height: 1.5;
+  margin: auto;
+}
+
+.git-import-branch-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.git-import-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.git-import-select:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ink) 25%, transparent);
+  outline-offset: 1px;
+}
+
+.git-import-config-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  flex: 1;
+}
+
+.git-import-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-import-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.git-import-dir-filter {
+  height: 28px;
+  max-width: 210px;
+  font-size: 12px;
+}
+
+.git-import-tree-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 270px;
+  overflow-y: auto;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.git-import-tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  background: transparent;
+  color: var(--ink-2);
+  text-align: left;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.git-import-tree-row:last-child {
+  border-bottom: 0;
+}
+
+.git-import-tree-row:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ink);
+}
+
+.git-import-tree-row[data-active="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.git-import-tree-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-import-tree-meta {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.git-import-check {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.git-import-url-card {
+  max-width: 720px;
+}
+
+.git-import-url-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+}
+
+.git-import-submit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--hair);
+  background: var(--bg);
+}
+
+.git-import-url-body .git-import-submit-bar {
+  margin: 4px -16px -16px;
+}
+
 /* Accessibility */
 .sr-only {
   position: absolute;

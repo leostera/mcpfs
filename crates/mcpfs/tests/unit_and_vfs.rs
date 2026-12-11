@@ -1821,3 +1821,10 @@ async fn single_instance_daemon_lock_refuses_duplicate_and_instructs_how_to_stop
         .unwrap()
         .expect("lock must be re-acquirable after drop");
 }
+
+#[test]
+fn cli_config_accepts_server_alias_in_config_json() {
+    let raw = r#"{"server":"https://mcpfs.lostera.me.cloudflare.dev"}"#;
+    let parsed: mcpfs::config::CliConfig = serde_json::from_str(raw).expect("parse server alias");
+    assert_eq!(parsed.worker_url, "https://mcpfs.lostera.me.cloudflare.dev");
+}

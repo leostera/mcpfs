@@ -32,9 +32,9 @@ import {
   type SkillSummary,
 } from "../api";
 import { RepoFileEditor } from "../components/RepoFileEditor";
-import { SkillImportDialog, type ImportSourceTab } from "../components/git/GitImportExportDialogs";
 
 interface SkillsPageProps {
+  readonly onNavigate: (to: string) => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
 }
@@ -186,7 +186,7 @@ function SkillTreeGroup({
   );
 }
 
-export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
+export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProps) {
   const [data, setData] = useState<SkillsListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -205,8 +205,6 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
   const [editorError, setEditorError] = useState<{ message: string; code?: string } | null>(null);
 
   const [newSkillOpen, setNewSkillOpen] = useState(false);
-  const [importSkillOpen, setImportSkillOpen] = useState(false);
-  const [importSkillInitialTab, setImportSkillInitialTab] = useState<ImportSourceTab | undefined>(undefined);
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillDesc, setNewSkillDesc] = useState("");
   const [creatingSkill, setCreatingSkill] = useState(false);
@@ -263,19 +261,17 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", nextUrl);
     if (ghStatus === "connected") {
-      setImportSkillInitialTab("github");
-      setImportSkillOpen(true);
       onNotify("GitHub connected");
+      onNavigate("/skills/import?source=github");
     } else if (glStatus === "connected") {
-      setImportSkillInitialTab("gitlab");
-      setImportSkillOpen(true);
       onNotify("GitLab connected");
+      onNavigate("/skills/import?source=gitlab");
     } else if (ghError) {
       setEditorError({ message: ghError });
     } else if (glError) {
       setEditorError({ message: glError });
     }
-  }, [onNotify]);
+  }, [onNavigate, onNotify]);
 
   const latestFileCommitOid = commits[0]?.oid ?? null;
   const viewingCommit = useMemo<RepoCommitEntry | null>(() => {
@@ -589,7 +585,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => setImportSkillOpen(true)}
+              onClick={() => onNavigate("/skills/import")}
             >
               <DownloadIcon size={13} aria-hidden="true" />
               <span>Import</span>
@@ -858,20 +854,7 @@ export function SkillsPage({ onSignedOut, onNotify }: SkillsPageProps) {
         </DialogContent>
       </Dialog>
 
-      <SkillImportDialog
-        open={importSkillOpen}
-        {...(importSkillInitialTab ? { initialTab: importSkillInitialTab } : {})}
-        onOpenChange={setImportSkillOpen}
-        onSignedOut={onSignedOut}
-        onImported={(res) => {
-          const targetPath = `${res.skill}/SKILL.md`;
-          setExpandedSkills((prev) => ({ ...prev, [res.skill]: true }));
-          setSelectedCommitOid(null);
-          void loadSkills(targetPath);
-          void loadFile(targetPath, null);
-          onNotify(`Imported skill ${res.skill} (${res.fileCount} files)`);
-        }}
-      />
+
     </div>
   );
 }

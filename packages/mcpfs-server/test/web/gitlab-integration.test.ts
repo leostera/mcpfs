@@ -28,7 +28,16 @@ import { computePkceS256 } from "../../src/account/mcp-oauth-as.js";
 import { SESSION_COOKIE_NAME } from "../../src/account/web-auth.js";
 import { handleWorkerRequest, type AccountStub } from "../../src/index.js";
 import { parseExternalGitSource } from "../../src/projection/git-import.js";
-import { generateDeviceToken } from "../../src/secrets.js";
+import {
+  getGitHubConnectionStatus,
+  readConnectedGitHubAccessToken,
+} from "../../src/account/git/github.js";
+import {
+  encryptHeaders,
+  encryptJsonEnvelope,
+  generateDeviceToken,
+  resolveMasterKeyMaterial,
+} from "../../src/secrets.js";
 import type { McpfsDurableEnv, RepoFileAction } from "../../src/types.js";
 
 function createInMemoryStorage(): {
@@ -591,5 +600,99 @@ describe("GitLab HTTP routes & CSRF/scoping guards", () => {
       "gitlab:oauthComplete",
       "gitlab:inspectRepo",
     ]);
+  });
+});
+
+describe("MCP server OAuth / token reuse for GitHub & GitLab", () => {
+  it("reuses a connected GitHub MCP server OAuth grant and GitLab MCP server header token", async () => {
+    const { db, storage } = createInMemoryStorage();
+    db.exec(`
+      CREATE TABLE servers (
+        name TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        headers_enc TEXT,
+        oauth_grant_enc TEXT,
+        status TEXT NOT NULL DEFAULT 'ready',
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    const env: McpfsDurableEnv = {
+      ARTIFACTS: {} as McpfsDurableEnv["ARTIFACTS"],
+      GITLAB_BASE_URL: "https://gitlab.cfdata.org",
+      MCPFS_MASTER_KEY: "test-master-key-32-bytes-minimum!!",
+    };
+    const selfOrigin = "https://mcpfs.lostera.me.cloudflare.dev";
+    const masterKey = resolveMasterKeyMaterial(
+      env.MCPFS_MASTER_KEY,
+      new URL(selfOrigin).hostname,
+    );
+
+    const ghGrantEnc = await encryptJsonEnvelope({
+      payload: { accessToken: "gho_from_mcp_server_token_123456" },
+      purpose: "oauth-grant",
+      accountId: "lostera",
+      serverName: "github",
+      masterKeyMaterial: masterKey,
+    });
+    const glHeadersEnc = await encryptHeaders({
+      headers: { "PRIVATE-TOKEN": "glpat-from-mcp-server-98765" },
+      accountId: "lostera",
+      serverName: "gitlab-cf",
+      masterKeyMaterial: masterKey,
+    });
+
+    db.prepare(
+      "INSERT INTO servers (name, url, headers_enc, oauth_grant_enc, status, updated_at) VALUES (?, ?, ?, ?, 'ready', ?)",
+    ).run(
+      "github",
+      "https://api.githubcopilot.com/mcp/",
+      null,
+      ghGrantEnc,
+      "2026-04-20T00:00:00Z",
+    );
+    db.prepare(
+      "INSERT INTO servers (name, url, headers_enc, oauth_grant_enc, status, updated_at) VALUES (?, ?, ?, ?, 'ready', ?)",
+    ).run(
+      "gitlab-cf",
+      "https://gitlab.cfdata.org/api/v4/mcp",
+      glHeadersEnc,
+      null,
+      "2026-04-20T00:00:00Z",
+    );
+
+    expect(getGitHubConnectionStatus({ storage, env })).toMatchObject({
+      connected: true,
+      source: "mcp_server",
+      mcpServerName: "github",
+    });
+    expect(
+      await readConnectedGitHubAccessToken({
+        storage,
+        env,
+        userId: "lostera",
+        selfOrigin,
+      }),
+    ).toBe("gho_from_mcp_server_token_123456");
+
+    expect(getGitLabConnectionStatus({ storage, env })).toMatchObject({
+      connected: true,
+      source: "mcp_server",
+      mcpServerName: "gitlab-cf",
+      baseUrl: "https://gitlab.cfdata.org",
+    });
+    expect(
+      await readConnectedGitLabAccessToken({
+        storage,
+        env,
+        userId: "lostera",
+        selfOrigin,
+      }),
+    ).toEqual({
+      accessToken: "glpat-from-mcp-server-98765",
+      baseUrl: "https://gitlab.cfdata.org",
+    });
+
+    db.close();
   });
 });

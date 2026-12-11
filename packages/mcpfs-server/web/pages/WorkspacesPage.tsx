@@ -25,11 +25,7 @@ import {
   type WorkspaceSummary,
 } from "../api";
 import { workspacesSwrCache } from "../cache-slots";
-import {
-  WorkspaceExportDialog,
-  WorkspaceImportDialog,
-  type ImportSourceTab,
-} from "../components/git/GitImportExportDialogs";
+import { WorkspaceExportDialog } from "../components/git/GitImportExportDialogs";
 import { subscribeAccountEvents } from "../events-client";
 
 interface WorkspacesPageProps {
@@ -70,8 +66,6 @@ export function WorkspacesPage({
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
-  const [importOpen, setImportOpen] = useState(false);
-  const [importInitialTab, setImportInitialTab] = useState<ImportSourceTab | undefined>(undefined);
   const [exportWorkspace, setExportWorkspace] = useState<string | null>(null);
 
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -138,19 +132,17 @@ export function WorkspacesPage({
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", nextUrl);
     if (ghStatus === "connected") {
-      setImportInitialTab("github");
-      setImportOpen(true);
       onNotify("GitHub connected");
+      onNavigate("/workspaces/import?source=github");
     } else if (glStatus === "connected") {
-      setImportInitialTab("gitlab");
-      setImportOpen(true);
       onNotify("GitLab connected");
+      onNavigate("/workspaces/import?source=gitlab");
     } else if (ghError) {
       setError(ghError);
     } else if (glError) {
       setError(glError);
     }
-  }, [onNotify]);
+  }, [onNavigate, onNotify]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -240,7 +232,7 @@ export function WorkspacesPage({
           <button
             type="button"
             className="btn-secondary"
-            onClick={() => setImportOpen(true)}
+            onClick={() => onNavigate("/workspaces/import")}
           >
             <DownloadIcon size={14} aria-hidden="true" />
             <span>Import from Git</span>
@@ -506,17 +498,7 @@ export function WorkspacesPage({
         </DialogContent>
       </Dialog>
 
-      <WorkspaceImportDialog
-        open={importOpen}
-        {...(importInitialTab ? { initialTab: importInitialTab } : {})}
-        onOpenChange={setImportOpen}
-        onSignedOut={onSignedOut}
-        onImported={(res) => {
-          onNotify(`Imported ${res.workspace} (${res.fileCount} files)`);
-          void loadWorkspaces();
-          onNavigate(workspaceHref(res.workspace));
-        }}
-      />
+
 
       <WorkspaceExportDialog
         workspace={exportWorkspace}

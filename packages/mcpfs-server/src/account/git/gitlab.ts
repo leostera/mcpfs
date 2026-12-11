@@ -36,6 +36,7 @@ import {
   type McpfsDurableEnv,
 } from "../../types.js";
 import { extractTreeInsights } from "./github.js";
+import { findConnectedGitLabMcpServer, readGitLabTokenFromMcpServer } from "./mcp-token-fallback.js";
 import type { RepoGitOpsStorageLike } from "./repo-git-ops.js";
 
 const DEFAULT_GITLAB_BASE_URL = "https://gitlab.com";
@@ -474,31 +475,38 @@ export async function readConnectedGitLabAccessToken(params: {
       "SELECT gitlab_user_id, login, name, avatar_url, scope, base_url, access_token_enc, expires_at_ms, connected_at FROM gitlab_connection WHERE id = 1",
     )
     .toArray()[0];
-  if (!row) return null;
+  if (row) {
+    const masterKeyMaterial = resolveMasterKeyMaterial(
+      params.env.MCPFS_MASTER_KEY,
+      resolveHostnameFromOrigin(params.selfOrigin),
+    );
+    const decrypted = await decryptJsonEnvelope({
+      envelopeJson: row.access_token_enc,
+      purpose: "gitlab_oauth",
+      accountId: params.userId,
+      serverName: "gitlab",
+      masterKeyMaterial,
+    });
+    const parsed = GitLabTokenEnvelopeSchema.safeParse(decrypted);
+    if (parsed.success) {
+      const accessToken = await refreshGitLabTokenIfNeeded({
+        storage: params.storage,
+        env: params.env,
+        userId: params.userId,
+        selfOrigin: params.selfOrigin,
+        row,
+        envelope: parsed.data,
+      });
+      return { accessToken, baseUrl: row.base_url };
+    }
+  }
 
-  const masterKeyMaterial = resolveMasterKeyMaterial(
-    params.env.MCPFS_MASTER_KEY,
-    resolveHostnameFromOrigin(params.selfOrigin),
-  );
-  const decrypted = await decryptJsonEnvelope({
-    envelopeJson: row.access_token_enc,
-    purpose: "gitlab_oauth",
-    accountId: params.userId,
-    serverName: "gitlab",
-    masterKeyMaterial,
+  const baseUrl = resolveGitLabBaseUrl(params.env);
+  const mcpCred = await readGitLabTokenFromMcpServer({
+    ...params,
+    gitlabBaseUrl: baseUrl,
   });
-  const parsed = GitLabTokenEnvelopeSchema.safeParse(decrypted);
-  if (!parsed.success) return null;
-
-  const accessToken = await refreshGitLabTokenIfNeeded({
-    storage: params.storage,
-    env: params.env,
-    userId: params.userId,
-    selfOrigin: params.selfOrigin,
-    row,
-    envelope: parsed.data,
-  });
-  return { accessToken, baseUrl: row.base_url };
+  return mcpCred ? { accessToken: mcpCred.accessToken, baseUrl } : null;
 }
 
 export function getGitLabConnectionStatus(params: {
@@ -513,19 +521,33 @@ export function getGitLabConnectionStatus(params: {
     )
     .toArray()[0];
 
-  if (!row) {
-    return { configured: cfg.configured, connected: false, baseUrl: cfg.baseUrl };
+  if (row) {
+    return {
+      configured: cfg.configured,
+      connected: true,
+      source: "oauth",
+      baseUrl: row.base_url,
+      login: row.login,
+      ...(row.name ? { name: row.name } : {}),
+      ...(row.avatar_url ? { avatarUrl: row.avatar_url } : {}),
+      scope: row.scope,
+      connectedAt: row.connected_at,
+    };
   }
-  return {
-    configured: cfg.configured,
-    connected: true,
-    baseUrl: row.base_url,
-    login: row.login,
-    ...(row.name ? { name: row.name } : {}),
-    ...(row.avatar_url ? { avatarUrl: row.avatar_url } : {}),
-    scope: row.scope,
-    connectedAt: row.connected_at,
-  };
+
+  const mcpServer = findConnectedGitLabMcpServer(params.storage, cfg.baseUrl);
+  if (mcpServer) {
+    return {
+      configured: cfg.configured,
+      connected: true,
+      source: "mcp_server",
+      mcpServerName: mcpServer.serverName,
+      baseUrl: cfg.baseUrl,
+      connectedAt: mcpServer.updatedAt,
+    };
+  }
+
+  return { configured: cfg.configured, connected: false, baseUrl: cfg.baseUrl };
 }
 
 export async function startGitLabOAuth(params: {
@@ -813,6 +835,8 @@ export async function listConnectedGitLabRepos(params: {
   return {
     configured: status.configured,
     connected: true,
+    ...(status.source ? { source: status.source } : {}),
+    ...(status.mcpServerName ? { mcpServerName: status.mcpServerName } : {}),
     baseUrl: cred.baseUrl,
     ...(status.login ? { login: status.login } : {}),
     repos: parsed.data.map((p) => mapProjectSummary(p, cred.baseUrl)),

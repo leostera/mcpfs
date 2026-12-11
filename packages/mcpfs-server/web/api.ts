@@ -252,9 +252,13 @@ export interface SkillImportResponse {
   readonly files: readonly string[];
 }
 
+export type GitConnectionSource = "oauth" | "mcp_server";
+
 export interface GitHubConnectionStatusResponse {
   readonly configured: boolean;
   readonly connected: boolean;
+  readonly source?: GitConnectionSource;
+  readonly mcpServerName?: string;
   readonly login?: string;
   readonly name?: string;
   readonly avatarUrl?: string;
@@ -276,6 +280,8 @@ export interface GitHubRepoSummary {
 export interface GitHubReposListResponse {
   readonly configured: boolean;
   readonly connected: boolean;
+  readonly source?: GitConnectionSource;
+  readonly mcpServerName?: string;
   readonly login?: string;
   readonly repos: readonly GitHubRepoSummary[];
 }
@@ -311,6 +317,8 @@ export interface GitLabRepoSummary extends GitHubRepoSummary {
 export interface GitLabReposListResponse {
   readonly configured: boolean;
   readonly connected: boolean;
+  readonly source?: GitConnectionSource;
+  readonly mcpServerName?: string;
   readonly baseUrl: string;
   readonly login?: string;
   readonly repos: readonly GitLabRepoSummary[];

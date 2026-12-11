@@ -461,7 +461,7 @@ describe("Safe external Git HTTP client: redirect SSRF, PAT stripping, and strea
     await expect(drain()).rejects.toMatchObject({ errorCode: "import_too_large" });
     expect(chunksPulled).toBeLessThanOrEqual(4);
 
-    // Raw SKILL.md streaming bomb (>512KB)
+    // Raw SKILL.md streaming bomb (>5MB)
     let rawChunks = 0;
     await expect(
       cloneExternalGitFiles({
@@ -481,7 +481,7 @@ describe("Safe external Git HTTP client: redirect SSRF, PAT stripping, and strea
           ),
       }),
     ).rejects.toMatchObject({ errorCode: "file_too_large" });
-    expect(rawChunks).toBeLessThanOrEqual(6);
+    expect(rawChunks).toBeLessThanOrEqual(45);
   });
 });
 
@@ -515,7 +515,7 @@ describe("Real-Git tree-direct clone (symlinks, subpath monorepo, binary secret 
     expect(tree.files.find((f) => f.path === "AGENTS.md")?.executable).toBe(false);
   });
 
-  it("extracts only requested subpath from a monorepo with >250 total files", async () => {
+  it("imports repos with >250 files and supports monorepo subpath extraction", async () => {
     const gitServer = await startLocalGitHttpServer();
     cleanups.push(() => gitServer.close());
     const bare = gitServer.createBareRepo("monorepo");
@@ -530,7 +530,20 @@ describe("Real-Git tree-direct clone (symlinks, subpath monorepo, binary secret 
       writeFileSync(join(dir, "skills/release-ops/check.txt"), "ok\n");
     });
 
-    const tree = await cloneExternalGitFiles({
+    // Full repo with 272 files imports cleanly under the raised 10,000-file default limit
+    const fullTree = await cloneExternalGitFiles({
+      source: {
+        kind: "git",
+        cloneUrl: `${gitServer.baseUrl}/monorepo.git`,
+        displayUrl: "https://example.com/monorepo",
+        inferredName: "monorepo",
+      },
+      httpClient: createSafeExternalGitHttpClient({ allowUnsafeUrlsForTest: true }),
+    });
+    expect(fullTree.files.length).toBe(272);
+
+    // Subpath extraction only reads the requested directory even when maxFiles is lower
+    const subTree = await cloneExternalGitFiles({
       source: {
         kind: "git",
         cloneUrl: `${gitServer.baseUrl}/monorepo.git`,
@@ -539,12 +552,13 @@ describe("Real-Git tree-direct clone (symlinks, subpath monorepo, binary secret 
         subpath: "skills/release-ops",
       },
       httpClient: createSafeExternalGitHttpClient({ allowUnsafeUrlsForTest: true }),
+      limits: { maxFiles: 10 },
     });
 
-    expect(tree.files.map((f) => f.path)).toEqual(["check.txt", "SKILL.md"]);
+    expect(subTree.files.map((f) => f.path)).toEqual(["check.txt", "SKILL.md"]);
   });
 
-  it("rejects symlink-bomb Git trees exceeding MAX_TREE_ENTRIES_VISITED (2000)", async () => {
+  it("rejects symlink-bomb Git trees exceeding maxTreeEntriesVisited", async () => {
     const gitServer = await startLocalGitHttpServer();
     cleanups.push(() => gitServer.close());
     const bare = gitServer.createBareRepo("symlink-bomb");
@@ -552,7 +566,7 @@ describe("Real-Git tree-direct clone (symlinks, subpath monorepo, binary secret 
     seedRemoteRepo(bare, (dir) => {
       writeFileSync(join(dir, "README.md"), "# Bomb\n");
       mkdirSync(join(dir, "links"), { recursive: true });
-      for (let i = 0; i < 2050; i++) {
+      for (let i = 0; i < 120; i++) {
         symlinkSync("../README.md", join(dir, `links/l-${i}`));
       }
     });
@@ -566,6 +580,7 @@ describe("Real-Git tree-direct clone (symlinks, subpath monorepo, binary secret 
           inferredName: "symlink-bomb",
         },
         httpClient: createSafeExternalGitHttpClient({ allowUnsafeUrlsForTest: true }),
+        limits: { maxTreeEntriesVisited: 100 },
       }),
     ).rejects.toMatchObject({ status: 400, errorCode: "import_too_many_files" });
   });
