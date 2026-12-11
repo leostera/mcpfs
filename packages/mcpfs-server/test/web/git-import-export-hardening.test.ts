@@ -17,7 +17,11 @@ import {
   type RepoGitOpsDeps,
   type RepoGitOpsStorageLike,
 } from "../../src/account/git/repo-git-ops.js";
-import { assertNoSecretsInRepoContent } from "../../src/account/repo-files.js";
+import {
+  assertNoSecretsInRepoContent,
+  listWorkspaceRepoTree,
+  readArtifactsRepoFile,
+} from "../../src/account/repo-files.js";
 import { SESSION_COOKIE_NAME } from "../../src/account/web-auth.js";
 import { handleWorkerRequest, type AccountStub } from "../../src/index.js";
 import { buildResourceChangedEvents } from "../../src/account/mcp/ws-events-hub.js";
@@ -887,5 +891,203 @@ describe("Export malformed JSON & Cloudflare Access browser parity", () => {
     );
     expect(emptyRes.status).toBe(200);
     expect(repoFiles).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Native Cloudflare Artifacts.import() & ArtifactsRepo RPC reads", () => {
+  function makeArtifactsError(code: string, message: string): Error & { code: string } {
+    const err = new Error(message) as Error & { code: string };
+    err.name = "ArtifactsError";
+    err.code = code;
+    return err;
+  }
+
+  it("uses env.ARTIFACTS.import() for full-repo workspace imports, retries shallow on MEMORY_LIMIT, and never leaks tokens", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const lock = new AsyncMutex();
+    const importCalls: Array<{ url: string; branch?: string; depth?: number; target: string }> = [];
+    let disposed = false;
+
+    const fakeRepo = {
+      info: async () => ({ defaultBranch: "master" }),
+      log: async () => [
+        {
+          hash: "a".repeat(40),
+          treeHash: "b".repeat(40),
+          message: "Initial commit",
+          author: { name: "Leo", email: "leo@example.com" },
+          committer: { name: "Leo", email: "leo@example.com" },
+          parents: [],
+          authoredAt: 1700000000,
+          committedAt: 1700000000,
+        },
+      ],
+      readTree: async (hash: string) =>
+        hash === "b".repeat(40)
+          ? [
+              { name: "README.md", mode: "100644", hash: "c".repeat(40), type: "blob" as const },
+              { name: "src", mode: "40000", hash: "d".repeat(40), type: "tree" as const },
+            ]
+          : [{ name: "index.ts", mode: "100644", hash: "e".repeat(40), type: "blob" as const }],
+      readFile: async ({ path }: { ref: string; path: string }) =>
+        path === "README.md" ? new Blob(["# Native Artifacts\n"], { type: "text/markdown" }) : null,
+      [Symbol.dispose]: () => {
+        disposed = true;
+      },
+    };
+
+    const artifacts = {
+      import: vi.fn(async (params: {
+        source: { url: string; branch?: string; depth?: number };
+        target: { name: string };
+      }) => {
+        importCalls.push({
+          url: params.source.url,
+          ...(params.source.branch ? { branch: params.source.branch } : {}),
+          ...(params.source.depth !== undefined ? { depth: params.source.depth } : {}),
+          target: params.target.name,
+        });
+        if (params.source.depth === undefined) {
+          throw makeArtifactsError("MEMORY_LIMIT", "history too large");
+        }
+        return {
+          id: "repo-1",
+          name: params.target.name,
+          description: null,
+          defaultBranch: "master",
+          remote: `https://artifacts.cloudflare.test/${params.target.name}`,
+          token: "tok-initial",
+        };
+      }),
+      get: vi.fn(async () => fakeRepo),
+      delete: vi.fn(async () => true),
+    } as unknown as Artifacts;
+
+    const result = await importWorkspaceFromGit({
+      storage,
+      env: { ARTIFACTS: artifacts },
+      repoWriteLock: lock,
+      userId: "alice",
+      input: {
+        url: "https://gitlab.cfdata.org/lostera/pi-tools.git",
+        branch: "master",
+        token: "glpat-super-secret!",
+      },
+      authUsername: "oauth2",
+      deps: {
+        ensureAccountMeta: async () => ({ user_slug: "alice" }),
+        ensureCoreRepos: async () => ({ skillsRepo: "u-alice-skills" }),
+        collectSecretPatterns: async () => [],
+        assertNoSecrets: assertNoSecretsInRepoContent,
+      },
+    });
+
+    expect(importCalls).toEqual([
+      {
+        url: "https://oauth2:glpat-super-secret%21@gitlab.cfdata.org/lostera/pi-tools.git",
+        branch: "master",
+        target: "u-alice-ws-pi-tools",
+      },
+      {
+        url: "https://oauth2:glpat-super-secret%21@gitlab.cfdata.org/lostera/pi-tools.git",
+        branch: "master",
+        depth: 1,
+        target: "u-alice-ws-pi-tools",
+      },
+    ]);
+    expect(result).toMatchObject({
+      workspace: "pi-tools",
+      repo: "u-alice-ws-pi-tools",
+      sourceUrl: "https://gitlab.cfdata.org/lostera/pi-tools.git",
+      commit: "a".repeat(40),
+      fileCount: 2,
+      created: true,
+    });
+    expect(JSON.stringify(result)).not.toContain("glpat-super-secret");
+    expect(disposed).toBe(true);
+
+    // Native ArtifactsRepo tree & file reads work without cloning into MemoryFS
+    const tree = await listWorkspaceRepoTree(artifacts, "pi-tools", "u-alice-ws-pi-tools");
+    expect(tree.commit).toBe("a".repeat(40));
+    expect(tree.files.map((f) => f.path)).toEqual(["README.md", "src/index.ts"]);
+
+    const file = await readArtifactsRepoFile(artifacts, "u-alice-ws-pi-tools", "README.md");
+    expect(file.content).toBe("# Native Artifacts\n");
+    expect(file.commit).toBe("a".repeat(40));
+  });
+
+  it("cleans up natively imported Artifacts repo and rejects with 409 if workspace was deleted mid-flight", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const lock = new AsyncMutex();
+    let now = 1000;
+    const deleteSpy = vi.fn(async () => true);
+
+    const artifacts = {
+      import: vi.fn(async (params: { target: { name: string } }) => {
+        now = 2000;
+        storage.deletedWorkspaces.set("race-ws", 2000);
+        return {
+          id: "repo-2",
+          name: params.target.name,
+          description: null,
+          defaultBranch: "main",
+          remote: `https://artifacts.cloudflare.test/${params.target.name}`,
+          token: "tok-initial",
+        };
+      }),
+      get: vi.fn(async () => ({})),
+      delete: deleteSpy,
+    } as unknown as Artifacts;
+
+    await expect(
+      importWorkspaceFromGit({
+        storage,
+        env: { ARTIFACTS: artifacts },
+        repoWriteLock: lock,
+        userId: "alice",
+        input: { url: "https://github.com/leostera/pi-tools", name: "race-ws" },
+        deps: {
+          ensureAccountMeta: async () => ({ user_slug: "alice" }),
+          ensureCoreRepos: async () => ({ skillsRepo: "u-alice-skills" }),
+          collectSecretPatterns: async () => [],
+          assertNoSecrets: assertNoSecretsInRepoContent,
+          nowMs: () => now,
+        },
+      }),
+    ).rejects.toMatchObject({ status: 409, errorCode: "workspace_deleted_during_import" });
+
+    expect(deleteSpy).toHaveBeenCalledWith("u-alice-ws-race-ws");
+    expect(storage.workspaces.has("race-ws")).toBe(false);
+  });
+
+  it("maps REMOTE_AUTH_REQUIRED cleanly to 401 without leaking token", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const lock = new AsyncMutex();
+    const artifacts = {
+      import: vi.fn(async () => {
+        throw makeArtifactsError("REMOTE_AUTH_REQUIRED", "auth failed for https://x:secret@github.com/a/b");
+      }),
+    } as unknown as Artifacts;
+
+    let caught: unknown;
+    try {
+      await importWorkspaceFromGit({
+        storage,
+        env: { ARTIFACTS: artifacts },
+        repoWriteLock: lock,
+        userId: "alice",
+        input: { url: "https://github.com/leostera/private-repo", token: "secret-tok" },
+        deps: {
+          ensureAccountMeta: async () => ({ user_slug: "alice" }),
+          ensureCoreRepos: async () => ({ skillsRepo: "u-alice-skills" }),
+          collectSecretPatterns: async () => [],
+          assertNoSecrets: assertNoSecretsInRepoContent,
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ status: 401, errorCode: "git_import_auth_required" });
+    expect(String((caught as Error).message)).not.toContain("secret");
   });
 });

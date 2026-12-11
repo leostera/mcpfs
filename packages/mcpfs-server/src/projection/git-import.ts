@@ -1117,6 +1117,34 @@ function encodeRfc3986Password(raw: string): string {
 }
 
 /**
+ * Build a safe HTTPS source URL for native `env.ARTIFACTS.import()`.
+ * Validates the target URL against SSRF rules first and, when an access token is
+ * supplied, embeds RFC-3986-encoded credentials strictly for the Artifacts import
+ * call (Cloudflare Artifacts strips credentials and never persists them in repo
+ * metadata or Git config).
+ */
+export function buildArtifactsImportSourceUrl(params: {
+  readonly cloneUrl: string;
+  readonly token?: string;
+  readonly authUsername?: string;
+}): string {
+  const safe = assertSafeExternalUrl(params.cloneUrl);
+  const cleanToken = params.token?.trim();
+  if (!cleanToken) {
+    return safe.toString();
+  }
+  let defaultUser = "x-access-token";
+  const host = safe.hostname.toLowerCase();
+  if (host === "gitlab.com" || host.startsWith("gitlab.")) {
+    defaultUser = "oauth2";
+  }
+  const authed = new URL(safe.toString());
+  authed.username = params.authUsername?.trim() || defaultUser;
+  authed.password = encodeRfc3986Password(cleanToken);
+  return authed.toString();
+}
+
+/**
  * Build a standard HTTPS Git clone URL and shell-safe command using an ephemeral scoped Artifacts token.
  */
 export function buildWorkspaceCloneCommand(params: {

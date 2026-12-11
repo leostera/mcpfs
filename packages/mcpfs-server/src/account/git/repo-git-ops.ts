@@ -4,6 +4,7 @@ import { ensureRepoWithSeed, mintRepoToken, pushProjectionToArtifacts } from "..
 import { assertNoSecretsInProjectedFiles } from "../../secrets.js";
 import { writeCachedRepoSummary, type ArtifactsCacheContext } from "../../projection/artifacts-cache.js";
 import {
+  buildArtifactsImportSourceUrl,
   buildWorkspaceCloneCommand,
   cloneExternalGitFiles,
   importedEntriesToProjectedFiles,
@@ -152,6 +153,298 @@ export async function exportWorkspaceRepo(params: {
   };
 }
 
+function extractArtifactsErrorCode(err: unknown): string | null {
+  if (typeof err === "object" && err !== null && "code" in err && typeof err.code === "string") {
+    return err.code;
+  }
+  return null;
+}
+
+function mapArtifactsImportError(err: unknown): HttpError {
+  if (err instanceof HttpError) return err;
+  const code = extractArtifactsErrorCode(err);
+  switch (code) {
+    case "REMOTE_AUTH_REQUIRED":
+      return new HttpError(
+        401,
+        "Authentication failed — connect your Git account in Settings or provide an access token",
+        undefined,
+        "git_import_auth_required",
+      );
+    case "NOT_FOUND":
+      return new HttpError(
+        404,
+        "Repository or branch not found (if it is private, connect your Git account in Settings or provide an access token)",
+        undefined,
+        "git_import_not_found",
+      );
+    case "INVALID_URL":
+    case "INVALID_INPUT":
+      return new HttpError(
+        400,
+        "Invalid remote Git repository URL",
+        undefined,
+        "invalid_url",
+      );
+    case "MEMORY_LIMIT":
+      return new HttpError(
+        400,
+        "Repository exceeds Artifacts import size limits — try importing a subfolder instead",
+        undefined,
+        "import_too_large",
+      );
+    case "IMPORT_IN_PROGRESS":
+      return new HttpError(
+        409,
+        "An import for this workspace is already in progress",
+        undefined,
+        "import_in_progress",
+      );
+    case "UPSTREAM_UNAVAILABLE":
+      return new HttpError(
+        502,
+        "Could not reach the remote Git host; please try again",
+        undefined,
+        "git_import_failed",
+      );
+    default:
+      return new HttpError(
+        502,
+        "Failed to import repository into Artifacts",
+        undefined,
+        "git_import_failed",
+      );
+  }
+}
+
+const MAX_ARTIFACTS_TREE_COUNT_DIRS = 150;
+
+async function readNativeArtifactsImportSummary(params: {
+  readonly artifacts: Artifacts;
+  readonly repoName: string;
+  readonly defaultBranch: string;
+}): Promise<{
+  readonly commit: string;
+  readonly message: string;
+  readonly timestampMs: number;
+  readonly fileCount: number;
+}> {
+  let repo: ArtifactsRepo | null = null;
+  try {
+    repo = await params.artifacts.get(params.repoName);
+    if (typeof repo.log !== "function") {
+      return { commit: "", message: "", timestampMs: Date.now(), fileCount: 0 };
+    }
+    const commits = await repo.log({
+      ref: params.defaultBranch || "HEAD",
+      limit: 1,
+    });
+    const head = commits[0];
+    if (!head) {
+      return { commit: "", message: "", timestampMs: Date.now(), fileCount: 0 };
+    }
+
+    let fileCount = 0;
+    if (typeof repo.readTree === "function" && head.treeHash) {
+      const queue: string[] = [head.treeHash];
+      let dirsVisited = 0;
+      while (queue.length > 0 && dirsVisited < MAX_ARTIFACTS_TREE_COUNT_DIRS) {
+        const treeHash = queue.shift();
+        if (!treeHash) continue;
+        dirsVisited += 1;
+        const entries = await repo.readTree(treeHash);
+        if (!entries) continue;
+        for (const entry of entries) {
+          if (entry.type === "tree") {
+            queue.push(entry.hash);
+          } else if (entry.type === "blob" || entry.type === "exec") {
+            if (entry.name !== ".gitkeep") fileCount += 1;
+          }
+        }
+      }
+    }
+
+    return {
+      commit: head.hash,
+      message: head.message,
+      timestampMs: head.committedAt * 1000,
+      fileCount,
+    };
+  } catch {
+    return { commit: "", message: "", timestampMs: Date.now(), fileCount: 0 };
+  } finally {
+    try {
+      repo?.[Symbol.dispose]?.();
+    } catch {
+      // ignore dispose errors on mock/already-closed stubs
+    }
+  }
+}
+
+async function importWorkspaceViaArtifactsNative(params: {
+  readonly storage: RepoGitOpsStorageLike;
+  readonly artifacts: Artifacts;
+  readonly repoWriteLock: AsyncMutex;
+  readonly userId: string;
+  readonly wsName: string;
+  readonly repoName: string;
+  readonly source: ParsedExternalGitSource;
+  readonly token?: string;
+  readonly authUsername?: string;
+  readonly importStartedAtMs: number;
+  readonly nowMs: () => number;
+  readonly cache?: ArtifactsCacheContext;
+}): Promise<WorkspaceImportResult> {
+  const importSourceUrl = buildArtifactsImportSourceUrl({
+    cloneUrl: params.source.cloneUrl,
+    ...(params.token ? { token: params.token } : {}),
+    ...(params.authUsername ? { authUsername: params.authUsername } : {}),
+  });
+  const description = `mcpfs workspace "${params.wsName}" for ${params.userId}`;
+
+  const runImport = async (depth?: number) =>
+    params.artifacts.import({
+      source: {
+        url: importSourceUrl,
+        ...(params.source.branch ? { branch: params.source.branch } : {}),
+        ...(depth !== undefined ? { depth } : {}),
+      },
+      target: {
+        name: params.repoName,
+        opts: { description },
+      },
+    });
+
+  let imported: ArtifactsCreateRepoResult;
+  try {
+    imported = await runImport();
+  } catch (err) {
+    const code = extractArtifactsErrorCode(err);
+    if (code === "MEMORY_LIMIT") {
+      try {
+        imported = await runImport(1);
+      } catch (shallowErr) {
+        throw mapArtifactsImportError(shallowErr);
+      }
+    } else if (code === "ALREADY_EXISTS") {
+      // Only reclaim an orphaned Artifacts repo if SQLite confirms no active workspace
+      // and no concurrent deletion occurred since this import started.
+      const active = params.storage.sql
+        .exec<WorkspaceRowLike>(
+          "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
+          params.wsName,
+        )
+        .toArray()[0];
+      if (active) {
+        throw new HttpError(
+          409,
+          `Workspace "${params.wsName}" already exists; choose a different name`,
+          undefined,
+          "workspace_exists",
+        );
+      }
+      const deletedAtMs = queryDeletedWorkspaceTimestamp(params.storage, params.wsName);
+      if (deletedAtMs !== null && deletedAtMs >= params.importStartedAtMs) {
+        throw new HttpError(
+          409,
+          `Workspace "${params.wsName}" was deleted while import was in progress`,
+          undefined,
+          "workspace_deleted_during_import",
+        );
+      }
+      if (typeof params.artifacts.delete === "function") {
+        await params.artifacts.delete(params.repoName).catch(() => {});
+      }
+      try {
+        imported = await runImport();
+      } catch (retryErr) {
+        if (extractArtifactsErrorCode(retryErr) === "MEMORY_LIMIT") {
+          try {
+            imported = await runImport(1);
+          } catch (shallowErr) {
+            throw mapArtifactsImportError(shallowErr);
+          }
+        } else {
+          throw mapArtifactsImportError(retryErr);
+        }
+      }
+    } else {
+      throw mapArtifactsImportError(err);
+    }
+  }
+
+  const summary = await readNativeArtifactsImportSummary({
+    artifacts: params.artifacts,
+    repoName: params.repoName,
+    defaultBranch: imported.defaultBranch,
+  });
+
+  return params.repoWriteLock.runExclusive(async () => {
+    const existing = params.storage.sql
+      .exec<WorkspaceRowLike>(
+        "SELECT name, repo, remote, created_at FROM workspaces WHERE name = ?",
+        params.wsName,
+      )
+      .toArray()[0];
+    if (existing) {
+      throw new HttpError(
+        409,
+        `Workspace "${params.wsName}" already exists; choose a different name`,
+        undefined,
+        "workspace_exists",
+      );
+    }
+
+    const deletedAtMs = queryDeletedWorkspaceTimestamp(params.storage, params.wsName);
+    if (deletedAtMs !== null && deletedAtMs >= params.importStartedAtMs) {
+      if (typeof params.artifacts.delete === "function") {
+        await params.artifacts.delete(params.repoName).catch(() => {});
+      }
+      throw new HttpError(
+        409,
+        `Workspace "${params.wsName}" was deleted while import was in progress`,
+        undefined,
+        "workspace_deleted_during_import",
+      );
+    }
+
+    const createdAt = new Date(params.nowMs()).toISOString();
+    params.storage.transactionSync(() => {
+      ensureDeletedWorkspacesTable(params.storage);
+      params.storage.sql.exec("DELETE FROM deleted_workspaces WHERE name = ?", params.wsName);
+      params.storage.sql.exec(
+        `INSERT INTO workspaces (name, repo, remote, created_at)
+         VALUES (?, ?, ?, ?)`,
+        params.wsName,
+        params.repoName,
+        imported.remote,
+        createdAt,
+      );
+    });
+
+    if (summary.commit) {
+      writeCachedRepoSummary(params.cache, params.repoName, summary.commit, {
+        lastCommit: {
+          oid: summary.commit,
+          message: summary.message || `Imported from ${params.source.displayUrl}`,
+          timestamp: summary.timestampMs,
+        },
+        fileCount: summary.fileCount,
+      });
+    }
+
+    return {
+      workspace: params.wsName,
+      repo: params.repoName,
+      remote: imported.remote,
+      sourceUrl: params.source.displayUrl,
+      commit: summary.commit,
+      fileCount: summary.fileCount,
+      created: true,
+    };
+  });
+}
+
 export async function importWorkspaceFromGit(params: {
   readonly storage: RepoGitOpsStorageLike;
   readonly env: { readonly ARTIFACTS: Artifacts };
@@ -190,8 +483,34 @@ export async function importWorkspaceFromGit(params: {
   }
 
   // Record start timestamp so we can detect if this workspace was created and explicitly
-  // deleted while our external clone was in flight (prevents tombstone resurrection).
+  // deleted while our external import was in flight (prevents tombstone resurrection).
   const importStartedAtMs = nowMs();
+  const repoName = `u-${meta.user_slug}-ws-${wsName}`;
+
+  // Full-repository workspace imports use Cloudflare Artifacts' native server-side
+  // `env.ARTIFACTS.import()` so large repos bypass Worker RAM/CPU limits and preserve Git history.
+  // Subpath extractions (or tests injecting `deps.cloneExternal`) use tree-direct extraction.
+  if (
+    source.kind === "git" &&
+    !source.subpath &&
+    !params.deps.cloneExternal &&
+    typeof params.env.ARTIFACTS.import === "function"
+  ) {
+    return importWorkspaceViaArtifactsNative({
+      storage: params.storage,
+      artifacts: params.env.ARTIFACTS,
+      repoWriteLock: params.repoWriteLock,
+      userId: params.userId,
+      wsName,
+      repoName,
+      source,
+      ...(params.input.token ? { token: params.input.token } : {}),
+      ...(params.authUsername ? { authUsername: params.authUsername } : {}),
+      importStartedAtMs,
+      nowMs,
+      ...(params.cache ? { cache: params.cache } : {}),
+    });
+  }
 
   // Clone and scan strictly OUTSIDE repoWriteLock and BEFORE provisioning any Artifacts state.
   const cloneFn = params.deps.cloneExternal ?? cloneExternalGitFiles;
@@ -206,7 +525,6 @@ export async function importWorkspaceFromGit(params: {
     params.deps.assertNoSecrets(file.path, file.scanText, accountSecrets);
   }
 
-  const repoName = `u-${meta.user_slug}-ws-${wsName}`;
   const projected = importedEntriesToProjectedFiles(imported.files);
   assertNoSecretsInProjectedFiles(projected, accountSecrets);
   const commitMessage = `mcpfs: import workspace "${wsName}" from ${imported.sourceUrl}`;
