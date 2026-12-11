@@ -397,7 +397,7 @@ fn detect_stream_encoding(head: &[u8]) -> StreamHeader {
     }
 }
 
-fn scan_large_file_streaming(rel_path: &str, mut file: File) -> Result<Vec<SecretFinding>> {
+pub fn scan_reader_streaming(rel_path: &str, mut file: impl Read) -> Result<Vec<SecretFinding>> {
     let mut read_buf = vec![0u8; STREAM_CHUNK_BYTES];
     let first_n = file
         .read(&mut read_buf)
@@ -476,7 +476,7 @@ fn scan_file_path(rel_path: &str, abs: &Path) -> Result<Vec<SecretFinding>> {
     };
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     if size > STREAM_SCAN_THRESHOLD_BYTES {
-        return scan_large_file_streaming(rel_path, file);
+        return scan_reader_streaming(rel_path, file);
     }
     let mut data = Vec::with_capacity(size as usize);
     file.read_to_end(&mut data)

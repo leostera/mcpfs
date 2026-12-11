@@ -317,6 +317,11 @@ impl State {
         self.ws != Clobbered && self.ws != Resurrected && !(self.imp_a == Committed && self.imp_b == Committed && self.delete_epoch == 0)
     }
 
+    fn committed_implies_ws_exists_or_deleted(self) -> Bool {
+        (self.imp_a != Committed || self.ws == ExistsA || self.delete_epoch > 0)
+            && (self.imp_b != Committed || self.ws == ExistsB || self.delete_epoch > 0)
+    }
+
     fn no_silent_skill_overwrite(self) -> Bool {
         self.skill != SkillMergedStale
     }
@@ -345,6 +350,17 @@ model safe {
         State::no_secret_committed,
         State::no_lock_held_during_network,
         State::no_workspace_clobber,
+        State::no_silent_skill_overwrite,
+        State::cloudflare_access_browser_parity,
+    ];
+    inductive = [
+        State::no_ssrf_bypass,
+        State::no_pat_leak,
+        State::no_symlink_crash,
+        State::no_secret_committed,
+        State::no_lock_held_during_network,
+        State::no_workspace_clobber,
+        State::committed_implies_ws_exists_or_deleted,
         State::no_silent_skill_overwrite,
         State::cloudflare_access_browser_parity,
     ];

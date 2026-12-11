@@ -632,3 +632,214 @@ async fn pre_push_scanner_unit_catches_new_branch_and_allows_deletes() {
         .unwrap();
     assert!(del_findings.is_empty());
 }
+
+#[tokio::test]
+async fn round2_global_hooks_path_cannot_bypass_pre_push_secret_scan() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("bare.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git_sync(&bare, &["init", "--bare", "-b", "main"]);
+
+    let ws = GitWorkspace::open(GitWorkspaceSpec {
+        name: "hooks-guard".to_string(),
+        remote: bare.to_string_lossy().to_string(),
+        token: String::new(),
+        expires_at: String::new(),
+        default_branch: "main".to_string(),
+        container_dir: tmp.path().join("ws/hooks-guard"),
+        mcpfs_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"))),
+    })
+    .await
+    .unwrap();
+
+    // Simulate a user whose global ~/.gitconfig sets core.hooksPath to an empty directory.
+    let fake_global_hooks = tmp.path().join("global-hooks");
+    std::fs::create_dir_all(&fake_global_hooks).unwrap();
+    let fake_gitconfig = tmp.path().join("global.gitconfig");
+    std::fs::write(
+        &fake_gitconfig,
+        format!("[core]\n\thooksPath = {}\n", fake_global_hooks.display()),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.main_dir().join("leak.env"),
+        "ANTHROPIC_API_KEY=sk-ant-api03-globalhookspathbypass1234567890\n",
+    )
+    .unwrap();
+    git_sync(ws.main_dir(), &["add", "leak.env"]);
+    git_sync(ws.main_dir(), &["commit", "-m", "leak"]);
+
+    let push = Command::new("git")
+        .args(["push", "-u", "origin", "main"])
+        .current_dir(ws.main_dir())
+        .env("GIT_CONFIG_GLOBAL", &fake_gitconfig)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        !push.status.success(),
+        "global core.hooksPath MUST NOT bypass mcpfs pre-push secret scan!"
+    );
+    let stderr = String::from_utf8_lossy(&push.stderr);
+    assert!(
+        stderr.contains("secret scan blocked push"),
+        "expected secret scan error, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn round2_pre_push_blocks_secret_in_commit_msg_annotated_tag_and_large_utf16le() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_sync(&repo, &["init", "-b", "main"]);
+
+    // 1. Secret smuggled in commit message (clean file body!)
+    std::fs::write(repo.join("clean.txt"), "nothing sensitive here\n").unwrap();
+    git_sync(&repo, &["add", "clean.txt"]);
+    git_sync(
+        &repo,
+        &[
+            "commit",
+            "-m",
+            "debug with ANTHROPIC_API_KEY=sk-ant-api03-commitmsgsecret1234567890abcdef",
+        ],
+    );
+    let sha_msg = git_sync(&repo, &["rev-parse", "HEAD"]);
+    let upd_msg = parse_pre_push_stdin(&format!(
+        "refs/heads/main {sha_msg} refs/heads/main 0000000000000000000000000000000000000000\n"
+    ));
+    let findings_msg = scan_pre_push_updates(&repo, "origin", &upd_msg).await.unwrap();
+    assert!(
+        findings_msg.iter().any(|f| f.file.starts_with("commit:")),
+        "secret in commit message MUST be blocked: {findings_msg:?}"
+    );
+
+    // 2. Secret smuggled in annotated tag message
+    std::fs::write(repo.join("clean2.txt"), "still clean\n").unwrap();
+    git_sync(&repo, &["add", "clean2.txt"]);
+    git_sync(&repo, &["commit", "-m", "clean commit"]);
+    let sha_clean = git_sync(&repo, &["rev-parse", "HEAD"]);
+    git_sync(
+        &repo,
+        &[
+            "tag",
+            "-a",
+            "v1.0.0",
+            "-m",
+            "release key ghp_1234567890abcdef1234567890abcdef1234",
+        ],
+    );
+    let tag_oid = git_sync(&repo, &["rev-parse", "refs/tags/v1.0.0"]);
+    let upd_tag = parse_pre_push_stdin(&format!(
+        "refs/tags/v1.0.0 {tag_oid} refs/tags/v1.0.0 {sha_clean}\n"
+    ));
+    let findings_tag = scan_pre_push_updates(&repo, "origin", &upd_tag).await.unwrap();
+    assert!(
+        findings_tag.iter().any(|f| f.file.starts_with("tag:")),
+        "secret in annotated tag MUST be blocked: {findings_tag:?}"
+    );
+
+    // 3. Large (>1 MiB) UTF-16LE file with secret past chunk boundary
+    let mut utf16: Vec<u8> = vec![0xFF, 0xFE]; // UTF-16LE BOM
+    let pad = "a".repeat(600_000);
+    let secret_line = "\nANTHROPIC_API_KEY=sk-ant-api03-largeutf16secret1234567890abcdef\n";
+    for ch in pad.encode_utf16().chain(secret_line.encode_utf16()) {
+        utf16.extend_from_slice(&ch.to_le_bytes());
+    }
+    std::fs::write(repo.join("huge-utf16.env"), &utf16).unwrap();
+    git_sync(&repo, &["add", "huge-utf16.env"]);
+    git_sync(&repo, &["commit", "-m", "add large utf16"]);
+    let sha_u16 = git_sync(&repo, &["rev-parse", "HEAD"]);
+    let upd_u16 = parse_pre_push_stdin(&format!(
+        "refs/heads/main {sha_u16} refs/heads/main {sha_clean}\n"
+    ));
+    let findings_u16 = scan_pre_push_updates(&repo, "origin", &upd_u16).await.unwrap();
+    assert!(
+        !findings_u16.is_empty(),
+        "large UTF-16LE secret MUST be caught by streaming scanner!"
+    );
+
+    // 4. Force-push where remote_sha is unknown locally + backslash escaping symlink
+    std::fs::remove_file(repo.join("huge-utf16.env")).unwrap();
+    std::os::unix::fs::symlink("..\\..\\outside", repo.join("win_escape")).unwrap();
+    git_sync(&repo, &["add", "-A"]);
+    git_sync(&repo, &["commit", "-m", "add win backslash escape"]);
+    let sha_win = git_sync(&repo, &["rev-parse", "HEAD"]);
+    let unknown_remote = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    let upd_force = parse_pre_push_stdin(&format!(
+        "refs/heads/main {sha_win} refs/heads/main {unknown_remote}\n"
+    ));
+    let findings_force = scan_pre_push_updates(&repo, "origin", &upd_force)
+        .await
+        .unwrap();
+    assert!(
+        findings_force.iter().any(|f| f.rule == "symlink-escape"),
+        "force-push with unknown remote_sha + backslash escape MUST be caught: {findings_force:?}"
+    );
+}
+
+#[tokio::test]
+async fn round2_credential_refresh_coalesces_herd_and_normalizes_default_port() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let rc = refresh_calls.clone();
+
+    let ws = GitWorkspace::open(GitWorkspaceSpec {
+        name: "herd".to_string(),
+        remote: "https://artifacts.example.test/git/mcpfs/u-alice-ws-herd.git".to_string(),
+        token: "art_v2_expired_000?expires=1000".to_string(),
+        expires_at: String::new(),
+        default_branch: "main".to_string(),
+        container_dir: tmp.path().join("ws/herd"),
+        mcpfs_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_mcpfs"))),
+    })
+    .await
+    .unwrap();
+
+    ws.set_token_refresher(Arc::new(move || {
+        let rc = rc.clone();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("art_v2_coalesced_{n}?expires=4102444800"))
+        })
+    }));
+
+    // 16 concurrent credential calls on expired token MUST coalesce into 1 refresh!
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let w = ws.clone();
+        handles.push(tokio::spawn(async move { w.credential(false).await.unwrap() }));
+    }
+    for h in handles {
+        let (u, p) = h.await.unwrap();
+        assert_eq!(u, "x");
+        assert_eq!(p, "art_v2_coalesced_1");
+    }
+    assert_eq!(
+        refresh_calls.load(Ordering::SeqCst),
+        1,
+        "16 concurrent refreshes must coalesce into 1 HTTP call"
+    );
+
+    // Explicit default port :443 + uppercase host matches; non-default :8443 & http:// reject!
+    assert!(ws.matches_remote(
+        "HTTPS",
+        "ARTIFACTS.EXAMPLE.TEST:443",
+        "/git/mcpfs/u-alice-ws-herd.git"
+    ));
+    assert!(!ws.matches_remote(
+        "https",
+        "artifacts.example.test:8443",
+        "/git/mcpfs/u-alice-ws-herd.git"
+    ));
+    assert!(!ws.matches_remote(
+        "http",
+        "artifacts.example.test:80",
+        "/git/mcpfs/u-alice-ws-herd.git"
+    ));
+}

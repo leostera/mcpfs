@@ -67,6 +67,7 @@ pub struct GitWorkspace {
     token_state: StdRwLock<TokenState>,
     head_commit: StdRwLock<String>,
     git_lock: TokioMutex<()>,
+    refresh_lock: TokioMutex<()>,
     token_refresher: StdRwLock<Option<WorkspaceTokenRefresher>>,
 }
 
@@ -110,6 +111,7 @@ impl GitWorkspace {
             }),
             head_commit: StdRwLock::new(String::new()),
             git_lock: TokioMutex::new(()),
+            refresh_lock: TokioMutex::new(()),
             token_refresher: StdRwLock::new(None),
         });
         ws.ensure_initialized().await?;
@@ -178,7 +180,9 @@ impl GitWorkspace {
         {
             return false;
         }
-        if !self.remote_host.eq_ignore_ascii_case(host.trim()) {
+        let req_host = normalize_host_for_scheme(&self.remote_scheme, host);
+        let my_host = normalize_host_for_scheme(&self.remote_scheme, &self.remote_host);
+        if !my_host.eq_ignore_ascii_case(&req_host) {
             return false;
         }
         let req_path = normalize_git_http_path(path);
@@ -187,21 +191,24 @@ impl GitWorkspace {
     }
 
     /// Returns `(username, password)` for Git credential helper requests matching this workspace.
-    /// Proactively refreshes when the cached token is empty or within 60s of expiration.
+    /// Proactively refreshes when the cached token is empty or within 60s of expiration, and
+    /// coalesces concurrent refreshes under `refresh_lock` to avoid thundering herds.
     pub async fn credential(&self, force_refresh: bool) -> Result<(String, String)> {
-        let (current, needs_refresh) = {
-            let st = self.token_state.read().expect("ws token lock");
-            let expiring = st
-                .expires_at
-                .is_some_and(|exp| Utc::now() + ChronoDuration::seconds(CREDENTIAL_REFRESH_SKEW_SECS) >= exp);
-            (st.token.clone(), force_refresh || st.token.is_empty() || expiring)
-        };
-
-        if !needs_refresh {
-            let secret = current.split("?expires=").next().unwrap_or(&current);
-            return Ok(("x".to_string(), secret.to_string()));
+        if !force_refresh
+            && let Some(secret) = self.usable_cached_secret()
+        {
+            return Ok(("x".to_string(), secret));
         }
 
+        let _refresh_guard = self.refresh_lock.lock().await;
+        // Double-check after acquiring lock: another concurrent task may have just refreshed.
+        if !force_refresh
+            && let Some(secret) = self.usable_cached_secret()
+        {
+            return Ok(("x".to_string(), secret));
+        }
+
+        let current = self.token_state.read().expect("ws token lock").token.clone();
         let refresher = self.token_refresher.read().expect("ws refresher").clone();
         if let Some(refresher) = refresher {
             match refresher().await {
@@ -234,6 +241,25 @@ impl GitWorkspace {
         }
         let secret = current.split("?expires=").next().unwrap_or(&current);
         Ok(("x".to_string(), secret.to_string()))
+    }
+
+    fn usable_cached_secret(&self) -> Option<String> {
+        let st = self.token_state.read().expect("ws token lock");
+        if st.token.is_empty() {
+            return None;
+        }
+        let expiring = st.expires_at.is_some_and(|exp| {
+            Utc::now() + ChronoDuration::seconds(CREDENTIAL_REFRESH_SKEW_SECS) >= exp
+        });
+        if expiring {
+            return None;
+        }
+        let secret = st.token.split("?expires=").next().unwrap_or(&st.token);
+        if secret.is_empty() {
+            None
+        } else {
+            Some(secret.to_string())
+        }
     }
 
     /// Lists all real (non-symlink) worktree/branch directories currently present in
@@ -503,6 +529,19 @@ impl GitWorkspace {
             &["config", "--local", "credential.useHttpPath", "true"],
         )
         .await?;
+        // Pin core.hooksPath locally so a user's global `~/.gitconfig` core.hooksPath
+        // can NEVER silently disable the mcpfs pre-push secret scanner.
+        let hooks_dir = self.main_dir.join(".git").join("hooks");
+        run_git(
+            Some(&self.main_dir),
+            &[
+                "config",
+                "--local",
+                "core.hooksPath",
+                &hooks_dir.to_string_lossy(),
+            ],
+        )
+        .await?;
         Ok(())
     }
 
@@ -584,6 +623,17 @@ fn parse_token_expiry(expires_at: &str, token: &str) -> Option<DateTime<Utc>> {
         }
     }
     None
+}
+
+fn normalize_host_for_scheme(scheme: &str, raw_host: &str) -> String {
+    let trimmed = raw_host.trim();
+    if scheme.eq_ignore_ascii_case("https") {
+        trimmed.strip_suffix(":443").unwrap_or(trimmed).to_string()
+    } else if scheme.eq_ignore_ascii_case("http") {
+        trimmed.strip_suffix(":80").unwrap_or(trimmed).to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn normalize_git_http_path(path: &str) -> String {

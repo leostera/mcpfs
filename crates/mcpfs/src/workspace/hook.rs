@@ -1,17 +1,16 @@
 use std::collections::HashSet;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use super::git_exec::run_git;
-use crate::secretscan::{SecretFinding, format_findings, scan_content};
+use crate::secretscan::{SecretFinding, format_findings, scan_content, scan_reader_streaming};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-/// Blobs above this limit are scanned via overlapping chunk windows instead of skipped,
-/// preventing padding attacks that try to smuggle secrets past a hard size cutoff.
+/// Blobs above this limit are scanned via `scan_reader_streaming` (supports UTF-8, UTF-16LE,
+/// and UTF-16BE with aligned overlap windows) instead of skipped.
 const CHUNK_SCAN_WINDOW_BYTES: usize = 512 * 1024;
-const CHUNK_SCAN_OVERLAP_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrePushRefUpdate {
@@ -57,10 +56,28 @@ pub async fn scan_pre_push_updates(
             continue;
         }
 
+        // If pushing an annotated tag object, scan the tag header + message directly too.
+        if let Ok(obj_type) = run_git(Some(repo_dir), &["cat-file", "-t", &update.local_sha]).await
+            && String::from_utf8_lossy(&obj_type).trim() == "tag"
+            && let Ok(tag_bytes) =
+                run_git(Some(repo_dir), &["cat-file", "tag", &update.local_sha]).await
+        {
+            let tag_label = format!("tag:{}", update.local_ref);
+            findings.extend(scan_content(&tag_label, &tag_bytes));
+        }
+
         let commit_oids = list_commits_to_scan(repo_dir, remote_name, update).await?;
         for commit_oid in commit_oids {
             if !seen_commits.insert(commit_oid.clone()) {
                 continue;
+            }
+            // Scan commit message body so secrets cannot be smuggled into commit metadata.
+            if let Ok(msg_bytes) =
+                run_git(Some(repo_dir), &["show", "-s", "--format=%B", &commit_oid]).await
+            {
+                let short_oid = &commit_oid[..commit_oid.len().min(12)];
+                let msg_label = format!("commit:{short_oid}");
+                findings.extend(scan_content(&msg_label, &msg_bytes));
             }
             // Inspect every tree entry in this commit (catches both regular blobs and 120000 symlinks).
             let raw_tree = run_git(
@@ -102,20 +119,21 @@ pub async fn scan_pre_push_updates(
                     .with_context(|| format!("read git blob {oid} ({rel_path})"))?;
 
                 if mode == "120000" {
-                    let target = String::from_utf8_lossy(&data).trim().to_string();
-                    if is_escaping_symlink_target(&rel_path, &target) {
+                    let target = String::from_utf8_lossy(&data);
+                    let target_clean = target.trim_end_matches(['\r', '\n']);
+                    if is_escaping_symlink_target(&rel_path, target_clean) {
                         findings.push(SecretFinding {
                             file: rel_path.clone(),
                             line: 1,
                             rule: "symlink-escape".to_string(),
-                            preview: format!("symlink target escapes repository: {target}"),
+                            preview: format!("symlink target escapes repository: {target_clean}"),
                         });
                     }
                     findings.extend(scan_content(&rel_path, &data));
                     continue;
                 }
 
-                findings.extend(scan_blob_bytes(&rel_path, &data));
+                findings.extend(scan_blob_bytes(&rel_path, &data)?);
             }
         }
     }
@@ -170,33 +188,22 @@ async fn list_commits_to_scan(
         .collect())
 }
 
-fn scan_blob_bytes(rel_path: &str, data: &[u8]) -> Vec<SecretFinding> {
+fn scan_blob_bytes(rel_path: &str, data: &[u8]) -> Result<Vec<SecretFinding>> {
     if data.len() <= CHUNK_SCAN_WINDOW_BYTES {
-        return scan_content(rel_path, data);
+        return Ok(scan_content(rel_path, data));
     }
-    let mut findings = Vec::new();
-    let mut offset = 0usize;
-    let step = CHUNK_SCAN_WINDOW_BYTES - CHUNK_SCAN_OVERLAP_BYTES;
-    while offset < data.len() {
-        let end = (offset + CHUNK_SCAN_WINDOW_BYTES).min(data.len());
-        let chunk_findings = scan_content(rel_path, &data[offset..end]);
-        if !chunk_findings.is_empty() {
-            findings.extend(chunk_findings);
-            break;
-        }
-        if end == data.len() {
-            break;
-        }
-        offset += step;
-    }
-    findings
+    scan_reader_streaming(rel_path, Cursor::new(data))
 }
 
 fn is_escaping_symlink_target(rel_path: &str, target: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    if target.starts_with('/') {
+    // Reject absolute paths (POSIX `/...`, Windows `\\...` or drive prefix `C:...`).
+    if target.starts_with('/')
+        || target.starts_with('\\')
+        || (target.len() >= 2 && target.as_bytes()[0].is_ascii_alphabetic() && target.as_bytes()[1] == b':')
+    {
         return true;
     }
     // Walk normalized path depth from rel_path's parent directory; going below 0 escapes repo root.
@@ -208,7 +215,7 @@ fn is_escaping_symlink_target(rel_path: &str, target: &str) -> bool {
                 .count() as isize
         })
         .unwrap_or(0);
-    for seg in target.split('/') {
+    for seg in target.split(['/', '\\']) {
         match seg {
             "" | "." => {}
             ".." => {
