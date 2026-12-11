@@ -10,6 +10,7 @@
     "publish:npm": "bun scripts/publish-npm.ts",
     "types": "pnpm --dir packages/mcpfs-server types",
     "deploy": "pnpm --dir packages/mcpfs-server build:pkg && pnpm --dir sites/mcpfs.xyz deploy",
+    "deploy:admin": "pnpm --dir sites/admin.mcpfs.xyz deploy",
     "typecheck": "pnpm --dir packages/mcpfs-server typecheck",
     "test": "pnpm --dir packages/mcpfs-server test",
     "spock:check": "spock check specs",

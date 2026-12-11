@@ -1,0 +1,418 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import {
+  deleteSavedQueryInSql,
+  ensureAdminSchema,
+  issueAdminOtpInSql,
+  listSavedQueriesInSql,
+  readCachedDashboardInSql,
+  revokeAdminSessionInSql,
+  saveQueryInSql,
+  validateAdminSessionInSql,
+  verifyAdminOtpInSql,
+  writeCachedDashboardInSql,
+  type SqlStorageLike,
+} from "../src/admin-store.ts";
+import {
+  emptyAnalyticsDashboard,
+  fetchAnalyticsDashboard,
+  runAnalyticsEngineSql,
+  validateReadOnlyAnalyticsSql,
+} from "../src/analytics.ts";
+import { createAdminApp } from "../src/app.ts";
+import type {
+  AdminStub,
+  AdminWorkerEnv,
+  NamedNamespace,
+  SignupGateStub,
+  SignupLeadRecord,
+} from "../src/types.ts";
+
+function toSqliteBindings(values: readonly unknown[]): Array<string | number | boolean | null> {
+  return values.map((val) => {
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
+      return val;
+    }
+    return String(val);
+  });
+}
+
+function makeTestSql(): SqlStorageLike {
+  const db = new Database(":memory:");
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      const normalized = query.trim();
+      if (normalized.includes(";") && normalized.toUpperCase().startsWith("CREATE TABLE")) {
+        db.exec(normalized);
+        return { toArray: () => [] };
+      }
+      const stmt = db.query(normalized);
+      const upper = normalized.toUpperCase();
+      const params = toSqliteBindings(bindings);
+      if (upper.startsWith("SELECT")) {
+        const rows = stmt.all(...params);
+        const mapped = rows.map((row) =>
+          typeof row === "object" && row !== null ? Object.fromEntries(Object.entries(row)) : {},
+        );
+        return { toArray: () => mapped };
+      }
+      stmt.run(...params);
+      return { toArray: () => [] };
+    },
+  };
+}
+
+function makeNamespace<T>(stub: T): NamedNamespace<T> {
+  const fakeId: DurableObjectId = {
+    name: "global",
+    toString: () => "global",
+    equals: () => true,
+  };
+  return {
+    idFromName(_name: string) {
+      return fakeId;
+    },
+    get() {
+      return stub;
+    },
+  };
+}
+
+function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?: string }): {
+  readonly env: AdminWorkerEnv;
+  readonly sentEmails: Array<{ readonly to: string; readonly subject: string; readonly text: string }>;
+  readonly leads: SignupLeadRecord[];
+} {
+  const sql = makeTestSql();
+  ensureAdminSchema(sql);
+
+  const sentEmails: Array<{ readonly to: string; readonly subject: string; readonly text: string }> = [];
+  const leads: SignupLeadRecord[] = [
+    {
+      email: "alice@example.com",
+      status: "waitlisted",
+      source: "web",
+      desiredUsername: "alice",
+      attempts: 1,
+      createdAt: "2026-12-11T01:00:00.000Z",
+      updatedAt: "2026-12-11T01:00:00.000Z",
+      admittedAt: null,
+      admittedDayUtc: null,
+    },
+  ];
+
+  const adminStub: AdminStub = {
+    issueOtp: (email) => issueAdminOtpInSql(sql, email),
+    verifyOtp: (email, code) => verifyAdminOtpInSql(sql, email, code),
+    validateSession: (token) => validateAdminSessionInSql(sql, token),
+    revokeSession: (token) => revokeAdminSessionInSql(sql, token),
+    getDashboard: async (window) => {
+      const cached = readCachedDashboardInSql(sql, window);
+      if (cached) return cached;
+      const fresh = {
+        ...emptyAnalyticsDashboard(window, true, null),
+        summary: [{ event: "account_created", total: 4 }],
+      };
+      writeCachedDashboardInSql(sql, fresh);
+      return fresh;
+    },
+    runSql: async (query) => {
+      const checked = validateReadOnlyAnalyticsSql(query);
+      if (!checked.ok) return { ok: false, status: 400, error: checked.error };
+      return {
+        ok: true,
+        value: {
+          columns: ["event", "total"],
+          rows: [{ event: "account_created", total: 4 }],
+          rowCount: 1,
+          durationMs: 12,
+          sql: checked.sql,
+        },
+      };
+    },
+    listSavedQueries: async () => listSavedQueriesInSql(sql),
+    saveQuery: async (name, query) => saveQueryInSql(sql, name, query),
+    deleteSavedQuery: async (id) => deleteSavedQueryInSql(sql, id),
+  };
+
+  const gateStub: SignupGateStub = {
+    getStats: async () => ({
+      ok: true,
+      value: {
+        totalLeads: leads.length,
+        admittedCount: leads.filter((l) => l.status === "admitted").length,
+        waitlistedCount: leads.filter((l) => l.status === "waitlisted").length,
+        blockedCount: leads.filter((l) => l.status === "blocked").length,
+        admittedToday: 2,
+        dailyLimit: 25,
+        remainingToday: 23,
+        dayUtc: "2026-12-11",
+      },
+    }),
+    listLeads: async (filter) => ({
+      ok: true,
+      value: filter?.status ? leads.filter((l) => l.status === filter.status) : leads,
+    }),
+    admitEmails: async (emails) => {
+      let count = 0;
+      for (const email of emails) {
+        const idx = leads.findIndex((l) => l.email === email);
+        if (idx >= 0) {
+          const prev = leads[idx];
+          if (prev) {
+            leads[idx] = { ...prev, status: "admitted" };
+            count += 1;
+          }
+        }
+      }
+      return { ok: true, value: { admitted: count } };
+    },
+    deleteLead: async (email) => {
+      const idx = leads.findIndex((l) => l.email === email);
+      if (idx < 0) return { ok: true, value: { deleted: false } };
+      leads.splice(idx, 1);
+      return { ok: true, value: { deleted: true } };
+    },
+  };
+
+  const env: AdminWorkerEnv = {
+    ADMIN: makeNamespace(adminStub),
+    SIGNUP_GATE: makeNamespace(gateStub),
+    EMAIL: {
+      async send(msg) {
+        sentEmails.push({ to: msg.to, subject: msg.subject, text: msg.text });
+      },
+    },
+    ADMIN_EMAILS: opts?.adminEmails ?? "leo@example.com",
+    ...(opts?.apiToken ? { ADMIN_API_TOKEN: opts.apiToken } : {}),
+  };
+
+  return { env, sentEmails, leads };
+}
+
+describe("validateReadOnlyAnalyticsSql", () => {
+  test("accepts SELECT from mcpfs_events and normalizes LIMIT + FORMAT JSON", () => {
+    const res = validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events WHERE timestamp >= NOW() - INTERVAL '1' DAY;");
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.sql).toContain("LIMIT 200");
+      expect(res.sql).toEndWith("FORMAT JSON");
+    }
+  });
+
+  test("rejects writes, comments, multi-statement, and foreign datasets", () => {
+    expect(validateReadOnlyAnalyticsSql("DELETE FROM mcpfs_events").ok).toBe(false);
+    expect(validateReadOnlyAnalyticsSql("SELECT * FROM other_dataset").ok).toBe(false);
+    expect(validateReadOnlyAnalyticsSql("SELECT 1 FROM mcpfs_events; DROP TABLE x").ok).toBe(false);
+    expect(validateReadOnlyAnalyticsSql("SELECT blob1 FROM mcpfs_events -- comment").ok).toBe(false);
+    expect(validateReadOnlyAnalyticsSql("SELECT 1").ok).toBe(false);
+  });
+});
+
+describe("Analytics Engine HTTP runner", () => {
+  test("executes validated SQL and parses meta + rows", async () => {
+    const mockFetch: typeof fetch = async (_input, init) => {
+      expect(String(init?.body ?? "")).toContain("FORMAT JSON");
+      return new Response(
+        JSON.stringify({
+          meta: [{ name: "event", type: "String" }, { name: "total", type: "Float64" }],
+          data: [{ event: "account_created", total: 7 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    const res = await runAnalyticsEngineSql({
+      accountId: "acct-1",
+      apiToken: "tok-1",
+      sql: "SELECT blob1 AS event, COUNT() AS total FROM mcpfs_events GROUP BY event",
+      fetchFn: mockFetch,
+    });
+    expect(res.columns).toEqual(["event", "total"]);
+    expect(res.rows).toEqual([{ event: "account_created", total: 7 }]);
+
+    const dash = await fetchAnalyticsDashboard({
+      window: "7d",
+      accountId: "acct-1",
+      apiToken: "tok-1",
+      fetchFn: mockFetch,
+    });
+    expect(dash.configured).toBe(true);
+    expect(dash.summary.length).toBe(1);
+  });
+});
+
+describe("Admin SQLite store", () => {
+  test("OTP issuance, lockout after 5 bad tries, session lifecycle, and saved queries", async () => {
+    const sql = makeTestSql();
+    ensureAdminSchema(sql);
+
+    const issued = await issueAdminOtpInSql(sql, "leo@example.com", 1000);
+    expect(issued.ok).toBe(true);
+    if (!issued.ok) return;
+
+    // Resend cooldown enforced
+    const tooSoon = await issueAdminOtpInSql(sql, "leo@example.com", 5000);
+    expect(tooSoon.ok).toBe(false);
+
+    // 5 bad attempts invalidate the OTP
+    for (let i = 0; i < 5; i += 1) {
+      const bad = await verifyAdminOtpInSql(sql, "leo@example.com", "000000", 6000 + i);
+      expect(bad.ok).toBe(false);
+    }
+    const afterLockout = await verifyAdminOtpInSql(sql, "leo@example.com", issued.value.code, 7000);
+    expect(afterLockout.ok).toBe(false);
+
+    // Re-issue after cooldown and verify cleanly
+    const reissued = await issueAdminOtpInSql(sql, "leo@example.com", 60_000);
+    expect(reissued.ok).toBe(true);
+    if (!reissued.ok) return;
+    const ok = await verifyAdminOtpInSql(sql, "leo@example.com", reissued.value.code, 65_000);
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+
+    const valid = await validateAdminSessionInSql(sql, ok.value.token, 70_000);
+    expect(valid?.email).toBe("leo@example.com");
+
+    await revokeAdminSessionInSql(sql, ok.value.token);
+    expect(await validateAdminSessionInSql(sql, ok.value.token, 71_000)).toBeNull();
+
+    // Saved queries CRUD + builtin protection
+    const saved = saveQueryInSql(sql, "My signups", "SELECT blob1 FROM mcpfs_events LIMIT 10");
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    expect(listSavedQueriesInSql(sql).some((q) => q.id === saved.value.id)).toBe(true);
+    expect(deleteSavedQueryInSql(sql, "preset-events-24h").ok).toBe(false);
+    expect(deleteSavedQueryInSql(sql, saved.value.id)).toEqual({ ok: true, value: { deleted: true } });
+  });
+});
+
+describe("Admin Worker HTTP routes", () => {
+  test("fails closed on unauthenticated API calls and completes OTP login + overview + waitlist admit", async () => {
+    const app = createAdminApp();
+    const { env, sentEmails, leads } = makeTestEnv({ apiToken: "secret-admin-tok" });
+
+    // Unauthenticated overview returns 401
+    const unauth = await app.fetch(new Request("https://admin.mcpfs.xyz/api/overview"), env);
+    expect(unauth.status).toBe(401);
+
+    // Unauthenticated root serves login HTML with security headers
+    const loginHtml = await app.fetch(new Request("https://admin.mcpfs.xyz/"), env);
+    expect(loginHtml.status).toBe(200);
+    expect(loginHtml.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(await loginHtml.text()).toContain("mcpfs admin");
+
+    // Non-allowlisted email returns generic ok without sending email
+    const nonAllow = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/auth/request", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ email: "intruder@evil.test" }),
+      }),
+      env,
+    );
+    expect(nonAllow.status).toBe(200);
+    expect(sentEmails.length).toBe(0);
+
+    // Allowlisted email sends OTP
+    const reqOtp = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/auth/request", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ email: "leo@example.com" }),
+      }),
+      env,
+    );
+    expect(reqOtp.status).toBe(200);
+    expect(sentEmails.length).toBe(1);
+    const codeMatch = /\b(\d{6})\b/.exec(sentEmails[0]?.text ?? "");
+    expect(codeMatch).not.toBeNull();
+    const code = codeMatch?.[1] ?? "";
+
+    // Verify OTP sets session cookie
+    const verifyRes = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/auth/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ email: "leo@example.com", code }),
+      }),
+      env,
+    );
+    expect(verifyRes.status).toBe(200);
+    const setCookie = verifyRes.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    const cookiePair = setCookie.split(";")[0] ?? "";
+
+    // Authenticated overview returns SignupGate + Analytics
+    const overviewRes = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/overview?window=7d", {
+        headers: { Cookie: cookiePair },
+      }),
+      env,
+    );
+    expect(overviewRes.status).toBe(200);
+    const overviewRaw: unknown = await overviewRes.json();
+    expect(typeof overviewRaw === "object" && overviewRaw !== null).toBe(true);
+    const overviewObj = typeof overviewRaw === "object" && overviewRaw !== null ? Object.fromEntries(Object.entries(overviewRaw)) : {};
+    expect(overviewObj.signupGate).toMatchObject({ waitlistedCount: 1 });
+    expect(overviewObj.analytics).toMatchObject({ window: "7d" });
+
+    // CSRF guard rejects cross-origin mutation
+    const badCsrf = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/leads/admit", {
+        method: "POST",
+        headers: {
+          Cookie: cookiePair,
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+        },
+        body: JSON.stringify({ emails: ["alice@example.com"] }),
+      }),
+      env,
+    );
+    expect(badCsrf.status).toBe(403);
+
+    // Valid admit mutates SignupGate lead
+    const admitRes = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/leads/admit", {
+        method: "POST",
+        headers: {
+          Cookie: cookiePair,
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          Origin: "https://admin.mcpfs.xyz",
+        },
+        body: JSON.stringify({ emails: ["alice@example.com"] }),
+      }),
+      env,
+    );
+    expect(admitRes.status).toBe(200);
+    expect(leads[0]?.status).toBe("admitted");
+
+    // Bearer API token works for CLI/script access
+    const bearerRes = await app.fetch(
+      new Request("https://admin.mcpfs.xyz/api/sql", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer secret-admin-tok",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ sql: "SELECT blob1 FROM mcpfs_events LIMIT 5" }),
+      }),
+      env,
+    );
+    expect(bearerRes.status).toBe(200);
+  });
+});

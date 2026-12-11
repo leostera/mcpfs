@@ -79,6 +79,28 @@ importers:
         specifier: ^0.15.0
         version: 0.15.0(vitest@4.1.12(@types/node@26.6.11)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)))
 
+  sites/admin.mcpfs.xyz:
+    dependencies:
+      hono:
+        specifier: ^4.12.14
+        version: 4.13.24
+    devDependencies:
+      '@cloudflare/vite-plugin':
+        specifier: ^2.0.0
+        version: 2.0.0(@types/node@26.6.11)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))(workerd@1.20261207.1)
+      '@cloudflare/workers-types':
+        specifier: 5.20261207.1
+        version: 5.20261207.1
+      cf:
+        specifier: ^1.0.0
+        version: 1.0.0(@types/node@26.6.11)
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vite:
+        specifier: ^7.3.8
+        version: 7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)
+
   sites/mcpfs.leostera.dev:
     dependencies:
       '@ui-sdk/core':
@@ -1202,6 +1224,10 @@ packages:
   hasown@2.0.4:
     resolution: {integrity: sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==}
     engines: {node: '>= 0.4'}
+
+  hono@4.13.24:
+    resolution: {integrity: sha512-p981GJXImXdtToFBi2P9SiopUeDDqGiFYj/J29F0bNw9QiiTS/pyU5MwA2VhJCOdg0BD9rCamVrxVSv23PxPeg==}
+    engines: {node: '>=16.9.0'}
 
   hono@5.0.0:
     resolution: {integrity: sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==}
@@ -2647,6 +2673,8 @@ snapshots:
   hasown@2.0.4:
     dependencies:
       function-bind: 1.1.2
+
+  hono@4.13.24: {}
 
   hono@5.0.0: {}
 
