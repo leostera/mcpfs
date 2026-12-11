@@ -18,6 +18,7 @@ export interface McpfsDurableEnv {
   readonly LOADER?: WorkerLoader;
   readonly MCPFS_MASTER_KEY?: string;
   readonly MCPFS_EMAIL_FROM?: string;
+  readonly MCPFS_PUBLIC_DOMAIN?: string;
   readonly MCPFS_ADMIN_TOKEN?: string;
   readonly MCPFS_ENABLE_FIXTURE?: string;
   readonly CF_ACCESS_TEAM_DOMAIN?: string;

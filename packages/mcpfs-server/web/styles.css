@@ -2243,6 +2243,19 @@ body,
   outline: none;
 }
 
+.domain-input-plain {
+  text-align: left;
+  padding: 0 12px 0 4px;
+}
+
+.domain-prefix {
+  padding: 0 0 0 12px;
+  color: var(--ink-3);
+  font-size: 13.5px;
+  white-space: nowrap;
+  user-select: none;
+}
+
 .domain-suffix {
   padding: 0 12px 0 0;
   color: var(--ink-3);

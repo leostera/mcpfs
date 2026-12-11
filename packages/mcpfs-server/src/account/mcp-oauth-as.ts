@@ -806,6 +806,7 @@ export function renderOAuthSignInHtml(opts: {
   readonly client: RegisteredOAuthClient | null;
   readonly returnTo: string;
   readonly tenantSubdomain: string | null;
+  readonly publicDomain?: string | null;
   readonly initialClaimToken?: string | null;
   readonly initialSuggestedUsername?: string | null;
 }): string {
@@ -818,6 +819,7 @@ export function renderOAuthSignInHtml(opts: {
     clientName,
     returnTo: safeReturn,
     tenant: opts.tenantSubdomain,
+    publicDomain: opts.publicDomain === undefined ? "mcpfs.xyz" : opts.publicDomain,
     claimToken: opts.initialClaimToken?.trim() || null,
     suggestedUsername: opts.initialSuggestedUsername?.trim() || "",
   })
@@ -923,11 +925,13 @@ export function renderOAuthSignInHtml(opts: {
         st.busy = false; render();
       });
     } else {
+      var domainSuffix = boot.publicDomain ? '<span class="domain-suffix mono">.' + esc(boot.publicDomain) + '</span>' : '';
+      var inputStyle = boot.publicDomain ? '' : ' style="text-align:left;padding:0 12px"';
       root.innerHTML = header
         + '<h1>Choose username</h1>'
         + errHtml
         + '<form id="f-claim"><div class="field"><label for="i-user">Username</label>'
-        + '<div class="domain-input"><input id="i-user" type="text" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" autocomplete="username" placeholder="alice" value="' + esc(st.username) + '" /><span class="domain-suffix mono">.mcpfs.xyz</span></div></div>'
+        + '<div class="domain-input"><input id="i-user"' + inputStyle + ' type="text" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" autocomplete="username" placeholder="alice" value="' + esc(st.username) + '" />' + domainSuffix + '</div></div>'
         + '<button class="btn btn-primary full" type="submit"' + (st.busy ? " disabled" : "") + '>' + (st.busy ? "Creating…" : "Create account") + '</button></form>';
       document.getElementById("f-claim").addEventListener("submit", async function(ev){
         ev.preventDefault();

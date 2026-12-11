@@ -14,7 +14,7 @@ import { parseCodeRunInput, runAccountCodemode } from "../codemode-runner.js";
 import { buildConnectorOAuthCallbackUrl } from "../connectors/oauth.js";
 import { findCuratedAppByUrl, serializeCatalogEntry } from "../account/catalog/apps-catalog.js";
 import { serializeConnectorTemplatesForClient } from "../connectors/registry.js";
-import { resolveAccountUrl } from "../email-auth.js";
+import { resolveAccountUrl, resolvePublicDomain } from "../email-auth.js";
 import { readCookieValue } from "../mcp-oauth.js";
 import {
   HttpError,
@@ -55,11 +55,14 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const resolveAccountStub = c.get("resolveAccountStub");
     const nextPath = normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
+    const authEnv = c.get("authEnv");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
     const session = await resolveWebSessionForPage(
       c.req.raw,
       url,
       resolveAccountStub,
       nextPath,
+      publicDomain,
     );
     if (!session.authenticated) {
       return Response.json(
@@ -67,7 +70,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         { status: 200, headers: { "Cache-Control": "private, no-store" } },
       );
     }
-    const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username);
+    const webOrigin = resolveAccountWebOrigin(url.origin, url.hostname, session.username, publicDomain);
     const runtimeOptions = c.get("runtimeOptions");
     let email: string | undefined;
     let createdAt: string | undefined;
@@ -101,13 +104,20 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         username: session.username,
         hostname: url.hostname,
         isHttps,
+        publicDomain,
       });
     } else {
       const existingHint = parseAccountHintCookie(
         readCookieValue(c.req.raw.headers.get("Cookie"), ACCOUNT_HINT_COOKIE_NAME),
       );
       if (existingHint !== session.username) {
-        const hintCookie = buildAccountHintCookie(session.username, url.hostname, isHttps);
+        const hintCookie = buildAccountHintCookie(
+          session.username,
+          url.hostname,
+          isHttps,
+          undefined,
+          publicDomain,
+        );
         if (hintCookie) {
           headers.append("Set-Cookie", hintCookie);
         }
@@ -120,7 +130,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         deviceId: session.deviceId,
         ...(email ? { email } : {}),
         ...(createdAt ? { createdAt } : {}),
-        accountUrl: resolveAccountUrl(url, session.username),
+        accountUrl: resolveAccountUrl(url, session.username, publicDomain),
         mcpUrl: `${webOrigin}/mcp`,
         ...(session.handoffRedirectUrl ? { handoffUrl: session.handoffRedirectUrl } : {}),
       },
@@ -603,6 +613,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       appendClearWebSessionCookies(headers, {
         hostname: url.hostname,
         isHttps: url.protocol === "https:",
+        publicDomain: resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
       });
     }
     return Response.json(result, { headers });
@@ -672,6 +683,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       appendClearWebSessionCookies(headers, {
         hostname: url.hostname,
         isHttps: url.protocol === "https:",
+        publicDomain: resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
       });
     }
     return Response.json(result, { headers });
@@ -794,6 +806,7 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       appendClearWebSessionCookies(headers, {
         hostname: url.hostname,
         isHttps: url.protocol === "https:",
+        publicDomain: resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
       });
     }
     return Response.json(

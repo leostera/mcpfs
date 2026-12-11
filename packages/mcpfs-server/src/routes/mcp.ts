@@ -6,7 +6,7 @@ import {
   withMcpCors,
 } from "../account/mcp-oauth-as.js";
 import { handleSelfMcpRequest } from "../account/mcp-self.js";
-import { extractTenantSubdomain } from "../email-auth.js";
+import { extractTenantSubdomain, resolvePublicDomain } from "../email-auth.js";
 import { HttpError } from "../types.js";
 import {
   authenticateDeviceToken,
@@ -23,12 +23,13 @@ async function handleMcpEndpoint(
   url: URL,
   resolveAccountStub: McpfsAppEnv["Variables"]["resolveAccountStub"],
   runtimeOptions: McpfsAppEnv["Variables"]["runtimeOptions"],
+  publicDomain: string,
 ): Promise<Response> {
   if (request.method === "GET") {
     const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
     const hasAuth = Boolean(request.headers.get("Authorization")?.trim());
     if (!hasAuth && accept.includes("text/html")) {
-      const account = extractTenantSubdomain(url.hostname);
+      const account = extractTenantSubdomain(url.hostname, publicDomain);
       return servePublicCachedResponse({
         request,
         cacheKeyUrl: `${url.origin}/mcp?accept=html`,
@@ -50,7 +51,7 @@ async function handleMcpEndpoint(
     }
   }
   try {
-    const auth = await authenticateDeviceToken(request, url, resolveAccountStub);
+    const auth = await authenticateDeviceToken(request, url, resolveAccountStub, publicDomain);
     if (request.method !== "POST") {
       return Response.json(
         { error: "Method Not Allowed", allow: ["POST"] },
@@ -102,6 +103,7 @@ export function createMcpRoutes(): Hono<McpfsAppEnv> {
       c.get("reqUrl"),
       c.get("resolveAccountStub"),
       c.get("runtimeOptions"),
+      resolvePublicDomain(c.get("authEnv").MCPFS_PUBLIC_DOMAIN),
     ),
   );
 

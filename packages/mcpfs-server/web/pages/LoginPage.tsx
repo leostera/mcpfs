@@ -36,23 +36,37 @@ export function LoginPage({ search }: LoginPageProps) {
   const initialSuggested = initialParams.get("suggested")?.trim().toLowerCase() ?? "";
   const initialDesired = initialParams.get("username")?.trim().toLowerCase() ?? "";
 
-  const isPublicMcpfsHost = useMemo(() => {
+  const publicDomain = useMemo(() => {
+    const meta = document
+      .querySelector('meta[name="mcpfs-public-domain"]')
+      ?.getAttribute("content")
+      ?.trim()
+      .replace(/\.+$/, "")
+      .toLowerCase();
     const host = window.location.hostname.toLowerCase();
-    return host === "mcpfs.xyz" || host.endsWith(".mcpfs.xyz");
+    if (meta && (host === meta || host.endsWith(`.${meta}`))) {
+      return meta;
+    }
+    if (host === "mcpfs.xyz" || host.endsWith(".mcpfs.xyz")) {
+      return "mcpfs.xyz";
+    }
+    return null;
   }, []);
   const formatHandle = (handle: string): string =>
-    isPublicMcpfsHost ? `${handle}.mcpfs.xyz` : `@${handle}`;
+    publicDomain ? `${handle}.${publicDomain}` : `@${handle}`;
 
   const tenantSubdomain = useMemo(() => {
+    if (!publicDomain) return null;
     const host = window.location.hostname.toLowerCase();
-    if (host.endsWith(".mcpfs.xyz")) {
-      const sub = host.slice(0, -".mcpfs.xyz".length);
+    const suffix = `.${publicDomain}`;
+    if (host.endsWith(suffix)) {
+      const sub = host.slice(0, -suffix.length);
       if (sub && sub !== "api" && sub !== "www" && !sub.includes(".")) {
         return sub;
       }
     }
     return null;
-  }, []);
+  }, [publicDomain]);
 
   const initialStep: LoginStep = initialClaim
     ? "claim"
@@ -397,8 +411,11 @@ export function LoginPage({ search }: LoginPageProps) {
             <form className="form-stack" onSubmit={handleClaimStartSubmit}>
               <div className="claim-inline-row">
                 <div className="domain-input-wrap">
+                  {publicDomain ? null : <span className="domain-prefix mono">@</span>}
                   <input
-                    className="domain-input mono"
+                    className={
+                      publicDomain ? "domain-input mono" : "domain-input domain-input-plain mono"
+                    }
                     type="text"
                     aria-label="Choose a username"
                     required
@@ -411,7 +428,7 @@ export function LoginPage({ search }: LoginPageProps) {
                     value={desiredUsername}
                     onChange={(e) => setDesiredUsername(e.target.value.toLowerCase())}
                   />
-                  {isPublicMcpfsHost ? <span className="domain-suffix mono">.mcpfs.xyz</span> : null}
+                  {publicDomain ? <span className="domain-suffix mono">.{publicDomain}</span> : null}
                 </div>
                 <button
                   type="submit"
@@ -554,8 +571,11 @@ export function LoginPage({ search }: LoginPageProps) {
               <label className="field-group">
                 <span className="field-label">Username</span>
                 <div className="domain-input-wrap">
+                  {publicDomain ? null : <span className="domain-prefix mono">@</span>}
                   <input
-                    className="domain-input mono"
+                    className={
+                      publicDomain ? "domain-input mono" : "domain-input domain-input-plain mono"
+                    }
                     type="text"
                     required
                     minLength={3}
@@ -567,7 +587,7 @@ export function LoginPage({ search }: LoginPageProps) {
                     value={username}
                     onChange={(e) => setUsername(e.target.value.toLowerCase())}
                   />
-                  {isPublicMcpfsHost ? <span className="domain-suffix mono">.mcpfs.xyz</span> : null}
+                  {publicDomain ? <span className="domain-suffix mono">.{publicDomain}</span> : null}
                 </div>
               </label>
               <button type="submit" className="btn-primary btn-full" disabled={busy}>

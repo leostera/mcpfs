@@ -25,8 +25,10 @@ import {
 } from "./account/web-auth.js";
 import {
   DEFAULT_PUBLIC_DOMAIN,
+  escapeHtml,
   extractTenantSubdomain,
   isPublicDomainHost,
+  resolvePublicDomain,
   type AuthEmailMessage,
   type EmailSender,
 } from "./email-auth.js";
@@ -236,7 +238,17 @@ async function serveSpaIndex(
   url: URL,
   assets: AssetsFetcher | undefined,
   cacheControl: "no-store" | "private, no-cache",
+  configuredPublicDomain?: string,
 ): Promise<Response> {
+  const publicDomainMeta =
+    configuredPublicDomain && configuredPublicDomain.trim().length > 0
+      ? `<meta name="mcpfs-public-domain" content="${escapeHtml(resolvePublicDomain(configuredPublicDomain))}" />`
+      : "";
+  const injectMeta = (html: string): string =>
+    publicDomainMeta && html.includes("</head>")
+      ? html.replace("</head>", `  ${publicDomainMeta}\n  </head>`)
+      : html;
+
   if (assets) {
     const assetReq = new Request(new URL("/index.html", url.origin), {
       method: "GET",
@@ -245,6 +257,15 @@ async function serveSpaIndex(
     const res = await assets.fetch(assetReq);
     const headers = new Headers(res.headers);
     headers.set("Cache-Control", cacheControl);
+    if (publicDomainMeta && res.ok) {
+      const html = injectMeta(await res.text());
+      headers.delete("Content-Length");
+      return new Response(html, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    }
     return new Response(res.body, {
       status: res.status,
       statusText: res.statusText,
@@ -252,7 +273,9 @@ async function serveSpaIndex(
     });
   }
   return new Response(
-    '<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>mcpfs</title><link rel="icon" href="/favicon.svg" type="image/svg+xml" /></head><body><div id="root"></div></body></html>',
+    injectMeta(
+      '<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>mcpfs</title><link rel="icon" href="/favicon.svg" type="image/svg+xml" /></head><body><div id="root"></div></body></html>',
+    ),
     {
       status: 200,
       headers: {
@@ -278,16 +301,17 @@ function resolveApexAccountRedirectUrl(
   request: Request,
   url: URL,
   targetPath: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): string | null {
-  if (!isPublicDomainHost(url.hostname)) return null;
-  if (extractTenantSubdomain(url.hostname) !== null) return null;
+  if (!isPublicDomainHost(url.hostname, publicDomain)) return null;
+  if (extractTenantSubdomain(url.hostname, publicDomain) !== null) return null;
   if (url.searchParams.get("switch") === "1") return null;
   if (url.pathname.startsWith("/auth/login") && url.searchParams.has("claim")) return null;
   const rawHint = readCookieValue(request.headers.get("Cookie"), ACCOUNT_HINT_COOKIE_NAME);
   const username = parseAccountHintCookie(rawHint);
   if (!username) return null;
   const safePath = normalizeAppReturnTo(targetPath) ?? DEFAULT_APP_PATH;
-  const targetOrigin = resolveAccountWebOrigin(url.origin, url.hostname, username);
+  const targetOrigin = resolveAccountWebOrigin(url.origin, url.hostname, username, publicDomain);
   return `${targetOrigin}${safePath}`;
 }
 
@@ -306,6 +330,7 @@ function buildHonoApp(
   options?: WorkerRuntimeOptions,
 ): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
+  const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
 
   app.use("*", async (c, next) => {
     const url = new URL(c.req.raw.url);
@@ -400,7 +425,7 @@ function buildHonoApp(
 
   app.get("/", async (c) => {
     const url = c.get("reqUrl");
-    const account = extractTenantSubdomain(url.hostname);
+    const account = extractTenantSubdomain(url.hostname, publicDomain);
     const accept = c.req.raw.headers.get("Accept")?.toLowerCase() ?? "";
     if (accept.includes("text/html")) {
       const session = await resolveWebSessionForPage(
@@ -408,6 +433,7 @@ function buildHonoApp(
         url,
         resolveAccountStub,
         DEFAULT_APP_PATH,
+        publicDomain,
       );
       if (session.authenticated) {
         return new Response(null, {
@@ -419,7 +445,12 @@ function buildHonoApp(
           },
         });
       }
-      const apexRedirect = resolveApexAccountRedirectUrl(c.req.raw, url, DEFAULT_APP_PATH);
+      const apexRedirect = resolveApexAccountRedirectUrl(
+        c.req.raw,
+        url,
+        DEFAULT_APP_PATH,
+        publicDomain,
+      );
       if (apexRedirect) {
         return buildApexHintRedirectResponse(apexRedirect, true);
       }
@@ -442,7 +473,9 @@ function buildHonoApp(
           "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
         docs: docsOrigin,
         llmsTxt: `${docsOrigin}/llms.txt`,
-        setupGuide: `https://${DEFAULT_PUBLIC_DOMAIN}/setup.md`,
+        setupGuide: isPublicDomainHost(url.hostname, publicDomain)
+          ? `https://${publicDomain}/setup.md`
+          : `${url.origin}/setup.md`,
         getStarted: ["npx mcpfs-cli setup", `mcpfs add linear https://${EXAMPLE_MCP_DOMAIN}/mcp`],
         usage: 'import linear from "/Users/Shared/mcpfs/servers/linear"; await linear.listIssues();',
       },
@@ -503,32 +536,50 @@ function buildHonoApp(
   ]) {
     app.get(spaPath, async (c) => {
       const url = c.get("reqUrl");
-      extractTenantSubdomain(url.hostname);
+      extractTenantSubdomain(url.hostname, publicDomain);
       const apexRedirect = resolveApexAccountRedirectUrl(
         c.req.raw,
         url,
         `${url.pathname}${url.search}`,
+        publicDomain,
       );
       if (apexRedirect) {
         return buildApexHintRedirectResponse(apexRedirect);
       }
       trackEvent(options?.analytics, { event: "app_page_view", routeTemplate: url.pathname });
-      return serveSpaIndex(c.req.raw, url, options?.assets, "private, no-cache");
+      return serveSpaIndex(
+        c.req.raw,
+        url,
+        options?.assets,
+        "private, no-cache",
+        authEnv.MCPFS_PUBLIC_DOMAIN,
+      );
     });
   }
 
   for (const authSpaPath of ["/auth/login", "/auth/login/"]) {
     app.get(authSpaPath, async (c) => {
       const url = c.get("reqUrl");
-      extractTenantSubdomain(url.hostname);
+      extractTenantSubdomain(url.hostname, publicDomain);
       trackEvent(options?.analytics, { event: "app_page_view", routeTemplate: "/auth/login" });
       const nextTarget =
         normalizeAppReturnTo(url.searchParams.get("next")) ?? DEFAULT_APP_PATH;
-      const apexRedirect = resolveApexAccountRedirectUrl(c.req.raw, url, nextTarget);
+      const apexRedirect = resolveApexAccountRedirectUrl(
+        c.req.raw,
+        url,
+        nextTarget,
+        publicDomain,
+      );
       if (apexRedirect) {
         return buildApexHintRedirectResponse(apexRedirect);
       }
-      return serveSpaIndex(c.req.raw, url, options?.assets, "no-store");
+      return serveSpaIndex(
+        c.req.raw,
+        url,
+        options?.assets,
+        "no-store",
+        authEnv.MCPFS_PUBLIC_DOMAIN,
+      );
     });
   }
 
@@ -761,5 +812,7 @@ function extractAuthEnv(env: McpfsEnv): ControlPlaneAuthEnv {
       typeof raw.MCPFS_MASTER_KEY === "string" ? raw.MCPFS_MASTER_KEY : undefined,
     MCPFS_EMAIL_FROM:
       typeof raw.MCPFS_EMAIL_FROM === "string" ? raw.MCPFS_EMAIL_FROM : undefined,
+    MCPFS_PUBLIC_DOMAIN:
+      typeof raw.MCPFS_PUBLIC_DOMAIN === "string" ? raw.MCPFS_PUBLIC_DOMAIN : undefined,
   };
 }

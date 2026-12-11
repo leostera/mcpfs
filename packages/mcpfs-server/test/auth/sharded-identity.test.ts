@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractTenantSubdomain,
+  isPublicDomainHost,
+  resolveAccountUrl,
+  resolvePublicDomain,
+} from "../../src/email-auth";
+import { resolveAccountWebOrigin } from "../../src/account/web-auth";
+import {
   sealOAuthClient,
   unsealOAuthClient,
 } from "../../src/account/mcp-oauth-as";
@@ -434,5 +441,35 @@ describe("Stateless sealed OAuth 2.1 DCR client_id", () => {
     await expect(
       sealOAuthClient({ redirect_uris: ["javascript:alert(1)"] }, KEY, now),
     ).rejects.toBeInstanceOf(HttpError);
+  });
+});
+
+describe("Self-hosted MCPFS_PUBLIC_DOMAIN routing and SPA metadata", () => {
+  it("supports single-origin custom domains by default and subdomain tenancy when MCPFS_PUBLIC_DOMAIN is set", async () => {
+    // 1. Single-origin custom domain (no MCPFS_PUBLIC_DOMAIN): no subdomain redirection
+    const defaultDomain = resolvePublicDomain(undefined);
+    expect(defaultDomain).toBe("mcpfs.xyz");
+    expect(isPublicDomainHost("mcpfs.lostera.me.cloudflare.dev", defaultDomain)).toBe(false);
+    expect(extractTenantSubdomain("mcpfs.lostera.me.cloudflare.dev", defaultDomain)).toBeNull();
+    expect(
+      resolveAccountWebOrigin(
+        "https://mcpfs.lostera.me.cloudflare.dev",
+        "mcpfs.lostera.me.cloudflare.dev",
+        "alice",
+        defaultDomain,
+      ),
+    ).toBe("https://mcpfs.lostera.me.cloudflare.dev");
+
+    // 2. Explicit MCPFS_PUBLIC_DOMAIN enables custom wildcard tenant subdomains
+    const customDomain = resolvePublicDomain("MCPFS.Acme.Dev.");
+    expect(customDomain).toBe("mcpfs.acme.dev");
+    expect(isPublicDomainHost("mcpfs.acme.dev", customDomain)).toBe(true);
+    expect(extractTenantSubdomain("alice.mcpfs.acme.dev", customDomain)).toBe("alice");
+    expect(
+      resolveAccountWebOrigin("https://mcpfs.acme.dev", "mcpfs.acme.dev", "alice", customDomain),
+    ).toBe("https://alice.mcpfs.acme.dev");
+    expect(resolveAccountUrl(new URL("https://mcpfs.acme.dev/api"), "alice", customDomain)).toBe(
+      "https://alice.mcpfs.acme.dev",
+    );
   });
 });

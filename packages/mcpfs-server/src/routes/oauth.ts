@@ -25,7 +25,7 @@ import {
 } from "../account/mcp-oauth-as.js";
 import { extractSessionRequestMeta } from "../account/web-auth.js";
 import { isLoopbackHost } from "../auth.js";
-import { extractTenantSubdomain } from "../email-auth.js";
+import { extractTenantSubdomain, isPublicDomainHost, resolvePublicDomain } from "../email-auth.js";
 import { readCookieValue } from "../mcp-oauth.js";
 import { resolveMasterKeyMaterial } from "../secrets.js";
 import { HttpError } from "../types.js";
@@ -171,12 +171,15 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
       );
     }
 
-    const auth = await readAuthenticatedWebCookie(c.req.raw, url, resolveAccountStub);
+    const authEnv = c.get("authEnv");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
+    const auth = await readAuthenticatedWebCookie(c.req.raw, url, resolveAccountStub, publicDomain);
     if (!auth) {
       const html = renderOAuthSignInHtml({
         client,
         returnTo: `${url.pathname}${url.search}`,
-        tenantSubdomain: extractTenantSubdomain(url.hostname),
+        tenantSubdomain: extractTenantSubdomain(url.hostname, publicDomain),
+        publicDomain: isPublicDomainHost(url.hostname, publicDomain) ? publicDomain : null,
       });
       return renderOAuthPage(200, html, undefined, c.req.raw);
     }
@@ -335,7 +338,9 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
           "Authorization code is invalid, expired, or already used",
         );
       }
-      const tenant = extractTenantSubdomain(url.hostname);
+      const authEnv = c.get("authEnv");
+      const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
+      const tenant = extractTenantSubdomain(url.hostname, publicDomain);
       if (tenant !== null && tenant !== parsedCode.userId) {
         return oauthJsonError(
           400,

@@ -409,6 +409,8 @@ export default defineConfig(({{ mode }}) => {{
         EMAIL: bindings.sendEmail(),
         MCPFS_MASTER_KEY: bindings.secret(),
         {email_line}
+        // Enable per-user subdomains (<username>.{domain}) only if wildcard DNS + TLS cover *.{domain}:
+        // MCPFS_PUBLIC_DOMAIN: bindings.text({domain_lit}),
       }},
       exports: {{
         Account: exports.durableObject({{ storage: "sqlite" }}),

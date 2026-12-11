@@ -25,8 +25,10 @@ import {
   type ControlPlaneAuthEnv,
 } from "../auth.js";
 import {
+  DEFAULT_PUBLIC_DOMAIN,
   extractTenantSubdomain,
   isPublicDomainHost,
+  resolvePublicDomain,
   type EmailSender,
 } from "../email-auth.js";
 import { McpRpcError } from "../mcp-client.js";
@@ -142,8 +144,12 @@ export function assertUnscopedDeviceSession(auth: AuthenticatedContext): void {
   }
 }
 
-export function assertSubdomainMatchesUser(hostname: string, userId: string): void {
-  const tenantSubdomain = extractTenantSubdomain(hostname);
+export function assertSubdomainMatchesUser(
+  hostname: string,
+  userId: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
+): void {
+  const tenantSubdomain = extractTenantSubdomain(hostname, publicDomain);
   if (tenantSubdomain !== null && tenantSubdomain !== userId) {
     throw new HttpError(
       403,
@@ -156,6 +162,7 @@ export async function authenticateDeviceToken(
   request: Request,
   url: URL,
   resolveAccountStub: AccountStubResolver,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): Promise<AuthenticatedContext> {
   const bearer = extractBearerToken(request);
   if (!bearer) {
@@ -171,7 +178,7 @@ export async function authenticateDeviceToken(
   if (!verified) {
     throw new HttpError(401, "Invalid, expired, or revoked mcpfs device token");
   }
-  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
   return {
     userId: verified.userId,
     authMode: "device-token",
@@ -188,6 +195,7 @@ export async function authenticateWebCookie(
   cookieToken: string,
   url: URL,
   resolveAccountStub: AccountStubResolver,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): Promise<AuthenticatedContext> {
   assertCookieCsrf(request, url);
   const parsed = parseDeviceToken(cookieToken);
@@ -200,7 +208,7 @@ export async function authenticateWebCookie(
   if (!verified) {
     throw new HttpError(401, "Invalid, expired, or revoked web session");
   }
-  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
   return {
     userId: verified.userId,
     authMode: "web-cookie",
@@ -216,14 +224,15 @@ export async function authenticateDeviceOrWebCookie(
   request: Request,
   url: URL,
   resolveAccountStub: AccountStubResolver,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): Promise<AuthenticatedContext> {
   const bearer = extractBearerToken(request);
   if (bearer && isDeviceTokenFormat(bearer)) {
-    return authenticateDeviceToken(request, url, resolveAccountStub);
+    return authenticateDeviceToken(request, url, resolveAccountStub, publicDomain);
   }
   const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
   if (cookieToken && isDeviceTokenFormat(cookieToken)) {
-    return authenticateWebCookie(request, cookieToken, url, resolveAccountStub);
+    return authenticateWebCookie(request, cookieToken, url, resolveAccountStub, publicDomain);
   }
   throw new HttpError(401, "Missing mcpfs device token or web session");
 }
@@ -234,16 +243,17 @@ export async function authenticateDeviceOrControlPlane(
   url: URL,
   resolveAccountStub: AccountStubResolver,
 ): Promise<AuthenticatedContext> {
+  const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
   const bearer = extractBearerToken(request);
   if (bearer && isDeviceTokenFormat(bearer)) {
-    return authenticateDeviceToken(request, url, resolveAccountStub);
+    return authenticateDeviceToken(request, url, resolveAccountStub, publicDomain);
   }
   const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
   if (cookieToken && isDeviceTokenFormat(cookieToken)) {
-    return authenticateWebCookie(request, cookieToken, url, resolveAccountStub);
+    return authenticateWebCookie(request, cookieToken, url, resolveAccountStub, publicDomain);
   }
   const identity = await authenticateControlPlane(request, authEnv, url);
-  assertSubdomainMatchesUser(url.hostname, identity.user);
+  assertSubdomainMatchesUser(url.hostname, identity.user, publicDomain);
   return {
     userId: identity.user,
     authMode: identity.authMode,
@@ -255,18 +265,19 @@ export async function readAuthenticatedWebCookie(
   request: Request,
   url: URL,
   resolveAccountStub: AccountStubResolver,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): Promise<AuthenticatedContext | null> {
   const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
   if (!cookieToken || !isDeviceTokenFormat(cookieToken)) return null;
   const parsed = parseDeviceToken(cookieToken);
   if (!parsed) return null;
-  const tenant = extractTenantSubdomain(url.hostname);
+  const tenant = extractTenantSubdomain(url.hostname, publicDomain);
   if (tenant !== null && tenant !== parsed.userId) return null;
   const stub = resolveAccountStub(parsed.userId);
   const meta = extractSessionRequestMeta(request);
   const verified = await stub.verifyDeviceToken(parsed.fullToken, meta);
   if (!verified || isSessionScoped(verified)) return null;
-  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
   return {
     userId: verified.userId,
     authMode: "web-cookie",
@@ -290,6 +301,7 @@ export async function resolveWebSessionForPage(
   url: URL,
   resolveAccountStub: AccountStubResolver,
   nextPath: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): Promise<ResolvedWebSession> {
   const cookieToken = readCookieValue(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
   if (!cookieToken || !isDeviceTokenFormat(cookieToken)) {
@@ -297,7 +309,7 @@ export async function resolveWebSessionForPage(
   }
   const parsed = parseDeviceToken(cookieToken);
   if (!parsed) return { authenticated: false };
-  const tenant = extractTenantSubdomain(url.hostname);
+  const tenant = extractTenantSubdomain(url.hostname, publicDomain);
   if (tenant !== null && tenant !== parsed.userId) {
     return { authenticated: false };
   }
@@ -307,9 +319,9 @@ export async function resolveWebSessionForPage(
   if (!verified || isSessionScoped(verified)) {
     return { authenticated: false };
   }
-  assertSubdomainMatchesUser(url.hostname, verified.userId);
+  assertSubdomainMatchesUser(url.hostname, verified.userId, publicDomain);
   let handoffRedirectUrl: string | null = null;
-  if (tenant === null && isPublicDomainHost(url.hostname)) {
+  if (tenant === null && isPublicDomainHost(url.hostname, publicDomain)) {
     const handoff = unwrapDoResult(
       await stub.webHandoff(verified.userId, {
         mode: "create",

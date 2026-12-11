@@ -41,6 +41,7 @@ import {
   parseUsername,
   renderAuthClickHtml,
   resolveAccountUrl,
+  resolvePublicDomain,
   type AuthEmailMessage,
   type EmailSender,
 } from "../email-auth.js";
@@ -93,10 +94,11 @@ async function deliverAuthEmail(
   try {
     await emailSender.send(message);
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
     if (!isLoopback) {
+      console.error(`[mcpfs auth] sign-in email delivery failed (${detail})`);
       throw new HttpError(502, "Failed to deliver sign-in email");
     }
-    const detail = err instanceof Error ? err.message : String(err);
     console.warn(`[mcpfs auth] local email send failed; using loopback devCode (${detail})`);
   }
 }
@@ -168,9 +170,11 @@ async function redirectOrSetWebSession(
   resolveAccountStub: AccountStubResolver,
   username: string,
   returnTo?: string | null,
+  publicDomain?: string,
 ): Promise<Response> {
+  const resolvedPublicDomain = resolvePublicDomain(publicDomain);
   const stub = resolveAccountStub(username);
-  const tenant = extractTenantSubdomain(url.hostname);
+  const tenant = extractTenantSubdomain(url.hostname, resolvedPublicDomain);
   const safeReturnTo = normalizeAppReturnTo(returnTo) ?? DEFAULT_APP_PATH;
   const isOAuthReturn = safeReturnTo.startsWith("/oauth/authorize?");
   if (isOAuthReturn && tenant !== null && tenant !== username) {
@@ -179,7 +183,7 @@ async function redirectOrSetWebSession(
       `Signed in as "@${username}", which does not match account subdomain "${tenant}"`,
     );
   }
-  if (!isOAuthReturn && isPublicDomainHost(url.hostname) && tenant !== username) {
+  if (!isOAuthReturn && isPublicDomainHost(url.hostname, resolvedPublicDomain) && tenant !== username) {
     const handoff = unwrapDoResult(
       await stub.webHandoff(username, {
         mode: "create",
@@ -218,6 +222,7 @@ async function redirectOrSetWebSession(
     username,
     hostname: url.hostname,
     isHttps,
+    publicDomain: resolvedPublicDomain,
   });
   return new Response(null, { status: 302, headers });
 }
@@ -228,9 +233,11 @@ async function finishWebAuthComplete(
   resolveAccountStub: AccountStubResolver,
   username: string,
   returnTo?: string | null,
+  publicDomain?: string,
 ): Promise<Response> {
+  const resolvedPublicDomain = resolvePublicDomain(publicDomain);
   const stub = resolveAccountStub(username);
-  const tenant = extractTenantSubdomain(url.hostname);
+  const tenant = extractTenantSubdomain(url.hostname, resolvedPublicDomain);
   const safeReturnTo = normalizeAppReturnTo(returnTo) ?? DEFAULT_APP_PATH;
   const isOAuthReturn = safeReturnTo.startsWith("/oauth/authorize?");
   if (isOAuthReturn && tenant !== null && tenant !== username) {
@@ -239,7 +246,7 @@ async function finishWebAuthComplete(
       `Signed in as "@${username}", which does not match account subdomain "${tenant}"`,
     );
   }
-  if (!isOAuthReturn && isPublicDomainHost(url.hostname) && tenant !== username) {
+  if (!isOAuthReturn && isPublicDomainHost(url.hostname, resolvedPublicDomain) && tenant !== username) {
     const handoff = unwrapDoResult(
       await stub.webHandoff(username, {
         mode: "create",
@@ -270,6 +277,7 @@ async function finishWebAuthComplete(
     username,
     hostname: url.hostname,
     isHttps,
+    publicDomain: resolvedPublicDomain,
   });
   return Response.json(
     {
@@ -635,6 +643,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
               resolveAccountStub,
               claimed.username,
               safeReturnTo,
+              c.get("authEnv").MCPFS_PUBLIC_DOMAIN,
             );
           } catch {
             // Desired username was taken or invalid; fall back cleanly to inline username picker.
@@ -662,6 +671,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         resolveAccountStub,
         verified.username,
         safeReturnTo,
+        c.get("authEnv").MCPFS_PUBLIC_DOMAIN,
       );
     }
 
@@ -708,11 +718,14 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
     });
+    const authEnv = c.get("authEnv");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
     appendWebSessionCookies(headers, {
       token: redeemed.token,
       username: parsed.userId,
       hostname: url.hostname,
       isHttps,
+      publicDomain,
     });
     return new Response(null, { status: 302, headers });
   });
@@ -767,12 +780,18 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       }
     }
     const headers = new Headers({ "Cache-Control": "private, no-store" });
-    appendClearWebSessionCookies(headers, { hostname: url.hostname, isHttps });
+    appendClearWebSessionCookies(headers, {
+      hostname: url.hostname,
+      isHttps,
+      publicDomain: resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN),
+    });
     return Response.json({ ok: true }, { headers });
   });
 
   app.post("/api/auth/complete", async (c) => {
     const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
     const resolveAccountStub = c.get("resolveAccountStub");
     const options = c.get("runtimeOptions");
     const body = await readJsonBody(c.req.raw);
@@ -802,6 +821,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
           resolveAccountStub,
           verified.username,
           input.returnTo,
+          publicDomain,
         );
       }
 
@@ -820,7 +840,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       return Response.json({
         status: "authenticated",
         username: verified.username,
-        accountUrl: resolveAccountUrl(url, verified.username),
+        accountUrl: resolveAccountUrl(url, verified.username, publicDomain),
         apiBase: `${url.origin}/api`,
         token: session.token,
         expiresAt: session.expiresAt,
@@ -845,6 +865,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         resolveAccountStub,
         claimed.username,
         input.returnTo,
+        publicDomain,
       );
     }
 
@@ -862,7 +883,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     return Response.json({
       status: "authenticated",
       username: claimed.username,
-      accountUrl: resolveAccountUrl(url, claimed.username),
+      accountUrl: resolveAccountUrl(url, claimed.username, publicDomain),
       apiBase: `${url.origin}/api`,
       token: session.token,
       expiresAt: session.expiresAt,

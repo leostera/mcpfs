@@ -153,6 +153,11 @@ export function parseUsername(raw: unknown): string {
   return raw;
 }
 
+export function resolvePublicDomain(raw?: string | null): string {
+  const cleaned = raw?.trim().replace(/\.+$/, "").toLowerCase();
+  return cleaned && cleaned.length > 0 ? cleaned : DEFAULT_PUBLIC_DOMAIN;
+}
+
 export function isPublicDomainHost(
   hostname: string,
   publicDomain = DEFAULT_PUBLIC_DOMAIN,

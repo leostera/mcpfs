@@ -678,4 +678,34 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
       url: "https://internal.example.com/mcp",
     });
   });
+
+  it("injects mcpfs-public-domain meta tag only when MCPFS_PUBLIC_DOMAIN is configured", async () => {
+    const fakeAssets = {
+      fetch: async () =>
+        new Response("<!doctype html><html><head><title>mcpfs</title></head><body></body></html>", {
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+    };
+    const { resolve } = makeResolver(new Map());
+
+    const singleOriginRes = await handleWorkerRequest(
+      new Request("https://mcpfs.lostera.me.cloudflare.dev/auth/login"),
+      {},
+      resolve,
+      { assets: fakeAssets },
+    );
+    expect(singleOriginRes.status).toBe(200);
+    expect(await singleOriginRes.text()).not.toContain('name="mcpfs-public-domain"');
+
+    const customDomainRes = await handleWorkerRequest(
+      new Request("https://mcpfs.acme.dev/auth/login"),
+      { MCPFS_PUBLIC_DOMAIN: "mcpfs.acme.dev" },
+      resolve,
+      { assets: fakeAssets },
+    );
+    expect(customDomainRes.status).toBe(200);
+    expect(await customDomainRes.text()).toContain(
+      '<meta name="mcpfs-public-domain" content="mcpfs.acme.dev" />',
+    );
+  });
 });

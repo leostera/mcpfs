@@ -149,7 +149,7 @@ import {
   mintRepoToken,
   pushProjectionToArtifacts,
 } from "./artifacts-sync.js";
-import { timingSafeEqualHex } from "./email-auth.js";
+import { resolvePublicDomain, timingSafeEqualHex } from "./email-auth.js";
 import {
   McpAuthRequiredError,
   McpCloudflareAccessError,
@@ -594,7 +594,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           insertWebHandoffRow(this.ctx.storage.sql, tokenHash, now, expiresAtMs);
         });
         return {
-          webLoginUrl: buildWebHandoffUrl(action.selfOrigin, action.hostname, userId, handoffToken),
+          webLoginUrl: buildWebHandoffUrl(
+            action.selfOrigin,
+            action.hostname,
+            userId,
+            handoffToken,
+            resolvePublicDomain(this.env.MCPFS_PUBLIC_DOMAIN),
+          ),
           expiresAt: new Date(expiresAtMs).toISOString(),
         };
       });

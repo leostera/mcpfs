@@ -106,13 +106,14 @@ export function buildAccountHintCookie(
   hostname: string,
   isHttps: boolean,
   maxAgeSeconds = WEB_SESSION_TTL_SECONDS,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): string | null {
-  if (!isPublicDomainHost(hostname)) return null;
+  if (!isPublicDomainHost(hostname, publicDomain)) return null;
   const safeUser = parseAccountHintCookie(username);
   if (!safeUser) return null;
   const parts = [
     `${ACCOUNT_HINT_COOKIE_NAME}=${safeUser}`,
-    `Domain=.${DEFAULT_PUBLIC_DOMAIN}`,
+    `Domain=.${publicDomain}`,
     "Path=/",
     `Max-Age=${Math.max(0, Math.trunc(maxAgeSeconds))}`,
     "SameSite=Lax",
@@ -124,11 +125,15 @@ export function buildAccountHintCookie(
   return parts.join("; ");
 }
 
-export function clearAccountHintCookie(hostname: string, isHttps: boolean): string | null {
-  if (!isPublicDomainHost(hostname)) return null;
+export function clearAccountHintCookie(
+  hostname: string,
+  isHttps: boolean,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
+): string | null {
+  if (!isPublicDomainHost(hostname, publicDomain)) return null;
   const parts = [
     `${ACCOUNT_HINT_COOKIE_NAME}=`,
-    `Domain=.${DEFAULT_PUBLIC_DOMAIN}`,
+    `Domain=.${publicDomain}`,
     "Path=/",
     "Max-Age=0",
     "SameSite=Lax",
@@ -148,6 +153,7 @@ export function appendWebSessionCookies(
     readonly hostname: string;
     readonly isHttps: boolean;
     readonly maxAgeSeconds?: number;
+    readonly publicDomain?: string;
   },
 ): void {
   headers.append("Set-Cookie", buildSessionCookie(params.token, params.isHttps, params.maxAgeSeconds));
@@ -156,6 +162,7 @@ export function appendWebSessionCookies(
     params.hostname,
     params.isHttps,
     params.maxAgeSeconds,
+    params.publicDomain,
   );
   if (hint) {
     headers.append("Set-Cookie", hint);
@@ -180,10 +187,11 @@ export function appendClearWebSessionCookies(
   params: {
     readonly hostname: string;
     readonly isHttps: boolean;
+    readonly publicDomain?: string;
   },
 ): void {
   headers.append("Set-Cookie", clearSessionCookie(params.isHttps));
-  const clearHint = clearAccountHintCookie(params.hostname, params.isHttps);
+  const clearHint = clearAccountHintCookie(params.hostname, params.isHttps, params.publicDomain);
   if (clearHint) {
     headers.append("Set-Cookie", clearHint);
   }
@@ -207,10 +215,16 @@ export function assertCookieCsrf(request: Request, url: URL): void {
   throw new HttpError(403, "Missing CSRF header (X-Requested-With: mcpfs-web or matching Origin)");
 }
 
-export function resolveAccountWebOrigin(origin: string, hostname: string, userId: string): string {
+export function resolveAccountWebOrigin(
+  origin: string,
+  hostname: string,
+  userId: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
+): string {
   const host = hostname.toLowerCase();
-  if (host === DEFAULT_PUBLIC_DOMAIN || host.endsWith(`.${DEFAULT_PUBLIC_DOMAIN}`)) {
-    return `https://${userId}.${DEFAULT_PUBLIC_DOMAIN}`;
+  const domain = publicDomain.toLowerCase();
+  if (host === domain || host.endsWith(`.${domain}`)) {
+    return `https://${userId}.${domain}`;
   }
   return origin;
 }
@@ -220,8 +234,9 @@ export function buildWebHandoffUrl(
   hostname: string,
   userId: string,
   handoffToken: string,
+  publicDomain = DEFAULT_PUBLIC_DOMAIN,
 ): string {
-  const base = resolveAccountWebOrigin(origin, hostname, userId);
+  const base = resolveAccountWebOrigin(origin, hostname, userId, publicDomain);
   return `${base}/auth/session?t=${encodeURIComponent(handoffToken)}`;
 }
 
