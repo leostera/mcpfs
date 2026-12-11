@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 /**
@@ -20,6 +20,9 @@ export default defineConfig(({ mode }) => {
       workersDev: false,
       previewUrls: false,
       domains: local ? [] : ["admin.mcpfs.xyz"],
+      triggers: local
+        ? []
+        : [triggers.fetch({ pattern: "admin.mcpfs.xyz/*", zone: "mcpfs.xyz" })],
       env: {
         ADMIN: bindings.durableObject({ worker: "mcpfs-admin", exportName: "Admin" }),
         SIGNUP_GATE: bindings.durableObject({ worker: "mcpfs", exportName: "SignupGate" }),
