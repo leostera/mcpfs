@@ -248,7 +248,7 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
             return { ok: true, value: { deleted: true } };
           },
         }),
-        resolveSignupGateStub: () => ({
+        resolveWaitlistStub: () => ({
           evaluateSignup: vi.fn(),
           getStats: vi.fn(),
           listLeads: vi.fn(),

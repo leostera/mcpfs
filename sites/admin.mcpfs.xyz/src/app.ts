@@ -17,13 +17,14 @@ import type {
   AdminSessionInfo,
   AdminStub,
   AdminWorkerEnv,
-  SignupGateStub,
-  SignupLeadStatus,
+  DoResult,
+  WaitlistLeadStatus,
+  WaitlistStats,
+  WaitlistStub,
 } from "./types.ts";
 
 const DEFAULT_FROM_EMAIL = "login@mcpfs.xyz";
 const ADMIN_DO_SINGLETON = "global";
-const SIGNUP_GATE_SINGLETON = "global";
 
 const AuthRequestSchema = z.object({
   email: z.string().trim().min(3).max(254),
@@ -51,10 +52,6 @@ function getAdminStub(env: AdminWorkerEnv): AdminStub {
   return env.ADMIN.get(env.ADMIN.idFromName(ADMIN_DO_SINGLETON));
 }
 
-function getSignupGateStub(env: AdminWorkerEnv): SignupGateStub {
-  return env.SIGNUP_GATE.get(env.SIGNUP_GATE.idFromName(SIGNUP_GATE_SINGLETON));
-}
-
 function isSecureRequest(req: Request): boolean {
   try {
     return new URL(req.url).protocol === "https:";
@@ -63,7 +60,7 @@ function isSecureRequest(req: Request): boolean {
   }
 }
 
-function parseLeadStatus(raw: string | undefined): SignupLeadStatus | undefined {
+function parseLeadStatus(raw: string | undefined): WaitlistLeadStatus | undefined {
   if (raw === "admitted" || raw === "waitlisted") {
     return raw;
   }
@@ -122,8 +119,16 @@ async function parseBody<T>(req: Request, schema: z.ZodType<T>): Promise<T | nul
   }
 }
 
-export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
+export interface CreateAdminAppOptions {
+  readonly resolveWaitlist?: (env: AdminWorkerEnv) => WaitlistStub | null;
+}
+
+export function createAdminApp(
+  options?: CreateAdminAppOptions,
+): Hono<{ Bindings: AdminWorkerEnv }> {
   const app = new Hono<{ Bindings: AdminWorkerEnv }>();
+  const resolveWaitlist = (env: AdminWorkerEnv): WaitlistStub | null =>
+    options?.resolveWaitlist ? options.resolveWaitlist(env) : (env.WAITLIST_OVERRIDE ?? null);
 
   app.use("*", async (c, next) => {
     await next();
@@ -256,16 +261,21 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
     const window = parseTimeWindow(c.req.query("window"));
     const forceRefresh = c.req.query("refresh") === "1";
     const admin = getAdminStub(c.env);
-    const gate = getSignupGateStub(c.env);
+    const waitlist = resolveWaitlist(c.env);
+    const missingWaitlist: DoResult<WaitlistStats> = {
+      ok: false,
+      status: 503,
+      error: "KeystoneDB Waitlist is not bound",
+    };
 
-    const [analytics, gateRes] = await Promise.all([
+    const [analytics, waitlistRes] = await Promise.all([
       admin.getDashboard(window, { forceRefresh }),
-      gate.getStats(),
+      waitlist ? waitlist.getStats() : Promise.resolve(missingWaitlist),
     ]);
     return c.json({
       analytics,
-      signupGate: gateRes.ok ? gateRes.value : null,
-      signupGateError: gateRes.ok ? null : gateRes.error,
+      waitlist: waitlistRes.ok ? waitlistRes.value : null,
+      waitlistError: waitlistRes.ok ? null : waitlistRes.error,
     });
   });
 
@@ -275,8 +285,11 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
     const limit = Number.isFinite(rawLimit)
       ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
       : 100;
-    const gate = getSignupGateStub(c.env);
-    const res = await gate.listLeads({ ...(status ? { status } : {}), limit });
+    const waitlist = resolveWaitlist(c.env);
+    if (!waitlist) {
+      return c.json({ error: "KeystoneDB Waitlist is not bound" }, 503);
+    }
+    const res = await waitlist.listLeads({ ...(status ? { status } : {}), limit });
     if (!res.ok) {
       return c.json({ error: res.error }, 500);
     }
@@ -288,8 +301,11 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
     if (!body) {
       return c.json({ error: "Provide a non-empty emails array" }, 400);
     }
-    const gate = getSignupGateStub(c.env);
-    const res = await gate.admitEmails(body.emails);
+    const waitlist = resolveWaitlist(c.env);
+    if (!waitlist) {
+      return c.json({ error: "KeystoneDB Waitlist is not bound" }, 503);
+    }
+    const res = await waitlist.admitEmails(body.emails);
     if (!res.ok) {
       return c.json({ error: res.error }, 400);
     }
@@ -298,8 +314,11 @@ export function createAdminApp(): Hono<{ Bindings: AdminWorkerEnv }> {
 
   app.delete("/api/leads/:email", async (c) => {
     const email = decodeURIComponent(c.req.param("email"));
-    const gate = getSignupGateStub(c.env);
-    const res = await gate.deleteLead(email);
+    const waitlist = resolveWaitlist(c.env);
+    if (!waitlist) {
+      return c.json({ error: "KeystoneDB Waitlist is not bound" }, 503);
+    }
+    const res = await waitlist.deleteLead(email);
     if (!res.ok) {
       return c.json({ error: res.error }, 400);
     }

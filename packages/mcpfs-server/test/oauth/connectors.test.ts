@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({
   DurableObject: class DurableObject {},
   RpcTarget: class RpcTarget {},
+  WorkerEntrypoint: class WorkerEntrypoint {},
 }));
 
 import { executeConnectorRpc } from "../../src/account/connector-rpc";

@@ -729,8 +729,8 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
           unwrapDoResult(await identityStub.deleteIdentity());
         }
       }
-      if (options?.resolveSignupGateStub) {
-        await options.resolveSignupGateStub().deleteLead(emailToClean).catch(() => undefined);
+      if (options?.resolveWaitlistStub) {
+        await options.resolveWaitlistStub().deleteLead(emailToClean).catch(() => undefined);
       }
     }
     trackEvent(options?.analytics, {

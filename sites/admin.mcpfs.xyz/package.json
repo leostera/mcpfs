@@ -15,7 +15,9 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@mcpfs/worker": "workspace:*",
     "hono": "^5.0.0",
+    "keystonedb": "0.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

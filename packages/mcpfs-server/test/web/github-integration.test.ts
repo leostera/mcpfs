@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
-  DurableObject: class {},
-  RpcTarget: class {},
+  DurableObject: class DurableObject {},
+  RpcTarget: class RpcTarget {},
+  WorkerEntrypoint: class WorkerEntrypoint {},
 }));
 
 import { extractTreeInsights, parseGitHubRepoSpec } from "../../src/account/git/github.js";

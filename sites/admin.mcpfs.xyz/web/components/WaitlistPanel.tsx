@@ -1,17 +1,22 @@
 import { useState } from "react";
-import type { SignupLeadRecord, SignupLeadStatus } from "../../shared/types.ts";
+import type {
+  WaitlistKeystoneMetrics,
+  WaitlistLeadRecord,
+  WaitlistLeadStatus,
+} from "../../shared/types.ts";
 import { admitLeads, deleteLead } from "../api.ts";
 
 interface WaitlistPanelProps {
-  readonly leads: readonly SignupLeadRecord[];
-  readonly statusFilter: SignupLeadStatus | "all";
-  readonly onChangeFilter: (next: SignupLeadStatus | "all") => void;
+  readonly leads: readonly WaitlistLeadRecord[];
+  readonly statusFilter: WaitlistLeadStatus | "all";
+  readonly onChangeFilter: (next: WaitlistLeadStatus | "all") => void;
   readonly onMutated: () => Promise<void>;
+  readonly keystone?: WaitlistKeystoneMetrics;
   readonly error: string | null;
 }
 
 const FILTER_OPTIONS: ReadonlyArray<{
-  readonly value: SignupLeadStatus | "all";
+  readonly value: WaitlistLeadStatus | "all";
   readonly label: string;
 }> = [
   { value: "all", label: "All" },
@@ -28,6 +33,7 @@ export function WaitlistPanel({
   statusFilter,
   onChangeFilter,
   onMutated,
+  keystone,
   error,
 }: WaitlistPanelProps) {
   const [busyEmail, setBusyEmail] = useState<string | null>(null);
@@ -64,7 +70,7 @@ export function WaitlistPanel({
     <section className="panel">
       <div className="panel-hd">
         <div className="panel-hd-left">
-          <span className="panel-title">Signup gate &amp; waitlist</span>
+          <span className="panel-title">Waitlist</span>
           <div className="lead-tabs" role="tablist">
             {FILTER_OPTIONS.map((opt) => (
               <button
@@ -78,7 +84,12 @@ export function WaitlistPanel({
             ))}
           </div>
         </div>
-        <span className="panel-meta">{leads.length} shown</span>
+        <span className="panel-meta">
+          {keystone
+            ? `KeystoneDB · ${keystone.shardCount} ${keystone.shardCount === 1 ? "shard" : "shards"} · ${keystone.totalRows} keys · `
+            : ""}
+          {leads.length} shown
+        </span>
       </div>
       {(error || actionError) && (
         <div className="panel-body">

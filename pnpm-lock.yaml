@@ -16,13 +16,16 @@ importers:
     dependencies:
       durability:
         specifier: ^5.6.1
-        version: 5.6.1(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
+        version: 5.6.1(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
       hono:
         specifier: ^5.0.0
         version: 5.0.0
       isomorphic-git:
         specifier: ^1.30.1
         version: 1.45.3
+      keystonedb:
+        specifier: 0.1.0
+        version: 0.1.0(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -81,9 +84,15 @@ importers:
 
   sites/admin.mcpfs.xyz:
     dependencies:
+      '@mcpfs/worker':
+        specifier: workspace:*
+        version: link:../../packages/mcpfs-server
       hono:
         specifier: ^5.0.0
         version: 5.0.0
+      keystonedb:
+        specifier: 0.1.0
+        version: 0.1.0(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -677,6 +686,20 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.9':
     resolution: {integrity: sha512-3Belt6tdc8bPgAtbcmdtNJlirVoTmEb5e2gC94PnkwEW9jI6CAHUeoG85tjWP5WquqfavoMtMwiG4P926ZKKuQ==}
+
+  '@keystonedb/client@0.1.0':
+    resolution: {integrity: sha512-ewF877d4jvrGzxPuCHQVsUizyriWgdbvW/olWQXbN3alaTWUTy3M9u4PH2SYom+/Xhxfk91L6+pSxQujNFWZ6w==}
+
+  '@keystonedb/server@0.1.0':
+    resolution: {integrity: sha512-nNiPjPOsZl8QzBPyBPoZHS9M+xKmZ8I3jyg9/nhBpgf7odjEcMNOImYsVUJ1Fh8uyFmhaLakRcQQPm6o0qtIAQ==}
+    peerDependencies:
+      '@cloudflare/workers-types': '>=4.0.0'
+    peerDependenciesMeta:
+      '@cloudflare/workers-types':
+        optional: true
+
+  '@keystonedb/shared@0.1.0':
+    resolution: {integrity: sha512-xPU/4fusG9KT54KsBsvkGK/QAnt5Ksv9UOq06WLNmrE+gBBeQTL/c8RVnt5oKKhpyjzizpJ4mTNlBCr3vovAsg==}
 
   '@monaco-editor/loader@1.7.0':
     resolution: {integrity: sha512-gIwR1HrJrrx+vfyOhYmCZ0/JcWqG5kbfG7+d3f/C1LXk2EvzAbHSg3MQ5lO2sMlo9izoAZ04shohfKLVT6crVA==}
@@ -1646,6 +1669,14 @@ packages:
     engines: {node: '>=6'}
     hasBin: true
 
+  keystonedb@0.1.0:
+    resolution: {integrity: sha512-TH/lSVTkzhA/NN6++iKPaQqZs9PVLaljXl7YIYIdhEvEcbScz/rozdCFgYvO0OfJJxYiVlGIyQfmEo3Jznbysw==}
+    peerDependencies:
+      '@cloudflare/workers-types': '>=4.0.0'
+    peerDependenciesMeta:
+      '@cloudflare/workers-types':
+        optional: true
+
   kleur@4.1.5:
     resolution: {integrity: sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ==}
     engines: {node: '>=6'}
@@ -2416,13 +2447,14 @@ snapshots:
 
   '@durability/storage@0.1.1': {}
 
-  '@durability/transforms@0.7.1(better-result@2.10.0)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))':
+  '@durability/transforms@0.7.1(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))':
     dependencies:
       '@babel/parser': 7.29.17
       '@standard-schema/spec': 1.1.0
       better-result: 2.10.0
       magic-string: 0.30.21
     optionalDependencies:
+      '@cloudflare/workers-types': 5.20261207.1
       vite: 7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)
 
   '@emnapi/runtime@1.11.3':
@@ -2637,6 +2669,25 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
+
+  '@keystonedb/client@0.1.0':
+    dependencies:
+      '@keystonedb/shared': 0.1.0
+
+  '@keystonedb/server@0.1.0(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))':
+    dependencies:
+      '@keystonedb/client': 0.1.0
+      '@keystonedb/shared': 0.1.0
+      durability: 5.6.1(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
+    optionalDependencies:
+      '@cloudflare/workers-types': 5.20261207.1
+    transitivePeerDependencies:
+      - better-result
+      - typescript
+      - vite
+      - wrangler
+
+  '@keystonedb/shared@0.1.0': {}
 
   '@monaco-editor/loader@1.7.0':
     dependencies:
@@ -3216,12 +3267,14 @@ snapshots:
       es-errors: 1.3.0
       gopd: 1.2.0
 
-  durability@5.6.1(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)):
+  durability@5.6.1(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)):
     dependencies:
       '@durability/storage': 0.1.1
-      '@durability/transforms': 0.7.1(better-result@2.10.0)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
+      '@durability/transforms': 0.7.1(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
       '@standard-schema/spec': 1.1.0
       valibot: 1.6.0(typescript@5.9.3)
+    optionalDependencies:
+      '@cloudflare/workers-types': 5.20261207.1
     transitivePeerDependencies:
       - better-result
       - typescript
@@ -3368,6 +3421,19 @@ snapshots:
   jsesc@3.1.0: {}
 
   json5@2.2.3: {}
+
+  keystonedb@0.1.0(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0)):
+    dependencies:
+      '@keystonedb/client': 0.1.0
+      '@keystonedb/server': 0.1.0(@cloudflare/workers-types@5.20261207.1)(better-result@2.10.0)(typescript@5.9.3)(vite@7.3.8(@types/node@26.6.11)(lightningcss@1.33.0))
+      '@keystonedb/shared': 0.1.0
+    optionalDependencies:
+      '@cloudflare/workers-types': 5.20261207.1
+    transitivePeerDependencies:
+      - better-result
+      - typescript
+      - vite
+      - wrangler
 
   kleur@4.1.5: {}
 

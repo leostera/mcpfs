@@ -1,22 +1,17 @@
-import { DatabaseSync } from "node:sqlite";
 import { vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({
   DurableObject: class {},
   WorkerEntrypoint: class {},
   RpcTarget: class {},
 }));
+import { encodeTuple, type JsonValue, type TupleKey } from "keystonedb/shared";
 import { describe, expect, it } from "vitest";
 import {
-  admitEmailsInSql,
-  deleteLeadInSql,
-  evaluateSignupInSql,
-  listSignupLeadsInSql,
-  readSignupGateStats,
+  createKeystoneWaitlist,
   resolveSignupPolicyLimits,
   type FlagshipEvaluator,
-  type SignupGateSqlLike,
-  type SignupGateStub,
-} from "../../src/account/identity/signup-gate.js";
+  type KeystoneTableLike,
+} from "../../src/account/identity/waitlist.js";
 import type { IdentityStub } from "../../src/account/identity/sharded-auth.js";
 import type { AccountOwnerProfile } from "../../src/account/identity/ownership.js";
 import { generateClaimToken, type AuthEmailMessage } from "../../src/email-auth.js";
@@ -25,41 +20,56 @@ import type { AnalyticsDataPoint, AnalyticsDatasetLike } from "../../src/account
 import type { AccountStub } from "../../src/routes/context.js";
 import { generateDeviceToken } from "../../src/secrets.js";
 
-function createInMemorySql(): SignupGateSqlLike {
-  const db = new DatabaseSync(":memory:");
-  return {
-    exec(query: string, ...bindings: unknown[]) {
-      const stmt = db.prepare(query);
-      const args = bindings.map((v) =>
-        v === undefined ? null : typeof v === "string" || typeof v === "number" || v === null ? v : String(v),
-      );
-      if (/^\s*SELECT\b/i.test(query)) {
-        const rows = stmt.all(...args);
-        const out: Array<Record<string, unknown>> = [];
-        for (const row of rows) {
-          if (typeof row === "object" && row !== null) {
-            const copy: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(row)) {
-              copy[k] = v;
-            }
-            out.push(copy);
-          }
-        }
-        return { toArray: () => out };
-      }
-      stmt.run(...args);
-      return { toArray: () => [] };
-    },
-  };
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function makeSignupGateStub(sql: SignupGateSqlLike): SignupGateStub {
+function createInMemoryKeystoneTable(): KeystoneTableLike {
+  const rows = new Map<string, { readonly key: TupleKey; readonly value: JsonValue }>();
+
+  const matchingPrefix = (prefix: TupleKey) => {
+    const prefixHex = toHex(encodeTuple(prefix));
+    return Array.from(rows.entries())
+      .filter(([hex]) => hex.startsWith(prefixHex))
+      .sort(([a], [b]) => a.localeCompare(b));
+  };
+
   return {
-    evaluateSignup: async (input) => ({ ok: true, value: evaluateSignupInSql(sql, input) }),
-    getStats: async (nowMs) => ({ ok: true, value: readSignupGateStats(sql, nowMs) }),
-    listLeads: async (opts) => ({ ok: true, value: listSignupLeadsInSql(sql, opts) }),
-    admitEmails: async (emails) => ({ ok: true, value: { admitted: admitEmailsInSql(sql, emails) } }),
-    deleteLead: async (email) => ({ ok: true, value: { deleted: deleteLeadInSql(sql, email) } }),
+    async get(key) {
+      const hex = toHex(encodeTuple(key));
+      const hit = rows.get(hex);
+      return hit ? { found: true, value: hit.value } : { found: false };
+    },
+    async put(key, value) {
+      const hex = toHex(encodeTuple(key));
+      rows.set(hex, { key, value });
+      return { ok: true };
+    },
+    async rm(key) {
+      const hex = toHex(encodeTuple(key));
+      rows.delete(hex);
+      return { ok: true };
+    },
+    async count(prefix) {
+      return { count: matchingPrefix(prefix).length };
+    },
+    async scan(prefix, options) {
+      const matched = matchingPrefix(prefix);
+      if (options?.direction === "desc") {
+        matched.reverse();
+      }
+      const limit = options?.limit ?? 100;
+      const sliced = matched.slice(0, limit).map(([, entry]) => entry);
+      return { entries: sliced, cursor: null };
+    },
+    async stats() {
+      return {
+        routeCount: 1,
+        totalRows: rows.size,
+        totalLiveBytes: JSON.stringify(Array.from(rows.values())).length,
+        totalRps: 0,
+      };
+    },
   };
 }
 
@@ -215,10 +225,10 @@ function makeAccountStubForOwnership(
   };
 }
 
-describe("SignupGate DO, Flagship caps, Claim-Username flow, and GDPR Analytics", () => {
-  it("enforces total & hourly Flagship caps, records every email, dedupes waitlist mail, lets returning users bypass, and supports GDPR deletion", async () => {
-    const sql = createInMemorySql();
-    const gate = makeSignupGateStub(sql);
+describe("KeystoneDB Waitlist, Flagship caps, Claim-Username flow, and GDPR Analytics", () => {
+  it("enforces total & hourly Flagship caps, records every email in KeystoneDB, dedupes waitlist mail, lets returning users bypass, and supports GDPR deletion", async () => {
+    const table = createInMemoryKeystoneTable();
+    const waitlist = createKeystoneWaitlist(table);
     const { linked, resolveIdentityStub } = makeFakeIdentityRegistry();
     const owners = new Map<string, AccountOwnerProfile>();
     linked.set("returning@example.com", "alice");
@@ -255,7 +265,7 @@ describe("SignupGate DO, Flagship caps, Claim-Username flow, and GDPR Analytics"
         (u) => makeAccountStubForOwnership(owners, u),
         {
           resolveIdentityStub,
-          resolveSignupGateStub: () => gate,
+          resolveWaitlistStub: () => waitlist,
           flags,
           analytics,
           emailSender: { send: async (m) => { sentEmails.push(m); } },
@@ -361,7 +371,7 @@ describe("SignupGate DO, Flagship caps, Claim-Username flow, and GDPR Analytics"
     );
     expect(r3Promoted.status).toBe(200);
 
-    // GDPR erasure deletes email completely
+    // GDPR erasure deletes email completely across all KeystoneDB tuple prefixes
     const delRes = await handle(
       new Request("https://mcpfs.xyz/api/admin/signups/third%40example.com", {
         method: "DELETE",
@@ -369,7 +379,11 @@ describe("SignupGate DO, Flagship caps, Claim-Username flow, and GDPR Analytics"
       }),
     );
     expect(delRes.status).toBe(200);
-    expect(listSignupLeadsInSql(sql).some((l) => l.email === "third@example.com")).toBe(false);
+    const remaining = await waitlist.listLeads();
+    expect(remaining.ok).toBe(true);
+    if (remaining.ok) {
+      expect(remaining.value.some((l) => l.email === "third@example.com")).toBe(false);
+    }
 
     // 6. Verify ZERO PII leaked into Analytics Engine data points
     const serializedAnalytics = JSON.stringify(dataPoints);
@@ -383,14 +397,17 @@ describe("SignupGate DO, Flagship caps, Claim-Username flow, and GDPR Analytics"
     hourlyCap = 1;
     const h1 = Date.UTC(2026, 11, 10, 15, 10, 0);
     const h2 = Date.UTC(2026, 11, 10, 16, 10, 0);
-    const sqlHourly = createInMemorySql();
+    const hourlyWaitlist = createKeystoneWaitlist(createInMemoryKeystoneTable());
     const limits = await resolveSignupPolicyLimits({
       getBooleanValue: async () => true,
       getNumberValue: async (k) => (k === "signup-hourly-cap" ? 1 : 1000),
     });
-    expect(evaluateSignupInSql(sqlHourly, { email: "a@x.dev", source: "web", limits, nowMs: h1 }).admitted).toBe(true);
-    expect(evaluateSignupInSql(sqlHourly, { email: "b@x.dev", source: "web", limits, nowMs: h1 }).admitted).toBe(false);
-    expect(evaluateSignupInSql(sqlHourly, { email: "b@x.dev", source: "web", limits, nowMs: h2 }).admitted).toBe(true);
+    const evalA = await hourlyWaitlist.evaluateSignup({ email: "a@x.dev", source: "web", limits, nowMs: h1 });
+    const evalB1 = await hourlyWaitlist.evaluateSignup({ email: "b@x.dev", source: "web", limits, nowMs: h1 });
+    const evalB2 = await hourlyWaitlist.evaluateSignup({ email: "b@x.dev", source: "web", limits, nowMs: h2 });
+    expect(evalA.ok && evalA.value.admitted).toBe(true);
+    expect(evalB1.ok && evalB1.value.admitted).toBe(false);
+    expect(evalB2.ok && evalB2.value.admitted).toBe(true);
   });
 
   it("checks username availability with CORS, auto-claims username on /auth/click, and records GDPR-safe tool_call analytics without args or outputs", async () => {

@@ -6,7 +6,7 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
  *
  * Binds its own SQLite Admin Durable Object (auth sessions, analytics cache, saved SQL),
  * Analytics SQL binding (zero-token SQL queries over events.analyticsEngine.mcpfs_events),
- * and a cross-Worker binding to mcpfs's SignupGate Durable Object for live waitlist control.
+ * and cross-Worker KeystoneDB bindings to mcpfs's waitlist table for live waitlist control.
  */
 export default defineConfig(({ mode }) => {
   const local = mode === "development" || mode === "test";
@@ -31,7 +31,11 @@ export default defineConfig(({ mode }) => {
       env: {
         ASSETS: bindings.assets(),
         ADMIN: bindings.durableObject({ worker: "mcpfs-admin", exportName: "Admin" }),
-        SIGNUP_GATE: bindings.durableObject({ worker: "mcpfs", exportName: "SignupGate" }),
+        KEYSTONE_SHARD: bindings.durableObject({ worker: "mcpfs", exportName: "KeystoneShardDO" }),
+        KEYSTONE_ROUTER: bindings.durableObject({
+          worker: "mcpfs",
+          exportName: "KeystoneRouterDO",
+        }),
         ANALYTICS_SQL: bindings.analyticsSql(),
         EMAIL: bindings.sendEmail(),
       },

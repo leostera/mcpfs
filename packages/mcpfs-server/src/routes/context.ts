@@ -11,7 +11,7 @@ import {
   type IdentityStub,
   type ShardedAuthDeps,
 } from "../account/identity/sharded-auth.js";
-import type { FlagshipEvaluator, SignupGateStub } from "../account/identity/signup-gate.js";
+import type { FlagshipEvaluator, WaitlistStub } from "../account/identity/waitlist.js";
 import type { AnalyticsDatasetLike } from "../account/identity/analytics.js";
 import type { RegisteredOAuthClient } from "../account/mcp-oauth-as.js";
 import {
@@ -95,7 +95,7 @@ export interface DirectoryStub {
 export type AccountStubResolver = (userId: string) => AccountStub;
 export type DirectoryStubResolver = () => DirectoryStub;
 export type IdentityStubResolver = (normalizedEmail: string) => IdentityStub;
-export type SignupGateStubResolver = () => SignupGateStub;
+export type WaitlistStubResolver = () => WaitlistStub;
 
 export interface AssetsFetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -104,7 +104,7 @@ export interface AssetsFetcher {
 export interface WorkerRuntimeOptions {
   readonly resolveIdentityStub?: IdentityStubResolver;
   readonly resolveDirectoryStub?: DirectoryStubResolver;
-  readonly resolveSignupGateStub?: SignupGateStubResolver;
+  readonly resolveWaitlistStub?: WaitlistStubResolver;
   readonly flags?: FlagshipEvaluator;
   readonly analytics?: AnalyticsDatasetLike;
   readonly masterKey?: string;

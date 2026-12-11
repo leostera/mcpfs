@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
-  DurableObject: class {},
-  RpcTarget: class {},
+  DurableObject: class DurableObject {},
+  RpcTarget: class RpcTarget {},
+  WorkerEntrypoint: class WorkerEntrypoint {},
 }));
 
 import {

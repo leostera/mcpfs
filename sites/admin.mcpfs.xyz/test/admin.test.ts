@@ -24,8 +24,8 @@ import type {
   AdminStub,
   AdminWorkerEnv,
   NamedNamespace,
-  SignupGateStub,
-  SignupLeadRecord,
+  WaitlistLeadRecord,
+  WaitlistStub,
 } from "../src/types.ts";
 
 function toSqliteBindings(values: readonly unknown[]): Array<string | number | boolean | null> {
@@ -90,7 +90,7 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
     readonly subject: string;
     readonly text: string;
   }>;
-  readonly leads: SignupLeadRecord[];
+  readonly leads: WaitlistLeadRecord[];
 } {
   const sql = makeTestSql();
   ensureAdminSchema(sql);
@@ -100,7 +100,7 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
     readonly subject: string;
     readonly text: string;
   }> = [];
-  const leads: SignupLeadRecord[] = [
+  const leads: WaitlistLeadRecord[] = [
     {
       email: "alice@example.com",
       status: "waitlisted",
@@ -148,7 +148,7 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
     deleteSavedQuery: async (id) => deleteSavedQueryInSql(sql, id),
   };
 
-  const gateStub: SignupGateStub = {
+  const waitlistStub: WaitlistStub = {
     getStats: async () => ({
       ok: true,
       value: {
@@ -156,6 +156,7 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
         totalWaitlisted: leads.filter((l) => l.status === "waitlisted").length,
         currentHourAdmitted: 2,
         currentHourBucket: "2026-12-11T04",
+        keystone: { shardCount: 1, totalRows: 3, totalLiveBytes: 256, totalRps: 0 },
       },
     }),
     listLeads: async (filter) => ({
@@ -186,7 +187,7 @@ function makeTestEnv(opts?: { readonly apiToken?: string; readonly adminEmails?:
 
   const env: AdminWorkerEnv = {
     ADMIN: makeNamespace(adminStub),
-    SIGNUP_GATE: makeNamespace(gateStub),
+    WAITLIST_OVERRIDE: waitlistStub,
     EMAIL: {
       async send(msg) {
         sentEmails.push({ to: msg.to, subject: msg.subject, text: msg.text });
@@ -389,7 +390,7 @@ describe("Admin Worker HTTP routes", () => {
       typeof overviewRaw === "object" && overviewRaw !== null
         ? Object.fromEntries(Object.entries(overviewRaw))
         : {};
-    expect(overviewObj.signupGate).toMatchObject({ totalWaitlisted: 1 });
+    expect(overviewObj.waitlist).toMatchObject({ totalWaitlisted: 1 });
     expect(overviewObj.analytics).toMatchObject({ window: "7d" });
 
     // CSRF guard rejects cross-origin mutation

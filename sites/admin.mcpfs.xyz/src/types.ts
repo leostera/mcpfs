@@ -1,35 +1,38 @@
+import type { KeystoneRouterDO, KeystoneShardDO } from "keystonedb/server";
 import type {
   AnalyticsDashboard,
   AnalyticsRow,
   SavedQuery,
-  SignupGateStats,
-  SignupLeadRecord,
-  SignupLeadStatus,
   SqlQueryResult,
   TimeWindow,
+  WaitlistKeystoneMetrics,
+  WaitlistLeadRecord,
+  WaitlistLeadStatus,
+  WaitlistStats,
 } from "../shared/types.ts";
 
 export type {
   AnalyticsDashboard,
   AnalyticsRow,
   SavedQuery,
-  SignupGateStats,
-  SignupLeadRecord,
-  SignupLeadStatus,
   SqlQueryResult,
   TimeWindow,
+  WaitlistKeystoneMetrics,
+  WaitlistLeadRecord,
+  WaitlistLeadStatus,
+  WaitlistStats,
 };
 
 export type DoResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly status: number; readonly error: string };
 
-export interface SignupGateStub {
-  getStats(nowMs?: number): Promise<DoResult<SignupGateStats>>;
+export interface WaitlistStub {
+  getStats(nowMs?: number): Promise<DoResult<WaitlistStats>>;
   listLeads(opts?: {
-    readonly status?: SignupLeadStatus;
+    readonly status?: WaitlistLeadStatus;
     readonly limit?: number;
-  }): Promise<DoResult<readonly SignupLeadRecord[]>>;
+  }): Promise<DoResult<readonly WaitlistLeadRecord[]>>;
   admitEmails(emails: readonly string[]): Promise<DoResult<{ readonly admitted: number }>>;
   deleteLead(email: string): Promise<DoResult<{ readonly deleted: boolean }>>;
 }
@@ -98,7 +101,9 @@ export interface SendEmailBinding {
 export interface AdminWorkerEnv {
   readonly ASSETS?: Fetcher;
   readonly ADMIN: NamedNamespace<AdminStub>;
-  readonly SIGNUP_GATE: NamedNamespace<SignupGateStub>;
+  readonly KEYSTONE_SHARD?: DurableObjectNamespace<KeystoneShardDO>;
+  readonly KEYSTONE_ROUTER?: DurableObjectNamespace<KeystoneRouterDO>;
+  readonly WAITLIST_OVERRIDE?: WaitlistStub;
   readonly ANALYTICS_SQL?: AnalyticsSqlBindingLike;
   readonly EMAIL?: SendEmailBinding;
   readonly ADMIN_EMAILS?: string;

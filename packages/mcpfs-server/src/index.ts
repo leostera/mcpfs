@@ -1,4 +1,11 @@
 import { Hono } from "hono";
+import {
+  Keystone,
+  KeystoneRouterDO,
+  KeystoneShardDO,
+  KeystoneTable,
+  type KeystoneServiceEnv,
+} from "keystonedb/server";
 import { Account } from "./account-do.js";
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "./auth.js";
 import {
@@ -9,12 +16,12 @@ import {
 } from "./codemode-runner.js";
 import { Identity } from "./account/identity/identity-do.js";
 import { identityKeyForEmail } from "./account/identity/sharded-auth.js";
-import { SignupGate } from "./account/identity/signup-gate-do.js";
 import {
-  SIGNUP_GATE_KEY,
+  WAITLIST_TABLE,
+  createKeystoneWaitlist,
   type FlagshipEvaluator,
-  type SignupGateStub,
-} from "./account/identity/signup-gate.js";
+  type WaitlistStub,
+} from "./account/identity/waitlist.js";
 import { trackEvent, type AnalyticsDatasetLike } from "./account/identity/analytics.js";
 import {
   ACCOUNT_HINT_COOKIE_NAME,
@@ -82,12 +89,24 @@ import { HttpError, isRecord, type McpfsDurableEnv } from "./types.js";
 export interface McpfsEnv extends McpfsDurableEnv {
   readonly ACCOUNTS: DurableObjectNamespace<Account>;
   readonly IDENTITIES: DurableObjectNamespace<Identity>;
-  readonly SIGNUP_GATE?: DurableObjectNamespace<SignupGate>;
+  readonly KEYSTONE_SHARD?: DurableObjectNamespace<KeystoneShardDO>;
+  readonly KEYSTONE_ROUTER?: DurableObjectNamespace<KeystoneRouterDO>;
   readonly FLAGS?: FlagshipEvaluator;
   readonly ANALYTICS?: AnalyticsDatasetLike;
 }
 
-export { Account, Identity, SignupGate, McpfsToolBridge, executeCodemode, runAccountCodemode };
+export {
+  Account,
+  Identity,
+  Keystone,
+  KeystoneRouterDO,
+  KeystoneShardDO,
+  KeystoneTable,
+  McpfsToolBridge,
+  createKeystoneWaitlist,
+  executeCodemode,
+  runAccountCodemode,
+};
 export type {
   AccountStub,
   AccountStubResolver,
@@ -693,7 +712,7 @@ export function createMcpfsWorker<TEnv extends McpfsEnv = McpfsEnv>(
       const loader = extractWorkerLoader(env);
       const flags = extractFlagship(env);
       const analytics = extractAnalytics(env);
-      const signupGateNs = extractSignupGateNamespace(env);
+      const waitlistEnv = extractKeystoneServiceEnv(env);
       const cache = resolveDefaultEdgeCache();
       const masterKey = extractMasterKey(env);
 
@@ -704,8 +723,11 @@ export function createMcpfsWorker<TEnv extends McpfsEnv = McpfsEnv>(
         {
           resolveIdentityStub: (email) =>
             env.IDENTITIES.getByName(identityKeyForEmail(email)),
-          ...(signupGateNs
-            ? { resolveSignupGateStub: () => signupGateNs.getByName(SIGNUP_GATE_KEY) }
+          ...(waitlistEnv
+            ? {
+                resolveWaitlistStub: () =>
+                  createKeystoneWaitlist(new KeystoneTable(waitlistEnv, WAITLIST_TABLE)),
+              }
             : {}),
           ...(flags ? { flags } : {}),
           ...(analytics ? { analytics } : {}),
@@ -776,15 +798,19 @@ function extractWorkerLoader(env: McpfsEnv): CodemodeLoader | undefined {
   };
 }
 
-function extractSignupGateNamespace(
-  env: McpfsEnv,
-): { getByName(name: string): SignupGateStub } | undefined {
-  const ns = env.SIGNUP_GATE;
-  if (!ns || typeof ns.getByName !== "function") {
+function extractKeystoneServiceEnv(env: McpfsEnv): KeystoneServiceEnv | undefined {
+  const shard = env.KEYSTONE_SHARD;
+  if (!shard || typeof shard.idFromName !== "function" || typeof shard.get !== "function") {
     return undefined;
   }
-  return ns;
+  const router = env.KEYSTONE_ROUTER;
+  return {
+    KEYSTONE_SHARD: shard,
+    ...(router && typeof router.getByName === "function" ? { KEYSTONE_ROUTER: router } : {}),
+  };
 }
+
+export type { WaitlistStub };
 
 function extractFlagship(env: McpfsEnv): FlagshipEvaluator | undefined {
   const binding = env.FLAGS;

@@ -3,11 +3,11 @@ import type {
   AnalyticsDashboard,
   AnalyticsRow,
   SavedQuery,
-  SignupGateStats,
-  SignupLeadRecord,
-  SignupLeadStatus,
   SqlQueryResult,
   TimeWindow,
+  WaitlistLeadRecord,
+  WaitlistLeadStatus,
+  WaitlistStats,
 } from "../shared/types.ts";
 
 const AnalyticsCellSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
@@ -28,11 +28,19 @@ const MeResponseSchema = z.discriminatedUnion("authenticated", [
 
 export type MeResponse = z.infer<typeof MeResponseSchema>;
 
-const SignupGateStatsSchema = z.object({
+const WaitlistKeystoneMetricsSchema = z.object({
+  shardCount: z.number(),
+  totalRows: z.number(),
+  totalLiveBytes: z.number(),
+  totalRps: z.number(),
+});
+
+const WaitlistStatsSchema = z.object({
   totalAdmitted: z.number(),
   totalWaitlisted: z.number(),
   currentHourAdmitted: z.number(),
   currentHourBucket: z.string(),
+  keystone: WaitlistKeystoneMetricsSchema.optional(),
 });
 
 const TimeWindowSchema = z.enum(["1h", "24h", "7d", "30d", "90d"]);
@@ -54,14 +62,14 @@ const AnalyticsDashboardSchema = z.object({
 
 const OverviewResponseSchema = z.object({
   analytics: AnalyticsDashboardSchema,
-  signupGate: SignupGateStatsSchema.nullable(),
-  signupGateError: z.string().nullable(),
+  waitlist: WaitlistStatsSchema.nullable(),
+  waitlistError: z.string().nullable(),
 });
 
 export interface OverviewResponse {
   readonly analytics: AnalyticsDashboard;
-  readonly signupGate: SignupGateStats | null;
-  readonly signupGateError: string | null;
+  readonly waitlist: WaitlistStats | null;
+  readonly waitlistError: string | null;
 }
 
 const LeadSchema = z.object({
@@ -160,8 +168,8 @@ export function fetchOverview(window: TimeWindow, refresh = false): Promise<Over
 }
 
 export async function fetchLeads(
-  status: SignupLeadStatus | "all",
-): Promise<readonly SignupLeadRecord[]> {
+  status: WaitlistLeadStatus | "all",
+): Promise<readonly WaitlistLeadRecord[]> {
   const qs = status === "all" ? "" : `?status=${encodeURIComponent(status)}`;
   const res = await requestJson(`/api/leads${qs}`, LeadsResponseSchema);
   return res.leads;

@@ -2,9 +2,9 @@ import { LogOut, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   SavedQuery,
-  SignupLeadRecord,
-  SignupLeadStatus,
   TimeWindow,
+  WaitlistLeadRecord,
+  WaitlistLeadStatus,
 } from "../shared/types.ts";
 import {
   fetchLeads,
@@ -46,9 +46,9 @@ function KpiCard({ label, value, sub, hasData }: KpiCardProps) {
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [windowVal, setWindowVal] = useState<TimeWindow>("24h");
-  const [leadStatus, setLeadStatus] = useState<SignupLeadStatus | "all">("all");
+  const [leadStatus, setLeadStatus] = useState<WaitlistLeadStatus | "all">("all");
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [leads, setLeads] = useState<readonly SignupLeadRecord[]>([]);
+  const [leads, setLeads] = useState<readonly WaitlistLeadRecord[]>([]);
   const [queries, setQueries] = useState<readonly SavedQuery[]>([]);
   const [loading, setLoading] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
@@ -91,7 +91,7 @@ export function App() {
   );
 
   const loadLeadsData = useCallback(
-    async (status: SignupLeadStatus | "all") => {
+    async (status: WaitlistLeadStatus | "all") => {
       setLeadsError(null);
       try {
         const next = await fetchLeads(status);
@@ -165,7 +165,7 @@ export function App() {
     return <LoginView configured={me.configured} onAuthenticated={() => void loadMe()} />;
   }
 
-  const sg = overview?.signupGate ?? null;
+  const wl = overview?.waitlist ?? null;
   const an = overview?.analytics ?? null;
   const summary = an?.summary ?? [];
   const hasAnalytics = Boolean(an && an.configured && summary.length > 0);
@@ -173,7 +173,7 @@ export function App() {
   const appViews = sumSummaryEvent(summary, "app_page_view");
   const toolCalls = sumSummaryEvent(summary, "tool_call");
   const codeRuns = sumSummaryEvent(summary, "run_code");
-  const noticeText = overviewError ?? overview?.signupGateError ?? an?.error ?? null;
+  const noticeText = overviewError ?? overview?.waitlistError ?? an?.error ?? null;
   const cacheLabel = an?.fetchedAt
     ? `${an.cached ? "cached" : "fresh"} ${an.fetchedAt.slice(11, 19)} UTC`
     : "";
@@ -232,21 +232,21 @@ export function App() {
         <section className="kpis">
           <KpiCard
             label="Admitted accounts"
-            value={sg ? formatNum(sg.totalAdmitted) : ""}
-            sub={sg ? `${formatNum(sg.totalAdmitted + sg.totalWaitlisted)} total leads` : "—"}
-            hasData={sg !== null}
+            value={wl ? formatNum(wl.totalAdmitted) : ""}
+            sub={wl ? `${formatNum(wl.totalAdmitted + wl.totalWaitlisted)} total leads` : "—"}
+            hasData={wl !== null}
           />
           <KpiCard
             label="This hour"
-            value={sg ? formatNum(sg.currentHourAdmitted) : ""}
-            sub={sg ? `bucket ${sg.currentHourBucket}` : "—"}
-            hasData={sg !== null}
+            value={wl ? formatNum(wl.currentHourAdmitted) : ""}
+            sub={wl ? `bucket ${wl.currentHourBucket}` : "—"}
+            hasData={wl !== null}
           />
           <KpiCard
             label="Waitlisted"
-            value={sg ? formatNum(sg.totalWaitlisted) : ""}
-            sub={sg ? "awaiting admit" : "—"}
-            hasData={sg !== null}
+            value={wl ? formatNum(wl.totalWaitlisted) : ""}
+            sub={wl ? "awaiting admit" : "—"}
+            hasData={wl !== null}
           />
           <KpiCard
             label="Accounts created"
@@ -292,6 +292,7 @@ export function App() {
           leads={leads}
           statusFilter={leadStatus}
           onChangeFilter={setLeadStatus}
+          keystone={wl?.keystone}
           error={leadsError}
           onMutated={async () => {
             await Promise.all([loadLeadsData(leadStatus), loadOverviewData(windowVal, false)]);

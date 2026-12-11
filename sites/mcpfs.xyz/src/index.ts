@@ -1,1 +1,8 @@
-export { Account, default, Identity, SignupGate } from "@mcpfs/worker";
+export {
+  Account,
+  default,
+  Identity,
+  Keystone,
+  KeystoneRouterDO,
+  KeystoneShardDO,
+} from "@mcpfs/worker";

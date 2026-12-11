@@ -41,7 +41,8 @@ export default defineConfig(() => ({
       ARTIFACTS: bindings.artifacts({ namespace: "mcpfs", dev: { remote: false } }),
       ACCOUNTS: bindings.durableObject({ worker: "mcpfs", exportName: "Account" }),
       IDENTITIES: bindings.durableObject({ worker: "mcpfs", exportName: "Identity" }),
-      SIGNUP_GATE: bindings.durableObject({ worker: "mcpfs", exportName: "SignupGate" }),
+      KEYSTONE_SHARD: bindings.durableObject({ worker: "mcpfs", exportName: "KeystoneShardDO" }),
+      KEYSTONE_ROUTER: bindings.durableObject({ worker: "mcpfs", exportName: "KeystoneRouterDO" }),
       ANALYTICS: bindings.analyticsEngineDataset({ name: "mcpfs_events" }),
       EMAIL: bindings.sendEmail(),
       LOADER: bindings.workerLoader(),
@@ -49,7 +50,9 @@ export default defineConfig(() => ({
     exports: {
       Account: exports.durableObject({ storage: "sqlite" }),
       Identity: exports.durableObject({ storage: "sqlite" }),
-      SignupGate: exports.durableObject({ storage: "sqlite" }),
+      KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
+      KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),
+      Keystone: exports.worker(),
     },
   },
 }));

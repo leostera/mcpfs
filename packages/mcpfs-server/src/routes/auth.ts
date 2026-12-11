@@ -9,8 +9,8 @@ import {
 } from "../account/identity/sharded-auth.js";
 import {
   resolveSignupPolicyLimits,
-  type SignupLeadStatus,
-} from "../account/identity/signup-gate.js";
+  type WaitlistLeadStatus,
+} from "../account/identity/waitlist.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   appendClearWebSessionCookies,
@@ -413,12 +413,12 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const url = c.get("reqUrl");
     const options = c.get("runtimeOptions");
     await assertControlPlaneAdmin(c.req.raw, authEnv, url);
-    if (!options?.resolveSignupGateStub) {
-      throw new HttpError(503, "Signup gate is not configured");
+    if (!options?.resolveWaitlistStub) {
+      throw new HttpError(503, "Waitlist is not configured");
     }
-    const gate = options.resolveSignupGateStub();
+    const waitlist = options.resolveWaitlistStub();
     const rawStatus = url.searchParams.get("status");
-    const status: SignupLeadStatus | undefined =
+    const status: WaitlistLeadStatus | undefined =
       rawStatus === "admitted" || rawStatus === "waitlisted" ? rawStatus : undefined;
     const rawLimit = url.searchParams.get("limit");
     const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
@@ -427,8 +427,8 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         ? parsedLimit
         : undefined;
     const [stats, leads, limits] = await Promise.all([
-      gate.getStats().then(unwrapDoResult),
-      gate
+      waitlist.getStats().then(unwrapDoResult),
+      waitlist
         .listLeads({
           ...(status ? { status } : {}),
           ...(limit ? { limit } : {}),
@@ -444,8 +444,8 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const options = c.get("runtimeOptions");
     await assertControlPlaneAdmin(c.req.raw, authEnv, url);
-    if (!options?.resolveSignupGateStub) {
-      throw new HttpError(503, "Signup gate is not configured");
+    if (!options?.resolveWaitlistStub) {
+      throw new HttpError(503, "Waitlist is not configured");
     }
     const body = await readJsonBody(c.req.raw);
     const rawEmails =
@@ -455,7 +455,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     if (!rawEmails || rawEmails.length === 0 || rawEmails.length > 500) {
       throw new HttpError(400, "Field 'emails' must be a non-empty array of up to 500 emails");
     }
-    const result = unwrapDoResult(await options.resolveSignupGateStub().admitEmails(rawEmails));
+    const result = unwrapDoResult(await options.resolveWaitlistStub().admitEmails(rawEmails));
     return Response.json({ ok: true, admitted: result.admitted });
   });
 
@@ -464,12 +464,12 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     const authEnv = c.get("authEnv");
     const options = c.get("runtimeOptions");
     await assertControlPlaneAdmin(c.req.raw, authEnv, url);
-    if (!options?.resolveSignupGateStub) {
-      throw new HttpError(503, "Signup gate is not configured");
+    if (!options?.resolveWaitlistStub) {
+      throw new HttpError(503, "Waitlist is not configured");
     }
     const rawEmail = decodeURIComponent(c.req.param("email") ?? "");
     const email = parseNormalizedEmail(rawEmail);
-    const result = unwrapDoResult(await options.resolveSignupGateStub().deleteLead(email));
+    const result = unwrapDoResult(await options.resolveWaitlistStub().deleteLead(email));
     return Response.json({ ok: true, deleted: result.deleted });
   });
 
@@ -512,10 +512,10 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     }
 
     let effectiveDesiredUsername = input.username;
-    if (!isReturningUser && options?.resolveSignupGateStub) {
+    if (!isReturningUser && options?.resolveWaitlistStub) {
       const limits = await resolveSignupPolicyLimits(options.flags);
       const gateResult = unwrapDoResult(
-        await options.resolveSignupGateStub().evaluateSignup({
+        await options.resolveWaitlistStub().evaluateSignup({
           email: input.email,
           ...(input.username ? { desiredUsername: input.username } : {}),
           source,

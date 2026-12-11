@@ -1,18 +1,26 @@
 export type TimeWindow = "1h" | "24h" | "7d" | "30d" | "90d";
 
-export type SignupLeadStatus = "admitted" | "waitlisted";
+export type WaitlistLeadStatus = "admitted" | "waitlisted";
 
-export interface SignupGateStats {
+export interface WaitlistKeystoneMetrics {
+  readonly shardCount: number;
+  readonly totalRows: number;
+  readonly totalLiveBytes: number;
+  readonly totalRps: number;
+}
+
+export interface WaitlistStats {
   readonly totalAdmitted: number;
   readonly totalWaitlisted: number;
   readonly currentHourAdmitted: number;
   readonly currentHourBucket: string;
+  readonly keystone?: WaitlistKeystoneMetrics;
 }
 
-export interface SignupLeadRecord {
+export interface WaitlistLeadRecord {
   readonly email: string;
   readonly desiredUsername: string | null;
-  readonly status: SignupLeadStatus;
+  readonly status: WaitlistLeadStatus;
   readonly source: "cli" | "web";
   readonly createdAt: number;
   readonly updatedAt: number;
