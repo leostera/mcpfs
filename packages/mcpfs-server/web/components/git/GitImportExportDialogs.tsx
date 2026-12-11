@@ -287,62 +287,71 @@ export function WorkspaceExportDialog({
   onSignedOut,
   onNotify,
 }: WorkspaceExportDialogProps) {
-  const [access, setAccess] = useState<"read" | "write">("read");
+  const [canRead, setCanRead] = useState(true);
+  const [canWrite, setCanWrite] = useState(false);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<WorkspaceExportResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    setAccess("read");
+    setCanRead(true);
+    setCanWrite(false);
+    setLoading(false);
+    setData(null);
+    setError(null);
+    setCopied(false);
   }, [workspace]);
 
-  useEffect(() => {
-    if (!workspace) {
-      setData(null);
-      setError(null);
-      setCopied(false);
-      setAccess("read");
-      return;
-    }
-    let cancelled = false;
+  const toggleRead = () => {
+    const nextRead = !canRead;
+    setCanRead(nextRead);
+    if (!nextRead) setCanWrite(false);
+    setData(null);
+    setCopied(false);
+    setError(null);
+  };
+
+  const toggleWrite = () => {
+    const nextWrite = !canWrite;
+    setCanWrite(nextWrite);
+    if (nextWrite) setCanRead(true);
+    setData(null);
+    setCopied(false);
+    setError(null);
+  };
+
+  const handleCopyClone = async () => {
+    if (!workspace || (!canRead && !canWrite)) return;
     setLoading(true);
     setError(null);
     setCopied(false);
-    void apiRequest<WorkspaceExportResponse>(
-      "POST",
-      `/api/workspaces/${encodeURIComponent(workspace)}/export`,
-      { access, ttlSeconds: 3600 },
-    )
-      .then((res) => {
-        if (!cancelled) setData(res);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          onSignedOut();
-          return;
-        }
-        setError(err instanceof Error ? err.message : "Failed to mint clone token");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [workspace, access, onSignedOut]);
-
-  const handleCopy = async () => {
-    if (!data?.cloneCommand) return;
     try {
-      await navigator.clipboard.writeText(data.cloneCommand);
-      setCopied(true);
-      onNotify("Clone command copied");
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setError("Clipboard unavailable — select and copy the command manually");
+      const access: "read" | "write" = canWrite ? "write" : "read";
+      const res =
+        data ??
+        (await apiRequest<WorkspaceExportResponse>(
+          "POST",
+          `/api/workspaces/${encodeURIComponent(workspace)}/export`,
+          { access, ttlSeconds: 3600 },
+        ));
+      setData(res);
+      try {
+        await navigator.clipboard.writeText(res.cloneCommand);
+        setCopied(true);
+        onNotify("Clone command copied");
+        window.setTimeout(() => setCopied(false), 1800);
+      } catch {
+        setError("Clipboard unavailable — select and copy the command below");
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to mint clone token");
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -362,23 +371,33 @@ export function WorkspaceExportDialog({
 
         <div className="form-stack">
           <div className="field">
-            <span className="field-label">Token scope</span>
-            <div style={{ display: "flex", gap: 8 }}>
+            <span className="field-label">Token scopes (valid 1 hour)</span>
+            <div className="access-checklist" style={{ marginTop: 4 }}>
               <button
                 type="button"
-                className={access === "read" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+                role="checkbox"
+                aria-checked={canRead}
                 disabled={loading}
-                onClick={() => setAccess("read")}
+                className={`access-check-item${canRead ? " is-checked" : ""}`}
+                onClick={toggleRead}
               >
-                Read-only
+                <span className="access-check-box" aria-hidden="true">
+                  {canRead ? <CheckIcon size={11} /> : null}
+                </span>
+                <span>Read</span>
               </button>
               <button
                 type="button"
-                className={access === "write" ? "btn btn-primary btn-sm" : "btn btn-sm"}
+                role="checkbox"
+                aria-checked={canWrite}
                 disabled={loading}
-                onClick={() => setAccess("write")}
+                className={`access-check-item${canWrite ? " is-checked" : ""}`}
+                onClick={toggleWrite}
               >
-                Read &amp; write
+                <span className="access-check-box" aria-hidden="true">
+                  {canWrite ? <CheckIcon size={11} /> : null}
+                </span>
+                <span>Write</span>
               </button>
             </div>
           </div>
@@ -389,29 +408,38 @@ export function WorkspaceExportDialog({
             </div>
           ) : null}
 
-          <label className="field">
-            <span className="field-label">Git clone command (valid 1 hour)</span>
-            <textarea
-              id="ws-export-cmd"
-              className="field-input mono"
-              rows={3}
-              readOnly
-              value={loading ? "Minting temporary token…" : (data?.cloneCommand ?? "")}
-              onFocus={(e) => e.currentTarget.select()}
-              style={{ resize: "none", fontSize: 12 }}
-            />
-          </label>
+          {data ? (
+            <label className="field">
+              <span className="field-label">Git clone command</span>
+              <textarea
+                id="ws-export-cmd"
+                className="field-input mono"
+                rows={4}
+                readOnly
+                value={data.cloneCommand}
+                onFocus={(e) => e.currentTarget.select()}
+                style={{
+                  resize: "none",
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                  height: "auto",
+                  padding: "10px 12px",
+                  wordBreak: "break-all",
+                }}
+              />
+            </label>
+          ) : null}
 
           <div className="dialog-actions">
             <DialogClose className="btn">Close</DialogClose>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={loading || !data}
-              onClick={() => void handleCopy()}
+              disabled={loading || (!canRead && !canWrite)}
+              onClick={() => void handleCopyClone()}
             >
               {copied ? <CheckIcon size={14} aria-hidden="true" /> : <CopyIcon size={14} aria-hidden="true" />}
-              <span>{copied ? "Copied" : "Copy git clone"}</span>
+              <span>{loading ? "Generating…" : copied ? "Copied" : "Copy git clone"}</span>
             </button>
           </div>
         </div>
