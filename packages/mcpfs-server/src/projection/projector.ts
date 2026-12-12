@@ -116,7 +116,7 @@ export function projectCodeMode(params: {
   addText("index.ts", renderRootIndex());
   addText("client.ts", renderClientModule());
   if (hasLocalServers) {
-    addText("localClient.ts", renderLocalClientModule());
+    addText("servers/_localClient.ts", renderLocalClientModule());
   }
   addText("servers/package.json", renderFolderPackageJson());
 
@@ -488,7 +488,7 @@ function renderToolModule(params: {
 
   const lines: string[] = localConfig
     ? [
-        `import { callLocalMCPTool, type LocalMcpTransport } from "../../localClient.ts";`,
+        `import { callLocalMCPTool, type LocalMcpTransport } from "../_localClient.ts";`,
         "",
         `const LOCAL_TRANSPORT: LocalMcpTransport = ${JSON.stringify(localConfig)};`,
         "",
@@ -535,7 +535,7 @@ function renderServerIndex(
   if (tools.length === 0) {
     if (localConfig) {
       return [
-        'import type { LocalMcpTransport } from "../../localClient.ts";',
+        'import type { LocalMcpTransport } from "../_localClient.ts";',
         `export const localTransport: LocalMcpTransport = ${JSON.stringify(localConfig)};`,
         "export default {};",
         "",
@@ -546,7 +546,7 @@ function renderServerIndex(
 
   const lines: string[] = [];
   if (localConfig) {
-    lines.push('import type { LocalMcpTransport } from "../../localClient.ts";');
+    lines.push('import type { LocalMcpTransport } from "../_localClient.ts";');
   }
   for (const t of tools) {
     lines.push(`import { ${t.fnName} } from "./${t.fnName}.ts";`);

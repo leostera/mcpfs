@@ -496,7 +496,10 @@ impl UnifiedVolumeFS {
 
     async fn stat_path(&self, fid: fileid3, clean: &str) -> Result<fattr3, nfsstat3> {
         match route_path(clean) {
-            PathZone::Root => Ok(dir_fattr(ROOT_ID, 0o755, self.started_at)),
+            PathZone::Root => {
+                let snap = self.servers_repo.snapshot();
+                Ok(dir_fattr(ROOT_ID, 0o755, snap.loaded_at.max(self.started_at)))
+            }
             PathZone::WorkspaceRoot => Ok(dir_fattr(WORKSPACE_ID, 0o755, self.started_at)),
             PathZone::ReadOnly => {
                 let snap = self.servers_repo.snapshot();

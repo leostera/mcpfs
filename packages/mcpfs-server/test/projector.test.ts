@@ -114,7 +114,7 @@ describe("projectCodeMode", () => {
     expect(rootServersIndex).toContain("get linear()");
     expect(rootServersIndex).toContain('import("./linear/index.ts")');
     expect(rootServersIndex).toContain('export const serverNames = ["linear"] as const;');
-    expect(byPath.get("localClient.ts")).toBeUndefined();
+    expect(byPath.get("servers/_localClient.ts")).toBeUndefined();
     expect(byPath.get("client.ts")).toContain("export async function callMCPTool");
     expect(byPath.get("servers/linear/listIssues.ts")).toContain("export interface ListIssuesInput");
     expect(byPath.get("servers/linear/listIssues.ts")).toContain('callMCPTool<unknown>("linear", "list-issues"');
@@ -515,7 +515,7 @@ rl.on("line", (line) => {
             skipLibCheck: true,
             typeRoots: [typesRoot],
           },
-          include: ["index.ts", "client.ts", "localClient.ts", "servers/**/*.ts"],
+          include: ["index.ts", "client.ts", "servers/**/*.ts"],
         }),
       );
       const tscBin = resolve(process.cwd(), "node_modules/.bin/tsc");

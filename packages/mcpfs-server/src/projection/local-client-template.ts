@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { McpContentBlock, McpToolCallResult } from "./client.ts";
+import type { McpContentBlock, McpToolCallResult } from "../client.ts";
 
 export type LocalMcpTransport =
   | {
