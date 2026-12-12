@@ -1146,7 +1146,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const flowHash = await sha256Hex(fullFlowToken);
       const now = Date.now();
       const flow = readOAuthFlowRow(this.ctx.storage.sql, flowHash);
-      if (!flow || flow.expires_at_ms <= now || flow.opened === 1 || flow.redeemed === 1) {
+      if (!flow || flow.expires_at_ms <= now || flow.redeemed === 1) {
         throw new HttpError(400, "OAuth sign-in link is invalid, expired, or already used");
       }
 
@@ -1174,13 +1174,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         throw new HttpError(500, "Stored OAuth client configuration could not be decrypted");
       }
 
+      // Rotate the CSRF cookie nonce on every open before redemption so opening the link
+      // in the wrong browser (or a link previewer) never burns it — pasting the same URL
+      // into the right browser rebinds the flow and invalidates the earlier browser's cookie.
       const cookieNonce = generateFlowCookieNonce();
       const nonceHash = await sha256Hex(cookieNonce);
       const updated = this.ctx.storage.sql
         .exec<{ [key: string]: SqlStorageValue; flow_hash: string }>(
           `UPDATE oauth_flows
            SET opened = 1, cookie_nonce_hash = ?
-           WHERE flow_hash = ? AND opened = 0 AND redeemed = 0 AND expires_at_ms > ?
+           WHERE flow_hash = ? AND redeemed = 0 AND expires_at_ms > ?
            RETURNING flow_hash`,
           nonceHash,
           flowHash,
@@ -1188,7 +1191,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         )
         .toArray();
       if (updated.length === 0) {
-        throw new HttpError(400, "OAuth sign-in link was already opened or expired");
+        throw new HttpError(400, "OAuth sign-in link was already used or expired");
       }
 
       const codeChallenge = await computePkceChallenge(flow.code_verifier);

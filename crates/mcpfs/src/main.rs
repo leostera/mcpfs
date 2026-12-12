@@ -125,6 +125,9 @@ struct AddCmdArgs {
     /// Skip syncing tools immediately
     #[arg(long)]
     no_sync: bool,
+    /// Print the sign-in URL without automatically opening the default browser
+    #[arg(long)]
+    no_open: bool,
 }
 
 #[derive(Args)]
@@ -1306,6 +1309,7 @@ struct PendingServerSignIn<'a> {
     sign_in_url: Option<&'a str>,
     flow_id: Option<&'a str>,
     expires_in_seconds: Option<u64>,
+    open_browser: bool,
 }
 
 fn print_server_sign_in_prompt(worker_url: &str, name: &str, sign_in_url: Option<&str>) {
@@ -1378,7 +1382,9 @@ async fn handle_pending_server_sign_in(
     match resolved_url.as_deref() {
         Some(url) => {
             ui.info(&format!("Sign in to connect {}: {url}", pending.name));
-            open_url_in_browser(url);
+            if pending.open_browser {
+                open_url_in_browser(url);
+            }
         }
         None => {
             ui.info(&format!("Sign in required to connect {}.", pending.name));
@@ -1567,6 +1573,7 @@ async fn submit_add_server(
                             sign_in_url: http_err.sign_in_url.as_deref(),
                             flow_id: http_err.clean_flow_id(),
                             expires_in_seconds: None,
+                            open_browser: !args.no_open,
                         };
                         return handle_pending_server_sign_in(ui, client, cfg, pending).await;
                     }
@@ -1620,6 +1627,7 @@ async fn finish_add_server_response(
             sign_in_url: res.clean_sign_in_url(),
             flow_id: res.clean_flow_id(),
             expires_in_seconds: res.expires_in_seconds,
+            open_browser: !args.no_open,
         };
         return handle_pending_server_sign_in(ui, client, cfg, pending).await;
     }

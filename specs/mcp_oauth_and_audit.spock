@@ -84,10 +84,11 @@ impl State {
         }
     }
 
-    // Browser hits GET /auth/mcp/start?flow=... -> sets HttpOnly flow cookie and seals state.
+    // Browser hits GET /auth/mcp/start?flow=... -> sets/rotates HttpOnly flow cookie and seals state.
+    // Re-opening before redemption rotates the cookie nonce, invalidating any earlier browser attempt.
     action open_oauth_flow(self) -> State {
         require self.status != NeedsClient;
-        require self.flow != Opened;
+        require self.flow != Redeemed;
         require self.oauth_generation < MAX_GEN;
         Self {
             ..self,
