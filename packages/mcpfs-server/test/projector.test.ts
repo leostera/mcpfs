@@ -92,11 +92,29 @@ describe("projectCodeMode", () => {
     const proj = projectCodeMode({ servers });
     const byPath = new Map(proj.files.map((f) => [f.path, decoder.decode(f.content)]));
 
-    expect(proj.summary).toEqual({ servers: 1, tools: 2, files: 5 });
+    expect(proj.summary).toEqual({ servers: 1, tools: 2, files: 9 });
     expect(JSON.parse(byPath.get("package.json") ?? "{}")).toMatchObject({
       type: "module",
+      main: "./servers/index.ts",
+      exports: { ".": "./servers/index.ts", "./*": "./*" },
       imports: { "#servers/*": "./servers/*/index.ts" },
     });
+    expect(byPath.get("index.ts")).toContain('from "./servers/index.ts"');
+    expect(JSON.parse(byPath.get("servers/package.json") ?? "{}")).toMatchObject({
+      type: "module",
+      main: "./index.ts",
+      exports: { ".": "./index.ts", "./*": "./*" },
+    });
+    expect(JSON.parse(byPath.get("servers/linear/package.json") ?? "{}")).toMatchObject({
+      type: "module",
+      main: "./index.ts",
+      exports: { ".": "./index.ts", "./*": "./*" },
+    });
+    const rootServersIndex = byPath.get("servers/index.ts") ?? "";
+    expect(rootServersIndex).toContain("get linear()");
+    expect(rootServersIndex).toContain('import("./linear/index.ts")');
+    expect(rootServersIndex).toContain('export const serverNames = ["linear"] as const;');
+    expect(byPath.get("localClient.ts")).toBeUndefined();
     expect(byPath.get("client.ts")).toContain("export async function callMCPTool");
     expect(byPath.get("servers/linear/listIssues.ts")).toContain("export interface ListIssuesInput");
     expect(byPath.get("servers/linear/listIssues.ts")).toContain('callMCPTool<unknown>("linear", "list-issues"');
@@ -138,7 +156,12 @@ describe("projectCodeMode", () => {
       expect(segs).not.toContain(".");
       expect(segs).not.toContain("");
     }
-    const toolFile = proj.files.find((f) => f.path.startsWith("servers/evil/") && f.path !== "servers/evil/index.ts");
+    const toolFile = proj.files.find(
+      (f) =>
+        f.path.startsWith("servers/evil/") &&
+        f.path !== "servers/evil/index.ts" &&
+        f.path !== "servers/evil/package.json",
+    );
     if (!toolFile) throw new Error("expected toolFile to be projected");
     const src = decoder.decode(toolFile.content);
     expect(src).not.toContain("*/ console.log");
@@ -253,24 +276,31 @@ describe("projectCodeMode", () => {
             skipLibCheck: true,
             typeRoots: [typesRoot],
           },
-          include: ["client.ts", "servers/**/*.ts"],
+          include: ["index.ts", "client.ts", "servers/**/*.ts"],
         }),
       );
       const tscBin = resolve(process.cwd(), "node_modules/.bin/tsc");
       await execNode(tscBin, ["-p", tsconfigPath]);
 
-      // 2) Execute native Node TS snippet using default, namespace, and #servers/* imports over Unix socket
+      // 2) Execute native Node TS snippet using default, namespace, #servers/*, AND lazy servers/index.ts imports
       const runnerScript = join(tmp, "run.ts");
       writeFileSync(
         runnerScript,
         `import demo from "./servers/demo/index.ts";
 import * as demoNs from "./servers/demo/index.ts";
 import demoHash from "#servers/demo";
+import mcp, { serverNames } from "./servers/index.ts";
+import rootMcp from "./index.ts";
 
+const p1 = mcp.demo;
+const p2 = mcp.demo;
+const lazyDemo = await p1;
+const rootDemo = await rootMcp.demo;
 const res1 = await demo.addNumbers({ a: 19, b: 23 });
 const res2 = await demoNs.echo({ message: "hello" });
 const res3 = await demoHash.echo({ message: "subpath" });
-console.log(JSON.stringify({ res1, res2, res3 }));
+const res4 = await lazyDemo.echo({ message: "lazy" });
+console.log(JSON.stringify({ res1, res2, res3, res4, memoized: p1 === p2, sameRoot: rootDemo === lazyDemo, serverNames }));
 `,
       );
 
@@ -282,6 +312,10 @@ console.log(JSON.stringify({ res1, res2, res3 }));
         res1: { sum: 42 },
         res2: "echo:hello",
         res3: "echo:subpath",
+        res4: "echo:lazy",
+        memoized: true,
+        sameRoot: true,
+        serverNames: ["demo"],
       });
 
       // 3) Execute same script over direct HTTP sandbox transport (MCPFS_URL + MCPFS_TOKEN)
@@ -297,13 +331,237 @@ console.log(JSON.stringify({ res1, res2, res3 }));
         res1: { sum: 42 },
         res2: "echo:hello",
         res3: "echo:subpath",
+        res4: "echo:lazy",
+        memoized: true,
+        sameRoot: true,
+        serverNames: ["demo"],
       });
 
       const unixCalls = recordedCalls.filter((c) => c.transport === "unix");
       const httpCalls = recordedCalls.filter((c) => c.transport === "http");
-      expect(unixCalls).toHaveLength(3);
-      expect(httpCalls).toHaveLength(3);
+      expect(unixCalls).toHaveLength(4);
+      expect(httpCalls).toHaveLength(4);
       expect(httpCalls[0]?.auth).toBe("Bearer mcpfs_dev_test_token");
+    } finally {
+      unixServer.close();
+      httpServer.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("projects local stdio, unix socket, and loopback HTTP MCPs that typecheck and execute purely locally", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "mcpfs-local-proj-"));
+    const sockPath = join(tmp, "local-daemon.sock");
+    const missingSockPath = join(tmp, "does-not-exist.sock");
+    const stdioScriptPath = join(tmp, "fake-stdio-mcp.mjs");
+
+    // Tiny stdio MCP shim verifying env propagation (e.g. caller session/NVIM context)
+    writeFileSync(
+      stdioScriptPath,
+      `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    const greeting = \`stdio:\${msg.params.arguments.who}:\${process.env.CALLER_TAG ?? ""}\`;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: greeting }] } }) + "\\n");
+  }
+});
+`,
+    );
+
+    const makeMcpHttpHandler = (label: string) => {
+      return (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const body = isRecord(parsed) ? parsed : {};
+          if (body.method === "initialize") {
+            res.setHeader("Content-Type", "application/json");
+            res.setHeader("Mcp-Session-Id", `${label}-sess-1`);
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { protocolVersion: "2025-03-26", capabilities: {} },
+              }),
+            );
+            return;
+          }
+          if (body.method === "notifications/initialized") {
+            res.statusCode = 202;
+            res.end();
+            return;
+          }
+          if (body.method === "tools/call") {
+            const params = isRecord(body.params) ? body.params : {};
+            const args = isRecord(params.arguments) ? params.arguments : {};
+            const sid = req.headers["mcp-session-id"] ?? "";
+            res.setHeader("Content-Type", "application/json");
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: {
+                  content: [{ type: "text", text: `${label}:${String(args.value)}:${String(sid)}` }],
+                },
+              }),
+            );
+            return;
+          }
+          res.statusCode = 400;
+          res.end();
+        });
+      };
+    };
+
+    const unixServer = createServer(makeMcpHttpHandler("unix"));
+    const httpServer = createServer(makeMcpHttpHandler("http"));
+    await new Promise<void>((r) => unixServer.listen(sockPath, r));
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+    const addr = httpServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      const proj = projectCodeMode({
+        servers: [
+          {
+            name: "shim-app",
+            url: `stdio://${process.execPath}`,
+            localConfig: { type: "stdio", command: process.execPath, args: [stdioScriptPath] },
+            tools: [
+              {
+                name: "greet",
+                description: "Greet via local stdio shim",
+                inputSchema: {
+                  type: "object",
+                  properties: { who: { type: "string" } },
+                  required: ["who"],
+                },
+              },
+            ],
+          },
+          {
+            name: "sock-app",
+            url: `unix://${sockPath}`,
+            localConfig: { type: "unix", socketPath: sockPath, httpPath: "/mcp" },
+            tools: [
+              {
+                name: "ping",
+                description: "Ping via local Unix socket",
+                inputSchema: {
+                  type: "object",
+                  properties: { value: { type: "string" } },
+                  required: ["value"],
+                },
+              },
+            ],
+          },
+          {
+            name: "offline-sock",
+            url: `unix://${missingSockPath}`,
+            localConfig: { type: "unix", socketPath: missingSockPath },
+            tools: [
+              {
+                name: "ping",
+                description: "Offline socket test",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          },
+          {
+            name: "ollama",
+            url: `http://127.0.0.1:${port}/mcp`,
+            localConfig: { type: "http", url: `http://127.0.0.1:${port}/mcp` },
+            tools: [
+              {
+                name: "echo_local",
+                description: "Echo via local loopback HTTP",
+                inputSchema: {
+                  type: "object",
+                  properties: { value: { type: "string" } },
+                  required: ["value"],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      for (const f of proj.files) {
+        const dest = join(tmp, f.path);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, f.content);
+      }
+
+      // 1) Verify tsc --strict passes on localClient.ts + all local server modules + lazy index
+      const tsconfigPath = join(tmp, "tsconfig.json");
+      const typesRoot = resolve(process.cwd(), "node_modules/@types");
+      writeFileSync(
+        tsconfigPath,
+        JSON.stringify({
+          compilerOptions: {
+            target: "ES2023",
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+            strict: true,
+            noEmit: true,
+            allowImportingTsExtensions: true,
+            erasableSyntaxOnly: true,
+            skipLibCheck: true,
+            typeRoots: [typesRoot],
+          },
+          include: ["index.ts", "client.ts", "localClient.ts", "servers/**/*.ts"],
+        }),
+      );
+      const tscBin = resolve(process.cwd(), "node_modules/.bin/tsc");
+      await execNode(tscBin, ["-p", tsconfigPath]);
+
+      // 2) Execute all 3 local transports via lazy servers/index.ts with bogus MCPFS_URL (must never be called)
+      const runner = join(tmp, "run-local.ts");
+      writeFileSync(
+        runner,
+        `import mcp, { serverNames } from "./servers/index.ts";
+
+const shim = await mcp["shim-app"];
+const sock = await mcp["sock-app"];
+const ollama = await mcp.ollama;
+const offline = await mcp["offline-sock"];
+
+const stdioRes = await shim.greet({ who: "leo" });
+const unixRes = await sock.ping({ value: "ok" });
+const httpRes = await ollama.echoLocal({ value: "hi" });
+let offlineErr = "";
+try {
+  await offline.ping();
+} catch (err) {
+  offlineErr = err instanceof Error ? err.message : String(err);
+}
+console.log(JSON.stringify({ serverNames, stdioRes, unixRes, httpRes, offlineErr }));
+`,
+      );
+
+      const out = await execNode(process.execPath, [runner], {
+        cwd: tmp,
+        env: {
+          ...process.env,
+          CALLER_TAG: "agent-pid-ok",
+          MCPFS_URL: "http://127.0.0.1:1",
+          MCPFS_TOKEN: "should-never-be-used",
+        },
+      });
+      const parsed: unknown = JSON.parse(out);
+      expect(parsed).toMatchObject({
+        serverNames: ["offline-sock", "ollama", "shim-app", "sock-app"],
+        stdioRes: "stdio:leo:agent-pid-ok",
+        unixRes: "unix:ok:unix-sess-1",
+        httpRes: "http:hi:http-sess-1",
+      });
+      expect(isRecord(parsed) ? parsed.offlineErr : "").toContain("not running at socket");
     } finally {
       unixServer.close();
       httpServer.close();

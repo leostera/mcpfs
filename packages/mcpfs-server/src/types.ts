@@ -2,7 +2,24 @@ import { z } from "zod";
 
 z.config({ jitless: true });
 
-export type ServerKind = "mcp" | "oauth_api" | "apikey_api";
+export type ServerKind = "mcp" | "oauth_api" | "apikey_api" | "local";
+
+export type LocalMcpTransport =
+  | {
+      readonly type: "stdio";
+      readonly command: string;
+      readonly args: readonly string[];
+      readonly cwd?: string;
+    }
+  | {
+      readonly type: "unix";
+      readonly socketPath: string;
+      readonly httpPath?: string;
+    }
+  | {
+      readonly type: "http";
+      readonly url: string;
+    };
 
 /**
  * Bindings read inside Durable Object classes (`Account`, `Identity`).
@@ -67,6 +84,8 @@ export interface ServerUpsertInput {
   readonly url: string;
   readonly kind?: ServerKind;
   readonly connector?: ConnectorUpsertPayload;
+  readonly localConfig?: unknown;
+  readonly localTools?: unknown;
   readonly headers?: Record<string, string>;
   readonly sync: boolean;
   readonly returnTo?: string;
@@ -81,6 +100,7 @@ export interface PublicServerInfo {
   readonly templateId?: string | null;
   readonly hosts?: readonly string[];
   readonly authHeaderName?: string | null;
+  readonly localConfig?: LocalMcpTransport;
   readonly hasHeaders: boolean;
   readonly updatedAt: string;
   readonly status?: ServerConnectionStatus;
@@ -261,6 +281,7 @@ export interface DiscoveredServer {
   readonly name: string;
   readonly url: string;
   readonly tools: readonly McpTool[];
+  readonly localConfig?: LocalMcpTransport;
 }
 
 export interface ProjectedFile {
@@ -380,8 +401,10 @@ export const ConnectorCustomToolInputSchema = z.object({
 });
 
 export const ServerUpsertBodySchema = z.object({
-  kind: z.enum(["mcp", "oauth_api", "apikey_api"]).optional(),
+  kind: z.enum(["mcp", "oauth_api", "apikey_api", "local"]).optional(),
   url: z.string().optional(),
+  localConfig: z.unknown().optional(),
+  tools: z.array(z.unknown()).max(256).optional(),
   apiOrigin: z.string().optional(),
   templateId: z.string().max(64).optional(),
   title: z.string().max(128).optional(),
@@ -512,6 +535,21 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
 
   if (kind === "oauth_api" || kind === "apikey_api") {
     return parseConnectorServerUpsertInput(name, kind, checked.data, sync, returnTo);
+  }
+
+  if (kind === "local") {
+    if (checked.data.localConfig === undefined) {
+      throw new HttpError(400, "Field 'localConfig' is required for local MCP servers");
+    }
+    return {
+      name,
+      kind: "local",
+      url: typeof checked.data.url === "string" ? checked.data.url : "",
+      localConfig: checked.data.localConfig,
+      localTools: checked.data.tools ?? [],
+      sync,
+      ...(returnTo ? { returnTo } : {}),
+    };
   }
 
   if (typeof checked.data.url !== "string" || checked.data.url.trim().length === 0) {

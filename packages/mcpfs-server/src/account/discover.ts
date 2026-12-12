@@ -1,4 +1,5 @@
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth.js";
+import { parseLocalMcpConfigJson } from "../connectors/local-mcp.js";
 import { listConnectorMcpTools } from "../connectors/registry.js";
 import { parseConnectorConfigJson } from "../connectors/types.js";
 import { handleFixtureMcp, handleFixtureOAuth } from "./mcp/fixture-mcp.js";
@@ -67,7 +68,20 @@ export async function discoverOneServer(
   srv: UpstreamServerConfig,
   selfOrigin: string,
   authEnv: ControlPlaneAuthEnv = {},
+  sql?: SqlExecLike,
 ): Promise<DiscoveredServer> {
+  if (srv.kind === "local") {
+    const localConfig = parseLocalMcpConfigJson(srv.connectorConfigJson ?? null);
+    const cachedTools = sql
+      ? queryToolCatalogRows(sql, [srv.name]).map(parseCatalogRowToTool)
+      : [];
+    return {
+      name: srv.name,
+      url: srv.url,
+      tools: cachedTools,
+      ...(localConfig ? { localConfig } : {}),
+    };
+  }
   if (srv.kind === "oauth_api" || srv.kind === "apikey_api") {
     const config = parseConnectorConfigJson(srv.connectorConfigJson ?? null);
     return {
@@ -109,11 +123,12 @@ export async function discoverServersSettled(
   servers: readonly UpstreamServerConfig[],
   selfOrigin: string,
   authEnv: ControlPlaneAuthEnv = {},
+  sql?: SqlExecLike,
 ): Promise<SettledServerDiscovery[]> {
   return Promise.all(
     servers.map(async (server): Promise<SettledServerDiscovery> => {
       try {
-        const discovered = await discoverOneServer(server, selfOrigin, authEnv);
+        const discovered = await discoverOneServer(server, selfOrigin, authEnv, sql);
         return { ok: true, server, discovered };
       } catch (error) {
         return { ok: false, server, error };

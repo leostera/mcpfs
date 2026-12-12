@@ -83,7 +83,7 @@ pub struct WebHandoffResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum AuthServerEntry {
-    Named(ServerInfo),
+    Named(Box<ServerInfo>),
     Name(String),
 }
 
@@ -179,11 +179,55 @@ pub struct WorkspaceBootstrap {
     pub created: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum LocalMcpTransport {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    Unix {
+        #[serde(rename = "socketPath")]
+        socket_path: String,
+        #[serde(rename = "httpPath", skip_serializing_if = "Option::is_none")]
+        http_path: Option<String>,
+    },
+    Http {
+        url: String,
+    },
+}
+
+impl LocalMcpTransport {
+    pub fn display_url(&self) -> String {
+        match self {
+            Self::Stdio { command, .. } => format!("stdio://{command}"),
+            Self::Unix { socket_path, .. } => format!("unix://{socket_path}"),
+            Self::Http { url } => url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMcpTool {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerInfo {
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub has_headers: bool,
     #[serde(default)]
@@ -203,6 +247,10 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
+    pub fn is_local(&self) -> bool {
+        self.kind.as_deref() == Some("local")
+    }
+
     pub fn is_error(&self) -> bool {
         self.status.as_deref() == Some("error")
     }
@@ -304,14 +352,14 @@ pub struct ServersResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServerRef {
-    Info(ServerInfo),
+    Info(Box<ServerInfo>),
     Name(String),
 }
 
 impl ServerRef {
     pub fn info(&self) -> Option<&ServerInfo> {
         match self {
-            Self::Info(info) => Some(info),
+            Self::Info(info) => Some(info.as_ref()),
             Self::Name(_) => None,
         }
     }
@@ -788,6 +836,26 @@ impl ApiClient {
             payload["headers"] = serde_json::to_value(req.headers)?;
         }
         let path = format!("/servers/{}", urlencoding::encode(req.name));
+        self.send_api_json(reqwest::Method::POST, &path, Some(payload), &[], true)
+            .await
+    }
+
+    pub async fn add_local_server(
+        &self,
+        name: &str,
+        transport: &LocalMcpTransport,
+        tools: &[LocalMcpTool],
+        sync_policy: SyncPolicy,
+    ) -> Result<AddServerResponse> {
+        validate_name(ResourceKind::Server, name)?;
+        let payload = serde_json::json!({
+            "kind": "local",
+            "url": transport.display_url(),
+            "localConfig": transport,
+            "tools": tools,
+            "sync": sync_policy == SyncPolicy::SyncNow,
+        });
+        let path = format!("/servers/{}", urlencoding::encode(name));
         self.send_api_json(reqwest::Method::POST, &path, Some(payload), &[], true)
             .await
     }

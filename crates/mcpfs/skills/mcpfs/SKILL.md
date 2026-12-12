@@ -14,6 +14,7 @@ as ordinary local files under `/Users/Shared/mcpfs/`.
 /Users/Shared/mcpfs/
 ├── client.ts                  # shared typed RPC helper
 ├── servers/                   # read-only generated TypeScript tool modules
+│   ├── index.ts               # lazy memoized getters for every server (O(1) import)
 │   └── <server>/
 │       ├── index.ts           # default export with every tool on <server>
 │       └── <tool>.ts          # typed inputs, outputs, and docstring for one tool
@@ -54,6 +55,11 @@ Use your `codemode` code-execution tool to import modules directly from
 and filtering inside code so raw API payloads do not bloat your context:
 
 ```ts
+// Either import the lazy root index (loads only the servers you access):
+const { default: mcp } = await import("/Users/Shared/mcpfs/servers/index.ts");
+const srv = await mcp.<server>;
+
+// Or import a single server directly:
 import srv from "/Users/Shared/mcpfs/servers/<server>/index.ts";
 
 const items = await srv.<tool>({ /* typed arguments */ });
@@ -113,7 +119,9 @@ mcpfs setup --email <email> --send-code / --code <CODE>        Headless fallback
 mcpfs setup [--email <email>] [--mountpoint <dir>]    Sign in and mount /Users/Shared/mcpfs
 mcpfs mode [managed|manual]                           Show or switch mount mode
 mcpfs migrate [--dry-run] [--yes] [--from <path>]     Import MCP servers from editor configs
-mcpfs add <name> <url> [--auth] [--header]            Connect an MCP server
+mcpfs add <name> <url> [--auth] [--header] [--no-open] Connect an MCP server
+mcpfs add --local <name> -- <cmd> [args...]           Add a replicated local stdio MCP
+mcpfs add --local <name> unix://<sock> | http://127.0.0.1:<port>/mcp  Add a replicated local socket/HTTP MCP
 mcpfs ls                                              List connected MCP servers
 mcpfs rm <name>                                       Disconnect an MCP server
 mcpfs sync                                            Sync servers and update /Users/Shared/mcpfs

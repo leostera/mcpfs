@@ -87,6 +87,7 @@ function authBadgeLabel(model: AppCardModel): string {
     return authModeLabel(model.curated.auth);
   }
   const firstKind = model.connections[0]?.kind;
+  if (firstKind === "local") return "Local";
   if (firstKind === "oauth_api") return "OAuth API";
   if (firstKind === "apikey_api") return "API Key";
   return "MCP";

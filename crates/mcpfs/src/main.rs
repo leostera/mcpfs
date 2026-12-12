@@ -40,7 +40,7 @@ use mcpfs::config::{
     is_daemon_alive, load_config, load_daemon_record, redact_url_credentials, remove_config,
     resolve_server_url, save_config, validate_name,
 };
-use mcpfs::manual::inspect_local_worktrees;
+use mcpfs::manual::{discover_local_tools, inspect_local_worktrees, parse_local_target};
 use mcpfs::create_worker::{AuthMode, CreateWorkerInput, run_create_worker};
 use mcpfs::keychain::{
     MemoryTokenStore, SecretToken, TokenStore, default_token_store, token_account_for_config,
@@ -109,7 +109,17 @@ struct SetupArgs {
 #[derive(Args)]
 struct AddCmdArgs {
     name: String,
-    mcp_url: String,
+    /// MCP server URL, unix:// socket, or loopback URL (omit when passing `-- <command> [args...]`)
+    mcp_url: Option<String>,
+    /// Register a local MCP server (replicated across devices, executed directly on each machine)
+    #[arg(long)]
+    local: bool,
+    /// HTTP endpoint path for unix:// local MCP sockets (default: /mcp)
+    #[arg(long, value_name = "PATH")]
+    http_path: Option<String>,
+    /// Working directory for local stdio MCP commands
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<String>,
     /// Header: Key=op://..., Key (hidden prompt), or Key=Value (repeatable)
     #[arg(long = "header")]
     headers: Vec<String>,
@@ -128,6 +138,9 @@ struct AddCmdArgs {
     /// Print the sign-in URL without automatically opening the default browser
     #[arg(long)]
     no_open: bool,
+    /// Local stdio MCP command and arguments (after `--`)
+    #[arg(last = true, value_name = "CMD")]
+    command: Vec<String>,
 }
 
 #[derive(Args)]
@@ -954,7 +967,12 @@ async fn try_reuse_existing_session(
     let servers: Vec<AuthServerEntry> = client
         .list_servers()
         .await
-        .map(|r| r.servers.into_iter().map(AuthServerEntry::Named).collect())
+        .map(|r| {
+            r.servers
+                .into_iter()
+                .map(|s| AuthServerEntry::Named(Box::new(s)))
+                .collect()
+        })
         .unwrap_or_default();
     finalize_setup_mount(
         ui,
@@ -1539,6 +1557,7 @@ async fn submit_add_server(
     client: &ApiClient,
     cfg: &CliConfig,
     args: &AddCmdArgs,
+    mcp_url: &str,
     headers: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let sync_policy = if args.no_sync {
@@ -1551,7 +1570,7 @@ async fn submit_add_server(
     let res = loop {
         let req = AddServerRequest {
             name: &args.name,
-            server_url: &args.mcp_url,
+            server_url: mcp_url,
             headers,
             sync_policy,
         };
@@ -1559,17 +1578,17 @@ async fn submit_add_server(
             Ok(r) => break r,
             Err(err) => {
                 if let Some(http_err) = err.downcast_ref::<ApiHttpError>() {
-                    if http_err.requires_cf_access_for(&args.mcp_url) && !retried_cf_access {
+                    if http_err.requires_cf_access_for(mcp_url) && !retried_cf_access {
                         retried_cf_access = true;
                         ui.warning("This server is protected by Cloudflare Access.");
-                        let extra = collect_cf_access_headers(ui, &args.name, &args.mcp_url)?;
+                        let extra = collect_cf_access_headers(ui, &args.name, mcp_url)?;
                         headers.extend(extra);
                         continue;
                     }
                     if http_err.needs_sign_in() {
                         let pending = PendingServerSignIn {
                             name: &args.name,
-                            mcp_url: &args.mcp_url,
+                            mcp_url,
                             sign_in_url: http_err.sign_in_url.as_deref(),
                             flow_id: http_err.clean_flow_id(),
                             expires_in_seconds: None,
@@ -1584,7 +1603,7 @@ async fn submit_add_server(
         }
     };
 
-    finish_add_server_response(ui, client, cfg, args, !headers.is_empty(), &res).await
+    finish_add_server_response(ui, client, cfg, args, mcp_url, !headers.is_empty(), &res).await
 }
 
 async fn finish_add_server_response(
@@ -1592,6 +1611,7 @@ async fn finish_add_server_response(
     client: &ApiClient,
     cfg: &CliConfig,
     args: &AddCmdArgs,
+    mcp_url: &str,
     sent_headers: bool,
     res: &mcpfs::client::AddServerResponse,
 ) -> Result<()> {
@@ -1623,7 +1643,7 @@ async fn finish_add_server_response(
                 .server
                 .as_ref()
                 .and_then(mcpfs::client::ServerRef::url)
-                .unwrap_or(&args.mcp_url),
+                .unwrap_or(mcp_url),
             sign_in_url: res.clean_sign_in_url(),
             flow_id: res.clean_flow_id(),
             expires_in_seconds: res.expires_in_seconds,
@@ -1643,7 +1663,7 @@ async fn finish_add_server_response(
                 .as_ref()
                 .map(mcpfs::client::ServerRef::name)
                 .unwrap_or(args.name.as_str()),
-            args.mcp_url.as_str(),
+            mcp_url,
             sent_headers,
         ),
     };
@@ -1656,11 +1676,115 @@ async fn finish_add_server_response(
     Ok(())
 }
 
+async fn cmd_add_local(ui: CliUi, args: AddCmdArgs) -> Result<()> {
+    if !args.headers.is_empty() || args.header_stdin || args.auth || args.cf_access {
+        bail!(
+            "--header, --header-stdin, --auth, and --cf-access are not supported with --local; keep local credentials in your local environment or Keychain"
+        );
+    }
+    let transport = parse_local_target(
+        args.mcp_url.as_deref(),
+        &args.command,
+        args.http_path.as_deref(),
+        args.cwd.as_deref(),
+    )?;
+    let display = transport.display_url();
+
+    let sp = ui.spinner(&format!("Discovering local tools from {display}..."));
+    let tools = match discover_local_tools(&transport).await {
+        Ok(tools) => {
+            sp.stop_success(&format!("Discovered {} tool(s) from {display}", tools.len()));
+            tools
+        }
+        Err(err) => {
+            sp.cancel("Local tool discovery failed");
+            ui.outro_cancel("Could not add local server");
+            return Err(err);
+        }
+    };
+
+    let cfg = load_config()?;
+    let client = ApiClient::from_config(&cfg, default_token_store())?;
+    let sync_policy = if args.no_sync {
+        SyncPolicy::SkipSync
+    } else {
+        SyncPolicy::SyncNow
+    };
+    let sp = ui.spinner(&format!("Registering local server '{}'...", args.name));
+    let res = match client
+        .add_local_server(&args.name, &transport, &tools, sync_policy)
+        .await
+    {
+        Ok(r) => {
+            sp.stop_success(&format!("Registered '{}'", args.name));
+            r
+        }
+        Err(err) => {
+            sp.cancel("Registration failed");
+            ui.outro_cancel("Could not add local server");
+            return Err(err);
+        }
+    };
+
+    if !args.no_sync
+        && let DaemonRefreshOutcome::Failed(err) = notify_daemon_refresh().await
+    {
+        ui.warning(&format!(
+            "Local mount refresh failed: {}",
+            redact_url_credentials(&format!("{err:#}"))
+        ));
+    }
+
+    let failed_siblings = res
+        .sync
+        .as_ref()
+        .map(|s| s.failed_servers.as_slice())
+        .unwrap_or(&[]);
+    if !failed_siblings.is_empty() {
+        for f in failed_siblings {
+            ui.warning(&format!(
+                "Other server '{}' did not sync: {}",
+                f.server,
+                redact_url_credentials(&f.error)
+            ));
+        }
+    }
+    ui.success(&format!(
+        "Added local MCP {} ({} tool(s)) -> {}",
+        args.name,
+        tools.len(),
+        display
+    ));
+    ui.outro(&format!(
+        "Replicated to all devices; tool calls execute locally via {}",
+        display
+    ));
+    Ok(())
+}
+
 async fn cmd_add(args: AddCmdArgs) -> Result<()> {
     validate_name(ResourceKind::Server, &args.name)?;
-    let _ = mcp_origin_from_url(&args.mcp_url)?;
     let ui = CliUi::detect();
     ui.intro("mcpfs add");
+
+    if args.local {
+        return cmd_add_local(ui, args).await;
+    }
+    if !args.command.is_empty() {
+        bail!(
+            "pass `--local` when adding a local command MCP, e.g. `mcpfs add --local {} -- {}`",
+            args.name,
+            args.command.join(" ")
+        );
+    }
+    let mcp_url = args
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing <mcp_url>; pass an https:// URL or use `--local`"))?
+        .to_string();
+    let _ = mcp_origin_from_url(&mcp_url)?;
 
     let stdin = io::stdin();
     let mut headers = collect_server_headers(
@@ -1675,13 +1799,13 @@ async fn cmd_add(args: AddCmdArgs) -> Result<()> {
     )?;
 
     if args.cf_access && !has_cf_access_headers(&headers) {
-        let extra = collect_cf_access_headers(ui, &args.name, &args.mcp_url)?;
+        let extra = collect_cf_access_headers(ui, &args.name, &mcp_url)?;
         headers.extend(extra);
     }
 
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
-    submit_add_server(ui, &client, &cfg, &args, &mut headers).await
+    submit_add_server(ui, &client, &cfg, &args, &mcp_url, &mut headers).await
 }
 
 async fn cmd_remove(name: &str) -> Result<()> {
@@ -1714,7 +1838,9 @@ async fn cmd_list() -> Result<()> {
         return Ok(());
     }
     for srv in &res.servers {
-        let tag = if srv.needs_sign_in() {
+        let tag = if srv.is_local() {
+            format!(" {}", style("[local]").magenta())
+        } else if srv.needs_sign_in() {
             format!(" {}", style("[sign-in required]").yellow())
         } else if srv.is_error() {
             format!(" {}", style("[error]").red())

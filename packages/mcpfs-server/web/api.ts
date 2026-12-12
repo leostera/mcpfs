@@ -14,7 +14,12 @@ export interface AuthenticatedMe {
 export type MeResponse = AuthenticatedMe | { readonly authenticated: false };
 
 export type ServerStatus = "ready" | "needs_sign_in" | "needs_client" | "error";
-export type ServerKind = "mcp" | "oauth_api" | "apikey_api";
+export type ServerKind = "mcp" | "oauth_api" | "apikey_api" | "local";
+
+export type LocalMcpTransport =
+  | { readonly type: "stdio"; readonly command: string; readonly args: readonly string[]; readonly cwd?: string }
+  | { readonly type: "unix"; readonly socketPath: string; readonly httpPath?: string }
+  | { readonly type: "http"; readonly url: string };
 
 export interface SyncServerFailure {
   readonly server: string;
@@ -36,6 +41,7 @@ export interface ServerInfo {
   readonly templateId?: string | null;
   readonly hosts?: readonly string[];
   readonly authHeaderName?: string | null;
+  readonly localConfig?: LocalMcpTransport;
   readonly hasHeaders: boolean;
   readonly updatedAt: string;
   readonly status?: ServerStatus;

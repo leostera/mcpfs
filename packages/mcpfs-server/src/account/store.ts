@@ -1,3 +1,4 @@
+import { parseLocalMcpConfigJson } from "../connectors/local-mcp.js";
 import {
   parseConnectorConfigJson,
   parseServerKind,
@@ -1806,7 +1807,11 @@ export function parseServerStatus(raw: string): ServerConnectionStatus {
 
 export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicServerInfo {
   const kind = parseServerKind(row.kind);
-  const connectorCfg = kind !== "mcp" ? parseConnectorConfigJson(row.connector_config_json) : null;
+  const connectorCfg =
+    kind === "oauth_api" || kind === "apikey_api"
+      ? parseConnectorConfigJson(row.connector_config_json)
+      : null;
+  const localCfg = kind === "local" ? parseLocalMcpConfigJson(row.connector_config_json) : null;
   return {
     name: row.name,
     url: row.url,
@@ -1814,6 +1819,7 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
     ...(connectorCfg?.templateId ? { templateId: connectorCfg.templateId } : {}),
     ...(connectorCfg?.hosts ? { hosts: connectorCfg.hosts } : {}),
     ...(connectorCfg?.authHeaderName ? { authHeaderName: connectorCfg.authHeaderName } : {}),
+    ...(localCfg ? { localConfig: localCfg } : {}),
     hasHeaders: row.has_headers === 1,
     updatedAt: row.updated_at,
     status: parseServerStatus(row.status),

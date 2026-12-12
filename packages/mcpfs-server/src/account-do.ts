@@ -31,6 +31,12 @@ import {
   exchangeConnectorOAuthCode,
   resolveEnvOAuthClient,
 } from "./connectors/oauth.js";
+import {
+  formatLocalMcpDisplayUrl,
+  parseLocalMcpConfig,
+  parseLocalToolsList,
+  serializeLocalMcpConfig,
+} from "./connectors/local-mcp.js";
 import { buildValidatedConnectorConfig } from "./connectors/registry.js";
 import { findConnectorTemplate } from "./connectors/templates.js";
 import {
@@ -121,6 +127,7 @@ import {
   touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
   upsertServerRowAtomic,
+  upsertServerToolCatalogAtomic,
   writeSyncStateRow,
   type AccountMetaRow,
   type ServerRow,
@@ -813,9 +820,17 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const requestedKind = parseServerKind(input.kind);
       let effectiveUrl = input.url;
       let connectorConfig: StoredConnectorConfig | null = null;
+      let localConfigJson: string | null = null;
+      let localTools: ReturnType<typeof parseLocalToolsList> | null = null;
       let effectiveHeaders: Record<string, string> | undefined = input.headers;
 
-      if (requestedKind !== "mcp") {
+      if (requestedKind === "local") {
+        const parsedLocal = parseLocalMcpConfig(input.localConfig);
+        localTools = parseLocalToolsList(input.localTools);
+        localConfigJson = serializeLocalMcpConfig(parsedLocal);
+        effectiveUrl = formatLocalMcpDisplayUrl(parsedLocal);
+        effectiveHeaders = undefined;
+      } else if (requestedKind !== "mcp") {
         if (!input.connector) {
           throw new HttpError(400, "Missing connector configuration payload");
         }
@@ -924,13 +939,20 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         name,
         url: effectiveUrl,
         kind: requestedKind,
-        connectorConfigJson: connectorConfig ? serializeConnectorConfig(connectorConfig) : null,
+        connectorConfigJson: localConfigJson ?? (connectorConfig ? serializeConnectorConfig(connectorConfig) : null),
         headersEnc,
         hasHeaders,
         updatedAt,
         nextStatus,
         urlChanged,
       });
+      if (requestedKind === "local" && localTools !== null) {
+        upsertServerToolCatalogAtomic(
+          this.ctx.storage,
+          [{ name, url: effectiveUrl, tools: localTools }],
+          updatedAt,
+        );
+      }
       if (urlChanged) {
         try {
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
@@ -1777,6 +1799,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
     const status = parseServerStatus(targetRow.status);
     const serverKind = parseServerKind(targetRow.kind);
+    if (serverKind === "local") {
+      throw new HttpError(
+        400,
+        `Server "${targetRow.name}" is a local MCP server and must be called directly on your machine`,
+      );
+    }
     if (status === "needs_sign_in" || status === "needs_client") {
       const canBuildLink =
         status === "needs_sign_in" &&
@@ -1970,6 +1998,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       decryptedServers,
       selfOrigin,
       extractAuthEnv(this.env),
+      this.ctx.storage.sql,
     );
 
     const prePushMeta = readAccountMetaRow(this.ctx.storage.sql);

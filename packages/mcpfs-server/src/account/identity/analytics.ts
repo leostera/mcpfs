@@ -58,7 +58,7 @@ export type AnalyticsEvent =
   | {
       readonly event: "server_lifecycle";
       readonly action: "added" | "removed" | "oauth_connected";
-      readonly kind: "mcp" | "oauth_api" | "apikey_api";
+      readonly kind: "mcp" | "oauth_api" | "apikey_api" | "local";
       readonly server: string;
       readonly source: "cli" | "web" | "mcp";
     }

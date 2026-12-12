@@ -781,8 +781,10 @@ export async function backfillMissingToolCatalog(params: {
     selfOrigin: params.selfOrigin,
     renewGrant: params.renewGrant,
   });
+  const remoteServers = servers.filter((srv) => srv.kind !== "local");
+  if (remoteServers.length === 0) return;
   const results = await Promise.allSettled(
-    servers.map((srv) => discoverAllServers([srv], params.selfOrigin, extractAuthEnv(params.env))),
+    remoteServers.map((srv) => discoverAllServers([srv], params.selfOrigin, extractAuthEnv(params.env))),
   );
   const discovered: DiscoveredServer[] = [];
   for (const res of results) {

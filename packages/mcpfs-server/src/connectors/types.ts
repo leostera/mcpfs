@@ -4,7 +4,7 @@ import { HeaderNameSchema, HttpError, isRecord, parseValidName, type McpTool } f
 z.config({ jitless: true });
 
 export type ConnectorKind = "oauth_api" | "apikey_api";
-export type ServerKind = "mcp" | ConnectorKind;
+export type ServerKind = "mcp" | ConnectorKind | "local";
 export type ConnectorHttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type ConnectorOAuthTokenAuth = "body" | "basic";
 
@@ -309,7 +309,7 @@ export function serializeConnectorConfig(config: StoredConnectorConfig): string 
 }
 
 export function parseServerKind(raw: string | null | undefined): ServerKind {
-  if (raw === "oauth_api" || raw === "apikey_api") return raw;
+  if (raw === "oauth_api" || raw === "apikey_api" || raw === "local") return raw;
   return "mcp";
 }
 
