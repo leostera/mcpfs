@@ -55,9 +55,10 @@ Use your `codemode` code-execution tool to import modules directly from
 and filtering inside code so raw API payloads do not bloat your context:
 
 ```ts
-// Either import the lazy root index (loads only the servers you access):
-const { default: mcp } = await import("/Users/Shared/mcpfs/servers/index.ts");
-const srv = await mcp.<server>;
+// Either import the lazy root index (browse/search tools with descriptions, load on demand):
+const { default: mcp, listServers, searchTools } = await import("/Users/Shared/mcpfs/servers/index.ts");
+const matches = searchTools("issue");   // instant local search across all servers & descriptions
+const srv = await mcp.<server>;         // lazily imports only <server>
 
 // Or import a single server directly:
 import srv from "/Users/Shared/mcpfs/servers/<server>/index.ts";

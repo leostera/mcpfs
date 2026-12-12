@@ -114,6 +114,9 @@ describe("projectCodeMode", () => {
     expect(rootServersIndex).toContain("get linear()");
     expect(rootServersIndex).toContain('import("./linear/index.ts")');
     expect(rootServersIndex).toContain('export const serverNames = ["linear"] as const;');
+    expect(rootServersIndex).toContain("export function listServers()");
+    expect(rootServersIndex).toContain("export function searchTools(");
+    expect(rootServersIndex).toContain("List Linear issues.");
     expect(byPath.get("servers/_localClient.ts")).toBeUndefined();
     expect(byPath.get("client.ts")).toContain("export async function callMCPTool");
     expect(byPath.get("servers/linear/listIssues.ts")).toContain("export interface ListIssuesInput");
@@ -121,6 +124,8 @@ describe("projectCodeMode", () => {
     expect(byPath.get("servers/linear/listIssues_2.ts")).toContain('callMCPTool<unknown>("linear", "list_issues"');
 
     const indexTs = byPath.get("servers/linear/index.ts") ?? "";
+    expect(indexTs).toContain("export const meta = {");
+    expect(indexTs).toContain("List Linear issues.");
     expect(indexTs).toContain("export { listIssues, listIssues_2 };");
     expect(indexTs).toContain("export default {");
     expect(indexTs).toContain('export type { ListIssuesInput } from "./listIssues.ts";');
@@ -289,18 +294,33 @@ describe("projectCodeMode", () => {
         `import demo from "./servers/demo/index.ts";
 import * as demoNs from "./servers/demo/index.ts";
 import demoHash from "#servers/demo";
-import mcp, { serverNames } from "./servers/index.ts";
+import mcp, { serverNames, listServers, searchTools } from "./servers/index.ts";
 import rootMcp from "./index.ts";
 
 const p1 = mcp.demo;
 const p2 = mcp.demo;
 const lazyDemo = await p1;
 const rootDemo = await rootMcp.demo;
+const listed = listServers().map((s) => ({ name: s.name, kind: s.kind, toolCount: s.toolCount, tools: s.tools }));
+const hits = searchTools("add two");
+const loadedFromHit = hits[0] ? await hits[0].load() : null;
 const res1 = await demo.addNumbers({ a: 19, b: 23 });
 const res2 = await demoNs.echo({ message: "hello" });
 const res3 = await demoHash.echo({ message: "subpath" });
 const res4 = await lazyDemo.echo({ message: "lazy" });
-console.log(JSON.stringify({ res1, res2, res3, res4, memoized: p1 === p2, sameRoot: rootDemo === lazyDemo, serverNames }));
+console.log(JSON.stringify({
+  res1,
+  res2,
+  res3,
+  res4,
+  memoized: p1 === p2,
+  sameRoot: rootDemo === lazyDemo,
+  sameHitLoad: loadedFromHit === lazyDemo,
+  metaToolCount: demoNs.meta.tools.length,
+  listed,
+  hitTool: hits[0]?.tool.name ?? null,
+  serverNames,
+}));
 `,
       );
 
@@ -308,15 +328,30 @@ console.log(JSON.stringify({ res1, res2, res3, res4, memoized: p1 === p2, sameRo
         cwd: tmp,
         env: { ...process.env, MCPFS_SOCKET: sockPath, MCPFS_URL: "", MCPFS_TOKEN: "" },
       });
-      expect(JSON.parse(unixOut)).toEqual({
+      const expectedRunOut = {
         res1: { sum: 42 },
         res2: "echo:hello",
         res3: "echo:subpath",
         res4: "echo:lazy",
         memoized: true,
         sameRoot: true,
+        sameHitLoad: true,
+        metaToolCount: 2,
+        listed: [
+          {
+            name: "demo",
+            kind: "mcp",
+            toolCount: 2,
+            tools: [
+              { name: "addNumbers", rawName: "add_numbers", description: "Add two numbers" },
+              { name: "echo", rawName: "echo", description: "Echo text" },
+            ],
+          },
+        ],
+        hitTool: "addNumbers",
         serverNames: ["demo"],
-      });
+      };
+      expect(JSON.parse(unixOut)).toEqual(expectedRunOut);
 
       // 3) Execute same script over direct HTTP sandbox transport (MCPFS_URL + MCPFS_TOKEN)
       const httpOut = await execNode(process.execPath, [runnerScript], {
@@ -327,15 +362,7 @@ console.log(JSON.stringify({ res1, res2, res3, res4, memoized: p1 === p2, sameRo
           MCPFS_TOKEN: "mcpfs_dev_test_token",
         },
       });
-      expect(JSON.parse(httpOut)).toEqual({
-        res1: { sum: 42 },
-        res2: "echo:hello",
-        res3: "echo:subpath",
-        res4: "echo:lazy",
-        memoized: true,
-        sameRoot: true,
-        serverNames: ["demo"],
-      });
+      expect(JSON.parse(httpOut)).toEqual(expectedRunOut);
 
       const unixCalls = recordedCalls.filter((c) => c.transport === "unix");
       const httpCalls = recordedCalls.filter((c) => c.transport === "http");

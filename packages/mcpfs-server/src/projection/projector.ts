@@ -120,12 +120,20 @@ export function projectCodeMode(params: {
   }
   addText("servers/package.json", renderFolderPackageJson());
 
-  const projectedServerNames: string[] = [];
+  const projectedServers: Array<{
+    readonly name: string;
+    readonly kind: "mcp" | "local";
+    readonly tools: ReadonlyArray<{
+      readonly fnName: string;
+      readonly rawName: string;
+      readonly description: string;
+    }>;
+  }> = [];
   let totalTools = 0;
 
   for (const server of sortedServers) {
     const serverName = parseValidName(server.name, "server name");
-    projectedServerNames.push(serverName);
+    const serverKind: "mcp" | "local" = server.localConfig ? "local" : "mcp";
     const sortedTools = [...server.tools].sort((a, b) => compareStrings(a.name, b.name));
     const usedIdentifiers = new Set<string>();
     const projectedTools: Array<{
@@ -133,6 +141,7 @@ export function projectCodeMode(params: {
       readonly inputTypeName: string;
       readonly outputTypeName: string | null;
       readonly rawName: string;
+      readonly description: string;
     }> = [];
 
     for (const tool of sortedTools) {
@@ -140,6 +149,7 @@ export function projectCodeMode(params: {
       const pascal = toPascalCase(fnName);
       const inputTypeName = `${pascal}Input`;
       const outputTypeName = tool.outputSchema ? `${pascal}Output` : null;
+      const description = compactDescription(tool.description);
 
       addText(
         `servers/${serverName}/${fnName}.ts`,
@@ -158,18 +168,29 @@ export function projectCodeMode(params: {
         inputTypeName,
         outputTypeName,
         rawName: tool.name,
+        description,
       });
       totalTools++;
     }
 
+    projectedServers.push({
+      name: serverName,
+      kind: serverKind,
+      tools: projectedTools.map((t) => ({
+        fnName: t.fnName,
+        rawName: t.rawName,
+        description: t.description,
+      })),
+    });
+
     addText(`servers/${serverName}/package.json`, renderFolderPackageJson());
     addText(
       `servers/${serverName}/index.ts`,
-      renderServerIndex(projectedTools, server.localConfig),
+      renderServerIndex(serverName, projectedTools, server.localConfig),
     );
   }
 
-  addText("servers/index.ts", renderServersRootIndex(projectedServerNames));
+  addText("servers/index.ts", renderServersRootIndex(projectedServers));
 
   files.sort((a, b) => compareStrings(a.path, b.path));
   return {
@@ -278,32 +299,125 @@ function renderFolderPackageJson(): string {
 }
 
 function renderRootIndex(): string {
-  return 'export { default, servers, serverNames } from "./servers/index.ts";\n';
+  return [
+    'export { default, servers, serverNames, catalog, listServers, searchTools } from "./servers/index.ts";',
+    'export type { ServerSummary, ServerToolMatch, ServerToolSummary } from "./servers/index.ts";',
+    "",
+  ].join("\n");
 }
 
-function renderServersRootIndex(serverNames: readonly string[]): string {
-  if (serverNames.length === 0) {
+function compactDescription(raw?: string): string {
+  if (!raw) return "";
+  const singleLine = raw
+    .replace(/\0/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (singleLine.length <= 160) return singleLine;
+  return `${singleLine.slice(0, 159)}…`;
+}
+
+function renderServersRootIndex(
+  projectedServers: ReadonlyArray<{
+    readonly name: string;
+    readonly kind: "mcp" | "local";
+    readonly tools: ReadonlyArray<{
+      readonly fnName: string;
+      readonly rawName: string;
+      readonly description: string;
+    }>;
+  }>,
+): string {
+  const sharedTypes = [
+    "export interface ServerToolSummary {",
+    "  readonly name: string;",
+    "  readonly rawName: string;",
+    "  readonly description: string;",
+    "}",
+    "",
+    "export interface ServerSummary {",
+    "  readonly name: string;",
+    '  readonly kind: "mcp" | "local";',
+    "  readonly toolCount: number;",
+    "  readonly tools: readonly ServerToolSummary[];",
+    "  readonly load: () => Promise<Record<string, unknown>>;",
+    "}",
+    "",
+    "export interface ServerToolMatch {",
+    "  readonly server: string;",
+    '  readonly kind: "mcp" | "local";',
+    "  readonly tool: ServerToolSummary;",
+    "  readonly load: () => Promise<Record<string, unknown>>;",
+    "}",
+  ];
+
+  const searchHelpers = [
+    "export function listServers(): readonly ServerSummary[] {",
+    "  return catalog;",
+    "}",
+    "",
+    "export function searchTools(query: string): ServerToolMatch[] {",
+    "  const tokens = query.trim().toLowerCase().split(/\\s+/).filter(Boolean);",
+    "  const matches: ServerToolMatch[] = [];",
+    "  for (const srv of catalog) {",
+    "    for (const tool of srv.tools) {",
+    "      if (tokens.length === 0) {",
+    "        matches.push({ server: srv.name, kind: srv.kind, tool, load: srv.load });",
+    "        continue;",
+    "      }",
+    "      const haystack = `${srv.name} ${tool.name} ${tool.rawName} ${tool.description}`.toLowerCase();",
+    "      if (tokens.every((tok) => haystack.includes(tok))) {",
+    "        matches.push({ server: srv.name, kind: srv.kind, tool, load: srv.load });",
+    "      }",
+    "    }",
+    "  }",
+    "  return matches;",
+    "}",
+  ];
+
+  if (projectedServers.length === 0) {
     return [
       "// Auto-generated by mcpfs. Accessing a server lazily imports its module once.",
+      "",
+      ...sharedTypes,
+      "",
       "export const servers = {};",
       "export const serverNames = [] as const;",
+      "export const catalog: readonly ServerSummary[] = [];",
+      "",
+      ...searchHelpers,
+      "",
       "export default servers;",
       "",
     ].join("\n");
   }
 
   const usedVars = new Set<string>();
-  const entries = serverNames.map((name) => {
-    const cacheVar = allocateUniqueIdentifier(`_${toCamelCaseIdentifier(name)}`, usedVars);
-    return { name, cacheVar, propKey: formatPropertyKey(name), modulePath: `./${name}/index.ts` };
+  const entries = projectedServers.map((srv) => {
+    const cacheVar = allocateUniqueIdentifier(`_${toCamelCaseIdentifier(srv.name)}`, usedVars);
+    const propKey = formatPropertyKey(srv.name);
+    const accessExpr =
+      VALID_TS_IDENTIFIER_RE.test(srv.name) && !RESERVED_IDENTIFIERS.has(srv.name)
+        ? `servers.${srv.name}`
+        : `servers[${JSON.stringify(srv.name)}]`;
+    return {
+      ...srv,
+      cacheVar,
+      propKey,
+      accessExpr,
+      modulePath: `./${srv.name}/index.ts`,
+    };
   });
 
   const lines: string[] = [
     "// Auto-generated by mcpfs. Accessing a server lazily imports its module once.",
     "",
+    ...sharedTypes,
+    "",
   ];
   for (const e of entries) {
-    lines.push(`let ${e.cacheVar}: Promise<typeof import(${JSON.stringify(e.modulePath)})> | undefined;`);
+    lines.push(
+      `let ${e.cacheVar}: Promise<typeof import(${JSON.stringify(e.modulePath)})> | undefined;`,
+    );
   }
   lines.push("");
   lines.push("export const servers = {");
@@ -317,8 +431,29 @@ function renderServersRootIndex(serverNames: readonly string[]): string {
   lines.push("};");
   lines.push("");
   lines.push(
-    `export const serverNames = [${serverNames.map((n) => JSON.stringify(n)).join(", ")}] as const;`,
+    `export const serverNames = [${entries.map((e) => JSON.stringify(e.name)).join(", ")}] as const;`,
   );
+  lines.push("");
+  lines.push("export const catalog: readonly ServerSummary[] = [");
+  for (const e of entries) {
+    lines.push("  {");
+    lines.push(`    name: ${JSON.stringify(e.name)},`);
+    lines.push(`    kind: ${JSON.stringify(e.kind)},`);
+    lines.push(`    toolCount: ${e.tools.length},`);
+    lines.push("    tools: [");
+    for (const t of e.tools) {
+      lines.push(
+        `      { name: ${JSON.stringify(t.fnName)}, rawName: ${JSON.stringify(t.rawName)}, description: ${JSON.stringify(t.description)} },`,
+      );
+    }
+    lines.push("    ],");
+    lines.push(`    load: () => ${e.accessExpr},`);
+    lines.push("  },");
+  }
+  lines.push("];");
+  lines.push("");
+  lines.push(...searchHelpers);
+  lines.push("");
   lines.push("export default servers;");
   lines.push("");
   return lines.join("\n");
@@ -525,23 +660,40 @@ function renderToolModule(params: {
 }
 
 function renderServerIndex(
+  serverName: string,
   tools: ReadonlyArray<{
     readonly fnName: string;
     readonly inputTypeName: string;
     readonly outputTypeName: string | null;
+    readonly rawName: string;
+    readonly description: string;
   }>,
   localConfig?: LocalMcpTransport,
 ): string {
+  const kind: "mcp" | "local" = localConfig ? "local" : "mcp";
+  const metaLines: string[] = [
+    "export const meta = {",
+    `  name: ${JSON.stringify(serverName)},`,
+    `  kind: ${JSON.stringify(kind)},`,
+    "  tools: [",
+    ...tools.map(
+      (t) =>
+        `    { name: ${JSON.stringify(t.fnName)}, rawName: ${JSON.stringify(t.rawName)}, description: ${JSON.stringify(t.description)} },`,
+    ),
+    "  ],",
+    "} as const;",
+  ];
+
   if (tools.length === 0) {
+    const lines: string[] = [];
     if (localConfig) {
-      return [
-        'import type { LocalMcpTransport } from "../_localClient.ts";',
-        `export const localTransport: LocalMcpTransport = ${JSON.stringify(localConfig)};`,
-        "export default {};",
-        "",
-      ].join("\n");
+      lines.push('import type { LocalMcpTransport } from "../_localClient.ts";');
+      lines.push(`export const localTransport: LocalMcpTransport = ${JSON.stringify(localConfig)};`);
     }
-    return "export default {};\n";
+    lines.push(...metaLines);
+    lines.push("export default {};");
+    lines.push("");
+    return lines.join("\n");
   }
 
   const lines: string[] = [];
@@ -555,6 +707,8 @@ function renderServerIndex(
   if (localConfig) {
     lines.push(`export const localTransport: LocalMcpTransport = ${JSON.stringify(localConfig)};`);
   }
+  lines.push(...metaLines);
+  lines.push("");
   lines.push(`export { ${tools.map((t) => t.fnName).join(", ")} };`);
   for (const t of tools) {
     const types = t.outputTypeName ? `${t.inputTypeName}, ${t.outputTypeName}` : t.inputTypeName;
