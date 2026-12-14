@@ -86,7 +86,10 @@ export function landing(): string {
 <title>mcpfs: self-hostable mcpfs for all your agents</title>
 </head>
 <body>
-<a class="github-link" href="${REPO_URL}" aria-label="mcpfs on GitHub" title="mcpfs on GitHub"><img src="/github.svg" width="24" height="24" alt=""></a>
+<nav class="top-links" aria-label="Site links">
+  <a class="changelog-link" href="/changelog">Changelog</a>
+  <a class="github-link" href="${REPO_URL}" aria-label="mcpfs on GitHub" title="mcpfs on GitHub"><img src="/github.svg" width="24" height="24" alt=""></a>
+</nav>
 <div class="page">
 <header class="hero">
   <img class="mark" src="/mcpfs.svg" width="84" height="84" alt="">

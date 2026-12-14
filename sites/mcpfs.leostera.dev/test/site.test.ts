@@ -45,6 +45,7 @@ test('the landing page reflects v0.4.0 features, exact hero copy, ui-sdk primiti
   expect(page).toContain(
     '<p class="description">Use mcpfs to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.</p>',
   );
+  expect(page).toContain('class="changelog-link" href="/changelog">Changelog</a>');
   expect(page).toContain('src="/github.svg"');
   expect(page).toContain('src="/mcpfs.svg"');
   expect(page).toContain('https://mcpfs.xyz/setup.md');

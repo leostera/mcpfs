@@ -85,10 +85,33 @@ a:focus-visible, button:focus-visible { outline: 2.5px solid var(--accent); outl
 code { font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace; }
 .page { max-width: 656px; margin: auto; padding: 0 28px; }
 
-.github-link {
+.top-links {
   position: absolute;
   top: 14px;
   right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.changelog-link {
+  display: inline-flex;
+  align-items: center;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-2);
+  text-decoration: none;
+  transition: background var(--duration-quick) var(--ease-smooth-out), color var(--duration-quick) var(--ease-smooth-out), transform var(--duration-quick) var(--ease-smooth-out);
+}
+.changelog-link:hover {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink);
+}
+.changelog-link:active { transform: scale(var(--scale-small)); }
+
+.github-link {
   display: grid;
   place-items: center;
   width: 42px;
