@@ -182,6 +182,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/bootstrap": ["GET"],
   "/api/audit": ["GET"],
   "/api/rpc": ["POST"],
+  "/api/resources": ["POST"],
   "/api/run": ["POST"],
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],

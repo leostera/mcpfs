@@ -92,10 +92,30 @@ export async function discoverOneServer(
   }
   const client = createUpstreamClient(srv, selfOrigin, authEnv);
   const tools = await client.listTools();
+  if (!client.hasResourcesCapability()) {
+    return {
+      name: srv.name,
+      url: srv.url,
+      tools,
+    };
+  }
+  const ignoreNonAuthError = <T>(err: unknown, fallback: T): T => {
+    if (err instanceof McpAuthRequiredError || err instanceof McpCloudflareAccessError) {
+      throw err;
+    }
+    return fallback;
+  };
+  const [resources, resourceTemplates] = await Promise.all([
+    client.listResources().catch((err) => ignoreNonAuthError(err, [])),
+    client.listResourceTemplates().catch((err) => ignoreNonAuthError(err, [])),
+  ]);
   return {
     name: srv.name,
     url: srv.url,
     tools,
+    hasResources: true,
+    resources,
+    resourceTemplates,
   };
 }
 

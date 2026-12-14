@@ -3,8 +3,12 @@ import {
   HttpError,
   isRecord,
   type McpContentBlock,
+  type McpResource,
+  type McpResourceContent,
+  type McpResourceTemplate,
   type McpToolCallResult,
   type ProjectedFile,
+  type UpstreamResourceResult,
 } from "./types.js";
 
 export const DEVICE_TOKEN_PREFIX = "mcpfs_dev_";
@@ -558,6 +562,39 @@ export function redactToolCallResult(
       : {}),
     ...(result.isError === true ? { isError: true } : {}),
   };
+}
+
+export function redactUpstreamResourceResult(
+  result: UpstreamResourceResult,
+  patterns: readonly string[],
+): UpstreamResourceResult {
+  if (patterns.length === 0) return result;
+  if ("contents" in result) {
+    const contents: McpResourceContent[] = result.contents.map((item) => ({
+      uri: redactString(item.uri, patterns),
+      ...(item.mimeType !== undefined ? { mimeType: redactString(item.mimeType, patterns) } : {}),
+      ...(item.text !== undefined ? { text: redactString(item.text, patterns) } : {}),
+      ...(item.blob !== undefined ? { blob: redactString(item.blob, patterns) } : {}),
+    }));
+    return { contents };
+  }
+  if ("resources" in result) {
+    const resources: McpResource[] = result.resources.map((r) => ({
+      uri: redactString(r.uri, patterns),
+      name: redactString(r.name, patterns),
+      ...(r.description !== undefined ? { description: redactString(r.description, patterns) } : {}),
+      ...(r.mimeType !== undefined ? { mimeType: redactString(r.mimeType, patterns) } : {}),
+      ...(r.size !== undefined ? { size: r.size } : {}),
+    }));
+    return { resources };
+  }
+  const resourceTemplates: McpResourceTemplate[] = result.resourceTemplates.map((t) => ({
+    uriTemplate: redactString(t.uriTemplate, patterns),
+    name: redactString(t.name, patterns),
+    ...(t.description !== undefined ? { description: redactString(t.description, patterns) } : {}),
+    ...(t.mimeType !== undefined ? { mimeType: redactString(t.mimeType, patterns) } : {}),
+  }));
+  return { resourceTemplates };
 }
 
 export function redactError(err: unknown, patterns: readonly string[]): Error {

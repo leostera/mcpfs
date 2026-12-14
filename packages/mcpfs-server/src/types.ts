@@ -281,6 +281,9 @@ export interface DiscoveredServer {
   readonly name: string;
   readonly url: string;
   readonly tools: readonly McpTool[];
+  readonly resources?: readonly McpResource[];
+  readonly resourceTemplates?: readonly McpResourceTemplate[];
+  readonly hasResources?: boolean;
   readonly localConfig?: LocalMcpTransport;
 }
 
@@ -294,6 +297,8 @@ export interface SyncSummary {
   readonly servers: number;
   readonly tools: number;
   readonly files: number;
+  readonly resources?: number;
+  readonly resourceTemplates?: number;
 }
 
 export interface SyncServerFailure {
@@ -411,6 +416,16 @@ export interface RpcCallInput {
   readonly tool: string;
   readonly arguments: Record<string, unknown>;
 }
+
+export type UpstreamResourceRequest =
+  | { readonly server: string; readonly op: "list" }
+  | { readonly server: string; readonly op: "templates" }
+  | { readonly server: string; readonly op: "read"; readonly uri: string };
+
+export type UpstreamResourceResult =
+  | { readonly resources: readonly McpResource[] }
+  | { readonly resourceTemplates: readonly McpResourceTemplate[] }
+  | { readonly contents: readonly McpResourceContent[] };
 
 const VALID_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VALID_WORKSPACE_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -695,6 +710,34 @@ function parseConnectorServerUpsertInput(
     sync,
     ...(returnTo ? { returnTo } : {}),
   };
+}
+
+const UpstreamResourceBodySchema = z.discriminatedUnion("op", [
+  z.object({
+    server: z.string().trim().min(1),
+    op: z.literal("list"),
+  }),
+  z.object({
+    server: z.string().trim().min(1),
+    op: z.literal("templates"),
+  }),
+  z.object({
+    server: z.string().trim().min(1),
+    op: z.literal("read"),
+    uri: z.string().trim().min(1).max(4096),
+  }),
+]);
+
+export function parseUpstreamResourceRequest(rawBody: unknown): UpstreamResourceRequest {
+  if (!isRecord(rawBody)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const checked = UpstreamResourceBodySchema.safeParse(rawBody);
+  if (!checked.success) {
+    const issue = checked.error.issues[0];
+    throw new HttpError(400, issue?.message ?? "Invalid resource request payload");
+  }
+  return checked.data;
 }
 
 export function parseRpcCallInput(rawBody: unknown): RpcCallInput {

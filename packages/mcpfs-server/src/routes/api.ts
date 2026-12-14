@@ -24,6 +24,7 @@ import {
   parseOAuthClientInput,
   parseRpcCallInput,
   parseServerUpsertInput,
+  parseUpstreamResourceRequest,
 } from "../types.js";
 import {
   isSessionScoped,
@@ -323,6 +324,25 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       });
       throw err;
     }
+  });
+
+  app.post("/api/resources", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const resourceReq = parseUpstreamResourceRequest(await readJsonBody(c.req.raw));
+    const requestMeta = extractSessionRequestMeta(c.req.raw);
+    if (typeof auth.stub.invokeResource !== "function") {
+      throw new HttpError(501, "Upstream resource proxy is not available on this AccountStub");
+    }
+    const result = unwrapDoResult(
+      await auth.stub.invokeResource(auth.userId, resourceReq, url.origin, {
+        deviceId: auth.deviceId ?? "unknown",
+        ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+        requestMeta,
+      }),
+    );
+    return Response.json(result);
   });
 
   app.post("/api/run", async (c) => {

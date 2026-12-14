@@ -25,6 +25,7 @@ import {
   reconcileSyncDiscoveryOutcomes,
 } from "./account/discover.js";
 import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/connector-rpc.js";
+import { executeUpstreamResourceRequest } from "./account/upstream-resources.js";
 import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
@@ -250,6 +251,8 @@ import {
   type SyncStreamEvent,
   type ToolCatalogQuery,
   type ToolCatalogResult,
+  type UpstreamResourceRequest,
+  type UpstreamResourceResult,
   type UpstreamServerConfig,
   type VerifiedDeviceSession,
   type WebHandoffResult,
@@ -1716,6 +1719,30 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     );
     emitAccountEventNow(this.ctx, { type: "activity.recorded", topic: "activity", at: new Date().toISOString(), server: input.server, tool: input.tool, status: res.ok ? "ok" : "error" });
     return res;
+  }
+
+  async invokeResource(
+    userId: string,
+    input: UpstreamResourceRequest,
+    selfOrigin: string,
+    caller?: RpcCallerContext,
+  ): Promise<DoResult<UpstreamResourceResult>> {
+    const deviceId = caller?.deviceId ?? "unknown";
+    const armPrunePendingOAuth = (atMs: number) => this.runtime.alarms.prunePendingOAuth(atMs);
+    return captureDoResult(() =>
+      this.runtime.rpcLimiter.run(deviceId, () =>
+        executeUpstreamResourceRequest({
+          storage: this.ctx.storage,
+          env: this.env,
+          armPrunePendingOAuth,
+          userId,
+          input,
+          selfOrigin,
+          allowedServers: caller?.allowedServers,
+          renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
+        }),
+      ),
+    );
   }
 
   async listAuditCalls(

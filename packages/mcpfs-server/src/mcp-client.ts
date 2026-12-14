@@ -129,6 +129,7 @@ export class McpHttpClient {
   private sessionId: string | null = null;
   private nextId = 1;
   private initialized = false;
+  private serverHasResources = false;
   private initPromise: Promise<void> | null = null;
   private readonly timeoutMs: number;
   private readonly allowedOrigin: string;
@@ -148,11 +149,15 @@ export class McpHttpClient {
     if (this.initPromise) return this.initPromise;
 
     const pending = (async () => {
-      await this.rpc("initialize", {
+      const initResult = await this.rpc("initialize", {
         protocolVersion: "2025-03-26",
         capabilities: {},
         clientInfo: { name: "mcpfs-artifacts", version: "0.1.0" },
       });
+      if (isRecord(initResult) && isRecord(initResult.capabilities)) {
+        const resCap = initResult.capabilities.resources;
+        this.serverHasResources = resCap !== undefined && resCap !== null && resCap !== false;
+      }
       await this.notify("notifications/initialized", {}).catch(() => {});
       this.initialized = true;
     })();
@@ -164,6 +169,10 @@ export class McpHttpClient {
       this.initPromise = null;
       throw err;
     }
+  }
+
+  hasResourcesCapability(): boolean {
+    return this.serverHasResources;
   }
 
   async listTools(): Promise<McpTool[]> {

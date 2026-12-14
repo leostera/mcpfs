@@ -3,11 +3,18 @@ import {
   parseValidName,
   type DiscoveredServer,
   type LocalMcpTransport,
+  type McpResource,
+  type McpResourceTemplate,
   type McpTool,
   type ProjectedFile,
   type SyncSummary,
 } from "../types.js";
 import { renderLocalClientModule } from "./local-client-template.js";
+import {
+  planResourceTemplateFunctions,
+  renderServerResourcesModule,
+  type ProjectedResourceTemplateFn,
+} from "./resources-template.js";
 
 const encoder = new TextEncoder();
 
@@ -123,6 +130,8 @@ export function projectCodeMode(params: {
   const projectedServers: Array<{
     readonly name: string;
     readonly kind: "mcp" | "local";
+    readonly resourceCount: number;
+    readonly resourceTemplateCount: number;
     readonly tools: ReadonlyArray<{
       readonly fnName: string;
       readonly rawName: string;
@@ -130,6 +139,8 @@ export function projectCodeMode(params: {
     }>;
   }> = [];
   let totalTools = 0;
+  let totalResources = 0;
+  let totalResourceTemplates = 0;
 
   for (const server of sortedServers) {
     const serverName = parseValidName(server.name, "server name");
@@ -173,9 +184,40 @@ export function projectCodeMode(params: {
       totalTools++;
     }
 
+    const serverResources: readonly McpResource[] = server.resources ?? [];
+    const serverResourceTemplates: readonly McpResourceTemplate[] = server.resourceTemplates ?? [];
+    const emitResources =
+      !server.localConfig &&
+      (server.hasResources === true ||
+        serverResources.length > 0 ||
+        serverResourceTemplates.length > 0);
+    let templateFns: ProjectedResourceTemplateFn[] = [];
+    if (emitResources) {
+      templateFns = planResourceTemplateFunctions({
+        templates: serverResourceTemplates,
+        usedIdentifiers,
+        toCamelCase: toCamelCaseIdentifier,
+        toPascalCase,
+        allocateUnique: allocateUniqueIdentifier,
+      });
+      addText(
+        `servers/${serverName}/resources.ts`,
+        renderServerResourcesModule({
+          serverName,
+          resources: serverResources,
+          resourceTemplates: serverResourceTemplates,
+          templateFns,
+        }),
+      );
+      totalResources += serverResources.length;
+      totalResourceTemplates += serverResourceTemplates.length;
+    }
+
     projectedServers.push({
       name: serverName,
       kind: serverKind,
+      resourceCount: serverResources.length,
+      resourceTemplateCount: serverResourceTemplates.length,
       tools: projectedTools.map((t) => ({
         fnName: t.fnName,
         rawName: t.rawName,
@@ -186,7 +228,18 @@ export function projectCodeMode(params: {
     addText(`servers/${serverName}/package.json`, renderFolderPackageJson());
     addText(
       `servers/${serverName}/index.ts`,
-      renderServerIndex(serverName, projectedTools, server.localConfig),
+      renderServerIndex({
+        serverName,
+        tools: projectedTools,
+        localConfig: server.localConfig,
+        ...(emitResources
+          ? {
+              resources: serverResources,
+              resourceTemplates: serverResourceTemplates,
+              templateFns,
+            }
+          : {}),
+      }),
     );
   }
 
@@ -199,6 +252,8 @@ export function projectCodeMode(params: {
       servers: sortedServers.length,
       tools: totalTools,
       files: files.length,
+      ...(totalResources > 0 ? { resources: totalResources } : {}),
+      ...(totalResourceTemplates > 0 ? { resourceTemplates: totalResourceTemplates } : {}),
     },
   };
 }
@@ -320,6 +375,8 @@ function renderServersRootIndex(
   projectedServers: ReadonlyArray<{
     readonly name: string;
     readonly kind: "mcp" | "local";
+    readonly resourceCount: number;
+    readonly resourceTemplateCount: number;
     readonly tools: ReadonlyArray<{
       readonly fnName: string;
       readonly rawName: string;
@@ -338,6 +395,8 @@ function renderServersRootIndex(
     "  readonly name: string;",
     '  readonly kind: "mcp" | "local";',
     "  readonly toolCount: number;",
+    "  readonly resourceCount: number;",
+    "  readonly resourceTemplateCount: number;",
     "  readonly tools: readonly ServerToolSummary[];",
     "  readonly load: () => Promise<Record<string, unknown>>;",
     "}",
@@ -440,6 +499,8 @@ function renderServersRootIndex(
     lines.push(`    name: ${JSON.stringify(e.name)},`);
     lines.push(`    kind: ${JSON.stringify(e.kind)},`);
     lines.push(`    toolCount: ${e.tools.length},`);
+    lines.push(`    resourceCount: ${e.resourceCount},`);
+    lines.push(`    resourceTemplateCount: ${e.resourceTemplateCount},`);
     lines.push("    tools: [");
     for (const t of e.tools) {
       lines.push(
@@ -480,6 +541,28 @@ export interface McpToolCallResult {
   isError?: boolean;
 }
 
+export interface McpResource {
+  readonly uri: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly mimeType?: string;
+  readonly size?: number;
+}
+
+export interface McpResourceTemplate {
+  readonly uriTemplate: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly mimeType?: string;
+}
+
+export interface McpResourceContent {
+  readonly uri: string;
+  readonly mimeType?: string;
+  readonly text?: string;
+  readonly blob?: string;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -501,12 +584,16 @@ function extractErrorMessage(bodyText: string, status: number): string {
   return trimmed ? \`mcpfs RPC failed (HTTP \${status}): \${trimmed}\` : \`mcpfs RPC failed (HTTP \${status})\`;
 }
 
-function postOverUnixSocket(socketPath: string, payload: string): Promise<{ status: number; body: string }> {
+function postOverUnixSocket(
+  socketPath: string,
+  reqPath: string,
+  payload: string,
+): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
         socketPath,
-        path: "/rpc",
+        path: reqPath,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -532,12 +619,12 @@ function postOverUnixSocket(socketPath: string, payload: string): Promise<{ stat
   });
 }
 
-export async function callMCPToolRaw(
-  server: string,
-  tool: string,
-  input: object = {},
-): Promise<McpToolCallResult> {
-  const payload = JSON.stringify({ server, tool, arguments: input });
+async function postJsonToMcpfs(
+  socketReqPath: string,
+  apiReqPath: string,
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const payload = JSON.stringify(body);
   const remoteUrl = process.env.MCPFS_URL?.trim();
   const remoteToken = process.env.MCPFS_TOKEN?.trim();
 
@@ -545,7 +632,7 @@ export async function callMCPToolRaw(
   let bodyText: string;
 
   if (remoteUrl && remoteToken) {
-    const endpoint = \`\${remoteUrl.replace(/\\/+$/, "")}/api/rpc\`;
+    const endpoint = \`\${remoteUrl.replace(/\\/+$/, "")}\${apiReqPath}\`;
     const res = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -557,7 +644,7 @@ export async function callMCPToolRaw(
     status = res.status;
     bodyText = await res.text();
   } else {
-    const res = await postOverUnixSocket(defaultSocketPath(), payload);
+    const res = await postOverUnixSocket(defaultSocketPath(), socketReqPath, payload);
     status = res.status;
     bodyText = res.body;
   }
@@ -570,6 +657,15 @@ export async function callMCPToolRaw(
   if (!isRecord(parsed)) {
     throw new Error("mcpfs RPC returned non-object JSON payload");
   }
+  return parsed;
+}
+
+export async function callMCPToolRaw(
+  server: string,
+  tool: string,
+  input: object = {},
+): Promise<McpToolCallResult> {
+  const parsed = await postJsonToMcpfs("/rpc", "/api/rpc", { server, tool, arguments: input });
   const content: McpContentBlock[] = Array.isArray(parsed.content)
     ? parsed.content.filter((b): b is McpContentBlock => isRecord(b) && typeof b.type === "string")
     : [];
@@ -579,6 +675,45 @@ export async function callMCPToolRaw(
     ...("structuredContent" in parsed ? { structuredContent: parsed.structuredContent } : {}),
     ...(parsed.isError === true ? { isError: true } : {}),
   };
+}
+
+export async function readMCPResource(
+  server: string,
+  uri: string,
+): Promise<McpResourceContent[]> {
+  const parsed = await postJsonToMcpfs("/resources", "/api/resources", {
+    server,
+    op: "read",
+    uri,
+  });
+  return Array.isArray(parsed.contents)
+    ? parsed.contents.filter((c): c is McpResourceContent => isRecord(c) && typeof c.uri === "string")
+    : [];
+}
+
+export async function listMCPResources(server: string): Promise<McpResource[]> {
+  const parsed = await postJsonToMcpfs("/resources", "/api/resources", {
+    server,
+    op: "list",
+  });
+  return Array.isArray(parsed.resources)
+    ? parsed.resources.filter(
+        (r): r is McpResource => isRecord(r) && typeof r.uri === "string" && typeof r.name === "string",
+      )
+    : [];
+}
+
+export async function listMCPResourceTemplates(server: string): Promise<McpResourceTemplate[]> {
+  const parsed = await postJsonToMcpfs("/resources", "/api/resources", {
+    server,
+    op: "templates",
+  });
+  return Array.isArray(parsed.resourceTemplates)
+    ? parsed.resourceTemplates.filter(
+        (t): t is McpResourceTemplate =>
+          isRecord(t) && typeof t.uriTemplate === "string" && typeof t.name === "string",
+      )
+    : [];
 }
 
 export async function callMCPTool<T = unknown>(
@@ -659,18 +794,25 @@ function renderToolModule(params: {
   return lines.join("\n");
 }
 
-function renderServerIndex(
-  serverName: string,
-  tools: ReadonlyArray<{
+function renderServerIndex(params: {
+  readonly serverName: string;
+  readonly tools: ReadonlyArray<{
     readonly fnName: string;
     readonly inputTypeName: string;
     readonly outputTypeName: string | null;
     readonly rawName: string;
     readonly description: string;
-  }>,
-  localConfig?: LocalMcpTransport,
-): string {
+  }>;
+  readonly localConfig?: LocalMcpTransport;
+  readonly resources?: readonly McpResource[];
+  readonly resourceTemplates?: readonly McpResourceTemplate[];
+  readonly templateFns?: readonly ProjectedResourceTemplateFn[];
+}): string {
+  const { serverName, tools, localConfig, resources, resourceTemplates, templateFns } = params;
+  const hasResources = resources !== undefined || resourceTemplates !== undefined;
   const kind: "mcp" | "local" = localConfig ? "local" : "mcp";
+  const toolNames = new Set(tools.map((t) => t.fnName));
+
   const metaLines: string[] = [
     "export const meta = {",
     `  name: ${JSON.stringify(serverName)},`,
@@ -681,19 +823,31 @@ function renderServerIndex(
         `    { name: ${JSON.stringify(t.fnName)}, rawName: ${JSON.stringify(t.rawName)}, description: ${JSON.stringify(t.description)} },`,
     ),
     "  ],",
-    "} as const;",
   ];
+  if (hasResources) {
+    metaLines.push(`  resources: ${JSON.stringify(resources ?? [])},`);
+    metaLines.push(`  resourceTemplates: ${JSON.stringify(resourceTemplates ?? [])},`);
+  }
+  metaLines.push("} as const;");
 
-  if (tools.length === 0) {
-    const lines: string[] = [];
-    if (localConfig) {
-      lines.push('import type { LocalMcpTransport } from "../_localClient.ts";');
-      lines.push(`export const localTransport: LocalMcpTransport = ${JSON.stringify(localConfig)};`);
+  const resourceExports: string[] = [];
+  if (hasResources) {
+    for (const sym of [
+      "resources",
+      "resourceTemplates",
+      "listResources",
+      "listResourceTemplates",
+      "readResource",
+    ]) {
+      if (!toolNames.has(sym)) {
+        resourceExports.push(sym);
+      }
     }
-    lines.push(...metaLines);
-    lines.push("export default {};");
-    lines.push("");
-    return lines.join("\n");
+    for (const fn of templateFns ?? []) {
+      if (!toolNames.has(fn.fnName)) {
+        resourceExports.push(fn.fnName);
+      }
+    }
   }
 
   const lines: string[] = [];
@@ -703,23 +857,45 @@ function renderServerIndex(
   for (const t of tools) {
     lines.push(`import { ${t.fnName} } from "./${t.fnName}.ts";`);
   }
-  lines.push("");
+  if (hasResources && resourceExports.length > 0) {
+    lines.push(`import { ${resourceExports.join(", ")} } from "./resources.ts";`);
+  }
+  if (lines.length > 0) {
+    lines.push("");
+  }
   if (localConfig) {
     lines.push(`export const localTransport: LocalMcpTransport = ${JSON.stringify(localConfig)};`);
   }
   lines.push(...metaLines);
   lines.push("");
-  lines.push(`export { ${tools.map((t) => t.fnName).join(", ")} };`);
+
+  const allNamedExports = [...tools.map((t) => t.fnName), ...resourceExports];
+  if (allNamedExports.length > 0) {
+    lines.push(`export { ${allNamedExports.join(", ")} };`);
+  }
   for (const t of tools) {
     const types = t.outputTypeName ? `${t.inputTypeName}, ${t.outputTypeName}` : t.inputTypeName;
     lines.push(`export type { ${types} } from "./${t.fnName}.ts";`);
   }
-  lines.push("");
-  lines.push("export default {");
-  for (const t of tools) {
-    lines.push(`  ${t.fnName},`);
+  if (hasResources) {
+    const resTypes = ["McpResource", "McpResourceContent", "McpResourceTemplate"];
+    for (const fn of templateFns ?? []) {
+      if (fn.placeholders.length > 0) {
+        resTypes.push(fn.inputTypeName);
+      }
+    }
+    lines.push(`export type { ${resTypes.join(", ")} } from "./resources.ts";`);
   }
-  lines.push("};");
+  lines.push("");
+  if (allNamedExports.length === 0) {
+    lines.push("export default {};");
+  } else {
+    lines.push("export default {");
+    for (const name of allNamedExports) {
+      lines.push(`  ${name},`);
+    }
+    lines.push("};");
+  }
   lines.push("");
   return lines.join("\n");
 }

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
-use crate::client::{RpcForwarder, RpcRequest, RpcResponse};
+use crate::client::{ResourceRequest, RpcForwarder, RpcRequest, RpcResponse};
 use crate::config::{ResourceKind, validate_name};
 use crate::gitrepo::redact_url_credentials;
 
@@ -263,6 +263,31 @@ async fn route_socket_request(
         };
     }
 
+    if path == "/resources" {
+        if *method != Method::POST {
+            return json_error_response(405, "method not allowed");
+        }
+        return match serde_json::from_slice::<ResourceRequest>(body) {
+            Ok(res_req)
+                if !res_req.server.is_empty()
+                    && (res_req.op == "list"
+                        || res_req.op == "templates"
+                        || (res_req.op == "read"
+                            && res_req.uri.as_deref().is_some_and(|u| !u.trim().is_empty()))) =>
+            {
+                match rpc.call_resource(&res_req).await {
+                    Ok(resp) => resp,
+                    Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
+                }
+            }
+            Ok(_) => json_error_response(
+                400,
+                "server and valid op ('list', 'templates', or 'read' with uri) are required",
+            ),
+            Err(e) => json_error_response(400, &format!("invalid json: {e}")),
+        };
+    }
+
     if path == "/status" {
         if *method != Method::GET {
             return json_error_response(405, "method not allowed");
@@ -452,6 +477,11 @@ impl SocketClient {
     pub async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let payload = serde_json::to_vec(req)?;
         self.request(Method::POST, "/rpc", Some(payload)).await
+    }
+
+    pub async fn call_resource(&self, req: &ResourceRequest) -> Result<RpcResponse> {
+        let payload = serde_json::to_vec(req)?;
+        self.request(Method::POST, "/resources", Some(payload)).await
     }
 
     pub async fn git_credential(

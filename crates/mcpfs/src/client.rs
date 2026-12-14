@@ -568,6 +568,14 @@ pub struct RpcRequest {
     pub arguments: Option<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceRequest {
+    pub server: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcResponse {
     pub status: u16,
@@ -616,10 +624,17 @@ pub trait WorkspaceProvisioner: Send + Sync {
     async fn delete_workspace(&self, name: &str) -> Result<()>;
 }
 
-/// Abstraction for `/rpc` forwarding from the local Unix socket to `<worker>/api/rpc`.
+/// Abstraction for `/rpc` and `/resources` forwarding from the local Unix socket.
 #[async_trait]
 pub trait RpcForwarder: Send + Sync {
     async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse>;
+
+    async fn call_resource(&self, _req: &ResourceRequest) -> Result<RpcResponse> {
+        Ok(RpcResponse {
+            status: 501,
+            body: br#"{"error":"resource forwarding not implemented"}"#.to_vec(),
+        })
+    }
 }
 
 struct HttpHeader<'a> {
@@ -1129,6 +1144,17 @@ impl RpcForwarder for ApiClient {
         let body = serde_json::to_value(req)?;
         let resp = self
             .send_api_raw(reqwest::Method::POST, "/rpc", Some(body), &[], true)
+            .await?;
+        Ok(RpcResponse {
+            status: resp.status.as_u16(),
+            body: resp.body,
+        })
+    }
+
+    async fn call_resource(&self, req: &ResourceRequest) -> Result<RpcResponse> {
+        let body = serde_json::to_value(req)?;
+        let resp = self
+            .send_api_raw(reqwest::Method::POST, "/resources", Some(body), &[], true)
             .await?;
         Ok(RpcResponse {
             status: resp.status.as_u16(),
