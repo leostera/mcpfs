@@ -325,9 +325,19 @@ async fn legacy_worktree_migration_repairs_sibling_worktrees_and_preserves_dirty
     git_sync(&moved_main, &["push", "origin", "main"]);
 
     fs::remove_file(moved_feat.join("wip.txt")).unwrap();
-    run_git(Some(&moved_feat), &["rebase", "main"])
-        .await
-        .expect("rebase feat-1 onto main");
+    run_git(
+        Some(&moved_feat),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "rebase",
+            "main",
+        ],
+    )
+    .await
+    .expect("rebase feat-1 onto main");
     run_git(Some(&moved_feat), &["push", "-u", "origin", "feat-1"])
         .await
         .expect("push feat-1");
