@@ -28,6 +28,10 @@ import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/co
 import { executeUpstreamResourceRequest } from "./account/upstream-resources.js";
 import { executeUpstreamUploadRequest } from "./account/upstream-uploads.js";
 import {
+  handleInternalWebhookRequest,
+  INTERNAL_WEBHOOKS_PREFIX,
+} from "./account/upstream-webhooks.js";
+import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
   buildConnectorOAuthStartUrl,
@@ -543,7 +547,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    if (request.method === "POST" && new URL(request.url).pathname === INTERNAL_SYNC_STREAM_PATH) {
+    const reqPathname = new URL(request.url).pathname;
+    if (reqPathname === INTERNAL_WEBHOOKS_PREFIX || reqPathname.startsWith(`${INTERNAL_WEBHOOKS_PREFIX}/`)) {
+      return handleInternalWebhookRequest({
+        ctx: this.ctx,
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        request,
+      });
+    }
+    if (request.method === "POST" && reqPathname === INTERNAL_SYNC_STREAM_PATH) {
       const { userId, selfOrigin } = await parseInternalSyncStreamRequest(request);
       return createSyncNdjsonResponse(
         (emit) =>

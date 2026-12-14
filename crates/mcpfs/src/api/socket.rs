@@ -9,9 +9,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
+use std::pin::Pin;
+
+use futures_util::Stream;
 use http::{Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Either, Full, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -21,6 +24,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 use crate::client::{ResourceRequest, RpcForwarder, RpcRequest, RpcResponse, UploadRequest};
+use crate::events::{EventFilter, EventHub};
 use crate::config::{ResourceKind, redact_url_credentials, validate_name};
 
 /// Request sent by `mcpfs git-credential` over the 0600 daemon Unix socket.
@@ -126,6 +130,15 @@ impl ControlSocketServer {
         rpc: Arc<dyn RpcForwarder>,
         control: Arc<dyn DaemonControl>,
     ) -> Result<Self> {
+        Self::start_with_events(socket_path, rpc, control, Arc::new(EventHub::new())).await
+    }
+
+    pub async fn start_with_events(
+        socket_path: PathBuf,
+        rpc: Arc<dyn RpcForwarder>,
+        control: Arc<dyn DaemonControl>,
+        events: Arc<EventHub>,
+    ) -> Result<Self> {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create socket parent {}", parent.display()))?;
@@ -158,8 +171,9 @@ impl ControlSocketServer {
                         };
                         let rpc = rpc.clone();
                         let control = control.clone();
+                        let events = events.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, rpc, control).await {
+                            if let Err(e) = handle_connection(stream, rpc, control, events).await {
                                 tracing::debug!("unix socket connection error: {e}");
                             }
                         });
@@ -207,13 +221,50 @@ impl Drop for ControlSocketServer {
     }
 }
 
-fn rpc_to_http_response(resp: RpcResponse) -> Response<Full<Bytes>> {
+type EventStreamBody = StreamBody<
+    Pin<Box<dyn Stream<Item = std::result::Result<Frame<Bytes>, Infallible>> + Send>>,
+>;
+type SocketResponseBody = Either<Full<Bytes>, EventStreamBody>;
+
+fn rpc_to_http_response(resp: RpcResponse) -> Response<SocketResponseBody> {
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONNECTION, "close")
-        .body(Full::new(Bytes::from(resp.body)))
+        .body(Either::Left(Full::new(Bytes::from(resp.body))))
+        .expect("valid HTTP response")
+}
+
+fn events_stream_response(
+    events: &EventHub,
+    query: Option<&str>,
+) -> Response<SocketResponseBody> {
+    let filter = EventFilter::from_query(query);
+    let rx = events.subscribe();
+    let stream = futures_util::stream::unfold((rx, filter), |(mut rx, filter)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(line) => {
+                    if filter.matches_json_line(&line) {
+                        let mut out = line.into_bytes();
+                        out.push(b'\n');
+                        return Some((Ok(Frame::data(Bytes::from(out))), (rx, filter)));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    let boxed: Pin<Box<dyn Stream<Item = std::result::Result<Frame<Bytes>, Infallible>> + Send>> =
+        Box::pin(stream);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "close")
+        .body(Either::Right(StreamBody::new(boxed)))
         .expect("valid HTTP response")
 }
 
@@ -388,59 +439,74 @@ async fn handle_hyper_request(
     req: Request<Incoming>,
     rpc: Arc<dyn RpcForwarder>,
     control: Arc<dyn DaemonControl>,
-) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    events: Arc<EventHub>,
+) -> std::result::Result<Response<SocketResponseBody>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    if path == "/events" {
+        if method != Method::GET {
+            return Ok(rpc_to_http_response(json_error_response(
+                405,
+                "method not allowed",
+            )));
+        }
+        return Ok(events_stream_response(&events, req.uri().query()));
+    }
     let headers = req.headers().clone();
     let body_limit = if path == "/uploads" {
         MAX_UPLOAD_SOCKET_BODY_BYTES
     } else {
         MAX_SOCKET_BODY_BYTES
     };
-    let collected = match Limited::new(req.into_body(), body_limit).collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(_) => {
-            return Ok(rpc_to_http_response(json_error_response(
-                413,
-                "request body exceeds limit",
-            )));
-        }
+    let fut = async {
+        let collected = match Limited::new(req.into_body(), body_limit).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => {
+                return rpc_to_http_response(json_error_response(
+                    413,
+                    "request body exceeds limit",
+                ));
+            }
+        };
+        let resp = route_socket_request(
+            &method,
+            &path,
+            &headers,
+            &collected,
+            rpc.as_ref(),
+            control.as_ref(),
+        )
+        .await;
+        rpc_to_http_response(resp)
     };
-    let resp = route_socket_request(
-        &method,
-        &path,
-        &headers,
-        &collected,
-        rpc.as_ref(),
-        control.as_ref(),
-    )
-    .await;
-    Ok(rpc_to_http_response(resp))
+    let response = match tokio::time::timeout(SOCKET_REQUEST_TIMEOUT, fut).await {
+        Ok(resp) => resp,
+        Err(_) => rpc_to_http_response(json_error_response(504, "unix socket request timeout")),
+    };
+    Ok(response)
 }
 
 async fn handle_connection(
     stream: UnixStream,
     rpc: Arc<dyn RpcForwarder>,
     control: Arc<dyn DaemonControl>,
+    events: Arc<EventHub>,
 ) -> Result<()> {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req| {
         let rpc = rpc.clone();
         let control = control.clone();
-        handle_hyper_request(req, rpc, control)
+        let events = events.clone();
+        handle_hyper_request(req, rpc, control, events)
     });
-    tokio::time::timeout(
-        SOCKET_REQUEST_TIMEOUT,
-        server_http1::Builder::new()
-            .keep_alive(false)
-            .timer(TokioTimer::new())
-            .header_read_timeout(SOCKET_HEADER_TIMEOUT)
-            .max_buf_size(MAX_SOCKET_HEADER_BYTES)
-            .serve_connection(io, service),
-    )
-    .await
-    .context("unix socket request timeout")?
-    .context("serve unix socket HTTP request")
+    server_http1::Builder::new()
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(SOCKET_HEADER_TIMEOUT)
+        .max_buf_size(MAX_SOCKET_HEADER_BYTES)
+        .serve_connection(io, service)
+        .await
+        .context("serve unix socket HTTP request")
 }
 
 /// Async HTTP/1.1 client over the local `mcpfsd` Unix domain socket.
@@ -538,6 +604,58 @@ impl SocketClient {
     pub async fn call_resource(&self, req: &ResourceRequest) -> Result<RpcResponse> {
         let payload = serde_json::to_vec(req)?;
         self.request(Method::POST, "/resources", Some(payload)).await
+    }
+
+    pub async fn watch_events<F>(&self, query: &str, mut on_line: F) -> Result<()>
+    where
+        F: FnMut(&str) -> Result<bool>,
+    {
+        let stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| format!("connect unix socket {}", self.socket_path.display()))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = client_http1::handshake(io)
+            .await
+            .context("unix socket HTTP handshake")?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!("unix socket events connection closed: {err}");
+            }
+        });
+        let path = if query.is_empty() {
+            "/events".to_string()
+        } else {
+            format!("/events?{query}")
+        };
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))?;
+        let mut resp = sender.send_request(req).await.context("GET /events")?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.into_body().collect().await?.to_bytes();
+            bail!(
+                "socket /events HTTP {status}: {}",
+                parse_socket_error_body(&body)
+            );
+        }
+        let mut buf = Vec::<u8>::new();
+        while let Some(frame) = resp.frame().await {
+            let frame = frame.context("read /events stream frame")?;
+            if let Some(chunk) = frame.data_ref() {
+                buf.extend_from_slice(chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                    if !line.is_empty() && !on_line(&line)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn git_credential(

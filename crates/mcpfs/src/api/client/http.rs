@@ -14,7 +14,7 @@ use super::types::{
     AuthStartResponse, BootstrapResponse, LocalMcpTool, LocalMcpTransport, LoginAuth,
     LoginResponse, McpAuthStatusResponse, RemoveServerResponse, ResourceRequest, RpcForwarder,
     RpcRequest, RpcResponse, ServersResponse, SyncMode, SyncPolicy, SyncRecord, SyncStreamEvent,
-    UploadRequest,
+    CreatedWebhookRecord, UploadRequest, WebhooksResponse,
     UsernameClaimCompletion, WebHandoffResponse, WhoamiResponse, WorkspaceBootstrap,
     WorkspaceProvisioner, WorkspacesResponse,
 };
@@ -97,6 +97,43 @@ impl ApiClient {
 
     pub fn worker_url(&self) -> &str {
         &self.worker_url
+    }
+
+    pub fn current_device_token(&self) -> Result<Option<String>> {
+        self.load_device_token()
+    }
+
+    pub async fn list_webhooks(&self) -> Result<WebhooksResponse> {
+        self.send_api_json(reqwest::Method::GET, "/webhooks", None, &[], true)
+            .await
+    }
+
+    pub async fn create_webhook(
+        &self,
+        server: &str,
+        uri: Option<&str>,
+    ) -> Result<CreatedWebhookRecord> {
+        let mut body = serde_json::json!({ "server": server });
+        if let Some(u) = uri.filter(|s| !s.trim().is_empty()) {
+            body["uri"] = serde_json::json!(u.trim());
+        }
+        self.send_api_json(reqwest::Method::POST, "/webhooks", Some(body), &[], true)
+            .await
+    }
+
+    pub async fn delete_webhook(&self, id: &str) -> Result<()> {
+        let path = format!("/webhooks/{}", urlencoding::encode(id));
+        let resp = self
+            .send_api_raw(reqwest::Method::DELETE, &path, None, &[], true)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(format_api_error(
+                resp.status,
+                resp.location.as_deref(),
+                &resp.body,
+            ));
+        }
+        Ok(())
     }
 
     fn load_device_token(&self) -> Result<Option<String>> {

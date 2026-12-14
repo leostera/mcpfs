@@ -25,6 +25,7 @@ export {
   type ResourceChangedEvent,
   type ServerChangedEvent,
   type SessionChangedEvent,
+  type UpstreamWebhookEvent,
   type WorkspaceChangedEvent,
   type WsServerErrorMessage,
   type WsServerHelloMessage,
@@ -188,7 +189,7 @@ export function canDeliverEventToAttachment(
     if (attachment.allowedServers === undefined) return true;
     return event.server !== undefined && attachment.allowedServers.includes(event.server);
   }
-  if (event.topic === "activity") {
+  if (event.topic === "activity" || event.topic === "upstream") {
     if (attachment.allowedServers === undefined) return true;
     return attachment.allowedServers.includes(event.server);
   }

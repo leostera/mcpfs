@@ -28,6 +28,7 @@ use crate::keychain::{default_token_store, token_account_for_config};
 use crate::manual::{
     ServersSnapshotPublisher, ensure_not_legacy_nfs_mount, migrate_legacy_worktrees_into_dir,
 };
+use crate::events::{EventHub, spawn_ws_event_bridge};
 use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
 use crate::workspace::{GitCredentialRequest, GitCredentialResponse, GitHomeSpec, GitWorkspace};
 
@@ -580,11 +581,14 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     let _ = std::env::set_current_dir("/");
     let daemon = bootstrap_daemon_inner(&opts, &paths).await?;
 
+    let events = Arc::new(EventHub::new());
+
     if opts.mode == MountMode::Manual {
-        let mut sock_server = ControlSocketServer::start(
+        let mut sock_server = ControlSocketServer::start_with_events(
             paths.socket_path.clone(),
             daemon.api_client.clone() as Arc<dyn RpcForwarder>,
             daemon.clone() as Arc<dyn DaemonControl>,
+            events.clone(),
         )
         .await?;
 
@@ -593,10 +597,16 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         let stop_refresh = Arc::new(Notify::new());
         let mut refresh_handle =
             spawn_refresh_loop(daemon.clone(), opts.refresh_interval, stop_refresh.clone());
+        let events_handle = spawn_ws_event_bridge(
+            daemon.api_client.clone(),
+            events.clone(),
+            stop_refresh.clone(),
+        );
 
         wait_for_manual_shutdown(&paths.abs_mount).await;
 
         stop_refresh.notify_waiters();
+        events_handle.abort();
         if tokio::time::timeout(SHUTDOWN_REFRESH_GRACE, &mut refresh_handle)
             .await
             .is_err()
@@ -630,10 +640,11 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
         return Err(err);
     }
 
-    let mut sock_server = match ControlSocketServer::start(
+    let mut sock_server = match ControlSocketServer::start_with_events(
         paths.socket_path.clone(),
         daemon.api_client.clone() as Arc<dyn RpcForwarder>,
         daemon.clone() as Arc<dyn DaemonControl>,
+        events.clone(),
     )
     .await
     {
@@ -650,10 +661,16 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     let stop_refresh = Arc::new(Notify::new());
     let mut refresh_handle =
         spawn_refresh_loop(daemon.clone(), opts.refresh_interval, stop_refresh.clone());
+    let events_handle = spawn_ws_event_bridge(
+        daemon.api_client.clone(),
+        events.clone(),
+        stop_refresh.clone(),
+    );
 
     let nfs_still_running = wait_for_shutdown(&paths.abs_mount, &mut nfs_task).await;
 
     stop_refresh.notify_waiters();
+    events_handle.abort();
     if tokio::time::timeout(SHUTDOWN_REFRESH_GRACE, &mut refresh_handle)
         .await
         .is_err()

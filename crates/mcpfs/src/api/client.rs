@@ -12,7 +12,7 @@ pub use types::{
     AuthServerEntry, AuthStartResponse, BootstrapResponse, LocalMcpTool, LocalMcpTransport,
     LoginAuth, LoginResponse, McpAuthFlowState, McpAuthStatusResponse, RemoveServerResponse,
     RepoBootstrap, ResourceRequest, RpcForwarder, RpcRequest, RpcResponse, ServerInfo, ServerRef,
-    UploadRequest,
+    CreatedWebhookRecord, UploadRequest, WebhookRecord, WebhooksResponse,
     ServersResponse, SyncMode, SyncPolicy, SyncRecord, SyncServerFailure, SyncServerOutcome,
     SyncStreamEvent, SyncStreamStartServer, UsernameClaimCompletion, WebHandoffResponse,
     WhoamiResponse, WorkspaceBootstrap, WorkspaceProvisioner, WorkspacesResponse,

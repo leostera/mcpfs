@@ -5,6 +5,7 @@ export const ACCOUNT_EVENT_TOPICS = [
   "agents",
   "sessions",
   "activity",
+  "upstream",
 ] as const;
 
 export type AccountEventTopic = (typeof ACCOUNT_EVENT_TOPICS)[number];
@@ -64,13 +65,26 @@ export interface ActivityRecordedEvent {
   readonly status: "ok" | "error";
 }
 
+export interface UpstreamWebhookEvent {
+  readonly type: "upstream.event";
+  readonly topic: "upstream";
+  readonly at: string;
+  readonly server: string;
+  readonly subscriptionId: string;
+  readonly eventType: string;
+  readonly deliveryId?: string;
+  readonly uri?: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
 export type AccountEvent =
   | ResourceChangedEvent
   | WorkspaceChangedEvent
   | ServerChangedEvent
   | AgentChangedEvent
   | SessionChangedEvent
-  | ActivityRecordedEvent;
+  | ActivityRecordedEvent
+  | UpstreamWebhookEvent;
 
 export interface WsServerHelloMessage {
   readonly type: "hello";

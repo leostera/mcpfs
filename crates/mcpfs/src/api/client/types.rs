@@ -576,6 +576,36 @@ pub struct UploadRequest {
     pub body: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookRecord {
+    pub id: String,
+    pub server: String,
+    #[serde(default)]
+    pub uri: String,
+    pub webhook_url: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedWebhookRecord {
+    pub id: String,
+    pub server: String,
+    #[serde(default)]
+    pub uri: String,
+    pub webhook_url: String,
+    pub webhook_secret: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhooksResponse {
+    #[serde(default)]
+    pub webhooks: Vec<WebhookRecord>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcResponse {
     pub status: u16,

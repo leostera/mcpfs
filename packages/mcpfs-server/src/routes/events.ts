@@ -3,11 +3,40 @@ import {
   buildInternalEventsRequest,
   parseEventTopicsParam,
 } from "../account/mcp/ws-events-hub.js";
-import { HttpError } from "../types.js";
+import {
+  INTERNAL_WEBHOOKS_PREFIX,
+  MAX_WEBHOOK_BODY_BYTES,
+  WEBHOOK_INTERNAL_ALLOWED_SERVERS_HEADER,
+  WEBHOOK_INTERNAL_ORIGIN_HEADER,
+  WEBHOOK_INTERNAL_USER_ID_HEADER,
+} from "../account/upstream-webhooks.js";
+import { extractTenantSubdomain, resolvePublicDomain } from "../email-auth.js";
+import { HttpError, parseValidName } from "../types.js";
 import {
   authenticateContextDeviceOrWebCookie,
+  authenticateDeviceToken,
+  decodePathParam,
   type McpfsAppEnv,
 } from "./context.js";
+
+function buildWebhookManagementHeaders(params: {
+  readonly userId: string;
+  readonly origin: string;
+  readonly allowedServers?: readonly string[];
+  readonly contentType?: string;
+}): Headers {
+  const headers = new Headers({
+    [WEBHOOK_INTERNAL_USER_ID_HEADER]: params.userId,
+    [WEBHOOK_INTERNAL_ORIGIN_HEADER]: params.origin,
+  });
+  if (params.allowedServers !== undefined) {
+    headers.set(WEBHOOK_INTERNAL_ALLOWED_SERVERS_HEADER, JSON.stringify(params.allowedServers));
+  }
+  if (params.contentType) {
+    headers.set("Content-Type", params.contentType);
+  }
+  return headers;
+}
 
 export function createEventsRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
@@ -51,6 +80,119 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
       topics,
     });
     return auth.stub.fetch(internalReq);
+  });
+
+  app.get("/api/webhooks", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Webhooks are not available on this AccountStub");
+    }
+    return auth.stub.fetch(
+      new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
+        method: "GET",
+        headers: buildWebhookManagementHeaders({
+          userId: auth.userId,
+          origin: url.origin,
+          allowedServers: auth.allowedServers,
+        }),
+      }),
+    );
+  });
+
+  app.post("/api/webhooks", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Webhooks are not available on this AccountStub");
+    }
+    const bodyText = await c.req.raw.text();
+    return auth.stub.fetch(
+      new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
+        method: "POST",
+        headers: buildWebhookManagementHeaders({
+          userId: auth.userId,
+          origin: url.origin,
+          allowedServers: auth.allowedServers,
+          contentType: "application/json",
+        }),
+        body: bodyText,
+      }),
+    );
+  });
+
+  app.delete("/api/webhooks/:id", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Webhooks are not available on this AccountStub");
+    }
+    const id = decodePathParam(c.req.param("id"), "webhook id");
+    return auth.stub.fetch(
+      new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: buildWebhookManagementHeaders({
+          userId: auth.userId,
+          origin: url.origin,
+          allowedServers: auth.allowedServers,
+        }),
+      }),
+    );
+  });
+
+  app.post("/api/webhooks/upstream/:server/:id", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
+    const tenant = extractTenantSubdomain(url.hostname, publicDomain);
+    if (!tenant) {
+      throw new HttpError(404, "Webhook endpoint requires an account subdomain");
+    }
+    const server = parseValidName(decodePathParam(c.req.param("server"), "server name"), "server name");
+    const id = decodePathParam(c.req.param("id"), "webhook id");
+    const declaredLen = Number(c.req.raw.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_WEBHOOK_BODY_BYTES) {
+      throw new HttpError(413, "Webhook payload too large");
+    }
+    const rawBody = await c.req.raw.arrayBuffer();
+    if (rawBody.byteLength > MAX_WEBHOOK_BODY_BYTES) {
+      throw new HttpError(413, "Webhook payload too large");
+    }
+    const stub = resolveAccountStub(tenant);
+    if (typeof stub.fetch !== "function") {
+      throw new HttpError(501, "Webhooks are not available on this AccountStub");
+    }
+    const headers = new Headers({
+      [WEBHOOK_INTERNAL_USER_ID_HEADER]: tenant,
+      [WEBHOOK_INTERNAL_ORIGIN_HEADER]: url.origin,
+    });
+    for (const hdr of [
+      "content-type",
+      "x-clankmail-signature-256",
+      "x-mcpfs-signature-256",
+      "x-hub-signature-256",
+      "x-clankmail-event",
+      "x-mcpfs-event",
+      "x-clankmail-delivery",
+      "x-mcpfs-delivery",
+    ]) {
+      const val = c.req.raw.headers.get(hdr);
+      if (val !== null) headers.set(hdr, val);
+    }
+    return stub.fetch(
+      new Request(
+        `${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/deliver/${encodeURIComponent(server)}/${encodeURIComponent(id)}`,
+        {
+          method: "POST",
+          headers,
+          body: rawBody,
+        },
+      ),
+    );
   });
 
   return app;

@@ -1,5 +1,6 @@
 pub(crate) mod account;
 pub(crate) mod daemon;
+pub(crate) mod events;
 pub(crate) mod migrate;
 pub(crate) mod servers;
 pub(crate) mod setup;
@@ -21,6 +22,7 @@ use daemon::{
     DaemonCmdArgs, cmd_daemon, cmd_daemon_restart, cmd_daemon_start, cmd_daemon_stop, cmd_logs,
     cmd_status,
 };
+use events::{EventsAction, cmd_events};
 use mcpfs::config::{MountMode, configured_default_server, default_socket_path};
 use mcpfs::create_worker::{AuthMode, CreateWorkerInput, run_create_worker};
 use migrate::{MigrateArgs, cmd_migrate};
@@ -235,6 +237,11 @@ enum Commands {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
+    /// Watch real-time events and manage signed upstream webhooks
+    Events {
+        #[command(subcommand)]
+        action: EventsAction,
+    },
     /// Print or install the bundled agent skill
     Skill {
         /// Install SKILL.md into local agent skill directories
@@ -365,6 +372,7 @@ async fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Restart { mountpoint } => cmd_daemon_restart(mountpoint).await,
         Commands::Mode { mode } => cmd_mode(mode).await,
         Commands::Workspace { action } => cmd_workspace(action).await,
+        Commands::Events { action } => cmd_events(action).await,
         Commands::Skill { install } => {
             let mode = if install {
                 SkillMode::Install

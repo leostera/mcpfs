@@ -2063,3 +2063,66 @@ async fn readonly_servers_cache_avoids_promisor_self_heals_partial_config_and_ha
         .expect("run_git with missing cwd should fall back to /");
     assert!(String::from_utf8_lossy(&out).contains("git version"));
 }
+
+#[tokio::test]
+async fn socket_events_streams_and_filters_upstream_events() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("events.sock");
+    let hub = Arc::new(mcpfs::events::EventHub::new());
+    let server = ControlSocketServer::start_with_events(
+        sock_path.clone(),
+        Arc::new(MockRpc),
+        Arc::new(MockControl {
+            refreshes: AtomicUsize::new(0),
+        }),
+        hub.clone(),
+    )
+    .await
+    .expect("start socket server with events");
+
+    let client = SocketClient::new(sock_path);
+    let hub_pub = hub.clone();
+    let pub_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Should be filtered out (different server).
+        hub_pub.publish(
+            serde_json::json!({
+                "type": "upstream.event",
+                "topic": "upstream",
+                "server": "github",
+                "eventType": "push",
+                "ts": "2026-04-20T00:00:00Z"
+            })
+            .to_string(),
+        );
+        // Should match server=clankmail&event=mail.received.
+        hub_pub.publish(
+            serde_json::json!({
+                "type": "upstream.event",
+                "topic": "upstream",
+                "server": "clankmail",
+                "eventType": "mail.received",
+                "uri": "clankmail://mailbox/leo@clank.im",
+                "ts": "2026-04-20T00:00:01Z"
+            })
+            .to_string(),
+        );
+    });
+
+    let mut seen = Vec::new();
+    client
+        .watch_events("server=clankmail&event=mail.received", |line| {
+            seen.push(line.to_string());
+            Ok(false)
+        })
+        .await
+        .expect("watch_events");
+    pub_task.await.unwrap();
+    drop(server);
+
+    assert_eq!(seen.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
+    assert_eq!(parsed["server"], "clankmail");
+    assert_eq!(parsed["eventType"], "mail.received");
+    assert_eq!(parsed["uri"], "clankmail://mailbox/leo@clank.im");
+}
