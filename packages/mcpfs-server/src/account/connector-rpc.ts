@@ -195,7 +195,12 @@ export async function handleUpstreamRpcAuthRequired(params: {
         [retryServer.headers],
         [...redactionPatterns, renewed.accessToken, renewed.refreshToken],
       );
-      const retryClient = createUpstreamClient(retryServer, selfOrigin, extractAuthEnv(env));
+      const retryClient = createUpstreamClient(
+        retryServer,
+        selfOrigin,
+        extractAuthEnv(env),
+        input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {},
+      );
       try {
         return redactToolCallResult(
           await retryClient.callTool(input.tool, input.arguments),

@@ -411,10 +411,29 @@ export interface VerifiedDeviceSession {
   readonly renewedExpiresAtMs?: number;
 }
 
+export const MIN_RPC_TIMEOUT_MS = 1_000;
+export const MAX_RPC_TIMEOUT_MS = 360_000;
+export const MAX_UPSTREAM_UPLOAD_BYTES = 25 * 1024 * 1024;
+
 export interface RpcCallInput {
   readonly server: string;
   readonly tool: string;
   readonly arguments: Record<string, unknown>;
+  readonly timeoutMs?: number;
+}
+
+export interface UpstreamUploadRequest {
+  readonly server: string;
+  readonly uploadUrl: string;
+  readonly method: "PUT" | "POST";
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: ArrayBuffer;
+}
+
+export interface UpstreamUploadResult {
+  readonly status: number;
+  readonly contentType: string | null;
+  readonly body: string;
 }
 
 export type UpstreamResourceRequest =
@@ -481,6 +500,7 @@ export const RpcCallBodySchema = z.object({
   server: z.string().trim().min(1, "Missing required 'server' field"),
   tool: z.string().trim().min(1, "Missing required 'tool' field"),
   arguments: z.record(z.string(), z.unknown()).optional(),
+  timeoutMs: z.number().finite().int().min(MIN_RPC_TIMEOUT_MS).max(MAX_RPC_TIMEOUT_MS).optional(),
 });
 
 export const LoginBodySchema = z.object({
@@ -757,6 +777,7 @@ export function parseRpcCallInput(rawBody: unknown): RpcCallInput {
     server: checked.data.server,
     tool: checked.data.tool,
     arguments: checked.data.arguments ?? {},
+    ...(checked.data.timeoutMs !== undefined ? { timeoutMs: checked.data.timeoutMs } : {}),
   };
 }
 

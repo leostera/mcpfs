@@ -82,6 +82,7 @@ export type AccountStub = Pick<
   readonly fetch?: Account["fetch"];
   readonly ownership?: Account["ownership"];
   readonly invokeResource?: Account["invokeResource"];
+  readonly invokeUpload?: Account["invokeUpload"];
 };
 
 export interface DirectoryStub {

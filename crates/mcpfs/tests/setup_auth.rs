@@ -738,6 +738,7 @@ async fn auth_contract_and_direct_api_routing() {
             server: "linear".into(),
             tool: "list_issues".into(),
             arguments: None,
+            timeout_ms: None,
         })
         .await
         .unwrap();

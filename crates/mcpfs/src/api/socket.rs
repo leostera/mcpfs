@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
-use crate::client::{ResourceRequest, RpcForwarder, RpcRequest, RpcResponse};
+use crate::client::{ResourceRequest, RpcForwarder, RpcRequest, RpcResponse, UploadRequest};
 use crate::config::{ResourceKind, redact_url_credentials, validate_name};
 
 /// Request sent by `mcpfs git-credential` over the 0600 daemon Unix socket.
@@ -51,9 +51,10 @@ pub struct GitCredentialResponse {
 }
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UPLOAD_SOCKET_BODY_BYTES: usize = 26 * 1024 * 1024;
 const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;
 const SOCKET_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-const SOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const SOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(400);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,9 +240,66 @@ async fn handle_workspace_post(raw_name: &str, control: &dyn DaemonControl) -> R
     }
 }
 
+async fn handle_resources_post(body: &[u8], rpc: &dyn RpcForwarder) -> RpcResponse {
+    match serde_json::from_slice::<ResourceRequest>(body) {
+        Ok(res_req)
+            if !res_req.server.is_empty()
+                && (res_req.op == "list"
+                    || res_req.op == "templates"
+                    || (res_req.op == "read"
+                        && res_req.uri.as_deref().is_some_and(|u| !u.trim().is_empty()))) =>
+        {
+            match rpc.call_resource(&res_req).await {
+                Ok(resp) => resp,
+                Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
+            }
+        }
+        Ok(_) => json_error_response(
+            400,
+            "server and valid op ('list', 'templates', or 'read' with uri) are required",
+        ),
+        Err(e) => json_error_response(400, &format!("invalid json: {e}")),
+    }
+}
+
+async fn handle_upload_post(
+    headers: &http::HeaderMap,
+    body: &[u8],
+    rpc: &dyn RpcForwarder,
+) -> RpcResponse {
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let Some(server) = header_str("x-mcpfs-server") else {
+        return json_error_response(400, "X-MCPFS-Server header is required");
+    };
+    let Some(upload_url) = header_str("x-mcpfs-upload-url") else {
+        return json_error_response(400, "X-MCPFS-Upload-Url header is required");
+    };
+    let method = header_str("x-mcpfs-upload-method").unwrap_or_else(|| "PUT".to_string());
+    let upload_req = UploadRequest {
+        server,
+        upload_url,
+        method,
+        headers_json: header_str("x-mcpfs-upload-headers"),
+        content_type: header_str("content-type"),
+        body: body.to_vec(),
+    };
+    match rpc.call_upload(&upload_req).await {
+        Ok(resp) => resp,
+        Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
+    }
+}
+
 async fn route_socket_request(
     method: &Method,
     path: &str,
+    headers: &http::HeaderMap,
     body: &[u8],
     rpc: &dyn RpcForwarder,
     control: &dyn DaemonControl,
@@ -266,25 +324,14 @@ async fn route_socket_request(
         if *method != Method::POST {
             return json_error_response(405, "method not allowed");
         }
-        return match serde_json::from_slice::<ResourceRequest>(body) {
-            Ok(res_req)
-                if !res_req.server.is_empty()
-                    && (res_req.op == "list"
-                        || res_req.op == "templates"
-                        || (res_req.op == "read"
-                            && res_req.uri.as_deref().is_some_and(|u| !u.trim().is_empty()))) =>
-            {
-                match rpc.call_resource(&res_req).await {
-                    Ok(resp) => resp,
-                    Err(e) => json_error_response(502, &redact_url_credentials(&format!("{e:#}"))),
-                }
-            }
-            Ok(_) => json_error_response(
-                400,
-                "server and valid op ('list', 'templates', or 'read' with uri) are required",
-            ),
-            Err(e) => json_error_response(400, &format!("invalid json: {e}")),
-        };
+        return handle_resources_post(body, rpc).await;
+    }
+
+    if path == "/uploads" {
+        if *method != Method::POST {
+            return json_error_response(405, "method not allowed");
+        }
+        return handle_upload_post(headers, body, rpc).await;
     }
 
     if path == "/status" {
@@ -344,10 +391,13 @@ async fn handle_hyper_request(
 ) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let collected = match Limited::new(req.into_body(), MAX_SOCKET_BODY_BYTES)
-        .collect()
-        .await
-    {
+    let headers = req.headers().clone();
+    let body_limit = if path == "/uploads" {
+        MAX_UPLOAD_SOCKET_BODY_BYTES
+    } else {
+        MAX_SOCKET_BODY_BYTES
+    };
+    let collected = match Limited::new(req.into_body(), body_limit).collect().await {
         Ok(body) => body.to_bytes(),
         Err(_) => {
             return Ok(rpc_to_http_response(json_error_response(
@@ -356,8 +406,15 @@ async fn handle_hyper_request(
             )));
         }
     };
-    let resp = route_socket_request(&method, &path, &collected, rpc.as_ref(), control.as_ref())
-        .await;
+    let resp = route_socket_request(
+        &method,
+        &path,
+        &headers,
+        &collected,
+        rpc.as_ref(),
+        control.as_ref(),
+    )
+    .await;
     Ok(rpc_to_http_response(resp))
 }
 

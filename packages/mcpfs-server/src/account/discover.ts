@@ -9,6 +9,7 @@ import {
   McpHttpClient,
   McpTimeoutError,
   type FetchLike,
+  type McpHttpClientOptions,
 } from "../mcp-client.js";
 import { redactError } from "../secrets.js";
 import {
@@ -50,6 +51,7 @@ export function createUpstreamClient(
   server: UpstreamServerConfig,
   selfOrigin: string,
   authEnv: ControlPlaneAuthEnv = {},
+  options: McpHttpClientOptions = {},
 ): McpHttpClient {
   const targetUrl = new URL(server.url);
   const selfUrl = new URL(selfOrigin);
@@ -61,7 +63,7 @@ export function createUpstreamClient(
   const fetchImpl: FetchLike = useInProcessFixture
     ? (input, init) => handleFixtureMcp(new Request(input, init))
     : (input, init) => fetch(input, init);
-  return new McpHttpClient(server.url, server.headers ?? {}, fetchImpl);
+  return new McpHttpClient(server.url, server.headers ?? {}, fetchImpl, options);
 }
 
 export async function discoverOneServer(

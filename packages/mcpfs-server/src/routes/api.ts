@@ -19,6 +19,7 @@ import { readCookieValue } from "../mcp-oauth.js";
 import {
   HttpError,
   isRecord,
+  MAX_UPSTREAM_UPLOAD_BYTES,
   parseAuditQuery,
   parseLoginInput,
   parseOAuthClientInput,
@@ -343,6 +344,152 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
       }),
     );
     return Response.json(result);
+  });
+
+  app.post("/api/uploads", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    if (typeof auth.stub.invokeUpload !== "function") {
+      throw new HttpError(501, "Upstream file upload proxy is not available on this AccountStub");
+    }
+    const server = c.req.raw.headers.get("x-mcpfs-server")?.trim() ?? "";
+    const uploadUrl = c.req.raw.headers.get("x-mcpfs-upload-url")?.trim() ?? "";
+    if (!server) throw new HttpError(400, "Missing required 'X-MCPFS-Server' header");
+    if (!uploadUrl) throw new HttpError(400, "Missing required 'X-MCPFS-Upload-Url' header");
+    const rawMethod = (c.req.raw.headers.get("x-mcpfs-upload-method")?.trim() || "PUT").toUpperCase();
+    if (rawMethod !== "PUT" && rawMethod !== "POST") {
+      throw new HttpError(400, "Header 'X-MCPFS-Upload-Method' must be PUT or POST");
+    }
+    const callerHeaders: Record<string, string> = {};
+    const rawExtra = c.req.raw.headers.get("x-mcpfs-upload-headers");
+    if (rawExtra) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawExtra);
+      } catch {
+        throw new HttpError(400, "Header 'X-MCPFS-Upload-Headers' must be valid JSON");
+      }
+      if (!isRecord(parsed)) {
+        throw new HttpError(400, "Header 'X-MCPFS-Upload-Headers' must be a JSON object");
+      }
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string") {
+          callerHeaders[k] = v;
+        }
+      }
+    }
+    const contentType = c.req.raw.headers.get("content-type");
+    if (contentType && !Object.keys(callerHeaders).some((k) => k.toLowerCase() === "content-type")) {
+      callerHeaders["Content-Type"] = contentType;
+    }
+    const contentLengthHeader = c.req.raw.headers.get("content-length");
+    if (contentLengthHeader) {
+      const declaredLen = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_UPSTREAM_UPLOAD_BYTES) {
+        throw new HttpError(413, `Upload payload exceeds maximum size of ${MAX_UPSTREAM_UPLOAD_BYTES} bytes`);
+      }
+    }
+    const body = await c.req.raw.arrayBuffer();
+    if (body.byteLength > MAX_UPSTREAM_UPLOAD_BYTES) {
+      throw new HttpError(413, `Upload payload exceeds maximum size of ${MAX_UPSTREAM_UPLOAD_BYTES} bytes`);
+    }
+    const requestMeta = extractSessionRequestMeta(c.req.raw);
+    const result = unwrapDoResult(
+      await auth.stub.invokeUpload(
+        auth.userId,
+        {
+          server,
+          uploadUrl,
+          method: rawMethod,
+          headers: callerHeaders,
+          body,
+        },
+        url.origin,
+        {
+          deviceId: auth.deviceId ?? "unknown",
+          ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+          requestMeta,
+        },
+      ),
+    );
+    return new Response(result.body, {
+      status: result.status,
+      headers: result.contentType ? { "Content-Type": result.contentType } : undefined,
+    });
+  });
+
+  app.post("/api/uploads", async (c) => {
+    const url = c.get("reqUrl");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    if (typeof auth.stub.invokeUpload !== "function") {
+      throw new HttpError(501, "Upstream file upload proxy is not available on this AccountStub");
+    }
+    const server = c.req.raw.headers.get("x-mcpfs-server")?.trim() ?? "";
+    const uploadUrl = c.req.raw.headers.get("x-mcpfs-upload-url")?.trim() ?? "";
+    if (!server) throw new HttpError(400, "Missing required 'X-MCPFS-Server' header");
+    if (!uploadUrl) throw new HttpError(400, "Missing required 'X-MCPFS-Upload-Url' header");
+    const rawMethod = (c.req.raw.headers.get("x-mcpfs-upload-method")?.trim() || "PUT").toUpperCase();
+    if (rawMethod !== "PUT" && rawMethod !== "POST") {
+      throw new HttpError(400, "Header 'X-MCPFS-Upload-Method' must be PUT or POST");
+    }
+    const callerHeaders: Record<string, string> = {};
+    const rawExtra = c.req.raw.headers.get("x-mcpfs-upload-headers");
+    if (rawExtra) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawExtra);
+      } catch {
+        throw new HttpError(400, "Header 'X-MCPFS-Upload-Headers' must be valid JSON");
+      }
+      if (!isRecord(parsed)) {
+        throw new HttpError(400, "Header 'X-MCPFS-Upload-Headers' must be a JSON object");
+      }
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string") {
+          callerHeaders[k] = v;
+        }
+      }
+    }
+    const contentType = c.req.raw.headers.get("content-type");
+    if (contentType && !Object.keys(callerHeaders).some((k) => k.toLowerCase() === "content-type")) {
+      callerHeaders["Content-Type"] = contentType;
+    }
+    const contentLengthHeader = c.req.raw.headers.get("content-length");
+    if (contentLengthHeader) {
+      const declaredLen = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_UPSTREAM_UPLOAD_BYTES) {
+        throw new HttpError(413, `Upload payload exceeds maximum size of ${MAX_UPSTREAM_UPLOAD_BYTES} bytes`);
+      }
+    }
+    const body = await c.req.raw.arrayBuffer();
+    if (body.byteLength > MAX_UPSTREAM_UPLOAD_BYTES) {
+      throw new HttpError(413, `Upload payload exceeds maximum size of ${MAX_UPSTREAM_UPLOAD_BYTES} bytes`);
+    }
+    const requestMeta = extractSessionRequestMeta(c.req.raw);
+    const result = unwrapDoResult(
+      await auth.stub.invokeUpload(
+        auth.userId,
+        {
+          server,
+          uploadUrl,
+          method: rawMethod,
+          headers: callerHeaders,
+          body,
+        },
+        url.origin,
+        {
+          deviceId: auth.deviceId ?? "unknown",
+          ...(auth.allowedServers !== undefined ? { allowedServers: auth.allowedServers } : {}),
+          requestMeta,
+        },
+      ),
+    );
+    return new Response(result.body, {
+      status: result.status,
+      headers: result.contentType ? { "Content-Type": result.contentType } : undefined,
+    });
   });
 
   app.post("/api/run", async (c) => {

@@ -14,6 +14,7 @@ use super::types::{
     AuthStartResponse, BootstrapResponse, LocalMcpTool, LocalMcpTransport, LoginAuth,
     LoginResponse, McpAuthStatusResponse, RemoveServerResponse, ResourceRequest, RpcForwarder,
     RpcRequest, RpcResponse, ServersResponse, SyncMode, SyncPolicy, SyncRecord, SyncStreamEvent,
+    UploadRequest,
     UsernameClaimCompletion, WebHandoffResponse, WhoamiResponse, WorkspaceBootstrap,
     WorkspaceProvisioner, WorkspacesResponse,
 };
@@ -22,6 +23,10 @@ use crate::keychain::{TokenStore, token_account_for_config};
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MIN_RPC_TIMEOUT_MS: u64 = 1_000;
+const MAX_RPC_TIMEOUT_MS: u64 = 360_000;
+const RPC_TIMEOUT_GRACE_MS: u64 = 15_000;
+const UPLOAD_HTTP_TIMEOUT: Duration = Duration::from_secs(200);
 const MAX_ERROR_BODY_CHARS: usize = 240;
 
 struct HttpHeader<'a> {
@@ -104,16 +109,20 @@ impl ApiClient {
         Ok(Some(tok))
     }
 
-    async fn send_api_raw(
+    async fn send_api_raw_with_timeout(
         &self,
         method: reqwest::Method,
         rel_path: &str,
         body: Option<Value>,
         extra_headers: &[HttpHeader<'_>],
         use_device_token: bool,
+        timeout_override: Option<Duration>,
     ) -> Result<RawHttpResponse> {
         let url = format!("{}/api{}", self.worker_url, rel_path);
         let mut req = self.http.request(method.clone(), &url);
+        if let Some(t) = timeout_override {
+            req = req.timeout(t);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -139,6 +148,18 @@ impl ApiClient {
             location,
             body: bytes,
         })
+    }
+
+    async fn send_api_raw(
+        &self,
+        method: reqwest::Method,
+        rel_path: &str,
+        body: Option<Value>,
+        extra_headers: &[HttpHeader<'_>],
+        use_device_token: bool,
+    ) -> Result<RawHttpResponse> {
+        self.send_api_raw_with_timeout(method, rel_path, body, extra_headers, use_device_token, None)
+            .await
     }
 
     async fn send_api_json<T: for<'de> Deserialize<'de>>(
@@ -529,8 +550,19 @@ impl WorkspaceProvisioner for ApiClient {
 impl RpcForwarder for ApiClient {
     async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let body = serde_json::to_value(req)?;
+        let timeout_override = req.timeout_ms.map(|ms| {
+            let clamped = ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS);
+            Duration::from_millis(clamped.saturating_add(RPC_TIMEOUT_GRACE_MS))
+        });
         let resp = self
-            .send_api_raw(reqwest::Method::POST, "/rpc", Some(body), &[], true)
+            .send_api_raw_with_timeout(
+                reqwest::Method::POST,
+                "/rpc",
+                Some(body),
+                &[],
+                true,
+                timeout_override,
+            )
             .await?;
         Ok(RpcResponse {
             status: resp.status.as_u16(),
@@ -547,6 +579,34 @@ impl RpcForwarder for ApiClient {
             status: resp.status.as_u16(),
             body: resp.body,
         })
+    }
+
+    async fn call_upload(&self, req: &UploadRequest) -> Result<RpcResponse> {
+        let url = format!("{}/api/uploads", self.worker_url);
+        let mut builder = self
+            .http
+            .post(&url)
+            .timeout(UPLOAD_HTTP_TIMEOUT)
+            .header("X-MCPFS-Server", &req.server)
+            .header("X-MCPFS-Upload-Url", &req.upload_url)
+            .header("X-MCPFS-Upload-Method", &req.method);
+        if let Some(hdrs) = &req.headers_json {
+            builder = builder.header("X-MCPFS-Upload-Headers", hdrs);
+        }
+        if let Some(ct) = &req.content_type {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, ct);
+        }
+        if let Some(tok) = self.load_device_token()? {
+            builder = builder.bearer_auth(tok);
+        }
+        let resp = builder
+            .body(req.body.clone())
+            .send()
+            .await
+            .with_context(|| format!("POST {} failed", redact_url_credentials(&url)))?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await?.to_vec();
+        Ok(RpcResponse { status, body })
     }
 }
 

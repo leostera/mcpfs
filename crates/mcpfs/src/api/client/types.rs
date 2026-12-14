@@ -554,6 +554,8 @@ pub struct RpcRequest {
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<Value>,
+    #[serde(default, rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -562,6 +564,16 @@ pub struct ResourceRequest {
     pub op: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadRequest {
+    pub server: String,
+    pub upload_url: String,
+    pub method: String,
+    pub headers_json: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,7 +624,7 @@ pub trait WorkspaceProvisioner: Send + Sync {
     async fn delete_workspace(&self, name: &str) -> Result<()>;
 }
 
-/// Abstraction for `/rpc` and `/resources` forwarding from the local Unix socket.
+/// Abstraction for `/rpc`, `/resources`, and `/uploads` forwarding from the local Unix socket.
 #[async_trait]
 pub trait RpcForwarder: Send + Sync {
     async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse>;
@@ -621,6 +633,13 @@ pub trait RpcForwarder: Send + Sync {
         Ok(RpcResponse {
             status: 501,
             body: br#"{"error":"resource forwarding not implemented"}"#.to_vec(),
+        })
+    }
+
+    async fn call_upload(&self, _req: &UploadRequest) -> Result<RpcResponse> {
+        Ok(RpcResponse {
+            status: 501,
+            body: br#"{"error":"upload forwarding not implemented"}"#.to_vec(),
         })
     }
 }

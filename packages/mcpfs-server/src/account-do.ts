@@ -26,6 +26,7 @@ import {
 } from "./account/discover.js";
 import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/connector-rpc.js";
 import { executeUpstreamResourceRequest } from "./account/upstream-resources.js";
+import { executeUpstreamUploadRequest } from "./account/upstream-uploads.js";
 import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
@@ -253,6 +254,8 @@ import {
   type ToolCatalogResult,
   type UpstreamResourceRequest,
   type UpstreamResourceResult,
+  type UpstreamUploadRequest,
+  type UpstreamUploadResult,
   type UpstreamServerConfig,
   type VerifiedDeviceSession,
   type WebHandoffResult,
@@ -282,6 +285,131 @@ interface CountRow {
 }
 
 /** SQLite-backed per-user Durable Object (`Account.getByName(username)`). */
+function getOrCreateMutex(map: Map<string, AsyncMutex>, key: string): AsyncMutex {
+  let lock = map.get(key);
+  if (!lock) {
+    lock = new AsyncMutex();
+    map.set(key, lock);
+  }
+  return lock;
+}
+
+async function runUpstreamToolCall(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: McpfsDurableEnv;
+  readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
+  readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
+  readonly userId: string;
+  readonly input: RpcCallInput;
+  readonly selfOrigin: string;
+}): Promise<McpToolCallResult> {
+  const { storage, env, armPrunePendingOAuth, renewGrant, userId, input, selfOrigin } = params;
+  const rows = readServerRows(storage.sql);
+  const targetRow = rows.find((r) => r.name === input.server);
+  if (!targetRow) {
+    throw new HttpError(404, `Unknown MCP server "${input.server}"`);
+  }
+
+  const status = parseServerStatus(targetRow.status);
+  const serverKind = parseServerKind(targetRow.kind);
+  if (serverKind === "local") {
+    throw new HttpError(
+      400,
+      `Server "${targetRow.name}" is a local MCP server and must be called directly on your machine`,
+    );
+  }
+  if (status === "needs_sign_in" || status === "needs_client") {
+    const canBuildLink =
+      status === "needs_sign_in" &&
+      targetRow.oauth_client_enc &&
+      (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
+    const signInUrl = canBuildLink
+      ? await createOAuthFlowLinkRow(
+          storage.sql,
+          armPrunePendingOAuth,
+          userId,
+          targetRow.name,
+          selfOrigin,
+          serverKind,
+        )
+      : null;
+    throw new HttpError(
+      401,
+      status === "needs_client"
+        ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
+        : `Server "${targetRow.name}" requires sign-in`,
+      undefined,
+      status,
+      { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
+    );
+  }
+
+  const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
+    sql: storage.sql,
+    env,
+    userId,
+    rows,
+    selfOrigin,
+    targetServerName: targetRow.name,
+    renewGrant,
+  });
+  const targetServer = decryptedServers.find((s) => s.name === input.server);
+  if (!targetServer) {
+    throw new HttpError(404, `Unknown MCP server "${input.server}"`);
+  }
+
+  const redactionPatterns = collectRedactionPatterns(
+    decryptedServers.map((s) => s.headers),
+    extraSecrets,
+  );
+
+  if (serverKind === "oauth_api" || serverKind === "apikey_api") {
+    return executeConnectorRpc({
+      storage,
+      env,
+      armPrunePendingOAuth,
+      userId,
+      targetRow,
+      targetServer,
+      input,
+      selfOrigin,
+      redactionPatterns,
+      renewGrant,
+    });
+  }
+
+  const client = createUpstreamClient(
+    targetServer,
+    selfOrigin,
+    extractAuthEnv(env),
+    input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {},
+  );
+
+  try {
+    const rawResult = await client.callTool(input.tool, input.arguments);
+    return redactToolCallResult(rawResult, redactionPatterns);
+  } catch (err) {
+    if (err instanceof McpCloudflareAccessError) {
+      throw err;
+    }
+    if (err instanceof McpAuthRequiredError) {
+      return handleUpstreamRpcAuthRequired({
+        storage,
+        env,
+        armPrunePendingOAuth,
+        renewGrant,
+        targetRow,
+        input,
+        selfOrigin,
+        authErr: err,
+        redactionPatterns,
+        userId,
+      });
+    }
+    throw redactError(err, redactionPatterns);
+  }
+}
+
 export class Account extends DurableObject<McpfsDurableEnv> {
   private readonly runtime: {
     readonly locks: {
@@ -1587,14 +1715,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     });
   }
 
-  private getRepoWriteLock(key: string): AsyncMutex {
-    let lock = this.runtime.locks.repoWrites.get(key);
-    if (!lock) {
-      lock = new AsyncMutex();
-      this.runtime.locks.repoWrites.set(key, lock);
-    }
-    return lock;
-  }
+
 
   async ensureWorkspace(
     userId: string,
@@ -1653,7 +1774,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         storage: this.ctx.storage,
         env: this.env,
         repoInitLock: this.runtime.locks.repoInit,
-        repoWriteLock: this.getRepoWriteLock(repoLockKey),
+        repoWriteLock: getOrCreateMutex(this.runtime.locks.repoWrites, repoLockKey),
         userId,
         action,
         selfOrigin,
@@ -1701,7 +1822,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     caller?: RpcCallerContext,
   ): Promise<DoResult<McpToolCallResult>> {
     const deviceId = caller?.deviceId ?? "unknown";
-    const executeUpstream = () => this.executeUpstreamToolCall(userId, input, selfOrigin);
+    const executeUpstream = () =>
+      runUpstreamToolCall({
+        storage: this.ctx.storage,
+        env: this.env,
+        armPrunePendingOAuth: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+        renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
+        userId,
+        input,
+        selfOrigin,
+      });
     const armPruneCallLog = (atMs: number) => this.runtime.alarms.pruneCallLog(atMs);
     const res = await captureDoResult(() =>
       this.runtime.rpcLimiter.run(deviceId, () =>
@@ -1732,6 +1862,30 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     return captureDoResult(() =>
       this.runtime.rpcLimiter.run(deviceId, () =>
         executeUpstreamResourceRequest({
+          storage: this.ctx.storage,
+          env: this.env,
+          armPrunePendingOAuth,
+          userId,
+          input,
+          selfOrigin,
+          allowedServers: caller?.allowedServers,
+          renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
+        }),
+      ),
+    );
+  }
+
+  async invokeUpload(
+    userId: string,
+    input: UpstreamUploadRequest,
+    selfOrigin: string,
+    caller?: RpcCallerContext,
+  ): Promise<DoResult<UpstreamUploadResult>> {
+    const deviceId = caller?.deviceId ?? "unknown";
+    const armPrunePendingOAuth = (atMs: number) => this.runtime.alarms.prunePendingOAuth(atMs);
+    return captureDoResult(() =>
+      this.runtime.rpcLimiter.run(deviceId, () =>
+        executeUpstreamUploadRequest({
           storage: this.ctx.storage,
           env: this.env,
           armPrunePendingOAuth,
@@ -1830,112 +1984,6 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const catalogRows = queryToolCatalogRows(this.ctx.storage.sql, allowedServers);
       return searchToolCatalogRows(catalogRows, query.query, query.limit);
     });
-  }
-
-  private async executeUpstreamToolCall(
-    userId: string,
-    input: RpcCallInput,
-    selfOrigin: string,
-  ): Promise<McpToolCallResult> {
-    const rows = readServerRows(this.ctx.storage.sql);
-    const targetRow = rows.find((r) => r.name === input.server);
-    if (!targetRow) {
-      throw new HttpError(404, `Unknown MCP server "${input.server}"`);
-    }
-
-    const status = parseServerStatus(targetRow.status);
-    const serverKind = parseServerKind(targetRow.kind);
-    if (serverKind === "local") {
-      throw new HttpError(
-        400,
-        `Server "${targetRow.name}" is a local MCP server and must be called directly on your machine`,
-      );
-    }
-    if (status === "needs_sign_in" || status === "needs_client") {
-      const canBuildLink =
-        status === "needs_sign_in" &&
-        targetRow.oauth_client_enc &&
-        (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
-      const signInUrl = canBuildLink
-        ? await createOAuthFlowLinkRow(
-            this.ctx.storage.sql,
-            (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-            userId,
-            targetRow.name,
-            selfOrigin,
-            serverKind,
-          )
-        : null;
-      throw new HttpError(
-        401,
-        status === "needs_client"
-          ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
-          : `Server "${targetRow.name}" requires sign-in`,
-        undefined,
-        status,
-        { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
-      );
-    }
-
-    const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
-      sql: this.ctx.storage.sql,
-      env: this.env,
-      userId,
-      rows,
-      selfOrigin,
-      targetServerName: targetRow.name,
-      renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
-    });
-    const targetServer = decryptedServers.find((s) => s.name === input.server);
-    if (!targetServer) {
-      throw new HttpError(404, `Unknown MCP server "${input.server}"`);
-    }
-
-    const redactionPatterns = collectRedactionPatterns(
-      decryptedServers.map((s) => s.headers),
-      extraSecrets,
-    );
-
-    if (serverKind === "oauth_api" || serverKind === "apikey_api") {
-      return executeConnectorRpc({
-        storage: this.ctx.storage,
-        env: this.env,
-        armPrunePendingOAuth: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-        userId,
-        targetRow,
-        targetServer,
-        input,
-        selfOrigin,
-        redactionPatterns,
-        renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
-      });
-    }
-
-    const client = createUpstreamClient(targetServer, selfOrigin, extractAuthEnv(this.env));
-
-    try {
-      const rawResult = await client.callTool(input.tool, input.arguments);
-      return redactToolCallResult(rawResult, redactionPatterns);
-    } catch (err) {
-      if (err instanceof McpCloudflareAccessError) {
-        throw err;
-      }
-      if (err instanceof McpAuthRequiredError) {
-        return handleUpstreamRpcAuthRequired({
-          storage: this.ctx.storage,
-          env: this.env,
-          armPrunePendingOAuth: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-          renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
-          targetRow,
-          input,
-          selfOrigin,
-          authErr: err,
-          redactionPatterns,
-          userId,
-        });
-      }
-      throw redactError(err, redactionPatterns);
-    }
   }
 
   private async renewOAuthGrant(

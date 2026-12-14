@@ -516,6 +516,7 @@ async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
             server: "demo".into(),
             tool: "add".into(),
             arguments: Some(serde_json::json!({ "a": 19, "b": 23 })),
+            timeout_ms: None,
         })
         .await
         .unwrap();
@@ -531,6 +532,7 @@ async fn unix_socket_enforces_0600_and_serves_rpc_and_control() {
             server: "demo".into(),
             tool: String::new(),
             arguments: None,
+            timeout_ms: None,
         })
         .await
         .unwrap();
