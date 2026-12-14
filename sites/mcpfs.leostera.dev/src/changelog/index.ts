@@ -12,10 +12,11 @@ import { V0_10 } from './posts/v0.10.ts';
 import { V0_11 } from './posts/v0.11.ts';
 import { V0_12 } from './posts/v0.12.ts';
 import { V0_13 } from './posts/v0.13.ts';
+import { V0_14 } from './posts/v0.14.ts';
 import { changelogIndex, changelogNotFound, changelogPost } from './render.ts';
 import type { ReleasePost } from './types.ts';
 
-export const RELEASES: readonly ReleasePost[] = [V0_13, V0_12, V0_11, V0_10, V0_9];
+export const RELEASES: readonly ReleasePost[] = [V0_14, V0_13, V0_12, V0_11, V0_10, V0_9];
 
 export interface ChangelogPage {
   readonly status: number;
