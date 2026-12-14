@@ -215,7 +215,9 @@ describe("Upstream MCP Resources discovery, projection, and proxy", () => {
     expect(axoIndexTs).toContain('from "./resources.ts"');
     expect(axoIndexTs).toContain("readAsset");
     expect(axoIndexTs).toContain("readTerminalScreen");
+    expect(axoIndexTs).toContain("resourceCount: 1,");
     expect(axoIndexTs).toContain("resourceTemplates:");
+    expect(axoIndexTs).not.toContain("axo://sessions/current");
     // readResource came from tool `read_resource`, so resources.ts import must omit duplicate readResource
     expect(axoIndexTs).not.toContain('import { resources, resourceTemplates, listResources, listResourceTemplates, readResource');
 

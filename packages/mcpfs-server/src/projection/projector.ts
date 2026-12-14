@@ -825,7 +825,7 @@ function renderServerIndex(params: {
     "  ],",
   ];
   if (hasResources) {
-    metaLines.push(`  resources: ${JSON.stringify(resources ?? [])},`);
+    metaLines.push(`  resourceCount: ${(resources ?? []).length},`);
     metaLines.push(`  resourceTemplates: ${JSON.stringify(resourceTemplates ?? [])},`);
   }
   metaLines.push("} as const;");
