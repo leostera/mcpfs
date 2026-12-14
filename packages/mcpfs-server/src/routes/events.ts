@@ -10,7 +10,7 @@ import {
   WEBHOOK_INTERNAL_ORIGIN_HEADER,
   WEBHOOK_INTERNAL_USER_ID_HEADER,
 } from "../account/upstream-webhooks.js";
-import { extractTenantSubdomain, resolvePublicDomain } from "../email-auth.js";
+import { extractTenantSubdomain, isPublicDomainHost, resolvePublicDomain } from "../email-auth.js";
 import { HttpError, parseValidName } from "../types.js";
 import {
   authenticateContextDeviceOrWebCookie,
@@ -18,6 +18,18 @@ import {
   decodePathParam,
   type McpfsAppEnv,
 } from "./context.js";
+
+function resolveWebhookPublicOrigin(
+  url: URL,
+  userId: string,
+  configuredPublicDomain?: string,
+): string {
+  const publicDomain = resolvePublicDomain(configuredPublicDomain);
+  if (isPublicDomainHost(url.hostname, publicDomain)) {
+    return `https://${userId}.${publicDomain}`;
+  }
+  return url.origin;
+}
 
 function cloneMutableResponse(res: Response): Response {
   return new Response(res.body, {
@@ -92,18 +104,20 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/webhooks", async (c) => {
     const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
     return cloneMutableResponse(
       await auth.stub.fetch(
         new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
           method: "GET",
           headers: buildWebhookManagementHeaders({
             userId: auth.userId,
-            origin: url.origin,
+            origin: webhookOrigin,
             allowedServers: auth.allowedServers,
           }),
         }),
@@ -113,11 +127,13 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
 
   app.post("/api/webhooks", async (c) => {
     const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
     const bodyText = await c.req.raw.text();
     return cloneMutableResponse(
       await auth.stub.fetch(
@@ -125,7 +141,7 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
           method: "POST",
           headers: buildWebhookManagementHeaders({
             userId: auth.userId,
-            origin: url.origin,
+            origin: webhookOrigin,
             allowedServers: auth.allowedServers,
             contentType: "application/json",
           }),
@@ -137,11 +153,13 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
 
   app.delete("/api/webhooks/:id", async (c) => {
     const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
     const resolveAccountStub = c.get("resolveAccountStub");
     const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
     const id = decodePathParam(c.req.param("id"), "webhook id");
     return cloneMutableResponse(
       await auth.stub.fetch(
@@ -149,7 +167,7 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
           method: "DELETE",
           headers: buildWebhookManagementHeaders({
             userId: auth.userId,
-            origin: url.origin,
+            origin: webhookOrigin,
             allowedServers: auth.allowedServers,
           }),
         }),
