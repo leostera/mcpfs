@@ -23,11 +23,32 @@ interface JsonRpcResponse {
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+export type McpElicitationAction = "accept" | "decline" | "cancel";
+
+export interface McpElicitationResponse {
+  readonly action: McpElicitationAction;
+  readonly content?: Record<string, unknown>;
+}
+
+export interface McpElicitationRequestEvent {
+  readonly requestId: string | number;
+  readonly sessionId: string | null;
+  readonly mode: "form" | "url";
+  readonly message: string;
+  readonly requestedSchema?: Record<string, unknown>;
+  readonly url?: string;
+  readonly elicitationId?: string;
+  readonly respond: (response: McpElicitationResponse) => Promise<void>;
+}
+
 export interface McpHttpClientOptions {
   readonly timeoutMs?: number;
+  readonly onElicitationRequest?: (event: McpElicitationRequestEvent) => void | Promise<void>;
 }
 
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const ELICITATION_WAIT_EXTENSION_MS = 310_000;
+const MAX_ELICITATION_TOTAL_MS = 360_000;
 const MAX_PAGINATION_DEPTH = 50;
 const MAX_SAME_ORIGIN_REDIRECTS = 5;
 const CLOUDFLARE_ACCESS_HOST_SUFFIX = ".cloudflareaccess.com";
@@ -133,6 +154,7 @@ export class McpHttpClient {
   private initPromise: Promise<void> | null = null;
   private readonly timeoutMs: number;
   private readonly allowedOrigin: string;
+  private readonly onElicitationRequest?: (event: McpElicitationRequestEvent) => void | Promise<void>;
 
   constructor(
     private readonly url: string,
@@ -142,6 +164,9 @@ export class McpHttpClient {
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.allowedOrigin = new URL(url).origin;
+    if (options.onElicitationRequest) {
+      this.onElicitationRequest = options.onElicitationRequest;
+    }
   }
 
   async initialize(): Promise<void> {
@@ -149,9 +174,12 @@ export class McpHttpClient {
     if (this.initPromise) return this.initPromise;
 
     const pending = (async () => {
+      const capabilities = this.onElicitationRequest
+        ? { elicitation: { form: {}, url: {} } }
+        : {};
       const initResult = await this.rpc("initialize", {
         protocolVersion: "2025-03-26",
-        capabilities: {},
+        capabilities,
         clientInfo: { name: "mcpfs-artifacts", version: "0.1.0" },
       });
       if (isRecord(initResult) && isRecord(initResult.capabilities)) {
@@ -260,8 +288,13 @@ export class McpHttpClient {
     return this.collectPages(method, field, parser, nextCursor, depth + 1, acc, seenCursors);
   }
 
-  private async fetchSameOrigin(body: string): Promise<Response> {
-    return this.fetchSameOriginStep(this.url, body, Date.now() + this.timeoutMs, 0);
+  private async fetchSameOrigin(
+    body: string,
+    signal?: AbortSignal,
+    timeoutOverrideMs?: number,
+  ): Promise<Response> {
+    const timeoutMs = timeoutOverrideMs ?? this.timeoutMs;
+    return this.fetchSameOriginStep(this.url, body, Date.now() + timeoutMs, 0, signal, timeoutMs);
   }
 
   private async fetchSameOriginStep(
@@ -269,6 +302,8 @@ export class McpHttpClient {
     body: string,
     deadlineMs: number,
     redirects: number,
+    externalSignal?: AbortSignal,
+    effectiveTimeoutMs = this.timeoutMs,
   ): Promise<Response> {
     const remainingMs = Math.max(1, deadlineMs - Date.now());
     let response: Response;
@@ -278,11 +313,11 @@ export class McpHttpClient {
         headers: this.buildHeaders(),
         body,
         redirect: "manual",
-        signal: AbortSignal.timeout(remainingMs),
+        signal: externalSignal ?? AbortSignal.timeout(remainingMs),
       });
     } catch (err) {
       if (isTimeoutError(err)) {
-        throw new McpTimeoutError(this.timeoutMs);
+        throw new McpTimeoutError(effectiveTimeoutMs);
       }
       throw err;
     }
@@ -297,7 +332,14 @@ export class McpHttpClient {
         throw new McpRpcError(-32000, "Upstream MCP server exceeded maximum redirects");
       }
       const nextUrl = resolveSameOriginRedirect(currentUrl, location, this.allowedOrigin);
-      return this.fetchSameOriginStep(nextUrl, body, deadlineMs, redirects + 1);
+      return this.fetchSameOriginStep(
+        nextUrl,
+        body,
+        deadlineMs,
+        redirects + 1,
+        externalSignal,
+        effectiveTimeoutMs,
+      );
     }
 
     if (response.status === 401) {
@@ -341,42 +383,107 @@ export class McpHttpClient {
     await response.body?.cancel().catch(() => {});
   }
 
-  private async rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
-    const id = this.nextId++;
-    const response = await this.fetchSameOrigin(
-      JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-    );
-
-    const sid = response.headers.get("mcp-session-id");
-    if (sid) this.sessionId = sid;
-
+  private async sendJsonRpcResponse(
+    requestId: string | number,
+    result: McpElicitationResponse,
+  ): Promise<void> {
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id: requestId,
+      result: {
+        action: result.action,
+        ...(result.content !== undefined ? { content: result.content } : {}),
+      },
+    });
+    const response = await this.fetchSameOrigin(payload, undefined, DEFAULT_RPC_TIMEOUT_MS);
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      if (
-        response.status === 403 &&
-        (hasCloudflareAccessHeader(response) ||
-          (isHtmlResponse(response) && isCloudflareAccessBody(body)))
-      ) {
-        throw new McpCloudflareAccessError(this.url, 403);
-      }
-      if (response.status === 403) {
-        throw new McpRpcError(-32000, formatForbiddenError(response, body));
-      }
       throw new McpRpcError(
         -32000,
-        `MCP HTTP ${response.status} on ${method}: ${body.slice(0, 300)}`,
+        `Upstream MCP server rejected elicitation response (HTTP ${response.status}): ${body.slice(0, 200)}`,
       );
     }
+    await response.body?.cancel().catch(() => {});
+  }
 
-    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-    const msg = contentType.includes("text/event-stream")
-      ? parseSseRpcResponse(await response.text(), id)
-      : parseHttpJsonRpcResponse(await response.text(), id);
+  private async rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const id = this.nextId++;
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    let activeTimeoutMs = this.timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      controller.abort(new McpTimeoutError(activeTimeoutMs));
+    }, activeTimeoutMs);
+    const extendDeadline = (minRemainingMs: number): void => {
+      const elapsed = Date.now() - startedAt;
+      const maxRemaining = Math.max(1_000, MAX_ELICITATION_TOTAL_MS - elapsed);
+      const nextRemaining = Math.min(maxRemaining, Math.max(minRemainingMs, 1_000));
+      activeTimeoutMs = Math.min(MAX_ELICITATION_TOTAL_MS, elapsed + nextRemaining);
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        controller.abort(new McpTimeoutError(activeTimeoutMs));
+      }, nextRemaining);
+    };
 
-    if (msg.error) {
-      throw new McpRpcError(msg.error.code, msg.error.message, msg.error.data);
+    try {
+      const response = await this.fetchSameOrigin(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        controller.signal,
+        activeTimeoutMs,
+      );
+
+      const sid = response.headers.get("mcp-session-id");
+      if (sid) this.sessionId = sid;
+
+      if (!response.ok) {
+        const body = await response.text().catch(() => "");
+        if (
+          response.status === 403 &&
+          (hasCloudflareAccessHeader(response) ||
+            (isHtmlResponse(response) && isCloudflareAccessBody(body)))
+        ) {
+          throw new McpCloudflareAccessError(this.url, 403);
+        }
+        if (response.status === 403) {
+          throw new McpRpcError(-32000, formatForbiddenError(response, body));
+        }
+        throw new McpRpcError(
+          -32000,
+          `MCP HTTP ${response.status} on ${method}: ${body.slice(0, 300)}`,
+        );
+      }
+
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      let msg: JsonRpcResponse;
+      if (contentType.includes("text/event-stream") && response.body && this.onElicitationRequest) {
+        msg = await readSseRpcResponseStream({
+          body: response.body,
+          expectedId: id,
+          sessionId: this.sessionId,
+          onElicitation: async (ev) => {
+            extendDeadline(ELICITATION_WAIT_EXTENSION_MS);
+            await this.onElicitationRequest?.(ev);
+          },
+          sendElicitationResponse: (reqId, res) => this.sendJsonRpcResponse(reqId, res),
+        });
+      } else if (contentType.includes("text/event-stream")) {
+        msg = parseSseRpcResponse(await response.text(), id);
+      } else {
+        msg = parseHttpJsonRpcResponse(await response.text(), id);
+      }
+
+      if (msg.error) {
+        throw new McpRpcError(msg.error.code, msg.error.message, msg.error.data);
+      }
+      return msg.result;
+    } catch (err) {
+      if (isTimeoutError(err)) {
+        throw new McpTimeoutError(activeTimeoutMs);
+      }
+      throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
-    return msg.result;
   }
 
   private buildHeaders(): Headers {
@@ -512,6 +619,138 @@ function tryParseJsonRpcResponse(raw: unknown): JsonRpcResponse | null {
     ...("result" in raw ? { result: raw.result } : {}),
     ...(error ? { error } : {}),
   };
+}
+
+function extractSseEventData(block: string): string | null {
+  const dataLines: string[] = [];
+  for (const line of block.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    // Per WHATWG SSE spec, strip at most one leading U+0020 space after "data:".
+    dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+  }
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join("\n").trim();
+  return payload.length > 0 ? payload : null;
+}
+
+function parseElicitationServerRequest(
+  decoded: unknown,
+  sessionId: string | null,
+  sendElicitationResponse: (
+    requestId: string | number,
+    response: McpElicitationResponse,
+  ) => Promise<void>,
+): McpElicitationRequestEvent | null {
+  if (!isRecord(decoded)) return null;
+  if (decoded.method !== "elicitation/create") return null;
+  const requestId = decoded.id;
+  if (typeof requestId !== "string" && typeof requestId !== "number") return null;
+  const params = isRecord(decoded.params) ? decoded.params : {};
+  const mode = params.mode === "url" ? "url" : "form";
+  const message = typeof params.message === "string" ? params.message : "Approval required";
+  const requestedSchema = isRecord(params.requestedSchema) ? params.requestedSchema : undefined;
+  const url = typeof params.url === "string" ? params.url : undefined;
+  const elicitationId =
+    typeof params.elicitationId === "string" ? params.elicitationId : undefined;
+  return {
+    requestId,
+    sessionId,
+    mode,
+    message,
+    ...(requestedSchema ? { requestedSchema } : {}),
+    ...(url ? { url } : {}),
+    ...(elicitationId ? { elicitationId } : {}),
+    respond: (response) => sendElicitationResponse(requestId, response),
+  };
+}
+
+async function readSseRpcResponseStream(params: {
+  readonly body: ReadableStream<Uint8Array>;
+  readonly expectedId: number;
+  readonly sessionId: string | null;
+  readonly onElicitation: (event: McpElicitationRequestEvent) => Promise<void>;
+  readonly sendElicitationResponse: (
+    requestId: string | number,
+    response: McpElicitationResponse,
+  ) => Promise<void>;
+}): Promise<JsonRpcResponse> {
+  const reader = params.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let errorFallback: JsonRpcResponse | null = null;
+
+  const processBlock = async (block: string): Promise<JsonRpcResponse | null> => {
+    const payload = extractSseEventData(block);
+    if (!payload) return null;
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(payload);
+    } catch {
+      return null;
+    }
+    const items = Array.isArray(decoded) ? decoded : [decoded];
+    const elicitationPromises: Promise<void>[] = [];
+    let matchedMsg: JsonRpcResponse | null = null;
+    for (const item of items) {
+      const elicitReq = parseElicitationServerRequest(
+        item,
+        params.sessionId,
+        params.sendElicitationResponse,
+      );
+      if (elicitReq) {
+        elicitationPromises.push(params.onElicitation(elicitReq));
+        continue;
+      }
+      const msg = tryParseJsonRpcResponse(item);
+      if (!msg) continue;
+      if (matchesRpcId(msg.id, params.expectedId)) {
+        matchedMsg = msg;
+        break;
+      }
+      if (msg.error && (msg.id === null || msg.id === undefined)) {
+        errorFallback = msg;
+      }
+    }
+    if (elicitationPromises.length > 0) {
+      await Promise.all(elicitationPromises);
+    }
+    return matchedMsg;
+  };
+
+  const drainBufferedBlocks = async (): Promise<JsonRpcResponse | null> => {
+    const sepMatch = /\r?\n\r?\n/.exec(buffer);
+    if (!sepMatch) return null;
+    const block = buffer.slice(0, sepMatch.index);
+    buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
+    const matched = await processBlock(block);
+    if (matched) return matched;
+    return drainBufferedBlocks();
+  };
+
+  const readUntilResponse = async (): Promise<JsonRpcResponse | null> => {
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      return buffer.trim().length > 0 ? processBlock(buffer) : null;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const matched = await drainBufferedBlocks();
+    if (matched) {
+      await reader.cancel().catch(() => {});
+      return matched;
+    }
+    return readUntilResponse();
+  };
+
+  try {
+    const matched = await readUntilResponse();
+    if (matched) return matched;
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (errorFallback) return errorFallback;
+  throw new McpRpcError(-32700, `No matching JSON-RPC response in SSE stream for id ${params.expectedId}`);
 }
 
 function parseSseRpcResponse(raw: string, expectedId: number): JsonRpcResponse {

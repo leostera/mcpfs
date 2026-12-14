@@ -6,7 +6,7 @@ use clap::Subcommand;
 use console::style;
 use serde_json::Value;
 
-use mcpfs::client::ApiClient;
+use mcpfs::client::{ApiClient, ElicitationAction, ElicitationMode};
 use mcpfs::config::{default_socket_path, load_config};
 use mcpfs::keychain::default_token_store;
 use mcpfs::socket::SocketClient;
@@ -35,6 +35,33 @@ pub(crate) enum EventsAction {
     Webhooks {
         #[command(subcommand)]
         action: WebhooksAction,
+    },
+    /// List and answer pending upstream MCP elicitations
+    Elicitations {
+        #[command(subcommand)]
+        action: ElicitationsAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ElicitationsAction {
+    /// List currently pending upstream elicitations
+    #[command(alias = "list")]
+    Ls {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Respond to a pending upstream elicitation
+    Respond {
+        /// Elicitation id (e.g. elicit_...)
+        id: String,
+        /// Action: accept, decline, or cancel
+        #[arg(long, default_value = "accept")]
+        action: String,
+        /// Optional JSON object for form content (e.g. '{"ok":true}')
+        #[arg(long)]
+        content: Option<String>,
     },
 }
 
@@ -158,6 +185,68 @@ async fn cmd_webhooks(action: WebhooksAction) -> Result<()> {
     }
 }
 
+async fn cmd_elicitations(action: ElicitationsAction) -> Result<()> {
+    let cfg = load_config()?;
+    let client = ApiClient::from_config(&cfg, default_token_store())?;
+    match action {
+        ElicitationsAction::Ls { json } => {
+            let res = client.list_elicitations().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            if res.elicitations.is_empty() {
+                println!("No pending elicitations.");
+                return Ok(());
+            }
+            for item in res.elicitations {
+                let mode_label = match item.mode {
+                    ElicitationMode::Form => "form",
+                    ElicitationMode::Url => "url",
+                };
+                println!(
+                    "{}  {}.{} [{}]  {}",
+                    style(&item.id).cyan(),
+                    style(&item.server).bold(),
+                    item.tool,
+                    mode_label,
+                    item.message
+                );
+            }
+            Ok(())
+        }
+        ElicitationsAction::Respond {
+            id,
+            action,
+            content,
+        } => {
+            let parsed_action = match action.trim().to_ascii_lowercase().as_str() {
+                "accept" => ElicitationAction::Accept,
+                "decline" => ElicitationAction::Decline,
+                "cancel" => ElicitationAction::Cancel,
+                other => anyhow::bail!("invalid --action {other:?}; expected accept, decline, or cancel"),
+            };
+            let parsed_content = match content {
+                Some(raw) => Some(
+                    serde_json::from_str::<Value>(&raw)
+                        .with_context(|| format!("parse --content JSON {raw:?}"))?,
+                ),
+                None => None,
+            };
+            let res = client
+                .respond_elicitation(&id, parsed_action, parsed_content)
+                .await?;
+            println!(
+                "{} Answered elicitation {} ({})",
+                style("✓").green().bold(),
+                style(&res.id).cyan(),
+                res.action
+            );
+            Ok(())
+        }
+    }
+}
+
 pub(crate) async fn cmd_events(action: EventsAction) -> Result<()> {
     match action {
         EventsAction::Watch {
@@ -183,5 +272,6 @@ pub(crate) async fn cmd_events(action: EventsAction) -> Result<()> {
                 .await
         }
         EventsAction::Webhooks { action } => cmd_webhooks(action).await,
+        EventsAction::Elicitations { action } => cmd_elicitations(action).await,
     }
 }

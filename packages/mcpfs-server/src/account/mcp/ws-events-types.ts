@@ -6,6 +6,7 @@ export const ACCOUNT_EVENT_TOPICS = [
   "sessions",
   "activity",
   "upstream",
+  "elicitations",
 ] as const;
 
 export type AccountEventTopic = (typeof ACCOUNT_EVENT_TOPICS)[number];
@@ -77,6 +78,30 @@ export interface UpstreamWebhookEvent {
   readonly payload: Readonly<Record<string, unknown>>;
 }
 
+export type ElicitationAccountEvent =
+  | {
+      readonly type: "elicitation.requested";
+      readonly topic: "elicitations";
+      readonly at: string;
+      readonly id: string;
+      readonly server: string;
+      readonly tool: string;
+      readonly mode: "form" | "url";
+      readonly message: string;
+      readonly requestedSchema?: Record<string, unknown>;
+      readonly url?: string;
+      readonly expiresAt: string;
+    }
+  | {
+      readonly type: "elicitation.resolved";
+      readonly topic: "elicitations";
+      readonly at: string;
+      readonly id: string;
+      readonly server: string;
+      readonly tool: string;
+      readonly action: "accept" | "decline" | "cancel" | "timeout";
+    };
+
 export type AccountEvent =
   | ResourceChangedEvent
   | WorkspaceChangedEvent
@@ -84,7 +109,8 @@ export type AccountEvent =
   | AgentChangedEvent
   | SessionChangedEvent
   | ActivityRecordedEvent
-  | UpstreamWebhookEvent;
+  | UpstreamWebhookEvent
+  | ElicitationAccountEvent;
 
 export interface WsServerHelloMessage {
   readonly type: "hello";

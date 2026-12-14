@@ -14,7 +14,9 @@ use super::types::{
     AuthStartResponse, BootstrapResponse, LocalMcpTool, LocalMcpTransport, LoginAuth,
     LoginResponse, McpAuthStatusResponse, RemoveServerResponse, ResourceRequest, RpcForwarder,
     RpcRequest, RpcResponse, ServersResponse, SyncMode, SyncPolicy, SyncRecord, SyncStreamEvent,
-    CreatedWebhookRecord, UploadRequest, WebhooksResponse,
+    CreatedWebhookRecord, ElicitationAction, ElicitationRespondResponse, ElicitationsResponse,
+    UploadRequest,
+    WebhooksResponse,
     UsernameClaimCompletion, WebHandoffResponse, WhoamiResponse, WorkspaceBootstrap,
     WorkspaceProvisioner, WorkspacesResponse,
 };
@@ -134,6 +136,26 @@ impl ApiClient {
             ));
         }
         Ok(())
+    }
+
+    pub async fn list_elicitations(&self) -> Result<ElicitationsResponse> {
+        self.send_api_json(reqwest::Method::GET, "/elicitations", None, &[], true)
+            .await
+    }
+
+    pub async fn respond_elicitation(
+        &self,
+        id: &str,
+        action: ElicitationAction,
+        content: Option<Value>,
+    ) -> Result<ElicitationRespondResponse> {
+        let path = format!("/elicitations/{}/respond", urlencoding::encode(id));
+        let mut body = serde_json::json!({ "action": action });
+        if let Some(c) = content {
+            body["content"] = c;
+        }
+        self.send_api_json(reqwest::Method::POST, &path, Some(body), &[], true)
+            .await
     }
 
     fn load_device_token(&self) -> Result<Option<String>> {
@@ -587,9 +609,12 @@ impl WorkspaceProvisioner for ApiClient {
 impl RpcForwarder for ApiClient {
     async fn call_rpc(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let body = serde_json::to_value(req)?;
-        let timeout_override = req.timeout_ms.map(|ms| {
-            let clamped = ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS);
-            Duration::from_millis(clamped.saturating_add(RPC_TIMEOUT_GRACE_MS))
+        let timeout_override = Some(match req.timeout_ms {
+            Some(ms) => {
+                let clamped = ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS);
+                Duration::from_millis(clamped.saturating_add(RPC_TIMEOUT_GRACE_MS))
+            }
+            None => Duration::from_millis(MAX_RPC_TIMEOUT_MS.saturating_add(RPC_TIMEOUT_GRACE_MS)),
         });
         let resp = self
             .send_api_raw_with_timeout(

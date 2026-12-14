@@ -5,7 +5,7 @@ import {
   readServerRow,
   type ServerRow,
 } from "./store.js";
-import { McpAuthRequiredError } from "../mcp-client.js";
+import { McpAuthRequiredError, type McpElicitationRequestEvent } from "../mcp-client.js";
 import { OAuthError, type OAuthGrant } from "../mcp-oauth.js";
 import {
   collectRedactionPatterns,
@@ -159,6 +159,7 @@ export async function handleUpstreamRpcAuthRequired(params: {
   readonly selfOrigin: string;
   readonly authErr: McpAuthRequiredError;
   readonly redactionPatterns: readonly string[];
+  readonly onElicitationRequest?: (event: McpElicitationRequestEvent) => void | Promise<void>;
 }): Promise<McpToolCallResult> {
   const {
     storage,
@@ -171,6 +172,7 @@ export async function handleUpstreamRpcAuthRequired(params: {
     selfOrigin,
     authErr,
     redactionPatterns,
+    onElicitationRequest,
   } = params;
   const latestRow = readServerRow(storage.sql, targetRow.name);
   if (!latestRow) throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
@@ -199,7 +201,10 @@ export async function handleUpstreamRpcAuthRequired(params: {
         retryServer,
         selfOrigin,
         extractAuthEnv(env),
-        input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {},
+        {
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(onElicitationRequest ? { onElicitationRequest } : {}),
+        },
       );
       try {
         return redactToolCallResult(

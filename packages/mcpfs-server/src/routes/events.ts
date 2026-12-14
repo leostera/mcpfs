@@ -1,5 +1,9 @@
 import { Hono } from "hono";
 import {
+  ELICITATION_INTERNAL_ALLOWED_SERVERS_HEADER,
+  INTERNAL_ELICITATIONS_PREFIX,
+} from "../account/mcp/elicitations.js";
+import {
   buildInternalEventsRequest,
   parseEventTopicsParam,
 } from "../account/mcp/ws-events-hub.js";
@@ -225,6 +229,49 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
             body: rawBody,
           },
         ),
+      ),
+    );
+  });
+
+  app.get("/api/elicitations", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Elicitations are not available on this AccountStub");
+    }
+    const headers = new Headers();
+    if (auth.allowedServers !== undefined) {
+      headers.set(ELICITATION_INTERNAL_ALLOWED_SERVERS_HEADER, JSON.stringify(auth.allowedServers));
+    }
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_ELICITATIONS_PREFIX}`, {
+          method: "GET",
+          headers,
+        }),
+      ),
+    );
+  });
+
+  app.post("/api/elicitations/:id/respond", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Elicitations are not available on this AccountStub");
+    }
+    const id = decodePathParam(c.req.param("id"), "elicitation id");
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (auth.allowedServers !== undefined) {
+      headers.set(ELICITATION_INTERNAL_ALLOWED_SERVERS_HEADER, JSON.stringify(auth.allowedServers));
+    }
+    const bodyText = await c.req.raw.text();
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_ELICITATIONS_PREFIX}/${encodeURIComponent(id)}/respond`, {
+          method: "POST",
+          headers,
+          body: bodyText,
+        }),
       ),
     );
   });

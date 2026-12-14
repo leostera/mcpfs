@@ -606,6 +606,63 @@ pub struct WebhooksResponse {
     pub webhooks: Vec<WebhookRecord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElicitationAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElicitationMode {
+    Form,
+    Url,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElicitationStatus {
+    Pending,
+    Accept,
+    Decline,
+    Cancel,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationRecord {
+    pub id: String,
+    pub server: String,
+    pub tool: String,
+    pub mode: ElicitationMode,
+    pub message: String,
+    #[serde(default)]
+    pub requested_schema: Option<Value>,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub status: ElicitationStatus,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationsResponse {
+    #[serde(default)]
+    pub elicitations: Vec<ElicitationRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationRespondResponse {
+    pub ok: bool,
+    pub id: String,
+    pub action: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcResponse {
     pub status: u16,

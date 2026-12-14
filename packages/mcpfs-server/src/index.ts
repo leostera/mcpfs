@@ -179,6 +179,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/login": ["POST"],
   "/api/events": ["GET"],
   "/api/webhooks": ["GET", "POST"],
+  "/api/elicitations": ["GET"],
   "/api/whoami": ["GET"],
   "/api/bootstrap": ["GET"],
   "/api/audit": ["GET"],

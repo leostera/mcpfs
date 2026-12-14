@@ -28,6 +28,12 @@ import { executeConnectorRpc, handleUpstreamRpcAuthRequired } from "./account/co
 import { executeUpstreamResourceRequest } from "./account/upstream-resources.js";
 import { executeUpstreamUploadRequest } from "./account/upstream-uploads.js";
 import {
+  handleInternalElicitationRequest,
+  INTERNAL_ELICITATIONS_PREFIX,
+  registerPendingElicitation,
+  type RegisteredElicitationHandle,
+} from "./account/mcp/elicitations.js";
+import {
   handleInternalWebhookRequest,
   INTERNAL_WEBHOOKS_PREFIX,
 } from "./account/upstream-webhooks.js";
@@ -299,6 +305,7 @@ function getOrCreateMutex(map: Map<string, AsyncMutex>, key: string): AsyncMutex
 }
 
 async function runUpstreamToolCall(params: {
+  readonly ctx: DurableObjectState;
   readonly storage: DurableObjectStorage;
   readonly env: McpfsDurableEnv;
   readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
@@ -307,7 +314,7 @@ async function runUpstreamToolCall(params: {
   readonly input: RpcCallInput;
   readonly selfOrigin: string;
 }): Promise<McpToolCallResult> {
-  const { storage, env, armPrunePendingOAuth, renewGrant, userId, input, selfOrigin } = params;
+  const { ctx, storage, env, armPrunePendingOAuth, renewGrant, userId, input, selfOrigin } = params;
   const rows = readServerRows(storage.sql);
   const targetRow = rows.find((r) => r.name === input.server);
   if (!targetRow) {
@@ -382,11 +389,29 @@ async function runUpstreamToolCall(params: {
     });
   }
 
+  const activeElicitations: RegisteredElicitationHandle[] = [];
+  const onElicitationRequest = (
+    event: Parameters<typeof registerPendingElicitation>[0]["event"],
+  ): void => {
+    activeElicitations.push(
+      registerPendingElicitation({
+        ctx,
+        sql: storage.sql,
+        server: targetRow.name,
+        tool: input.tool,
+        event,
+      }),
+    );
+  };
+
   const client = createUpstreamClient(
     targetServer,
     selfOrigin,
     extractAuthEnv(env),
-    input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {},
+    {
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      onElicitationRequest,
+    },
   );
 
   try {
@@ -408,9 +433,14 @@ async function runUpstreamToolCall(params: {
         authErr: err,
         redactionPatterns,
         userId,
+        onElicitationRequest,
       });
     }
     throw redactError(err, redactionPatterns);
+  } finally {
+    for (const handle of activeElicitations) {
+      handle.finalizeIfPending("timeout");
+    }
   }
 }
 
@@ -548,6 +578,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
   override async fetch(request: Request): Promise<Response> {
     const reqPathname = new URL(request.url).pathname;
+    if (
+      reqPathname === INTERNAL_ELICITATIONS_PREFIX ||
+      reqPathname.startsWith(`${INTERNAL_ELICITATIONS_PREFIX}/`)
+    ) {
+      return handleInternalElicitationRequest({
+        ctx: this.ctx,
+        sql: this.ctx.storage.sql,
+        request,
+      });
+    }
     if (reqPathname === INTERNAL_WEBHOOKS_PREFIX || reqPathname.startsWith(`${INTERNAL_WEBHOOKS_PREFIX}/`)) {
       return handleInternalWebhookRequest({
         ctx: this.ctx,
@@ -1837,6 +1877,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     const deviceId = caller?.deviceId ?? "unknown";
     const executeUpstream = () =>
       runUpstreamToolCall({
+        ctx: this.ctx,
         storage: this.ctx.storage,
         env: this.env,
         armPrunePendingOAuth: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),

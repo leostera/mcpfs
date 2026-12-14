@@ -189,7 +189,11 @@ export function canDeliverEventToAttachment(
     if (attachment.allowedServers === undefined) return true;
     return event.server !== undefined && attachment.allowedServers.includes(event.server);
   }
-  if (event.topic === "activity" || event.topic === "upstream") {
+  if (
+    event.topic === "activity" ||
+    event.topic === "upstream" ||
+    event.topic === "elicitations"
+  ) {
     if (attachment.allowedServers === undefined) return true;
     return attachment.allowedServers.includes(event.server);
   }

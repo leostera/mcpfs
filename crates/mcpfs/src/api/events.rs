@@ -116,7 +116,7 @@ fn build_events_ws_url(worker_url: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    format!("{ws_origin}/api/events?topics=upstream,servers,resources,workspaces")
+    format!("{ws_origin}/api/events?topics=upstream,elicitations,servers,resources,workspaces")
 }
 
 fn should_forward_ws_frame(text: &str) -> bool {
