@@ -319,6 +319,61 @@ pub struct SyncServerFailure {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncServerOutcome {
+    pub server: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub tools: Option<u64>,
+    #[serde(default)]
+    pub added: Option<u64>,
+    #[serde(default)]
+    pub removed: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStreamStartServer {
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SyncStreamEvent {
+    Start {
+        #[serde(default)]
+        servers: Vec<SyncStreamStartServer>,
+    },
+    Server {
+        outcome: SyncServerOutcome,
+    },
+    Projecting,
+    Done {
+        result: SyncRecord,
+    },
+    Error {
+        error: String,
+        #[serde(default, rename = "errorCode")]
+        error_code: Option<String>,
+        #[serde(default, rename = "signInUrl")]
+        sign_in_url: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncRecord {
@@ -336,6 +391,8 @@ pub struct SyncRecord {
     pub operation_id: Option<String>,
     #[serde(default)]
     pub config_version: Option<u64>,
+    #[serde(default)]
+    pub servers: Vec<SyncServerOutcome>,
     #[serde(default)]
     pub failed_servers: Vec<SyncServerFailure>,
 }
@@ -880,6 +937,120 @@ impl ApiClient {
         };
         self.send_api_json(reqwest::Method::POST, path, None, &[], true)
             .await
+    }
+
+    /// Runs a blocking sync over `POST /api/sync?stream=1`, invoking `on_event`
+    /// in real time as each server finishes discovering. Falls back transparently
+    /// to standard JSON parsing when talking to an older server.
+    pub async fn sync_stream<F>(&self, mut on_event: F) -> Result<SyncRecord>
+    where
+        F: FnMut(SyncStreamEvent),
+    {
+        let url = format!("{}/api/sync?stream=1", self.worker_url);
+        let mut req = self
+            .http
+            .request(reqwest::Method::POST, &url)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/x-ndjson, application/json",
+            );
+        if let Some(tok) = self.load_device_token()? {
+            req = req.bearer_auth(tok);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .with_context(|| format!("POST {} failed", redact_url_credentials(&url)))?;
+        let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if !status.is_success() {
+            let body = resp.bytes().await?.to_vec();
+            return Err(format_api_error(status, location.as_deref(), &body));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !content_type.contains("ndjson") {
+            let body = resp.bytes().await?.to_vec();
+            let record: SyncRecord =
+                serde_json::from_slice(&body).with_context(|| "decode sync response JSON")?;
+            return Ok(record);
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut final_record: Option<SyncRecord> = None;
+
+        while let Some(chunk) = resp.chunk().await? {
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line = buf.drain(..=pos).collect::<Vec<u8>>();
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let event: SyncStreamEvent = serde_json::from_str(trimmed)
+                    .with_context(|| "decode sync stream NDJSON line")?;
+                match event {
+                    SyncStreamEvent::Done { result } => {
+                        final_record = Some(result);
+                    }
+                    SyncStreamEvent::Error {
+                        error,
+                        error_code,
+                        sign_in_url,
+                    } => {
+                        return Err(anyhow::Error::new(ApiHttpError {
+                            status: 500,
+                            message: error,
+                            code: error_code,
+                            sign_in_url,
+                            flow_id: None,
+                            error_url: None,
+                        }));
+                    }
+                    other => on_event(other),
+                }
+            }
+        }
+
+        let tail = String::from_utf8_lossy(&buf);
+        let tail_trimmed = tail.trim();
+        if !tail_trimmed.is_empty() {
+            let event: SyncStreamEvent = serde_json::from_str(tail_trimmed)
+                .with_context(|| "decode sync stream NDJSON tail")?;
+            match event {
+                SyncStreamEvent::Done { result } => {
+                    final_record = Some(result);
+                }
+                SyncStreamEvent::Error {
+                    error,
+                    error_code,
+                    sign_in_url,
+                } => {
+                    return Err(anyhow::Error::new(ApiHttpError {
+                        status: 500,
+                        message: error,
+                        code: error_code,
+                        sign_in_url,
+                        flow_id: None,
+                        error_url: None,
+                    }));
+                }
+                other => on_event(other),
+            }
+        }
+
+        final_record.ok_or_else(|| anyhow::anyhow!("sync stream ended before completion"))
     }
 
     pub async fn list_workspaces(&self) -> Result<WorkspacesResponse> {

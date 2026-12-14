@@ -1281,6 +1281,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "indicatif",
  "libc",
  "loom",
  "mcpfs-sync-core",

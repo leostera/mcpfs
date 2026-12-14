@@ -1,5 +1,6 @@
 mod cli_daemon;
 mod cli_migrate;
+mod cli_sync;
 mod cli_uninstall;
 mod cli_upgrade;
 
@@ -23,6 +24,7 @@ use cli_daemon::{
     uninstall_launch_agent,
 };
 use cli_migrate::{MigrateArgs, cmd_migrate, maybe_offer_setup_migration};
+use cli_sync::cmd_sync;
 use cli_uninstall::{UninstallArgs, cmd_uninstall};
 use cli_upgrade::{UpgradeArgs, cmd_upgrade};
 use mcpfs::auth_flow::{
@@ -31,7 +33,7 @@ use mcpfs::auth_flow::{
 };
 use mcpfs::client::{
     AddServerRequest, ApiClient, ApiHttpError, AuthCodeCompletion, AuthCompleteResponse,
-    AuthServerEntry, LoginAuth, SyncMode, SyncPolicy, UsernameClaimCompletion,
+    AuthServerEntry, LoginAuth, SyncPolicy, UsernameClaimCompletion,
     WorkspaceProvisioner, fetch_cloudflared_access_token, run_cloudflared_login,
 };
 use mcpfs::config::{
@@ -1330,18 +1332,6 @@ struct PendingServerSignIn<'a> {
     open_browser: bool,
 }
 
-fn print_server_sign_in_prompt(worker_url: &str, name: &str, sign_in_url: Option<&str>) {
-    match sign_in_url {
-        Some(raw) => {
-            let resolved = resolve_server_url(ServerOrigin(worker_url), raw);
-            println!("Sign in to connect {name}: {resolved}");
-        }
-        None => {
-            println!("Sign in required to connect {name}.");
-        }
-    }
-}
-
 async fn poll_mcp_auth_flow(
     ui: CliUi,
     client: &ApiClient,
@@ -1872,106 +1862,6 @@ async fn cmd_list() -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn cmd_sync(async_mode: bool) -> Result<()> {
-    let ui = CliUi::detect();
-    ui.intro("mcpfs sync");
-    let cfg = load_config()?;
-    let client = ApiClient::from_config(&cfg, default_token_store())?;
-    let mode = if async_mode {
-        SyncMode::Background
-    } else {
-        SyncMode::Blocking
-    };
-    let spinner = ui.spinner("Syncing tools...");
-    let sync_res = client.sync(mode).await;
-    let res = match sync_res {
-        Ok(r) => r,
-        Err(err) => {
-            spinner.clear();
-            if let Some(http_err) = err.downcast_ref::<ApiHttpError>()
-                && http_err.needs_sign_in()
-            {
-                print_server_sign_in_prompt(
-                    &cfg.worker_url,
-                    "your server",
-                    http_err.sign_in_url.as_deref(),
-                );
-                ui.outro_cancel("Sign-in required");
-                return Ok(());
-            }
-            ui.outro_cancel("Sync failed");
-            return Err(err);
-        }
-    };
-    if let Some(op_id) = &res.operation_id
-        && !op_id.is_empty()
-    {
-        spinner.stop_success("Sync started in the background.");
-        ui.outro("Done");
-        return Ok(());
-    }
-    let changed = res.changed.unwrap_or(false);
-    let refresh = notify_daemon_refresh().await;
-    finish_sync_outcome(ui, spinner, changed, refresh, &res.failed_servers)
-}
-
-fn finish_sync_outcome(
-    ui: CliUi,
-    spinner: mcpfs::ui::UiSpinner,
-    changed: bool,
-    refresh: DaemonRefreshOutcome,
-    failed_servers: &[mcpfs::client::SyncServerFailure],
-) -> Result<()> {
-    if !failed_servers.is_empty() {
-        let n = failed_servers.len();
-        let summary = match &refresh {
-            DaemonRefreshOutcome::Refreshed(mp) => {
-                format!("Synced healthy servers in {mp}, but {n} server(s) failed.")
-            }
-            DaemonRefreshOutcome::NotRunning => {
-                format!("Synced healthy servers, but {n} server(s) failed.")
-            }
-            DaemonRefreshOutcome::Failed(err) => {
-                let safe = redact_url_credentials(&format!("{err:#}"));
-                format!("Local mount refresh failed ({safe}) and {n} server(s) failed.")
-            }
-        };
-        spinner.stop_error(&summary);
-        print_sync_server_failures(ui, failed_servers);
-        let names: Vec<&str> = failed_servers.iter().map(|f| f.server.as_str()).collect();
-        ui.outro_cancel("Sync completed with errors");
-        bail!("failed to sync server(s): {}", names.join(", "));
-    }
-    match refresh {
-        DaemonRefreshOutcome::Refreshed(mp) => {
-            let msg = if changed {
-                format!("Synced {mp} — tools updated.")
-            } else {
-                format!("Synced {mp} — already up to date.")
-            };
-            spinner.stop_success(&msg);
-            ui.outro("Done");
-            Ok(())
-        }
-        DaemonRefreshOutcome::NotRunning => {
-            let msg = if changed {
-                "Tools updated."
-            } else {
-                "Tools are already up to date."
-            };
-            spinner.stop_success(msg);
-            ui.outro("Done");
-            Ok(())
-        }
-        DaemonRefreshOutcome::Failed(err) => {
-            let safe = redact_url_credentials(&format!("{err:#}"));
-            spinner.stop_error(&format!("Local mount refresh failed: {safe}"));
-            ui.outro_cancel("Sync incomplete");
-            Err(err)
-        }
-    }
 }
 
 async fn cmd_whoami() -> Result<()> {

@@ -193,23 +193,28 @@ impl DaemonInner {
             .await
             .context("fetch servers repo")?;
         self.publish_servers_if_manual().await;
-        if let Some(skills_repo) = &self.skills_repo
-            && let Err(e) = skills_repo.pull_if_clean().await
-        {
-            tracing::warn!(
-                "pull skills repo failed: {}",
-                redact_url_credentials(&format!("{e:#}"))
-            );
-        }
-        if let Some(home_repo) = &self.home_repo
-            && let Err(e) = home_repo.fetch_remote().await
-        {
-            tracing::warn!(
-                "fetch home repo failed: {}",
-                redact_url_credentials(&format!("{e:#}"))
-            );
-        }
-        self.workspaces.pull_all().await;
+        let skills_fut = async {
+            if let Some(skills_repo) = &self.skills_repo
+                && let Err(e) = skills_repo.pull_if_clean().await
+            {
+                tracing::warn!(
+                    "pull skills repo failed: {}",
+                    redact_url_credentials(&format!("{e:#}"))
+                );
+            }
+        };
+        let home_fut = async {
+            if let Some(home_repo) = &self.home_repo
+                && let Err(e) = home_repo.fetch_remote().await
+            {
+                tracing::warn!(
+                    "fetch home repo failed: {}",
+                    redact_url_credentials(&format!("{e:#}"))
+                );
+            }
+        };
+        let ws_fut = self.workspaces.pull_all();
+        tokio::join!(skills_fut, home_fut, ws_fut);
         Ok(self.status_snapshot().await)
     }
 

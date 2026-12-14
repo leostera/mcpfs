@@ -15,7 +15,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -53,7 +53,8 @@ pub struct GitCredentialResponse {
 
 const MAX_SOCKET_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOCKET_HEADER_BYTES: usize = 16 * 1024;
-const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SOCKET_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const SOCKET_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -346,14 +347,16 @@ async fn handle_connection(
         handle_hyper_request(req, rpc, control)
     });
     tokio::time::timeout(
-        SOCKET_READ_TIMEOUT,
+        SOCKET_REQUEST_TIMEOUT,
         server_http1::Builder::new()
             .keep_alive(false)
+            .timer(TokioTimer::new())
+            .header_read_timeout(SOCKET_HEADER_TIMEOUT)
             .max_buf_size(MAX_SOCKET_HEADER_BYTES)
             .serve_connection(io, service),
     )
     .await
-    .context("unix socket read timeout")?
+    .context("unix socket request timeout")?
     .context("serve unix socket HTTP request")
 }
 

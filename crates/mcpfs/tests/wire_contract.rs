@@ -291,3 +291,144 @@ async fn cli_sync_reports_partial_failures_and_exits_nonzero_while_ls_shows_erro
     assert!(add_combined.contains("Added openaideveloperdocs"), "add: {add_combined}");
     assert!(add_combined.contains("gitbench"), "expected sibling warning in add: {add_combined}");
 }
+
+#[tokio::test]
+async fn cli_sync_streams_ndjson_per_server_outcomes_and_tool_deltas() {
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    if req.method() == Method::POST && req.uri().path() == "/api/sync" {
+                        let ndjson = [
+                            json!({
+                                "type": "start",
+                                "servers": [
+                                    { "name": "axo", "url": "https://axo.example/mcp", "kind": "mcp" },
+                                    { "name": "linear", "url": "https://mcp.linear.app/mcp", "kind": "mcp" },
+                                    { "name": "cloudbuild", "url": "https://cb.example/mcp", "kind": "mcp" }
+                                ]
+                            }),
+                            json!({
+                                "type": "server",
+                                "outcome": {
+                                    "server": "axo",
+                                    "url": "https://axo.example/mcp",
+                                    "status": "ok",
+                                    "tools": 8,
+                                    "added": 0,
+                                    "removed": 0
+                                }
+                            }),
+                            json!({
+                                "type": "server",
+                                "outcome": {
+                                    "server": "linear",
+                                    "url": "https://mcp.linear.app/mcp",
+                                    "status": "ok",
+                                    "tools": 12,
+                                    "added": 3,
+                                    "removed": 0
+                                }
+                            }),
+                            json!({
+                                "type": "server",
+                                "outcome": {
+                                    "server": "cloudbuild",
+                                    "url": "https://cb.example/mcp",
+                                    "status": "error",
+                                    "error": "This MCP server is protected by Cloudflare Access",
+                                    "errorCode": "cloudflare_access_required"
+                                }
+                            }),
+                            json!({ "type": "projecting" }),
+                            json!({
+                                "type": "done",
+                                "result": {
+                                    "changed": true,
+                                    "commit": "deadbeef",
+                                    "servers": [
+                                        { "server": "axo", "url": "https://axo.example/mcp", "status": "ok", "tools": 8, "added": 0, "removed": 0 },
+                                        { "server": "linear", "url": "https://mcp.linear.app/mcp", "status": "ok", "tools": 12, "added": 3, "removed": 0 },
+                                        { "server": "cloudbuild", "url": "https://cb.example/mcp", "status": "error", "error": "This MCP server is protected by Cloudflare Access", "errorCode": "cloudflare_access_required" }
+                                    ],
+                                    "failedServers": [{
+                                        "server": "cloudbuild",
+                                        "url": "https://cb.example/mcp",
+                                        "error": "This MCP server is protected by Cloudflare Access",
+                                        "errorCode": "cloudflare_access_required",
+                                        "status": "error"
+                                    }]
+                                }
+                            }),
+                        ]
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                            + "\n";
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/x-ndjson; charset=utf-8")
+                                .body(Full::new(bytes::Bytes::from(ndjson)))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(bytes::Bytes::from("{}")))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("xdg").join("mcpfs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "workerUrl": format!("http://127.0.0.1:{}", addr.port()),
+            "userId": "testuser"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcpfs"))
+        .args(["sync"])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+        .env("MCPFS_SOCKET", tmp.path().join("nonexistent.sock"))
+        .env("MCPFS_TOKEN", "mcpfs_dev_test.secret1234567890")
+        .env("NO_COLOR", "1")
+        .output()
+        .await
+        .unwrap();
+
+    assert!(!out.status.success(), "expected non-zero exit when cloudbuild fails");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("✓ axo"), "stdout:\n{stdout}");
+    assert!(stdout.contains("8 tools"), "stdout:\n{stdout}");
+    assert!(stdout.contains("✓ linear"), "stdout:\n{stdout}");
+    assert!(stdout.contains("12 tools (+3 new)"), "stdout:\n{stdout}");
+    assert!(stdout.contains("✗ cloudbuild"), "stdout:\n{stdout}");
+    assert!(stdout.contains("protected by Cloudflare Access"), "stdout:\n{stdout}");
+    assert!(stdout.contains("mcpfs add cloudbuild https://cb.example/mcp --cf-access"), "stdout:\n{stdout}");
+}

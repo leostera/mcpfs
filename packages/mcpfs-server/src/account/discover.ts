@@ -124,15 +124,20 @@ export async function discoverServersSettled(
   selfOrigin: string,
   authEnv: ControlPlaneAuthEnv = {},
   sql?: SqlExecLike,
+  onServerSettled?: (settled: SettledServerDiscovery, durationMs: number) => void,
 ): Promise<SettledServerDiscovery[]> {
   return Promise.all(
     servers.map(async (server): Promise<SettledServerDiscovery> => {
+      const startedAt = Date.now();
+      let settled: SettledServerDiscovery;
       try {
         const discovered = await discoverOneServer(server, selfOrigin, authEnv, sql);
-        return { ok: true, server, discovered };
+        settled = { ok: true, server, discovered };
       } catch (error) {
-        return { ok: false, server, error };
+        settled = { ok: false, server, error };
       }
+      onServerSettled?.(settled, Math.max(0, Date.now() - startedAt));
+      return settled;
     }),
   );
 }
@@ -145,6 +150,38 @@ function sanitizeSyncErrorText(raw: string): string {
   return collapsed.length > MAX_SYNC_ERROR_CHARS
     ? `${collapsed.slice(0, MAX_SYNC_ERROR_CHARS - 1)}…`
     : collapsed;
+}
+
+export interface ClassifiedServerSyncError {
+  readonly status: "error" | "needs_sign_in";
+  readonly error: string;
+  readonly errorCode?: string;
+}
+
+export function classifyServerDiscoveryError(
+  err: unknown,
+  redactionPatterns: readonly string[],
+): ClassifiedServerSyncError {
+  if (err instanceof McpCloudflareAccessError) {
+    return {
+      status: "error",
+      error: err.message,
+      errorCode: err.errorCode,
+    };
+  }
+  if (err instanceof McpAuthRequiredError) {
+    return {
+      status: "needs_sign_in",
+      error: "Sign-in required (upstream returned HTTP 401)",
+      errorCode: "needs_sign_in",
+    };
+  }
+  const redacted = redactError(err, redactionPatterns);
+  return {
+    status: "error",
+    error: sanitizeSyncErrorText(redacted.message),
+    ...(err instanceof McpTimeoutError ? { errorCode: "upstream_timeout" } : {}),
+  };
 }
 
 export interface ReconciledSyncDiscovery {

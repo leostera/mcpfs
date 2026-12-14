@@ -304,6 +304,40 @@ export interface SyncServerFailure {
   readonly status?: ServerConnectionStatus;
 }
 
+export interface SyncServerOutcome {
+  readonly server: string;
+  readonly url: string;
+  readonly status: "ok" | "error" | "needs_sign_in";
+  readonly tools?: number;
+  readonly added?: number;
+  readonly removed?: number;
+  readonly error?: string;
+  readonly errorCode?: string;
+  readonly durationMs?: number;
+}
+
+export type SyncStreamEvent =
+  | {
+      readonly type: "start";
+      readonly servers: readonly {
+        readonly name: string;
+        readonly url: string;
+        readonly kind: ServerKind;
+      }[];
+    }
+  | {
+      readonly type: "server";
+      readonly outcome: SyncServerOutcome;
+    }
+  | { readonly type: "projecting" }
+  | { readonly type: "done"; readonly result: SyncRecord }
+  | {
+      readonly type: "error";
+      readonly error: string;
+      readonly errorCode?: string;
+      readonly signInUrl?: string;
+    };
+
 export interface SyncRecord {
   readonly repo: string;
   readonly remote: string;
@@ -312,6 +346,7 @@ export interface SyncRecord {
   readonly changed: boolean;
   readonly syncedAt: string;
   readonly summary: SyncSummary;
+  readonly servers?: readonly SyncServerOutcome[];
   readonly failedServers?: readonly SyncServerFailure[];
 }
 

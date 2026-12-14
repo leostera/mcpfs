@@ -17,6 +17,7 @@ import {
   type SyncServersPayload,
 } from "./account/alarms.js";
 import {
+  classifyServerDiscoveryError,
   createOAuthFetch,
   createUpstreamClient,
   discoverAllServers,
@@ -72,6 +73,12 @@ import {
   WS_PING_TEXT,
   WS_PONG_TEXT,
 } from "./account/mcp/ws-events-hub.js";
+import {
+  computeToolDiff,
+  createSyncNdjsonResponse,
+  INTERNAL_SYNC_STREAM_PATH,
+  parseInternalSyncStreamRequest,
+} from "./account/mcp/sync-stream.js";
 import { parseStoredScopeList } from "./auth.js";
 import { ensureAccountOwnerSchema } from "./account/identity/ownership.js";
 import { executeAccountProviderAction } from "./account/providers.js";
@@ -239,6 +246,8 @@ import {
   type SessionRequestMeta,
   type SetOAuthClientResult,
   type SyncRecord,
+  type SyncServerOutcome,
+  type SyncStreamEvent,
   type ToolCatalogQuery,
   type ToolCatalogResult,
   type UpstreamServerConfig,
@@ -403,6 +412,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if (request.method === "POST" && new URL(request.url).pathname === INTERNAL_SYNC_STREAM_PATH) {
+      const { userId, selfOrigin } = await parseInternalSyncStreamRequest(request);
+      return createSyncNdjsonResponse((emit) =>
+        this.runtime.locks.sync.runExclusive(() =>
+          this.executeSyncSerialized(userId, selfOrigin, 0, undefined, emit),
+        ),
+      );
+    }
     return acceptAccountEventWebSocket({
       ctx: this.ctx,
       request,
@@ -1971,6 +1988,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     selfOrigin: string,
     chase = 0,
     onDiscovered?: (servers: readonly DiscoveredServer[]) => void,
+    onProgress?: (event: SyncStreamEvent) => void,
   ): Promise<SyncRecord> {
     const repos = await ensureAccountCoreRepos(this.ctx.storage, this.env, this.runtime.locks.repoInit, userId, ensureAccountMetaRow);
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
@@ -1981,7 +1999,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       return status === "ready" || status === "error";
     });
     const rowsByName = new Map(syncableRows.map((row) => [row.name, row]));
-    const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
+    const { servers: decryptedServersRaw, extraSecrets } = await decryptServerRowsWithOAuth({
       sql: this.ctx.storage.sql,
       env: this.env,
       userId,
@@ -1989,22 +2007,74 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       selfOrigin,
       renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
     });
+    const decryptedServers = [...decryptedServersRaw].sort((a, b) => a.name.localeCompare(b.name));
     const redactionPatterns = collectRedactionPatterns(
       decryptedServers.map((s) => s.headers),
       extraSecrets,
     );
 
+    const prevToolsByServer = new Map<string, Set<string>>();
+    for (const row of queryToolCatalogRows(this.ctx.storage.sql)) {
+      let names = prevToolsByServer.get(row.server_name);
+      if (!names) {
+        names = new Set<string>();
+        prevToolsByServer.set(row.server_name, names);
+      }
+      names.add(row.tool_name);
+    }
+
+    onProgress?.({
+      type: "start",
+      servers: decryptedServers.map((s) => ({
+        name: s.name,
+        url: s.url,
+        kind: s.kind ?? "mcp",
+      })),
+    });
+
+    const outcomeByName = new Map<string, SyncServerOutcome>();
     const outcomes = await discoverServersSettled(
       decryptedServers,
       selfOrigin,
       extractAuthEnv(this.env),
       this.ctx.storage.sql,
+      (settled, durationMs) => {
+        if (settled.ok) {
+          const diff = computeToolDiff(
+            prevToolsByServer.get(settled.server.name),
+            settled.discovered.tools,
+          );
+          const outcome: SyncServerOutcome = {
+            server: settled.server.name,
+            url: settled.server.url,
+            status: "ok",
+            tools: diff.tools,
+            added: diff.added,
+            removed: diff.removed,
+            durationMs,
+          };
+          outcomeByName.set(settled.server.name, outcome);
+          onProgress?.({ type: "server", outcome });
+          return;
+        }
+        const classified = classifyServerDiscoveryError(settled.error, redactionPatterns);
+        const outcome: SyncServerOutcome = {
+          server: settled.server.name,
+          url: settled.server.url,
+          status: classified.status,
+          error: classified.error,
+          ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+          durationMs,
+        };
+        outcomeByName.set(settled.server.name, outcome);
+        onProgress?.({ type: "server", outcome });
+      },
     );
 
     const prePushMeta = readAccountMetaRow(this.ctx.storage.sql);
     if (prePushMeta && prePushMeta.config_version > version) {
       if (chase + 1 < MAX_CONFIG_CHASE_ITERATIONS) {
-        return this.executeSyncSerialized(userId, selfOrigin, chase + 1, onDiscovered);
+        return this.executeSyncSerialized(userId, selfOrigin, chase + 1, onDiscovered, onProgress);
       }
       await scheduleFollowupSyncOp(this.runtime.ops, userId, prePushMeta.user_slug, prePushMeta.config_version, selfOrigin);
       throw new HttpError(
@@ -2012,6 +2082,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         "Account server configuration changed repeatedly during sync; follow-up sync scheduled",
       );
     }
+
+    onProgress?.({ type: "projecting" });
 
     const { discovered, failedServers, oauthAlarmDirty } = reconcileSyncDiscoveryOutcomes({
       sql: this.ctx.storage.sql,
@@ -2041,6 +2113,10 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       commitMessage: `mcpfs: sync ${projection.summary.servers} server(s), ${projection.summary.tools} tool(s) [v${version}]`,
     });
 
+    const serverOutcomes: SyncServerOutcome[] = decryptedServers
+      .map((s) => outcomeByName.get(s.name))
+      .filter((o): o is SyncServerOutcome => o !== undefined);
+
     const record: SyncRecord = {
       repo: pushResult.repo,
       remote: pushResult.remote,
@@ -2049,6 +2125,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       changed: pushResult.changed,
       syncedAt: new Date().toISOString(),
       summary: projection.summary,
+      servers: serverOutcomes,
       ...(failedServers.length > 0 ? { failedServers } : {}),
     };
 

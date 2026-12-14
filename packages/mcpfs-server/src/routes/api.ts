@@ -30,6 +30,7 @@ import {
   isWorkspaceAllowed,
   parseUpdateSessionScopeInput,
 } from "../auth.js";
+import { buildInternalSyncStreamRequest } from "../account/mcp/sync-stream.js";
 import { trackEvent } from "../account/identity/analytics.js";
 import {
   assertSubdomainMatchesUser,
@@ -504,6 +505,14 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
         await auth.stub.enqueueSync(auth.userId, url.origin, idempotencyKey),
       );
       return Response.json(enqueued, { status: 202 });
+    }
+    if (url.searchParams.get("stream") === "1" && typeof auth.stub.fetch === "function") {
+      return auth.stub.fetch(
+        buildInternalSyncStreamRequest({
+          userId: auth.userId,
+          selfOrigin: url.origin,
+        }),
+      );
     }
     const startedAt = Date.now();
     const synced = unwrapDoResult(await auth.stub.syncNow(auth.userId, url.origin));
