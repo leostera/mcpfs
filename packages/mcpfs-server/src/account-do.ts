@@ -414,10 +414,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   override async fetch(request: Request): Promise<Response> {
     if (request.method === "POST" && new URL(request.url).pathname === INTERNAL_SYNC_STREAM_PATH) {
       const { userId, selfOrigin } = await parseInternalSyncStreamRequest(request);
-      return createSyncNdjsonResponse((emit) =>
-        this.runtime.locks.sync.runExclusive(() =>
-          this.executeSyncSerialized(userId, selfOrigin, 0, undefined, emit),
-        ),
+      return createSyncNdjsonResponse(
+        (emit) =>
+          this.runtime.locks.sync.runExclusive(() =>
+            this.executeSyncSerialized(userId, selfOrigin, 0, undefined, emit),
+          ),
+        (p) => this.ctx.waitUntil(p),
       );
     }
     return acceptAccountEventWebSocket({

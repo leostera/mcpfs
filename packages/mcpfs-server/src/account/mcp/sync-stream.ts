@@ -69,6 +69,7 @@ export function computeToolDiff(
 
 export function createSyncNdjsonResponse(
   run: (emit: (event: SyncStreamEvent) => void) => Promise<SyncRecord>,
+  waitUntil?: (promise: Promise<unknown>) => void,
 ): Response {
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
@@ -89,7 +90,7 @@ export function createSyncNdjsonResponse(
     });
   };
 
-  void (async () => {
+  const work = (async () => {
     try {
       const result = await run(writeEvent);
       writeEvent({ type: "done", result });
@@ -120,6 +121,7 @@ export function createSyncNdjsonResponse(
       }
     }
   })();
+  waitUntil?.(work);
 
   return new Response(readable, {
     status: 200,
