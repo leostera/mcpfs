@@ -1,9 +1,18 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, IsTerminal};
 use std::time::Duration;
 
 use anyhow::Result;
+use console::{Term, style};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+use crate::cli_daemon::{DaemonRefreshOutcome, notify_daemon_refresh};
+use mcpfs::client::{
+    ApiClient, ApiHttpError, SyncMode, SyncRecord, SyncServerFailure, SyncServerOutcome,
+    SyncStreamEvent,
+};
+use mcpfs::config::{load_config, redact_url_credentials};
+use mcpfs::keychain::default_token_store;
 
 /// Returned when a command already rendered its error output and only needs a non-zero exit code.
 #[derive(Debug)]
@@ -16,16 +25,6 @@ impl fmt::Display for SilentExitError {
 }
 
 impl std::error::Error for SilentExitError {}
-use console::style;
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-
-use crate::cli_daemon::{DaemonRefreshOutcome, notify_daemon_refresh};
-use mcpfs::client::{
-    ApiClient, ApiHttpError, SyncMode, SyncRecord, SyncServerFailure, SyncServerOutcome,
-    SyncStreamEvent,
-};
-use mcpfs::config::{load_config, redact_url_credentials};
-use mcpfs::keychain::default_token_store;
 
 const SPINNER_TICK_MS: u64 = 80;
 const SPINNER_CHARS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ";
@@ -161,9 +160,17 @@ struct LiveSyncView {
     saw_rows: bool,
 }
 
+fn is_interactive_tty() -> bool {
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    let term = Term::stderr();
+    term.is_term() && term.features().is_attended()
+}
+
 impl LiveSyncView {
     fn new() -> Self {
-        let interactive = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let interactive = is_interactive_tty();
         let multi = if interactive {
             MultiProgress::new()
         } else {
@@ -192,7 +199,9 @@ impl LiveSyncView {
 
     fn write_line(&self, line: &str) {
         if self.interactive {
-            let _ = self.multi.println(line);
+            self.multi.suspend(|| {
+                eprintln!("{line}");
+            });
         } else {
             println!("{line}");
         }
@@ -260,14 +269,9 @@ impl LiveSyncView {
     }
 
     fn finish_status_line(&mut self, line: String) {
-        self.clear_connect_bar();
-        for (_, pb) in std::mem::take(&mut self.server_bars) {
-            pb.finish_and_clear();
-            self.multi.remove(&pb);
-        }
-        if let Some(pb) = self.status_bar.take() {
-            pb.finish_and_clear();
-            self.multi.remove(&pb);
+        self.clear_all();
+        if self.interactive {
+            let _ = self.multi.clear();
         }
         if self.saw_rows {
             self.write_line("");
@@ -384,7 +388,7 @@ fn summarize_ok_counts(res: &SyncRecord, colored: bool) -> Option<String> {
 pub async fn cmd_sync(async_mode: bool) -> Result<()> {
     let cfg = load_config()?;
     let client = ApiClient::from_config(&cfg, default_token_store())?;
-    let colored = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let colored = is_interactive_tty();
 
     if async_mode {
         let res = client.sync(SyncMode::Background).await?;
