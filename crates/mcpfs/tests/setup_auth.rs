@@ -1362,6 +1362,7 @@ async fn cli_add_and_ls_render_clean_needs_sign_in_urls() {
             mcpfs::socket::DaemonStatus {
                 ok: true,
                 pid: 1,
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 user_id: Some("alice".into()),
                 worker_url: "https://mcpfs.xyz".into(),
                 mount_point: "/Users/Shared/mcpfs".into(),

@@ -72,6 +72,7 @@ impl DaemonControl for RegistryControl {
         DaemonStatus {
             ok: true,
             pid: 1,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             user_id: None,
             worker_url: "https://example.test".to_string(),
             mount_point: "/tmp/mount".to_string(),

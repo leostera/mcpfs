@@ -158,6 +158,7 @@ impl DaemonInner {
         DaemonStatus {
             ok: true,
             pid: std::process::id(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             user_id: if user_id.is_empty() {
                 None
             } else {

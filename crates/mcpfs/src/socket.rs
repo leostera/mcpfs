@@ -62,6 +62,8 @@ pub struct DaemonStatus {
     pub ok: bool,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     pub worker_url: String,
     pub mount_point: String,

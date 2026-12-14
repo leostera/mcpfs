@@ -4,7 +4,10 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
-use mcpfs::config::{is_daemon_alive, load_daemon_record};
+use std::path::PathBuf;
+
+use mcpfs::config::{default_socket_path, is_daemon_alive, load_daemon_record};
+use mcpfs::socket::SocketClient;
 use mcpfs::ui::CliUi;
 use mcpfs::upgrade::{
     BinaryUpgradeRequest, DEFAULT_GITHUB_API_BASE, DEFAULT_RELEASE_DOWNLOAD_BASE, InstallMethod,
@@ -82,14 +85,39 @@ fn upgrade_via_cargo(version: SemVer) -> Result<()> {
     Ok(())
 }
 
-fn restart_running_service(ui: CliUi, exe_path: &Path) {
+async fn running_daemon_outdated_version() -> Option<Option<String>> {
+    let sock_path = match load_daemon_record() {
+        Ok(record) if is_daemon_alive(&record) => {
+            if record.socket_path.is_empty() {
+                default_socket_path().ok()?
+            } else {
+                PathBuf::from(record.socket_path)
+            }
+        }
+        _ => {
+            let p = default_socket_path().ok()?;
+            if !p.exists() {
+                return None;
+            }
+            p
+        }
+    };
+    let st = SocketClient::new(sock_path).status().await.ok()?;
+    if st.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+        None
+    } else {
+        Some(st.version)
+    }
+}
+
+fn restart_running_service(ui: CliUi, exe_path: &Path, step_label: &str) {
     let Ok(record) = load_daemon_record() else {
         return;
     };
     if !is_daemon_alive(&record) {
         return;
     }
-    ui.step("Restarting background service...");
+    ui.step(step_label);
     match Command::new(exe_path).args(["daemon", "restart"]).status() {
         Ok(status) if status.success() => {
             ui.success("Background service restarted.");
@@ -130,12 +158,34 @@ pub(crate) async fn cmd_upgrade(args: UpgradeArgs) -> Result<()> {
             ));
         } else {
             ui.success(&format!("mcpfs v{current} is up to date."));
+            if let Some(running) = running_daemon_outdated_version().await {
+                let running_label = running
+                    .as_deref()
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "an older version".to_string());
+                ui.warning(&format!(
+                    "Background service is still running {running_label}. Run `mcpfs daemon restart`."
+                ));
+            }
         }
         return Ok(());
     }
 
     if target_version <= current && !args.force {
         ui.success(&format!("mcpfs v{current} is already up to date."));
+        if !args.no_restart
+            && let Some(running) = running_daemon_outdated_version().await
+        {
+            let raw_exe = std::env::current_exe().context("locate current mcpfs executable")?;
+            let exe_path = raw_exe.canonicalize().unwrap_or(raw_exe);
+            let label = running
+                .as_deref()
+                .map(|v| format!("Background service is running v{v}; restarting to v{current}..."))
+                .unwrap_or_else(|| {
+                    format!("Background service is running an older version; restarting to v{current}...")
+                });
+            restart_running_service(ui, &exe_path, &label);
+        }
         return Ok(());
     }
 
@@ -181,7 +231,7 @@ pub(crate) async fn cmd_upgrade(args: UpgradeArgs) -> Result<()> {
 
     ui.success(&format!("Upgraded mcpfs: v{current} -> v{target_version}"));
     if !args.no_restart {
-        restart_running_service(ui, &exe_path);
+        restart_running_service(ui, &exe_path, "Restarting background service...");
     }
     Ok(())
 }

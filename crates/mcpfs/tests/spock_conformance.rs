@@ -505,6 +505,7 @@ impl DaemonControl for StubControl {
         DaemonStatus {
             ok: true,
             pid: std::process::id(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             user_id: Some("spock".into()),
             worker_url: "http://127.0.0.1:8787".into(),
             mount_point: "/tmp/spock".into(),

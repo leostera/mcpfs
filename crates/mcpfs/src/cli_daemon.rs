@@ -333,11 +333,30 @@ fn print_account_lines(user: &str, account_url: Option<&str>, worker_url: &str) 
     }
 }
 
+pub(crate) fn is_daemon_version_current(st: &mcpfs::socket::DaemonStatus) -> bool {
+    st.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+}
+
 pub(crate) async fn cmd_status() -> Result<()> {
     let cfg = load_config().ok();
     let sock_path = default_socket_path()?;
     if let Ok(st) = SocketClient::new(sock_path).status().await {
         print_kv("status:", style("mounted").green().bold());
+        if !is_daemon_version_current(&st) {
+            let running = st
+                .version
+                .as_deref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "older version".to_string());
+            print_kv(
+                "daemon:",
+                style(format!(
+                    "{running} (CLI is v{} — run `mcpfs daemon restart`)",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .yellow(),
+            );
+        }
         let user = st
             .user_id
             .as_deref()
@@ -540,6 +559,7 @@ pub(crate) async fn ensure_daemon_running(cfg: &CliConfig) -> Result<()> {
                 let sc = SocketClient::new(PathBuf::from(&existing.socket_path));
                 if let Ok(st) = sc.refresh().await
                     && (st.mode.is_empty() || st.mode == cfg.mode.as_str())
+                    && is_daemon_version_current(&st)
                 {
                     return Ok(());
                 }

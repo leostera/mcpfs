@@ -1,8 +1,21 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+
+/// Returned when a command already rendered its error output and only needs a non-zero exit code.
+#[derive(Debug)]
+pub(crate) struct SilentExitError;
+
+impl fmt::Display for SilentExitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sync failed")
+    }
+}
+
+impl std::error::Error for SilentExitError {}
 use console::style;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
@@ -21,10 +34,6 @@ fn spinner_style() -> ProgressStyle {
     ProgressStyle::with_template(" {spinner:.cyan} {msg}")
         .unwrap_or_else(|_| ProgressStyle::default_spinner())
         .tick_chars(SPINNER_CHARS)
-}
-
-fn static_line_style() -> ProgressStyle {
-    ProgressStyle::with_template(" {msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
 }
 
 fn short_sync_error(raw: &str, error_code: Option<&str>) -> String {
@@ -149,6 +158,7 @@ struct LiveSyncView {
     status_bar: Option<ProgressBar>,
     name_width: usize,
     saw_stream_events: bool,
+    saw_rows: bool,
 }
 
 impl LiveSyncView {
@@ -176,12 +186,22 @@ impl LiveSyncView {
             status_bar: None,
             name_width: 0,
             saw_stream_events: false,
+            saw_rows: false,
+        }
+    }
+
+    fn write_line(&self, line: &str) {
+        if self.interactive {
+            let _ = self.multi.println(line);
+        } else {
+            println!("{line}");
         }
     }
 
     fn clear_connect_bar(&mut self) {
         if let Some(pb) = self.connect_bar.take() {
             pb.finish_and_clear();
+            self.multi.remove(&pb);
         }
     }
 
@@ -207,20 +227,14 @@ impl LiveSyncView {
             }
             SyncStreamEvent::Server { outcome } => {
                 self.saw_stream_events = true;
+                self.saw_rows = true;
                 let width = self.name_width.max(outcome.server.chars().count());
                 let line = format_server_outcome_line(&outcome, width, self.interactive);
-                if self.interactive {
-                    if let Some(pb) = self.server_bars.remove(&outcome.server) {
-                        pb.set_style(static_line_style());
-                        pb.finish_with_message(line);
-                    } else {
-                        let pb = self.multi.add(ProgressBar::new_spinner());
-                        pb.set_style(static_line_style());
-                        pb.finish_with_message(line);
-                    }
-                } else {
-                    println!(" {line}");
+                if let Some(pb) = self.server_bars.remove(&outcome.server) {
+                    pb.finish_and_clear();
+                    self.multi.remove(&pb);
                 }
+                self.write_line(&format!(" {line}"));
             }
             SyncStreamEvent::Projecting => {
                 self.saw_stream_events = true;
@@ -247,27 +261,29 @@ impl LiveSyncView {
 
     fn finish_status_line(&mut self, line: String) {
         self.clear_connect_bar();
-        if self.interactive {
-            if let Some(pb) = self.status_bar.take() {
-                pb.set_style(static_line_style());
-                pb.finish_with_message(line);
-            } else {
-                let pb = self.multi.add(ProgressBar::new_spinner());
-                pb.set_style(static_line_style());
-                pb.finish_with_message(line);
-            }
-        } else {
-            println!(" {line}");
+        for (_, pb) in std::mem::take(&mut self.server_bars) {
+            pb.finish_and_clear();
+            self.multi.remove(&pb);
         }
+        if let Some(pb) = self.status_bar.take() {
+            pb.finish_and_clear();
+            self.multi.remove(&pb);
+        }
+        if self.saw_rows {
+            self.write_line("");
+        }
+        self.write_line(&format!(" {line}"));
     }
 
     fn clear_all(&mut self) {
         self.clear_connect_bar();
         for (_, pb) in std::mem::take(&mut self.server_bars) {
             pb.finish_and_clear();
+            self.multi.remove(&pb);
         }
         if let Some(pb) = self.status_bar.take() {
             pb.finish_and_clear();
+            self.multi.remove(&pb);
         }
     }
 
@@ -303,38 +319,33 @@ impl LiveSyncView {
             .max()
             .unwrap_or(0);
         for outcome in &outcomes {
+            self.saw_rows = true;
             let line = format_server_outcome_line(outcome, width, self.interactive);
-            if self.interactive {
-                let pb = self.multi.add(ProgressBar::new_spinner());
-                pb.set_style(static_line_style());
-                pb.finish_with_message(line);
-            } else {
-                println!(" {line}");
-            }
+            self.write_line(&format!(" {line}"));
         }
     }
-}
 
-fn print_failure_hints(failed_servers: &[SyncServerFailure], colored: bool) {
-    let hints: Vec<(&str, String)> = failed_servers
-        .iter()
-        .filter_map(|f| format_failure_hint(f).map(|cmd| (f.server.as_str(), cmd)))
-        .collect();
-    if hints.is_empty() {
-        return;
-    }
-    let width = hints
-        .iter()
-        .map(|(name, _)| name.chars().count())
-        .max()
-        .unwrap_or(0);
-    println!();
-    for (name, cmd) in hints {
-        let padded = format!("{name:<width$}");
-        if colored {
-            println!("   {}  {}", style(padded).dim(), style(cmd).cyan());
-        } else {
-            println!("   {padded}  {cmd}");
+    fn print_failure_hints(&self, failed_servers: &[SyncServerFailure], colored: bool) {
+        let hints: Vec<(&str, String)> = failed_servers
+            .iter()
+            .filter_map(|f| format_failure_hint(f).map(|cmd| (f.server.as_str(), cmd)))
+            .collect();
+        if hints.is_empty() {
+            return;
+        }
+        let width = hints
+            .iter()
+            .map(|(name, _)| name.chars().count())
+            .max()
+            .unwrap_or(0);
+        self.write_line("");
+        for (name, cmd) in hints {
+            let padded = format!("{name:<width$}");
+            if colored {
+                self.write_line(&format!("   {}  {}", style(padded).dim(), style(cmd).cyan()));
+            } else {
+                self.write_line(&format!("   {padded}  {cmd}"));
+            }
         }
     }
 }
@@ -437,13 +448,8 @@ pub async fn cmd_sync(async_mode: bool) -> Result<()> {
             format!("▲ {msg}")
         };
         view.finish_status_line(line);
-        print_failure_hints(&res.failed_servers, colored);
-        let names: Vec<&str> = res
-            .failed_servers
-            .iter()
-            .map(|f| f.server.as_str())
-            .collect();
-        bail!("failed to sync server(s): {}", names.join(", "));
+        view.print_failure_hints(&res.failed_servers, colored);
+        return Err(SilentExitError.into());
     }
 
     match refresh {

@@ -424,11 +424,95 @@ async fn cli_sync_streams_ndjson_per_server_outcomes_and_tool_deltas() {
 
     assert!(!out.status.success(), "expected non-zero exit when cloudbuild fails");
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("✓ axo"), "stdout:\n{stdout}");
     assert!(stdout.contains("8 tools"), "stdout:\n{stdout}");
     assert!(stdout.contains("✓ linear"), "stdout:\n{stdout}");
     assert!(stdout.contains("12 tools (+3 new)"), "stdout:\n{stdout}");
     assert!(stdout.contains("✗ cloudbuild"), "stdout:\n{stdout}");
     assert!(stdout.contains("protected by Cloudflare Access"), "stdout:\n{stdout}");
+    assert!(stdout.contains("\n\n ▲ "), "expected blank line before summary:\n{stdout}");
     assert!(stdout.contains("mcpfs add cloudbuild https://cb.example/mcp --cf-access"), "stdout:\n{stdout}");
+    assert!(
+        !stderr.contains("failed to sync server(s)"),
+        "must not print redundant error line on stderr:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_status_warns_when_daemon_version_is_outdated() {
+    use async_trait::async_trait;
+    use mcpfs::client::{RpcForwarder, RpcRequest, RpcResponse};
+    use mcpfs::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceStatus};
+    use std::sync::Arc;
+
+    struct OldDaemonControl {
+        version: Option<String>,
+        sock: String,
+    }
+    #[async_trait]
+    impl DaemonControl for OldDaemonControl {
+        async fn status(&self) -> DaemonStatus {
+            DaemonStatus {
+                ok: true,
+                pid: 4242,
+                version: self.version.clone(),
+                user_id: Some("leo".into()),
+                worker_url: "https://mcpfs.xyz".into(),
+                mount_point: "/Users/Shared/mcpfs".into(),
+                socket_path: self.sock.clone(),
+                mode: "managed".into(),
+                servers_commit: "abc".into(),
+                skills_commit: "def".into(),
+                workspaces: vec![],
+                last_refresh: "now".into(),
+                started_at: "now".into(),
+            }
+        }
+        async fn refresh(&self) -> anyhow::Result<DaemonStatus> {
+            Ok(self.status().await)
+        }
+        async fn ensure_workspace(&self, name: &str) -> anyhow::Result<WorkspaceStatus> {
+            Ok(WorkspaceStatus {
+                name: name.to_string(),
+                dir: String::new(),
+                commit: String::new(),
+            })
+        }
+    }
+    struct NoopRpc;
+    #[async_trait]
+    impl RpcForwarder for NoopRpc {
+        async fn call_rpc(&self, _req: &RpcRequest) -> anyhow::Result<RpcResponse> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("mcpfsd.sock");
+    let _srv = ControlSocketServer::start(
+        sock_path.clone(),
+        Arc::new(NoopRpc),
+        Arc::new(OldDaemonControl {
+            version: Some("0.12.0".into()),
+            sock: sock_path.to_string_lossy().to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcpfs"))
+        .args(["status"])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+        .env("MCPFS_SOCKET", &sock_path)
+        .env("NO_COLOR", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("daemon:"), "expected outdated daemon warning:\n{stdout}");
+    assert!(stdout.contains("v0.12.0"), "expected old daemon version:\n{stdout}");
+    assert!(stdout.contains("mcpfs daemon restart"), "expected restart hint:\n{stdout}");
 }

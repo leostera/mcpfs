@@ -444,6 +444,7 @@ impl DaemonControl for MockControl {
         DaemonStatus {
             ok: true,
             pid: 4242,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             user_id: Some("usr_test".into()),
             worker_url: "https://mcpfs.example.com".into(),
             mount_point: "/Users/Shared/mcpfs".into(),
@@ -1068,6 +1069,7 @@ impl DaemonControl for FailingRefreshControl {
         DaemonStatus {
             ok: true,
             pid: 99,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             user_id: Some("leo".into()),
             worker_url: "https://mcpfs.xyz".into(),
             mount_point: "/Users/Shared/mcpfs".into(),

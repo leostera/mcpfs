@@ -324,7 +324,9 @@ async fn main() {
 
     let cli = Cli::parse();
     if let Err(err) = dispatch(cli.command).await {
-        eprintln!("mcpfs: {err:#}");
+        if err.downcast_ref::<cli_sync::SilentExitError>().is_none() {
+            eprintln!("mcpfs: {err:#}");
+        }
         std::process::exit(1);
     }
 }
