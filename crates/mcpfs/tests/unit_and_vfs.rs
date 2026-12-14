@@ -1848,3 +1848,122 @@ fn cli_config_accepts_server_alias_in_config_json() {
     let parsed: mcpfs::config::CliConfig = serde_json::from_str(raw).expect("parse server alias");
     assert_eq!(parsed.worker_url, "https://mcpfs.lostera.me.cloudflare.dev");
 }
+
+#[test]
+fn launch_agent_plist_sets_working_directory_to_root() {
+    let plist = mcpfs::config::render_launch_agent_plist(
+        std::path::Path::new("/usr/local/bin/mcpfs"),
+        std::path::Path::new("/Users/Shared/mcpfs"),
+        std::path::Path::new("/tmp/mcpfsd.log"),
+    );
+    assert!(
+        plist.contains("<key>WorkingDirectory</key>
+  <string>/</string>"),
+        "plist missing WorkingDirectory=/: {plist}"
+    );
+}
+
+#[tokio::test]
+async fn readonly_servers_cache_avoids_promisor_self_heals_partial_config_and_handles_missing_cwd() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let remote_bare = tmp.path().join("remote.git");
+    let seed = tmp.path().join("seed");
+    let cache = tmp.path().join("servers.git");
+
+    // Seed a real local bare remote with one commit.
+    let status = std::process::Command::new("git")
+        .args(["init", "--bare", "-b", "main"])
+        .arg(&remote_bare)
+        .status()
+        .expect("git init bare");
+    assert!(status.success());
+
+    let status = std::process::Command::new("git")
+        .args(["clone"])
+        .arg(&remote_bare)
+        .arg(&seed)
+        .status()
+        .expect("git clone");
+    assert!(status.success());
+    std::fs::write(seed.join("index.ts"), "export const ok = true;
+").unwrap();
+    for args in [
+        vec!["config", "user.name", "test"],
+        vec!["config", "user.email", "test@local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "initial"],
+        vec!["push", "origin", "HEAD:main"],
+    ] {
+        let st = std::process::Command::new("git")
+            .current_dir(&seed)
+            .args(&args)
+            .status()
+            .expect("git seed step");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let remote_url = format!("file://{}", remote_bare.display());
+    let ro = mcpfs::gitrepo::ReadOnlyGitRepo::open(mcpfs::gitrepo::ReadOnlyRepoSpec {
+        remote: remote_url.clone(),
+        token: String::new(),
+        branch: "main".to_string(),
+        cache_dir: cache.clone(),
+    })
+    .await
+    .expect("open readonly repo");
+
+    // 1) Fresh servers.git must NOT enable promisor/partialclonefilter.
+    let cfg_text = std::fs::read_to_string(cache.join("config")).expect("read cache config");
+    assert!(!cfg_text.contains("promisor"), "unexpected promisor in {cfg_text}");
+    assert!(
+        !cfg_text.contains("partialclonefilter"),
+        "unexpected partialclonefilter in {cfg_text}"
+    );
+    let snap = ro.snapshot();
+    assert!(snap.files.contains_key("index.ts"));
+    drop(ro);
+
+    // 2) Inject stale promisor keys simulating a pre-fix mac_studio cache; reopen must self-heal.
+    for args in [
+        ["--git-dir", cache.to_str().unwrap(), "config", "remote.origin.promisor", "true"],
+        [
+            "--git-dir",
+            cache.to_str().unwrap(),
+            "config",
+            "remote.origin.partialclonefilter",
+            "blob:none",
+        ],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .status()
+            .expect("inject promisor");
+        assert!(st.success());
+    }
+
+    let healed = mcpfs::gitrepo::ReadOnlyGitRepo::open(mcpfs::gitrepo::ReadOnlyRepoSpec {
+        remote: remote_url,
+        token: String::new(),
+        branch: "main".to_string(),
+        cache_dir: cache.clone(),
+    })
+    .await
+    .expect("reopen should self-heal promisor cache");
+    let healed_cfg = std::fs::read_to_string(cache.join("config")).expect("read healed config");
+    assert!(!healed_cfg.contains("promisor"), "promisor still set: {healed_cfg}");
+    assert!(
+        !healed_cfg.contains("partialclonefilter"),
+        "partialclonefilter still set: {healed_cfg}"
+    );
+    let entry = healed.snapshot().files.get("index.ts").cloned().expect("index.ts present");
+    let blob = healed.read_blob(&entry.oid).await.expect("read blob");
+    assert_eq!(blob, b"export const ok = true;
+");
+
+    // 3) run_git with a deleted/missing dir falls back safely to "/" instead of ENOENT.
+    let missing = tmp.path().join("deleted-cwd");
+    let out = mcpfs::workspace::run_git(Some(&missing), &["--version"])
+        .await
+        .expect("run_git with missing cwd should fall back to /");
+    assert!(String::from_utf8_lossy(&out).contains("git version"));
+}

@@ -8,8 +8,9 @@ use mcpfs::config::{is_daemon_alive, load_daemon_record};
 use mcpfs::ui::CliUi;
 use mcpfs::upgrade::{
     BinaryUpgradeRequest, DEFAULT_GITHUB_API_BASE, DEFAULT_RELEASE_DOWNLOAD_BASE, InstallMethod,
-    NpmCliPackage, SemVer, current_release_target, detect_install_method,
-    download_and_install_release_binary, fetch_latest_release_version,
+    NpmCliPackage, SemVer, build_npm_install_args, current_release_target, detect_install_method,
+    download_and_install_release_binary, fetch_latest_release_version, npm_supports_allow_scripts,
+    parse_installed_cli_version,
 };
 
 #[derive(Args, Debug, Clone)]
@@ -42,14 +43,29 @@ fn download_base_url() -> String {
         .unwrap_or_else(|| DEFAULT_RELEASE_DOWNLOAD_BASE.to_string())
 }
 
-fn upgrade_via_npm(package: NpmCliPackage, version: SemVer) -> Result<()> {
-    let spec = format!("{}@{version}", package.package_name());
+fn upgrade_via_npm(package: NpmCliPackage, version: SemVer, exe_path: &Path) -> Result<()> {
+    let supports_allow = npm_supports_allow_scripts();
+    let args = build_npm_install_args(package, version, supports_allow);
+    let rendered = format!("npm {}", args.join(" "));
     let status = Command::new("npm")
-        .args(["install", "-g", &spec])
+        .args(&args)
         .status()
-        .with_context(|| format!("run npm install -g {spec}"))?;
+        .with_context(|| format!("run {rendered}"))?;
     if !status.success() {
-        bail!("npm install -g {spec} failed");
+        bail!("{rendered} failed");
+    }
+    // Verify the postinstall script actually updated the native binary rather than
+    // being silently skipped by npm's allowScripts / ignore-scripts policy.
+    if let Ok(out) = Command::new(exe_path).arg("--version").output()
+        && out.status.success()
+        && let Some(installed) = parse_installed_cli_version(&String::from_utf8_lossy(&out.stdout))
+        && installed != version
+    {
+        let pkg = package.package_name();
+        bail!(
+            "npm finished, but {} is still v{installed} (expected v{version}); npm likely skipped postinstall. Run: npm install -g --allow-scripts={pkg} {pkg}@{version}",
+            exe_path.display()
+        );
     }
     Ok(())
 }
@@ -133,7 +149,7 @@ pub(crate) async fn cmd_upgrade(args: UpgradeArgs) -> Result<()> {
                 "Upgrading {} to v{target_version} via npm...",
                 package.package_name()
             ));
-            upgrade_via_npm(package, target_version)?;
+            upgrade_via_npm(package, target_version, &exe_path)?;
         }
         InstallMethod::Cargo => {
             ui.step(&format!(

@@ -126,7 +126,7 @@ pub struct TreeListing<'a> {
     pub output: &'a str,
 }
 
-/// Manages a bare blobless (`--filter=blob:none`) clone of `u-<userSlug>-servers`.
+/// Manages a bare full clone of `u-<userSlug>-servers` (no partial-clone promisor).
 /// Snapshots are swapped atomically via `SnapshotSlot<TreeSnapshot>` so concurrent
 /// NFS readers never observe partial state.
 pub struct ReadOnlyGitRepo {
@@ -261,7 +261,37 @@ impl ReadOnlyGitRepo {
         {
             return false;
         }
-        match self.fetch_locked().await {
+        // Self-heal caches created by older versions that enabled blobless promisor clones:
+        // strip promisor config and force a clean refetch of all objects (or rebuild on failure).
+        let had_promisor = self
+            .git_output(&["config", "--get", "remote.origin.promisor"])
+            .await
+            .is_ok()
+            || self
+                .git_output(&["config", "--get", "remote.origin.partialclonefilter"])
+                .await
+                .is_ok();
+        if had_promisor {
+            tracing::info!(
+                "migrating partial servers cache at {} to full clone",
+                self.cache_dir.display()
+            );
+            let _ = self
+                .git_output(&["config", "--unset-all", "remote.origin.promisor"])
+                .await;
+            let _ = self
+                .git_output(&["config", "--unset-all", "remote.origin.partialclonefilter"])
+                .await;
+        }
+        let fetch_res = if had_promisor {
+            let refspec = format!("+refs/heads/{0}:refs/heads/{0}", self.branch);
+            self.git_output(&["fetch", "--refetch", "origin", &refspec])
+                .await
+                .map(|_| ())
+        } else {
+            self.fetch_locked().await
+        };
+        match fetch_res {
             Ok(()) => {}
             Err(e) if is_unborn_branch_error(&e) => return true,
             Err(_) => return false,
@@ -284,8 +314,10 @@ impl ReadOnlyGitRepo {
         tokio::fs::create_dir_all(&self.cache_dir).await?;
         let init_branch = format!("--initial-branch={}", self.branch);
         run_git(
-            Some(&self.cache_dir),
+            None,
             &[
+                "-c",
+                "credential.helper=",
                 "init",
                 "--bare",
                 &init_branch,
@@ -295,12 +327,6 @@ impl ReadOnlyGitRepo {
         .await?;
         self.git_output(&["remote", "add", "origin", &auth_remote])
             .await?;
-        let _ = self
-            .git_output(&["config", "remote.origin.promisor", "true"])
-            .await;
-        let _ = self
-            .git_output(&["config", "remote.origin.partialclonefilter", "blob:none"])
-            .await;
 
         if let Err(e) = self.fetch_locked().await
             && !is_unborn_branch_error(&e)
@@ -372,12 +398,12 @@ impl ReadOnlyGitRepo {
 
     async fn fetch_locked(&self) -> Result<()> {
         let refspec = format!("+refs/heads/{0}:refs/heads/{0}", self.branch);
-        self.git_output(&["fetch", "--filter=blob:none", "origin", &refspec])
-            .await?;
+        self.git_output(&["fetch", "origin", &refspec]).await?;
         Ok(())
     }
 
     pub async fn reload_snapshot(&self) -> Result<()> {
+        let _guard = self.git_lock.lock().await;
         let ref_name = format!("refs/heads/{}", self.branch);
         let head = match self.git_output(&["rev-parse", "--verify", &ref_name]).await {
             Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
@@ -452,12 +478,17 @@ impl ReadOnlyGitRepo {
     }
 
     async fn git_output(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut full = Vec::with_capacity(args.len() + 2);
+        let mut full = Vec::with_capacity(args.len() + 4);
         full.push("--git-dir");
         let dir_str = self.cache_dir.to_string_lossy().to_string();
         full.push(&dir_str);
+        // Clear inherited global/system credential helpers (e.g. osxkeychain) so ephemeral
+        // Artifacts tokens in the internal cache remote never fail with -25299 or leak into Keychain.
+        full.push("-c");
+        full.push("credential.helper=");
         full.extend_from_slice(args);
-        run_git(Some(&self.cache_dir), &full).await
+        // Use cwd="/" rather than cache_dir so git index-pack/rev-parse never fail with getcwd ENOENT.
+        run_git(None, &full).await
     }
 }
 
@@ -623,11 +654,28 @@ impl WritableGitRepo {
             }
         }
 
+        // Disable inherited global credential helpers (e.g. osxkeychain) on internal managed repos.
+        let _ = run_git(
+            Some(&self.dir),
+            &["config", "--local", "--unset-all", "credential.helper"],
+        )
+        .await;
+        let _ = run_git(
+            Some(&self.dir),
+            &["config", "--local", "--add", "credential.helper", ""],
+        )
+        .await;
+
         ensure_managed_git_exclude(&self.dir.join(".git")).await;
 
         let mut has_unpushed = false;
         if !auth_remote.is_empty() {
-            match run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
+            match run_git(
+                Some(&self.dir),
+                &["-c", "credential.helper=", "fetch", "origin", &self.branch],
+            )
+            .await
+            {
                 Ok(_) => {
                     let status = run_git(Some(&self.dir), &["status", "--porcelain"])
                         .await
@@ -1019,7 +1067,12 @@ impl WritableGitRepo {
         let push_ref = format!("HEAD:{}", self.branch);
         const MAX_RECONCILE_ATTEMPTS: usize = 3;
         for attempt in 0..MAX_RECONCILE_ATTEMPTS {
-            match run_git(Some(&self.dir), &["push", "-u", "origin", &push_ref]).await {
+            match run_git(
+                Some(&self.dir),
+                &["-c", "credential.helper=", "push", "-u", "origin", &push_ref],
+            )
+            .await
+            {
                 Ok(_) => return Ok(()),
                 Err(push_err) if is_non_fast_forward_error(&push_err) => {
                     if attempt + 1 >= MAX_RECONCILE_ATTEMPTS {
@@ -1035,7 +1088,11 @@ impl WritableGitRepo {
 
     async fn rebase_or_resolve_conflict_locked(&self) -> Result<()> {
         // Fetch latest remote branch outside worktree write lock first.
-        run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await?;
+        run_git(
+            Some(&self.dir),
+            &["-c", "credential.helper=", "fetch", "origin", &self.branch],
+        )
+        .await?;
 
         let _wt_guard = self.worktree_lock.write().await;
         if run_git(
@@ -1269,9 +1326,12 @@ impl WritableGitRepo {
             if !status.iter().all(|b| b.is_ascii_whitespace()) {
                 return Ok(());
             }
-            run_git(Some(&self.dir), &["fetch", "origin", &self.branch])
-                .await
-                .err()
+            run_git(
+                Some(&self.dir),
+                &["-c", "credential.helper=", "fetch", "origin", &self.branch],
+            )
+            .await
+            .err()
         };
 
         if let Some(err) = fetch_err {
@@ -1288,7 +1348,12 @@ impl WritableGitRepo {
                 return Ok(());
             }
             let _guard = self.git_lock.lock().await;
-            match run_git(Some(&self.dir), &["fetch", "origin", &self.branch]).await {
+            match run_git(
+                Some(&self.dir),
+                &["-c", "credential.helper=", "fetch", "origin", &self.branch],
+            )
+            .await
+            {
                 Ok(_) => {}
                 Err(retry_err) if is_unborn_branch_error(&retry_err) => return Ok(()),
                 Err(retry_err) => return Err(retry_err),

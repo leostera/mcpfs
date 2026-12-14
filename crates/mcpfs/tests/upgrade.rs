@@ -10,8 +10,9 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mcpfs::upgrade::{
     BinaryUpgradeRequest, InstallMethod, NpmCliPackage, ReleaseTarget, SemVer, Sha256Manifest,
-    atomic_replace_binary, compute_file_sha256, detect_install_method,
-    download_and_install_release_binary, fetch_latest_release_version, verify_file_sha256,
+    atomic_replace_binary, build_npm_install_args, compute_file_sha256, detect_install_method,
+    download_and_install_release_binary, fetch_latest_release_version, parse_installed_cli_version,
+    verify_file_sha256,
 };
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -58,6 +59,36 @@ fn detects_install_methods_cleanly() {
             exe_path: standalone
         }
     );
+}
+
+#[test]
+fn builds_npm_install_args_with_allow_scripts_and_parses_version_output() {
+    let v12 = SemVer::parse("0.12.0").unwrap();
+    assert_eq!(
+        build_npm_install_args(NpmCliPackage::McpfsCli, v12, true),
+        vec![
+            "install",
+            "-g",
+            "--allow-scripts=mcpfs-cli",
+            "mcpfs-cli@0.12.0"
+        ]
+    );
+    assert_eq!(
+        build_npm_install_args(NpmCliPackage::ScopedMcpfsCli, v12, true),
+        vec![
+            "install",
+            "-g",
+            "--allow-scripts=@mcpfs/cli",
+            "@mcpfs/cli@0.12.0"
+        ]
+    );
+    assert_eq!(
+        build_npm_install_args(NpmCliPackage::McpfsCli, v12, false),
+        vec!["install", "-g", "mcpfs-cli@0.12.0"]
+    );
+    assert_eq!(parse_installed_cli_version("mcpfs 0.12.0
+"), Some(v12));
+    assert_eq!(parse_installed_cli_version("not a version"), None);
 }
 
 #[test]

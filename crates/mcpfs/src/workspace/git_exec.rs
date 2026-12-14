@@ -6,13 +6,14 @@ use tokio::process::Command;
 use crate::config::redact_url_credentials;
 
 pub async fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
+    let safe_cwd = dir.filter(|p| p.is_dir()).unwrap_or_else(|| Path::new("/"));
     let mut cmd = Command::new("git");
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
         .env("GIT_HTTP_LOW_SPEED_TIME", "20")
         .kill_on_drop(true)
-        .current_dir(dir.unwrap_or_else(|| Path::new("/")));
+        .current_dir(safe_cwd);
     let safe_args = || {
         args.iter()
             .map(|a| redact_url_credentials(a))

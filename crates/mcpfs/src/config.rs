@@ -755,6 +755,8 @@ pub fn render_launch_agent_plist(exe_path: &Path, mount_point: &Path, log_path: 
     <string>--mountpoint</string>
     <string>{mount}</string>
   </array>
+  <key>WorkingDirectory</key>
+  <string>/</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

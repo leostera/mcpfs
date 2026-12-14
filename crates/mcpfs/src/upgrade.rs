@@ -89,6 +89,49 @@ impl NpmCliPackage {
     }
 }
 
+/// Build the `npm` argument vector for globally installing `package@version`.
+/// When npm supports `--allow-scripts` (npm 11+ supply-chain policy), explicitly
+/// allow the package's own `postinstall` (`install.js`) so the native binary is
+/// actually downloaded/updated instead of silently skipped.
+pub fn build_npm_install_args(
+    package: NpmCliPackage,
+    version: SemVer,
+    supports_allow_scripts: bool,
+) -> Vec<String> {
+    let pkg = package.package_name();
+    let spec = format!("{pkg}@{version}");
+    if supports_allow_scripts {
+        vec![
+            "install".to_string(),
+            "-g".to_string(),
+            format!("--allow-scripts={pkg}"),
+            spec,
+        ]
+    } else {
+        vec!["install".to_string(), "-g".to_string(), spec]
+    }
+}
+
+/// Detect whether the installed `npm` CLI supports `--allow-scripts`.
+pub fn npm_supports_allow_scripts() -> bool {
+    Command::new("npm")
+        .args(["install", "--help"])
+        .output()
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stdout.contains("--allow-scripts") || stderr.contains("--allow-scripts")
+        })
+        .unwrap_or(false)
+}
+
+/// Parse `mcpfs 0.12.0` style output from `<exe> --version`.
+pub fn parse_installed_cli_version(stdout: &str) -> Option<SemVer> {
+    stdout
+        .split_whitespace()
+        .find_map(|tok| SemVer::parse(tok).ok())
+}
+
 /// How the running `mcpfs` binary was installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMethod {
