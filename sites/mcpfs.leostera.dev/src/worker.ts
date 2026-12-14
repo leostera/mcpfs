@@ -3,6 +3,7 @@
  * site), /setup.md (agent setup instructions), and static assets.
  */
 import { trackSiteView, type SiteAnalyticsDataset } from './analytics.ts';
+import { resolveChangelog } from './changelog/index.ts';
 import { landing } from './landing.ts';
 import { llmsTxt, SETUP_GUIDE_URL } from './onboarding.ts';
 import { privacyPage } from './privacy.ts';
@@ -48,6 +49,26 @@ export function handle(request: Request): Response | null {
     }
     return new Response(null, { status: 301, headers: REDIRECT_HEADERS });
   }
+  const changelog = resolveChangelog(pathname);
+  if (changelog) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+    }
+    if (changelog.redirect) {
+      return new Response(null, {
+        status: changelog.status,
+        headers: {
+          location: changelog.redirect,
+          'cache-control': 'public, max-age=300',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
+    return new Response(request.method === 'HEAD' ? null : (changelog.html ?? ''), {
+      status: changelog.status,
+      headers: HTML_HEADERS,
+    });
+  }
   const page = PAGES[pathname];
   if (!page) return null;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -80,11 +101,19 @@ function extractSiteAnalytics(env: unknown): SiteAnalyticsDataset | undefined {
 export default {
   async fetch(request, env): Promise<Response> {
     const { pathname } = new URL(request.url);
-    if (
-      request.method === 'GET' &&
-      (pathname === '/' || pathname === '/privacy' || pathname === '/llms.txt' || pathname === '/setup.md' || pathname === '/install.sh')
-    ) {
-      trackSiteView(extractSiteAnalytics(env), pathname);
+    if (request.method === 'GET') {
+      if (
+        pathname === '/' ||
+        pathname === '/privacy' ||
+        pathname === '/changelog' ||
+        pathname === '/llms.txt' ||
+        pathname === '/setup.md' ||
+        pathname === '/install.sh'
+      ) {
+        trackSiteView(extractSiteAnalytics(env), pathname);
+      } else if (pathname.startsWith('/changelog/')) {
+        trackSiteView(extractSiteAnalytics(env), '/changelog/:slug');
+      }
     }
     return handle(request) ?? env.ASSETS.fetch(request);
   },

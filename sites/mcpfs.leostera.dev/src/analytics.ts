@@ -13,7 +13,7 @@ export interface SiteAnalyticsDataset {
 
 export function trackSiteView(
   analytics: SiteAnalyticsDataset | undefined,
-  route: '/' | '/llms.txt' | '/setup.md' | '/install.sh',
+  route: '/' | '/privacy' | '/changelog' | '/changelog/:slug' | '/llms.txt' | '/setup.md' | '/install.sh',
 ): void {
   if (!analytics || typeof analytics.writeDataPoint !== 'function') {
     return;

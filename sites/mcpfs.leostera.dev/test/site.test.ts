@@ -353,7 +353,52 @@ test('cloudflare.config.ts serves only mcpfs.leostera.dev and disables workers.d
   expect(config).toContain('workersDev: false');
   expect(config).toContain('previewUrls: false');
   expect(config).toContain("domains: local ? [] : ['mcpfs.leostera.dev']");
-  expect(config).toContain("runWorkerFirst: ['/', '/llms.txt', '/setup.md']");
+  expect(config).toContain("runWorkerFirst: ['/', '/privacy', '/changelog', '/changelog/*', '/llms.txt', '/setup.md']");
   expect(config).toContain('ASSETS: bindings.assets()');
   expect(config).not.toContain('mcpfs.xyz');
+});
+
+test('/changelog index and /changelog/:slug release posts render cleanly with redirects and zero jargon', async () => {
+  const indexRes = mustRespond(new Request(`${ORIGIN}/changelog`));
+  expect(indexRes.status).toBe(200);
+  expect(indexRes.headers.get('content-type')).toContain('text/html');
+  const indexHtml = await indexRes.text();
+  expect(indexHtml).toContain('<h1>Changelog</h1>');
+  expect(indexHtml).toContain('/changelog/v0.13');
+  expect(indexHtml).toContain('v0.13.0');
+  expect(indexHtml).toContain('/changelog/v0.12');
+  expect(indexHtml).not.toMatch(FORBIDDEN_V1_TERMS);
+  expect(indexHtml).not.toMatch(INTERNAL_INFRA_JARGON);
+
+  const postRes = mustRespond(new Request(`${ORIGIN}/changelog/v0.13`));
+  expect(postRes.status).toBe(200);
+  const postHtml = await postRes.text();
+  expect(postHtml).toContain('Manual Git mode, replicated local MCPs, lazy tool search, and sync reliability');
+  expect(postHtml).toContain('mcpfs mode manual');
+  expect(postHtml).toContain('mcpfs add --local');
+  expect(postHtml).toContain('searchTools');
+  expect(postHtml).toContain('--allow-scripts=mcpfs-cli');
+  expect(postHtml).toContain('/compare/v0.12.0...v0.13.0');
+  expect(postHtml).toContain('/changelog/v0.12');
+  expect(postHtml).not.toMatch(FORBIDDEN_V1_TERMS);
+  expect(postHtml).not.toMatch(INTERNAL_INFRA_JARGON);
+
+  const redirects: ReadonlyArray<readonly [string, string]> = [
+    ['/changelog/', '/changelog'],
+    ['/changelog/v0.13/', '/changelog/v0.13'],
+    ['/changelog/v0.13.0', '/changelog/v0.13'],
+    ['/changelog/0.13', '/changelog/v0.13'],
+  ];
+  for (const [alias, expected] of redirects) {
+    const res = mustRespond(new Request(`${ORIGIN}${alias}`));
+    expect(res.status).toBe(301);
+    expect(res.headers.get('location')).toBe(expected);
+  }
+
+  const missing = mustRespond(new Request(`${ORIGIN}/changelog/v9.99`));
+  expect(missing.status).toBe(404);
+  expect(await missing.text()).toContain('Release not found');
+
+  const postMethod = mustRespond(new Request(`${ORIGIN}/changelog`, { method: 'POST' }));
+  expect(postMethod.status).toBe(405);
 });

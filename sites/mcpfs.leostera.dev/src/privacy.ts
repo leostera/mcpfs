@@ -24,6 +24,7 @@ export function privacyPage(): string {
   <a class="privacy-brand" href="/">mcpfs</a>
   <nav class="privacy-nav" aria-label="Privacy navigation">
     <a href="/">Home</a>
+    <a href="/changelog">Changelog</a>
     <a href="${APP_ORIGIN}/auth/login">Sign in</a>
     <a href="${APP_ORIGIN}/settings">Settings</a>
   </nav>
@@ -91,7 +92,7 @@ export function privacyPage(): string {
 </main>
 <footer>
   <p>made with &lt;3 by <a href="${AUTHOR_URL}">@leostera</a> at <a href="${ORG_URL}">@cloudflare</a></p>
-  <p class="links"><a href="${REPO_URL}">GitHub</a><a href="${NPM_URL}">npm</a><a href="${SETUP_GUIDE_URL}">setup.md</a><a href="/llms.txt">llms.txt</a><a href="/install.sh">install.sh</a><a href="/privacy">Privacy</a></p>
+  <p class="links"><a href="${REPO_URL}">GitHub</a><a href="${NPM_URL}">npm</a><a href="/changelog">Changelog</a><a href="${SETUP_GUIDE_URL}">setup.md</a><a href="/llms.txt">llms.txt</a><a href="/install.sh">install.sh</a><a href="/privacy">Privacy</a></p>
 </footer>
 </div>
 </body>
