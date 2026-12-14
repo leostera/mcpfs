@@ -23,7 +23,35 @@ pub struct HeaderCollectionOptions {
 
 fn op_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"op://[^\s'"]+"#).expect("valid op:// regex"))
+    RE.get_or_init(|| {
+        Regex::new(r#""(op://[^"]+)"|'(op://[^']+)'|(op://[^\s'"]+)"#).expect("valid op:// regex")
+    })
+}
+
+fn single_trailing_op_ref_start(trimmed: &str) -> Option<usize> {
+    if trimmed.contains('"') || trimmed.contains('\'') {
+        return None;
+    }
+    let idx = trimmed.find("op://")?;
+    if trimmed[idx + 5..].contains("op://") {
+        return None;
+    }
+    if idx == 0 {
+        return Some(0);
+    }
+    let prefix = &trimmed[..idx];
+    if !prefix.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let scheme = prefix.trim();
+    if scheme.is_empty()
+        || scheme
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '=' | ';' | ','))
+    {
+        return None;
+    }
+    Some(idx)
 }
 
 pub fn default_op_read(reference: &str) -> Result<String> {
@@ -42,6 +70,11 @@ pub fn default_op_read(reference: &str) -> Result<String> {
 }
 
 /// Resolves all `op://vault/item/field` references right before sending over HTTPS.
+///
+/// Supports spaces inside vault/item/section/field names for bare references
+/// (`op://Private/Spock Cloud/CF-Access-Client-Id`), scheme-prefixed references
+/// (`Bearer op://Private/Spock Cloud/API Token`), and quoted references inside
+/// larger header values (`Bearer "op://Private/Spock Cloud/API Token"`).
 pub fn resolve_op_references<F>(value: &str, mut resolver: F) -> Result<String>
 where
     F: FnMut(&str) -> Result<String>,
@@ -49,13 +82,33 @@ where
     if !value.contains("op://") {
         return Ok(value.to_string());
     }
+    let trimmed = value.trim();
+    if let Some(rel_idx) = single_trailing_op_ref_start(trimmed) {
+        let lead = value.len() - value.trim_start().len();
+        let trail_start = lead + trimmed.len();
+        let op_start = lead + rel_idx;
+        let resolved = resolver(&value[op_start..trail_start])?;
+        let mut out = String::with_capacity(value.len());
+        out.push_str(&value[..op_start]);
+        out.push_str(&resolved);
+        out.push_str(&value[trail_start..]);
+        return Ok(out);
+    }
+
     let mut out = String::with_capacity(value.len());
     let mut last = 0;
-    for m in op_ref_re().find_iter(value) {
-        out.push_str(&value[last..m.start()]);
-        let resolved = resolver(m.as_str())?;
+    for caps in op_ref_re().captures_iter(value) {
+        let full = caps.get(0).expect("full regex match");
+        let reference = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .expect("op:// capture group")
+            .as_str();
+        out.push_str(&value[last..full.start()]);
+        let resolved = resolver(reference)?;
         out.push_str(&resolved);
-        last = m.end();
+        last = full.end();
     }
     out.push_str(&value[last..]);
     Ok(out)

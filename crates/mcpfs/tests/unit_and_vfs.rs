@@ -637,6 +637,98 @@ fn secrets_input_supports_stdin_hidden_prompt_and_op_refs() {
     );
 }
 
+#[test]
+fn resolve_op_references_supports_spaces_in_vault_item_and_field_names() {
+    use mcpfs::secrets_input::resolve_op_references;
+
+    // Bare whole-value reference with spaces in vault, item, section, and field names.
+    let bare = resolve_op_references(
+        "  op://My Private Vault/Spock Cloud/Service Token/CF-Access-Client-Id  ",
+        |r| {
+            assert_eq!(
+                r,
+                "op://My Private Vault/Spock Cloud/Service Token/CF-Access-Client-Id"
+            );
+            Ok("id-with-spaces".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(bare, "  id-with-spaces  ");
+
+    // Quoted references inside Authorization and composite header values.
+    let quoted_double = resolve_op_references(
+        r#"Bearer "op://Private/Spock Cloud/API Token""#,
+        |r| {
+            assert_eq!(r, "op://Private/Spock Cloud/API Token");
+            Ok("tok-123".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(quoted_double, "Bearer tok-123");
+
+    let quoted_single = resolve_op_references(
+        "Bearer 'op://Private/Spock Cloud/API Token'",
+        |r| {
+            assert_eq!(r, "op://Private/Spock Cloud/API Token");
+            Ok("tok-456".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(quoted_single, "Bearer tok-456");
+
+    // Unquoted scheme-prefixed single reference with spaces.
+    let bearer_bare = resolve_op_references(
+        "Bearer op://Private/Spock Cloud/API Token",
+        |r| {
+            assert_eq!(r, "op://Private/Spock Cloud/API Token");
+            Ok("tok-789".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(bearer_bare, "Bearer tok-789");
+
+    // Multiple quoted references in one header value.
+    let multi = resolve_op_references(
+        r#"user="op://Private/Spock Cloud/Client Id"; secret='op://Private/Spock Cloud/Client Secret'"#,
+        |r| match r {
+            "op://Private/Spock Cloud/Client Id" => Ok("u1".to_string()),
+            "op://Private/Spock Cloud/Client Secret" => Ok("s1".to_string()),
+            other => anyhow::bail!("unexpected op ref {other}"),
+        },
+    )
+    .unwrap();
+    assert_eq!(multi, "user=u1; secret=s1");
+
+    // Cloudflare Access Service Token prompt end-to-end with spaces in 1Password item names.
+    let cf_headers = collect_cf_access_service_token_headers(
+        |prompt| {
+            if prompt.contains("Client-Id") {
+                Ok("op://Private/Spock Cloud/CF-Access-Client-Id".to_string())
+            } else {
+                Ok("op://Private/Spock Cloud/CF-Access-Client-Secret".to_string())
+            }
+        },
+        |reference| match reference {
+            "op://Private/Spock Cloud/CF-Access-Client-Id" => Ok("cf-id-space".to_string()),
+            "op://Private/Spock Cloud/CF-Access-Client-Secret" => {
+                Ok("cf-secret-space".to_string())
+            }
+            other => anyhow::bail!("unexpected op ref {other}"),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cf_headers.get("CF-Access-Client-Id").map(String::as_str),
+        Some("cf-id-space")
+    );
+    assert_eq!(
+        cf_headers
+            .get("CF-Access-Client-Secret")
+            .map(String::as_str),
+        Some("cf-secret-space")
+    );
+}
+
 #[tokio::test]
 async fn read_only_git_repo_evicts_stale_blobs_on_fetch() {
     let tmp = TempDir::new().unwrap();
