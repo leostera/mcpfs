@@ -6,7 +6,7 @@ use anyhow::Result;
 use console::{Term, style};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use crate::cli_daemon::{DaemonRefreshOutcome, notify_daemon_refresh};
+use super::daemon::{DaemonRefreshOutcome, notify_daemon_refresh};
 use mcpfs::client::{
     ApiClient, ApiHttpError, SyncMode, SyncRecord, SyncServerFailure, SyncServerOutcome,
     SyncStreamEvent,

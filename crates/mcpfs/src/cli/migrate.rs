@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
-use crate::cli_daemon::{DaemonRefreshOutcome, notify_daemon_refresh};
-use crate::{collect_cf_access_headers, mcp_auth_poll_interval, open_url_in_browser};
+use super::daemon::{DaemonRefreshOutcome, notify_daemon_refresh};
+use super::servers::collect_cf_access_headers;
+use super::{mcp_auth_poll_interval, open_url_in_browser};
 use mcpfs::auth_flow::{McpAuthPollConfig, McpAuthPollOutcome, poll_mcp_auth_status};
 use mcpfs::client::{AddServerRequest, ApiClient, ApiHttpError, SyncMode, SyncPolicy};
 use mcpfs::config::{

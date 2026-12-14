@@ -16,7 +16,7 @@ use mcpfs::uninstall::{
     UninstallOptions, UninstallTargets, detect_binary_uninstall_hint, remove_local_artifacts,
 };
 
-use crate::cli_daemon::{stop_running_daemon_quiet, uninstall_launch_agent};
+use super::daemon::{stop_running_daemon_quiet, uninstall_launch_agent};
 
 #[derive(Args, Debug, Clone)]
 pub(crate) struct UninstallArgs {

@@ -21,8 +21,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 use crate::client::{ResourceRequest, RpcForwarder, RpcRequest, RpcResponse};
-use crate::config::{ResourceKind, validate_name};
-use crate::gitrepo::redact_url_credentials;
+use crate::config::{ResourceKind, redact_url_credentials, validate_name};
 
 /// Request sent by `mcpfs git-credential` over the 0600 daemon Unix socket.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
