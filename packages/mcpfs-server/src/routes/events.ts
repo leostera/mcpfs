@@ -19,6 +19,14 @@ import {
   type McpfsAppEnv,
 } from "./context.js";
 
+function cloneMutableResponse(res: Response): Response {
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: new Headers(res.headers),
+  });
+}
+
 function buildWebhookManagementHeaders(params: {
   readonly userId: string;
   readonly origin: string;
@@ -89,15 +97,17 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
-    return auth.stub.fetch(
-      new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
-        method: "GET",
-        headers: buildWebhookManagementHeaders({
-          userId: auth.userId,
-          origin: url.origin,
-          allowedServers: auth.allowedServers,
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
+          method: "GET",
+          headers: buildWebhookManagementHeaders({
+            userId: auth.userId,
+            origin: url.origin,
+            allowedServers: auth.allowedServers,
+          }),
         }),
-      }),
+      ),
     );
   });
 
@@ -109,17 +119,19 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
     const bodyText = await c.req.raw.text();
-    return auth.stub.fetch(
-      new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
-        method: "POST",
-        headers: buildWebhookManagementHeaders({
-          userId: auth.userId,
-          origin: url.origin,
-          allowedServers: auth.allowedServers,
-          contentType: "application/json",
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
+          method: "POST",
+          headers: buildWebhookManagementHeaders({
+            userId: auth.userId,
+            origin: url.origin,
+            allowedServers: auth.allowedServers,
+            contentType: "application/json",
+          }),
+          body: bodyText,
         }),
-        body: bodyText,
-      }),
+      ),
     );
   });
 
@@ -131,15 +143,17 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
     const id = decodePathParam(c.req.param("id"), "webhook id");
-    return auth.stub.fetch(
-      new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-        headers: buildWebhookManagementHeaders({
-          userId: auth.userId,
-          origin: url.origin,
-          allowedServers: auth.allowedServers,
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: buildWebhookManagementHeaders({
+            userId: auth.userId,
+            origin: url.origin,
+            allowedServers: auth.allowedServers,
+          }),
         }),
-      }),
+      ),
     );
   });
 
@@ -183,14 +197,16 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
       const val = c.req.raw.headers.get(hdr);
       if (val !== null) headers.set(hdr, val);
     }
-    return stub.fetch(
-      new Request(
-        `${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/deliver/${encodeURIComponent(server)}/${encodeURIComponent(id)}`,
-        {
-          method: "POST",
-          headers,
-          body: rawBody,
-        },
+    return cloneMutableResponse(
+      await stub.fetch(
+        new Request(
+          `${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/deliver/${encodeURIComponent(server)}/${encodeURIComponent(id)}`,
+          {
+            method: "POST",
+            headers,
+            body: rawBody,
+          },
+        ),
       ),
     );
   });
