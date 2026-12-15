@@ -2,6 +2,7 @@ import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { ensureRepoWithSeed, mintRepoToken, pushProjectionToArtifacts } from "../../artifacts-sync.js";
 import { assertNoSecretsInProjectedFiles } from "../../secrets.js";
+import { countRepoFilesNative } from "../../projection/artifacts-native.js";
 import { writeCachedRepoSummary, type ArtifactsCacheContext } from "../../projection/artifacts-cache.js";
 import {
   buildArtifactsImportSourceUrl,
@@ -244,25 +245,11 @@ async function readNativeArtifactsImportSummary(params: {
       return { commit: "", message: "", timestampMs: Date.now(), fileCount: 0 };
     }
 
-    let fileCount = 0;
-    if (typeof repo.readTree === "function" && head.treeHash) {
-      const queue: string[] = [head.treeHash];
-      let dirsVisited = 0;
-      while (queue.length > 0 && dirsVisited < MAX_ARTIFACTS_TREE_COUNT_DIRS) {
-        const treeHash = queue.shift();
-        if (!treeHash) continue;
-        dirsVisited += 1;
-        const entries = await repo.readTree(treeHash);
-        if (!entries) continue;
-        for (const entry of entries) {
-          if (entry.type === "tree") {
-            queue.push(entry.hash);
-          } else if (entry.type === "blob" || entry.type === "exec") {
-            if (entry.name !== ".gitkeep") fileCount += 1;
-          }
-        }
-      }
-    }
+    const fileCount = await countRepoFilesNative(repo, {
+      ref: params.defaultBranch || "HEAD",
+      fallbackTreeHash: head.treeHash,
+      maxDirs: MAX_ARTIFACTS_TREE_COUNT_DIRS,
+    });
 
     return {
       commit: head.hash,

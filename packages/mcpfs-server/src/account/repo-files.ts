@@ -2,6 +2,14 @@ import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { mintRepoToken } from "../artifacts-sync.js";
 import {
+  countRepoFilesNative,
+  hasListRefs,
+  hasReadTreeAtPath,
+  listRepoBranchesNative,
+  readRepoTreeRecursiveNative,
+  walkRepoTreeViaReadTreeFallback,
+} from "../projection/artifacts-native.js";
+import {
   isValidCommitOid,
   prewarmCachedRepoFiles,
   readCachedRepoFile,
@@ -637,12 +645,65 @@ function countNonPlaceholderFiles(fs: MemoryFS, dir: string): number {
   return fs.listWorkingFiles(dir).filter((relPath) => relPath !== ".gitkeep").length;
 }
 
+async function tryReadWorkspaceRepoSummaryNative(params: {
+  readonly artifacts: Artifacts;
+  readonly repoName: string;
+  readonly cache?: ArtifactsCacheContext;
+}): Promise<RepoSummaryRecord | null> {
+  let repo: ArtifactsRepo | null = null;
+  try {
+    repo = await params.artifacts.get(params.repoName);
+    if (typeof repo.log !== "function" || !hasReadTreeAtPath(repo)) {
+      return null;
+    }
+    const commits = await repo.log({ ref: "HEAD", limit: 1 });
+    const head = commits[0];
+    if (!head) {
+      return { lastCommit: null, fileCount: 0 };
+    }
+    const cached = await readCachedRepoSummary(params.cache, params.repoName, head.hash);
+    if (cached) return cached;
+
+    const fileCount = await countRepoFilesNative(repo, {
+      fallbackTreeHash: head.treeHash,
+      maxFiles: MAX_NATIVE_TREE_FILES,
+    });
+    const summary: RepoSummaryRecord = {
+      lastCommit: {
+        oid: head.hash,
+        message: head.message.trim(),
+        timestamp: head.committedAt * 1000,
+      },
+      fileCount,
+    };
+    writeCachedRepoSummary(params.cache, params.repoName, head.hash, summary);
+    return summary;
+  } catch {
+    return null;
+  } finally {
+    try {
+      repo?.[Symbol.dispose]?.();
+    } catch {
+      // ignore dispose errors
+    }
+  }
+}
+
 async function readWorkspaceRepoSummaryCached(params: {
   readonly ws: WorkspaceRepoInfo;
   readonly artifacts?: Artifacts;
   readonly cache?: ArtifactsCacheContext;
 }): Promise<RepoSummaryRecord> {
   try {
+    if (params.artifacts) {
+      const nativeSummary = await tryReadWorkspaceRepoSummaryNative({
+        artifacts: params.artifacts,
+        repoName: params.ws.repo,
+        ...(params.cache ? { cache: params.cache } : {}),
+      });
+      if (nativeSummary) return nativeSummary;
+    }
+
     let resolved: ResolvedRepoHead;
     if (params.ws.token) {
       const auth = () => ({ username: "x", password: params.ws.token });
@@ -856,11 +917,124 @@ async function prewarmCheckoutFilesToCache(params: {
   prewarmCachedRepoFiles(params.cache, params.repoName, headCommit, readResults);
 }
 
+async function tryListSkillsRepoNative(
+  artifacts: Artifacts,
+  repoName: string,
+  cache?: ArtifactsCacheContext,
+): Promise<SkillsListResult | null> {
+  let repo: ArtifactsRepo | null = null;
+  try {
+    repo = await artifacts.get(repoName);
+    if (
+      typeof repo.log !== "function" ||
+      typeof repo.readFile !== "function" ||
+      !hasReadTreeAtPath(repo)
+    ) {
+      return null;
+    }
+    const logEntries = await repo.log({ ref: "HEAD", limit: MAX_COMMIT_LOG });
+    const head = logEntries[0];
+    if (!head) {
+      return {
+        repo: repoName,
+        commit: null,
+        skills: [],
+        files: [],
+        commits: [],
+      };
+    }
+
+    const cached = await readCachedSkillsList(cache, repoName, head.hash);
+    if (cached) return cached;
+
+    const nativeTree = await readRepoTreeRecursiveNative(repo, {
+      maxFiles: MAX_NATIVE_TREE_FILES,
+    });
+    if (!nativeTree) return null;
+
+    const files: RepoFileEntry[] = nativeTree.entries
+      .filter((entry) => entry.type === "blob" || entry.type === "exec")
+      .slice(0, MAX_NATIVE_TREE_FILES)
+      .map((entry) => ({
+        path: entry.path,
+        size: typeof entry.size === "number" ? entry.size : 0,
+        isBinary: NATIVE_TREE_BINARY_EXT_RE.test(entry.name),
+        sha256: entry.hash,
+      }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+
+    const skillEntries = files.filter(
+      (f) => f.path === "SKILL.md" || f.path.endsWith("/SKILL.md"),
+    );
+    const activeRepo = repo;
+    const skills: SkillSummary[] = (
+      await Promise.all(
+        skillEntries.map(async (entry): Promise<SkillSummary> => {
+          const slashIdx = entry.path.lastIndexOf("/");
+          const skillDir = slashIdx === -1 ? "" : entry.path.slice(0, slashIdx);
+          const fallbackName = skillDir ? (skillDir.split("/").pop() ?? skillDir) : "root";
+          const blob = await activeRepo.readFile({ ref: head.hash, path: entry.path });
+          const bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array();
+          const markdown = isBinaryBytes(bytes) ? "" : strictDecoder.decode(bytes);
+          const parsed = parseSkillFrontmatter(markdown);
+          const rawFrontmatter = markdown ? parseYamlFrontmatter(markdown) : null;
+          const prefix = skillDir ? `${skillDir}/` : "";
+          const relatedFiles = skillDir
+            ? files.filter((f) => f.path.startsWith(prefix))
+            : files.filter((f) => !f.path.includes("/"));
+          return {
+            id: skillDir || "root",
+            name: parsed.name ?? fallbackName,
+            description: parsed.description ?? "",
+            entryPath: entry.path,
+            dir: skillDir,
+            tags: parsed.tags,
+            files: relatedFiles,
+            ...(rawFrontmatter ? { frontmatter: rawFrontmatter } : {}),
+          };
+        }),
+      )
+    ).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    const commits: RepoCommitEntry[] = logEntries.map((c) => ({
+      oid: c.hash,
+      shortOid: c.hash.slice(0, 7),
+      message: c.message.trim(),
+      author: c.author.name,
+      timestamp: c.committedAt * 1000,
+    }));
+
+    const result: SkillsListResult = {
+      repo: repoName,
+      commit: head.hash,
+      skills,
+      files,
+      commits,
+    };
+
+    if (!nativeTree.treeHash || nativeTree.treeHash === head.treeHash) {
+      writeCachedSkillsList(cache, repoName, head.hash, result);
+    }
+    return result;
+  } catch {
+    return null;
+  } finally {
+    try {
+      repo?.[Symbol.dispose]?.();
+    } catch {
+      // ignore dispose errors
+    }
+  }
+}
+
 export async function listSkillsRepo(
   artifacts: Artifacts,
   repoName: string,
   cache?: ArtifactsCacheContext,
 ): Promise<SkillsListResult> {
+  const nativeSkills = await tryListSkillsRepoNative(artifacts, repoName, cache);
+  if (nativeSkills) return nativeSkills;
+
   const resolved = await resolveReadHead(artifacts, repoName, cache);
   if (resolved.headOid) {
     const cached = await readCachedSkillsList(cache, repoName, resolved.headOid);
@@ -917,20 +1091,53 @@ async function tryListWorkspaceTreeNative(
   let repo: ArtifactsRepo | null = null;
   try {
     repo = await artifacts.get(repoName);
-    if (typeof repo.log !== "function" || typeof repo.readTree !== "function") {
+    const canWalkTree = hasReadTreeAtPath(repo) || typeof repo.readTree === "function";
+    if (typeof repo.log !== "function" || !canWalkTree) {
       return null;
     }
-    const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
-    const defaultBranch = info?.defaultBranch || "main";
-    const activeBranch = requestedBranch ? parseWorkspaceBranchName(requestedBranch) : defaultBranch;
-    const ref = requestedBranch ? activeBranch : info?.defaultBranch || "HEAD";
-    const [logEntries, branches] = await Promise.all([
-      repo.log({ ref, limit: MAX_COMMIT_LOG }),
-      listWorkspaceBranchNamesBestEffort(artifacts, repoName, defaultBranch, cache),
-    ]);
+
+    const parsedRequestedBranch = requestedBranch
+      ? parseWorkspaceBranchName(requestedBranch)
+      : undefined;
+
+    let defaultBranch: string;
+    let activeBranch: string;
+    let logEntries: Awaited<ReturnType<ArtifactsRepo["log"]>>;
+    let branches: readonly string[];
+
+    if (hasListRefs(repo)) {
+      const logRef = parsedRequestedBranch ?? "HEAD";
+      const [nativeLog, nativeRefs] = await Promise.all([
+        repo.log({ ref: logRef, limit: MAX_COMMIT_LOG }),
+        listRepoBranchesNative(repo, "main"),
+      ]);
+      logEntries = nativeLog;
+      if (nativeRefs) {
+        defaultBranch = nativeRefs.defaultBranch;
+        activeBranch = parsedRequestedBranch ?? defaultBranch;
+        branches = nativeRefs.branches;
+      } else {
+        const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
+        defaultBranch = info?.defaultBranch || "main";
+        activeBranch = parsedRequestedBranch ?? defaultBranch;
+        branches = await listWorkspaceBranchNamesBestEffort(artifacts, repoName, defaultBranch, cache);
+      }
+    } else {
+      const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
+      defaultBranch = info?.defaultBranch || "main";
+      activeBranch = parsedRequestedBranch ?? defaultBranch;
+      const ref = parsedRequestedBranch ?? info?.defaultBranch ?? "HEAD";
+      const [legacyLog, legacyBranches] = await Promise.all([
+        repo.log({ ref, limit: MAX_COMMIT_LOG }),
+        listWorkspaceBranchNamesBestEffort(artifacts, repoName, defaultBranch, cache),
+      ]);
+      logEntries = legacyLog;
+      branches = legacyBranches;
+    }
+
     const head = logEntries[0];
     if (!head) {
-      if (requestedBranch && !(branches.length <= 1 && activeBranch === defaultBranch)) {
+      if (parsedRequestedBranch && !(branches.length <= 1 && activeBranch === defaultBranch)) {
         throw new HttpError(
           404,
           `Branch "${activeBranch}" not found`,
@@ -961,35 +1168,37 @@ async function tryListWorkspaceTreeNative(
     }
 
     const files: RepoFileEntry[] = [];
-    const queue: Array<{ readonly hash: string; readonly prefix: string }> = [
-      { hash: head.treeHash, prefix: "" },
-    ];
-    let dirsVisited = 0;
+    let resolvedTreeHash: string | null = head.treeHash;
+    const nativeTree = await readRepoTreeRecursiveNative(repo, {
+      ...(parsedRequestedBranch ? { ref: activeBranch } : {}),
+      maxFiles: MAX_NATIVE_TREE_FILES,
+    });
 
-    while (queue.length > 0 && dirsVisited < MAX_NATIVE_TREE_DIRS && files.length < MAX_NATIVE_TREE_FILES) {
-      const batch = queue.splice(0, 8);
-      dirsVisited += batch.length;
-      const trees = await Promise.all(
-        batch.map(async (item) => ({
-          prefix: item.prefix,
-          entries: (await repo?.readTree(item.hash)) ?? [],
-        })),
-      );
-      for (const { prefix, entries } of trees) {
-        for (const entry of entries) {
-          const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-          if (entry.type === "tree") {
-            queue.push({ hash: entry.hash, prefix: fullPath });
-          } else if (entry.type === "blob" || entry.type === "exec") {
-            if (files.length >= MAX_NATIVE_TREE_FILES) break;
-            files.push({
-              path: fullPath,
-              size: 0,
-              isBinary: NATIVE_TREE_BINARY_EXT_RE.test(entry.name),
-              sha256: entry.hash,
-            });
-          }
+    if (nativeTree) {
+      resolvedTreeHash = nativeTree.treeHash;
+      for (const entry of nativeTree.entries) {
+        if (entry.type === "blob" || entry.type === "exec") {
+          if (files.length >= MAX_NATIVE_TREE_FILES) break;
+          files.push({
+            path: entry.path,
+            size: typeof entry.size === "number" ? entry.size : 0,
+            isBinary: NATIVE_TREE_BINARY_EXT_RE.test(entry.name),
+            sha256: entry.hash,
+          });
         }
+      }
+    } else {
+      const legacyFiles = await walkRepoTreeViaReadTreeFallback(repo, head.treeHash, {
+        maxDirs: MAX_NATIVE_TREE_DIRS,
+        maxFiles: MAX_NATIVE_TREE_FILES,
+      });
+      for (const entry of legacyFiles) {
+        files.push({
+          path: entry.path,
+          size: entry.size,
+          isBinary: NATIVE_TREE_BINARY_EXT_RE.test(entry.name),
+          sha256: entry.hash,
+        });
       }
     }
 
@@ -1014,14 +1223,16 @@ async function tryListWorkspaceTreeNative(
       commits,
     };
 
-    writeCachedWorkspaceTree(cache, repoName, head.hash, result);
-    const headEntry = commits[0];
-    writeCachedRepoSummary(cache, repoName, head.hash, {
-      lastCommit: headEntry
-        ? { oid: headEntry.oid, message: headEntry.message, timestamp: headEntry.timestamp }
-        : null,
-      fileCount: files.filter((f) => f.path !== ".gitkeep").length,
-    });
+    if (!resolvedTreeHash || resolvedTreeHash === head.treeHash) {
+      writeCachedWorkspaceTree(cache, repoName, head.hash, result);
+      const headEntry = commits[0];
+      writeCachedRepoSummary(cache, repoName, head.hash, {
+        lastCommit: headEntry
+          ? { oid: headEntry.oid, message: headEntry.message, timestamp: headEntry.timestamp }
+          : null,
+        fileCount: files.filter((f) => f.path !== ".gitkeep").length,
+      });
+    }
     return result;
   } catch (err) {
     if (err instanceof HttpError) throw err;
