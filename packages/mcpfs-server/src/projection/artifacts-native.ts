@@ -8,6 +8,8 @@ export type ArtifactsRefType = "commit" | "tag" | "tree" | "blob";
 
 export interface ArtifactsRefEntry {
   readonly name: string;
+  readonly shortName?: string;
+  readonly kind?: string;
   readonly hash: string;
   readonly type?: ArtifactsRefType;
   readonly target?: string;
@@ -50,6 +52,7 @@ export interface ArtifactsReadTreeAtPathResult {
   readonly path: string;
   readonly entries: readonly ArtifactsTreeAtPathEntry[];
   readonly cursor?: string;
+  readonly truncated?: boolean;
   readonly incomplete?: boolean;
 }
 
@@ -215,7 +218,7 @@ export async function readRepoTreeRecursiveNative(
       if (pageIndex === 0) {
         treeHash = page.treeHash;
       }
-      if (page.incomplete) {
+      if (page.incomplete || page.truncated) {
         incomplete = true;
       }
       for (const entry of page.entries) {

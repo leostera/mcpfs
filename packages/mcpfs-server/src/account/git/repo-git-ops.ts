@@ -237,7 +237,7 @@ async function readNativeArtifactsImportSummary(params: {
       return { commit: "", message: "", timestampMs: Date.now(), fileCount: 0 };
     }
     const commits = await repo.log({
-      ref: params.defaultBranch || "HEAD",
+      ...(params.defaultBranch ? { ref: params.defaultBranch } : {}),
       limit: 1,
     });
     const head = commits[0];
@@ -246,7 +246,7 @@ async function readNativeArtifactsImportSummary(params: {
     }
 
     const fileCount = await countRepoFilesNative(repo, {
-      ref: params.defaultBranch || "HEAD",
+      ref: head.hash,
       fallbackTreeHash: head.treeHash,
       maxDirs: MAX_ARTIFACTS_TREE_COUNT_DIRS,
     });

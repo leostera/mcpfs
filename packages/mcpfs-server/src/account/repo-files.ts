@@ -656,7 +656,7 @@ async function tryReadWorkspaceRepoSummaryNative(params: {
     if (typeof repo.log !== "function" || !hasReadTreeAtPath(repo)) {
       return null;
     }
-    const commits = await repo.log({ ref: "HEAD", limit: 1 });
+    const commits = await repo.log({ limit: 1 });
     const head = commits[0];
     if (!head) {
       return { lastCommit: null, fileCount: 0 };
@@ -665,6 +665,7 @@ async function tryReadWorkspaceRepoSummaryNative(params: {
     if (cached) return cached;
 
     const fileCount = await countRepoFilesNative(repo, {
+      ref: head.hash,
       fallbackTreeHash: head.treeHash,
       maxFiles: MAX_NATIVE_TREE_FILES,
     });
@@ -932,7 +933,7 @@ async function tryListSkillsRepoNative(
     ) {
       return null;
     }
-    const logEntries = await repo.log({ ref: "HEAD", limit: MAX_COMMIT_LOG });
+    const logEntries = await repo.log({ limit: MAX_COMMIT_LOG });
     const head = logEntries[0];
     if (!head) {
       return {
@@ -948,9 +949,10 @@ async function tryListSkillsRepoNative(
     if (cached) return cached;
 
     const nativeTree = await readRepoTreeRecursiveNative(repo, {
+      ref: head.hash,
       maxFiles: MAX_NATIVE_TREE_FILES,
     });
-    if (!nativeTree) return null;
+    if (!nativeTree || !nativeTree.exists) return null;
 
     const files: RepoFileEntry[] = nativeTree.entries
       .filter((entry) => entry.type === "blob" || entry.type === "exec")
@@ -1106,9 +1108,11 @@ async function tryListWorkspaceTreeNative(
     let branches: readonly string[];
 
     if (hasListRefs(repo)) {
-      const logRef = parsedRequestedBranch ?? "HEAD";
       const [nativeLog, nativeRefs] = await Promise.all([
-        repo.log({ ref: logRef, limit: MAX_COMMIT_LOG }),
+        repo.log({
+          ...(parsedRequestedBranch ? { ref: parsedRequestedBranch } : {}),
+          limit: MAX_COMMIT_LOG,
+        }),
         listRepoBranchesNative(repo, "main"),
       ]);
       logEntries = nativeLog;
@@ -1126,9 +1130,9 @@ async function tryListWorkspaceTreeNative(
       const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
       defaultBranch = info?.defaultBranch || "main";
       activeBranch = parsedRequestedBranch ?? defaultBranch;
-      const ref = parsedRequestedBranch ?? info?.defaultBranch ?? "HEAD";
+      const ref = parsedRequestedBranch ?? info?.defaultBranch;
       const [legacyLog, legacyBranches] = await Promise.all([
-        repo.log({ ref, limit: MAX_COMMIT_LOG }),
+        repo.log({ ...(ref ? { ref } : {}), limit: MAX_COMMIT_LOG }),
         listWorkspaceBranchNamesBestEffort(artifacts, repoName, defaultBranch, cache),
       ]);
       logEntries = legacyLog;
@@ -1170,11 +1174,11 @@ async function tryListWorkspaceTreeNative(
     const files: RepoFileEntry[] = [];
     let resolvedTreeHash: string | null = head.treeHash;
     const nativeTree = await readRepoTreeRecursiveNative(repo, {
-      ...(parsedRequestedBranch ? { ref: activeBranch } : {}),
+      ref: head.hash,
       maxFiles: MAX_NATIVE_TREE_FILES,
     });
 
-    if (nativeTree) {
+    if (nativeTree && nativeTree.exists) {
       resolvedTreeHash = nativeTree.treeHash;
       for (const entry of nativeTree.entries) {
         if (entry.type === "blob" || entry.type === "exec") {
@@ -1282,8 +1286,8 @@ async function tryReadRepoFileNative(params: {
       const info = typeof repo.info === "function" ? await repo.info().catch(() => null) : null;
       const ref = params.branch
         ? parseWorkspaceBranchName(params.branch)
-        : info?.defaultBranch || "HEAD";
-      const commits = await repo.log({ ref, limit: 1 });
+        : info?.defaultBranch;
+      const commits = await repo.log({ ...(ref ? { ref } : {}), limit: 1 });
       const head = commits[0];
       if (!head) {
         if (params.branch) {

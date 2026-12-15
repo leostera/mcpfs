@@ -219,7 +219,9 @@ describe("Artifacts native listRefs & readTreeAtPath integration", () => {
     const fakeRepo = {
       createToken: createTokenSpy,
       readTree: readTreeSpy,
-      async log() {
+      async log(opts?: { ref?: string }) {
+        // Mirror production Artifacts quirk: literal ref="HEAD" returns []
+        if (opts?.ref === "HEAD") return [];
         return [makeCommit(commitHash, treeHash, "add app")];
       },
       async listRefs(): Promise<ArtifactsListRefsResult> {
@@ -271,7 +273,8 @@ describe("Artifacts native listRefs & readTreeAtPath integration", () => {
     const readFilePaths: string[] = [];
 
     const fakeRepo = {
-      async log() {
+      async log(opts?: { ref?: string }) {
+        if (opts?.ref === "HEAD") return [];
         return [makeCommit(commitHash, treeHash, "add skill")];
       },
       async readTreeAtPath(): Promise<ArtifactsReadTreeAtPathResult> {
@@ -349,7 +352,8 @@ describe("Artifacts native listRefs & readTreeAtPath integration", () => {
       }),
     );
     const fakeRepo = {
-      async log() {
+      async log(opts?: { ref?: string }) {
+        if (opts?.ref === "HEAD") return [];
         return [makeCommit(commitHash, treeHash, "seed workspace")];
       },
       readTreeAtPath: readTreeAtPathSpy,
