@@ -562,13 +562,8 @@ export function validateStandardWebhookSecret(secret: string): Uint8Array {
       "delivery.secret must match whsec_<base64 of 24..64 bytes>",
     );
   }
-  const b64 = secret.slice("whsec_".length);
-  if (b64.length % 4 !== 0) {
-    throw new Sep3415EventsError(
-      SEP3415_ERR_INVALID_PARAMS,
-      "delivery.secret must contain valid padded base64",
-    );
-  }
+  const rawB64 = secret.slice("whsec_".length);
+  const b64 = rawB64.length % 4 === 0 ? rawB64 : `${rawB64}${"=".repeat(4 - (rawB64.length % 4))}`;
   let decoded: Uint8Array;
   try {
     decoded = base64Decode(b64);
@@ -898,7 +893,7 @@ function validateArgsAgainstSchema(
   eventType: Sep3415EventType,
   rawArgs: unknown,
 ): Record<string, string> {
-  if (rawArgs === undefined) return {};
+  if (rawArgs === undefined || rawArgs === null) return {};
   if (!isRecord(rawArgs)) {
     throw new Sep3415EventsError(
       SEP3415_ERR_INVALID_PARAMS,
@@ -2712,6 +2707,8 @@ export async function handleInternalSep3415Request(params: {
       ),
     };
 
+    let methodForLog = "";
+    let eventNameForLog = "";
     let rawBody: unknown;
     try {
       rawBody = await params.request.json();
@@ -2724,6 +2721,7 @@ export async function handleInternalSep3415Request(params: {
         "Request body must contain a non-empty string 'method'",
       );
     }
+    methodForLog = rawBody.method;
     const rpcParams = rawBody.params === undefined ? {} : rawBody.params;
     if (!isRecord(rpcParams)) {
       throw new Sep3415EventsError(
@@ -2731,22 +2729,41 @@ export async function handleInternalSep3415Request(params: {
         "Field 'params' must be a JSON object",
       );
     }
+    if (typeof rpcParams.name === "string") {
+      eventNameForLog = rpcParams.name;
+    }
 
-    const result = await handleSep3415Method({
-      sql: params.sql,
-      env: params.env,
-      principal,
-      userId,
-      origin,
-      scopes,
-      method: rawBody.method,
-      rpcParams,
-      allowLoopbackHttp: params.allowLoopbackHttp,
-      waitUntil: params.waitUntil,
-      scheduleNextAlarm: params.scheduleNextAlarm,
-      fetchImpl: params.fetchImpl,
-    });
-    return Response.json({ ok: true, result });
+    try {
+      const result = await handleSep3415Method({
+        sql: params.sql,
+        env: params.env,
+        principal,
+        userId,
+        origin,
+        scopes,
+        method: rawBody.method,
+        rpcParams,
+        allowLoopbackHttp: params.allowLoopbackHttp,
+        waitUntil: params.waitUntil,
+        scheduleNextAlarm: params.scheduleNextAlarm,
+        fetchImpl: params.fetchImpl,
+      });
+      return Response.json({ ok: true, result });
+    } catch (innerErr) {
+      if (innerErr instanceof Sep3415EventsError) {
+        console.warn(
+          "[sep3415] method error",
+          JSON.stringify({
+            method: methodForLog,
+            name: eventNameForLog,
+            code: innerErr.code,
+            message: innerErr.message,
+            ...(innerErr.data !== undefined ? { data: innerErr.data } : {}),
+          }),
+        );
+      }
+      throw innerErr;
+    }
   } catch (err) {
     if (err instanceof Sep3415EventsError) {
       return Response.json({
