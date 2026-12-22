@@ -387,6 +387,19 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     );
     CREATE INDEX IF NOT EXISTS idx_tool_catalog_server
       ON tool_catalog (server_name);
+    CREATE VIRTUAL TABLE IF NOT EXISTS tool_catalog_fts USING fts5(
+      server_name,
+      tool_name,
+      search_terms,
+      description,
+      tokenize='porter unicode61'
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS tool_catalog_trigram USING fts5(
+      server_name,
+      tool_name,
+      description,
+      tokenize='trigram'
+    );
     CREATE TABLE IF NOT EXISTS repo_summaries (
       repo_name TEXT PRIMARY KEY,
       head_oid TEXT NOT NULL,
@@ -585,6 +598,8 @@ export function deleteServerRowAtomic(storage: DurableObjectStorage, name: strin
     sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", name);
     sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ?", name);
     sql.exec("DELETE FROM tool_catalog WHERE server_name = ?", name);
+    sql.exec("DELETE FROM tool_catalog_fts WHERE server_name = ?", name);
+    sql.exec("DELETE FROM tool_catalog_trigram WHERE server_name = ?", name);
     bumpAccountConfigVersion(sql);
     return true;
   });
@@ -1324,6 +1339,45 @@ export function pruneExpiredPendingOAuthRows(sql: SqlStorage, nowMs: number): vo
   sql.exec("DELETE FROM oauth_auth_codes WHERE expires_at_ms <= ?", nowMs);
 }
 
+function splitIdentifierTerms(value: string): string {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[^a-zA-Z0-9]+/g, " ")
+    .trim();
+}
+
+function buildToolSearchTerms(serverName: string, toolName: string): string {
+  const parts = [
+    splitIdentifierTerms(serverName),
+    splitIdentifierTerms(toolName),
+    toolName,
+  ].filter((part) => part.length > 0);
+  return parts.join(" ");
+}
+
+function insertToolCatalogFtsRow(
+  sql: SqlExecLike,
+  serverName: string,
+  toolName: string,
+  description: string,
+): void {
+  const searchTerms = buildToolSearchTerms(serverName, toolName);
+  sql.exec(
+    "INSERT INTO tool_catalog_fts (server_name, tool_name, search_terms, description) VALUES (?, ?, ?, ?)",
+    serverName,
+    toolName,
+    searchTerms,
+    description,
+  );
+  sql.exec(
+    "INSERT INTO tool_catalog_trigram (server_name, tool_name, description) VALUES (?, ?, ?)",
+    serverName,
+    toolName,
+    description,
+  );
+}
+
 export function replaceToolCatalogAtomic(
   storage: DurableObjectStorage,
   discovered: readonly DiscoveredServer[],
@@ -1339,8 +1393,11 @@ export function replaceToolCatalogAtomic(
       }
     }
     sql.exec("DELETE FROM tool_catalog");
+    sql.exec("DELETE FROM tool_catalog_fts");
+    sql.exec("DELETE FROM tool_catalog_trigram");
     for (const srv of discovered) {
       for (const tool of srv.tools) {
+        const description = tool.description ?? "";
         sql.exec(
           `INSERT INTO tool_catalog (
              server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
@@ -1348,11 +1405,12 @@ export function replaceToolCatalogAtomic(
            VALUES (?, ?, ?, ?, ?, ?)`,
           srv.name,
           tool.name,
-          tool.description ?? "",
+          description,
           JSON.stringify(tool.inputSchema),
           tool.outputSchema ? JSON.stringify(tool.outputSchema) : null,
           updatedAt,
         );
+        insertToolCatalogFtsRow(sql, srv.name, tool.name, description);
       }
     }
     return true;
@@ -1382,7 +1440,10 @@ export function upsertServerToolCatalogAtomic(
   storage.transactionSync(() => {
     for (const srv of discovered) {
       sql.exec("DELETE FROM tool_catalog WHERE server_name = ?", srv.name);
+      sql.exec("DELETE FROM tool_catalog_fts WHERE server_name = ?", srv.name);
+      sql.exec("DELETE FROM tool_catalog_trigram WHERE server_name = ?", srv.name);
       for (const tool of srv.tools) {
+        const description = tool.description ?? "";
         sql.exec(
           `INSERT INTO tool_catalog (
              server_name, tool_name, description, input_schema_json, output_schema_json, updated_at
@@ -1390,11 +1451,12 @@ export function upsertServerToolCatalogAtomic(
            VALUES (?, ?, ?, ?, ?, ?)`,
           srv.name,
           tool.name,
-          tool.description ?? "",
+          description,
           JSON.stringify(tool.inputSchema),
           tool.outputSchema ? JSON.stringify(tool.outputSchema) : null,
           updatedAt,
         );
+        insertToolCatalogFtsRow(sql, srv.name, tool.name, description);
       }
     }
   });
@@ -1475,6 +1537,365 @@ export function parseCatalogRowToTool(row: ToolCatalogRow): McpTool {
     inputSchema,
     ...(outputSchema ? { outputSchema } : {}),
   };
+}
+
+interface FtsToolSearchRow {
+  [key: string]: SqlStorageValue;
+  server_name: string;
+  tool_name: string;
+  description: string;
+}
+
+interface CountRow {
+  [key: string]: SqlStorageValue;
+  cnt: number;
+}
+
+function readTableCount(sql: SqlExecLike, tableName: string): number {
+  const row = sql.exec<CountRow>(`SELECT COUNT(*) AS cnt FROM ${tableName}`).toArray()[0];
+  return typeof row?.cnt === "number" ? row.cnt : Number(row?.cnt ?? 0);
+}
+
+/**
+ * Lazily backfill FTS5 indexes from `tool_catalog` for existing Durable Objects
+ * whose catalog rows predate the FTS5 migration.
+ */
+export function ensureToolCatalogFtsSynced(sql: SqlExecLike): void {
+  const baseCount = readTableCount(sql, "tool_catalog");
+  const ftsCount = readTableCount(sql, "tool_catalog_fts");
+  const triCount = readTableCount(sql, "tool_catalog_trigram");
+  if (ftsCount === baseCount && triCount === baseCount) {
+    return;
+  }
+  sql.exec("DELETE FROM tool_catalog_fts");
+  sql.exec("DELETE FROM tool_catalog_trigram");
+  if (baseCount === 0) return;
+  const rows = sql
+    .exec<FtsToolSearchRow>("SELECT server_name, tool_name, description FROM tool_catalog")
+    .toArray();
+  for (const row of rows) {
+    insertToolCatalogFtsRow(sql, row.server_name, row.tool_name, row.description);
+  }
+}
+
+function tokenizeFtsClauses(rawQuery: string): readonly string[] {
+  const clauses: string[] = [];
+  const seen = new Set<string>();
+  for (const rawWord of rawQuery.trim().split(/\s+/)) {
+    const subTokens = splitIdentifierTerms(rawWord)
+      .toLowerCase()
+      .split(/\s+/)
+      .map((part) => part.replace(/[^a-z0-9]/g, ""))
+      .filter((part) => part.length > 0);
+    if (subTokens.length === 0) continue;
+    const phrase = subTokens.join(" ");
+    if (!seen.has(phrase)) {
+      seen.add(phrase);
+      clauses.push(`"${phrase}"*`);
+    }
+  }
+  return clauses;
+}
+
+function buildTrigramExactQuery(rawQuery: string): string | null {
+  const chunks = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/[^a-z0-9_-]/g, ""))
+    .filter((w) => w.length >= 3);
+  if (chunks.length === 0) return null;
+  return chunks.map((chunk) => `"${chunk}"`).join(" ");
+}
+
+function buildTrigramFuzzyQuery(rawQuery: string): {
+  readonly matchExpr: string;
+  readonly words: readonly string[];
+} | null {
+  const words = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/[^a-z0-9_-]/g, ""))
+    .filter((w) => w.length >= 3);
+  if (words.length === 0) return null;
+  const groups: string[] = [];
+  let totalTrigrams = 0;
+  for (const word of words) {
+    const wordTrigrams = new Set<string>();
+    for (let i = 0; i <= word.length - 3; i++) {
+      wordTrigrams.add(`"${word.slice(i, i + 3)}"`);
+      totalTrigrams++;
+      if (totalTrigrams >= 24) break;
+    }
+    if (wordTrigrams.size > 0) {
+      groups.push(
+        wordTrigrams.size === 1 ? [...wordTrigrams][0]! : `(${[...wordTrigrams].join(" OR ")})`,
+      );
+    }
+    if (totalTrigrams >= 24) break;
+  }
+  if (groups.length === 0) return null;
+  return { matchExpr: groups.join(" "), words };
+}
+
+function damerauLevenshteinBounded(a: string, b: string, maxDist: number): number {
+  const lenA = a.length;
+  const lenB = b.length;
+  if (Math.abs(lenA - lenB) > maxDist) return maxDist + 1;
+  if (lenA === 0) return lenB;
+  if (lenB === 0) return lenA;
+  const prev2 = new Array<number>(lenB + 1).fill(0);
+  const prev = new Array<number>(lenB + 1).fill(0);
+  const curr = new Array<number>(lenB + 1).fill(0);
+  for (let j = 0; j <= lenB; j++) prev[j] = j;
+  for (let i = 1; i <= lenA; i++) {
+    curr[0] = i;
+    let rowMin = curr[0]!;
+    for (let j = 1; j <= lenB; j++) {
+      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      let val = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+      if (
+        i > 1 &&
+        j > 1 &&
+        a.charCodeAt(i - 1) === b.charCodeAt(j - 2) &&
+        a.charCodeAt(i - 2) === b.charCodeAt(j - 1)
+      ) {
+        val = Math.min(val, prev2[j - 2]! + cost);
+      }
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    for (let j = 0; j <= lenB; j++) {
+      prev2[j] = prev[j]!;
+      prev[j] = curr[j]!;
+    }
+  }
+  return prev[lenB]!;
+}
+
+function fuzzyHitMatchesQueryWords(hit: ToolSearchHit, queryWords: readonly string[]): boolean {
+  const candidateTokens = new Set<string>([
+    hit.server.toLowerCase(),
+    hit.tool.toLowerCase(),
+    ...splitIdentifierTerms(`${hit.server} ${hit.tool} ${hit.description}`)
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2),
+  ]);
+  for (const word of queryWords) {
+    const maxDist = word.length <= 4 ? 1 : 2;
+    let matched = false;
+    for (const token of candidateTokens) {
+      if (token.includes(word) || damerauLevenshteinBounded(word, token, maxDist) <= maxDist) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+function runFtsToolQuery(params: {
+  readonly sql: SqlExecLike;
+  readonly table: "tool_catalog_fts" | "tool_catalog_trigram";
+  readonly matchExpr: string;
+  readonly bm25Expr: string;
+  readonly exactQuery: string;
+  readonly prefixLike: string;
+  readonly limit: number;
+  readonly allowedServers?: readonly string[];
+}): { readonly tools: ToolSearchHit[]; readonly totalMatches: number } {
+  const { sql, table, matchExpr, bm25Expr, exactQuery, prefixLike, limit, allowedServers } = params;
+  const scopeClause =
+    allowedServers !== undefined
+      ? ` AND server_name IN (${allowedServers.map(() => "?").join(", ")})`
+      : "";
+  const scopeBindings: readonly unknown[] = allowedServers ?? [];
+
+  const countRow = sql
+    .exec<CountRow>(
+      `SELECT COUNT(*) AS cnt FROM ${table} WHERE ${table} MATCH ?${scopeClause}`,
+      matchExpr,
+      ...scopeBindings,
+    )
+    .toArray()[0];
+  const totalMatches = typeof countRow?.cnt === "number" ? countRow.cnt : Number(countRow?.cnt ?? 0);
+  if (totalMatches === 0) {
+    return { tools: [], totalMatches: 0 };
+  }
+
+  const rows = sql
+    .exec<FtsToolSearchRow>(
+      `SELECT server_name, tool_name, description
+       FROM ${table}
+       WHERE ${table} MATCH ?${scopeClause}
+       ORDER BY
+         CASE
+           WHEN lower(tool_name) = ? OR lower(server_name || '.' || tool_name) = ? THEN 0
+           WHEN lower(tool_name) LIKE ? ESCAPE '\\' THEN 1
+           WHEN lower(server_name) = ? THEN 2
+           ELSE 3
+         END ASC,
+         ${bm25Expr} ASC,
+         server_name ASC,
+         tool_name ASC
+       LIMIT ?`,
+      matchExpr,
+      ...scopeBindings,
+      exactQuery,
+      exactQuery,
+      prefixLike,
+      exactQuery,
+      limit,
+    )
+    .toArray();
+
+  return {
+    totalMatches,
+    tools: rows.map((row) => ({
+      server: row.server_name,
+      tool: row.tool_name,
+      description: row.description,
+    })),
+  };
+}
+
+function escapeSqlLikePrefix(raw: string): string {
+  return `${raw.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+}
+
+/**
+ * Full-text & fuzzy tool catalog search powered natively by SQLite FTS5:
+ * 1. Porter-stemmed prefix AND query with BM25 column weights + exact-match priority.
+ * 2. Relaxed Porter-stemmed OR fallback when multi-term AND yields 0 matches.
+ * 3. FTS5 trigram fallback for mid-word substrings and typos (e.g. `isue`, `linera`, `shoktit`).
+ */
+export function searchToolCatalogFts(
+  sql: SqlExecLike,
+  rawQuery: string,
+  rawLimit: number,
+  allowedServers?: readonly string[],
+): { readonly tools: ToolSearchHit[]; readonly totalMatches: number } {
+  const limit = Math.min(Math.max(Math.trunc(rawLimit) || 15, 1), 50);
+  if (allowedServers !== undefined && allowedServers.length === 0) {
+    return { tools: [], totalMatches: 0 };
+  }
+
+  const trimmed = rawQuery.trim();
+  if (trimmed.length === 0) {
+    const scopeClause =
+      allowedServers !== undefined
+        ? ` WHERE server_name IN (${allowedServers.map(() => "?").join(", ")})`
+        : "";
+    const scopeBindings: readonly unknown[] = allowedServers ?? [];
+    const countRow = sql
+      .exec<CountRow>(`SELECT COUNT(*) AS cnt FROM tool_catalog${scopeClause}`, ...scopeBindings)
+      .toArray()[0];
+    const totalMatches = typeof countRow?.cnt === "number" ? countRow.cnt : Number(countRow?.cnt ?? 0);
+    const rows = sql
+      .exec<FtsToolSearchRow>(
+        `SELECT server_name, tool_name, description
+         FROM tool_catalog${scopeClause}
+         ORDER BY server_name ASC, tool_name ASC
+         LIMIT ?`,
+        ...scopeBindings,
+        limit,
+      )
+      .toArray();
+    return {
+      totalMatches,
+      tools: rows.map((row) => ({
+        server: row.server_name,
+        tool: row.tool_name,
+        description: row.description,
+      })),
+    };
+  }
+
+  ensureToolCatalogFtsSynced(sql);
+
+  const clauses = tokenizeFtsClauses(trimmed);
+  const exactQuery = trimmed.toLowerCase();
+  const prefixLike = escapeSqlLikePrefix(exactQuery);
+
+  if (clauses.length > 0) {
+    const andExpr = clauses.join(" ");
+    const andHits = runFtsToolQuery({
+      sql,
+      table: "tool_catalog_fts",
+      matchExpr: andExpr,
+      bm25Expr: "bm25(tool_catalog_fts, 4.0, 6.0, 5.0, 1.0)",
+      exactQuery,
+      prefixLike,
+      limit,
+      allowedServers,
+    });
+    if (andHits.totalMatches > 0) {
+      return andHits;
+    }
+
+    if (clauses.length >= 2) {
+      const orExpr = clauses.join(" OR ");
+      const orHits = runFtsToolQuery({
+        sql,
+        table: "tool_catalog_fts",
+        matchExpr: orExpr,
+        bm25Expr: "bm25(tool_catalog_fts, 4.0, 6.0, 5.0, 1.0)",
+        exactQuery,
+        prefixLike,
+        limit,
+        allowedServers,
+      });
+      if (orHits.totalMatches > 0) {
+        return orHits;
+      }
+    }
+  }
+
+  const exactTrigramExpr = buildTrigramExactQuery(trimmed);
+  if (exactTrigramExpr) {
+    const subHits = runFtsToolQuery({
+      sql,
+      table: "tool_catalog_trigram",
+      matchExpr: exactTrigramExpr,
+      bm25Expr: "bm25(tool_catalog_trigram, 4.0, 6.0, 1.0)",
+      exactQuery,
+      prefixLike,
+      limit,
+      allowedServers,
+    });
+    if (subHits.totalMatches > 0) {
+      return subHits;
+    }
+  }
+
+  const fuzzyTrigram = buildTrigramFuzzyQuery(trimmed);
+  if (fuzzyTrigram) {
+    const candidates = runFtsToolQuery({
+      sql,
+      table: "tool_catalog_trigram",
+      matchExpr: fuzzyTrigram.matchExpr,
+      bm25Expr: "bm25(tool_catalog_trigram, 4.0, 6.0, 1.0)",
+      exactQuery,
+      prefixLike,
+      limit: Math.max(limit * 4, 50),
+      allowedServers,
+    });
+    const verified = candidates.tools.filter((hit) =>
+      fuzzyHitMatchesQueryWords(hit, fuzzyTrigram.words),
+    );
+    if (verified.length > 0) {
+      return {
+        tools: verified.slice(0, limit),
+        totalMatches: verified.length,
+      };
+    }
+  }
+
+  return { tools: [], totalMatches: 0 };
 }
 
 export function searchToolCatalogRows(

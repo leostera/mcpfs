@@ -303,6 +303,8 @@ const lazyDemo = await p1;
 const rootDemo = await rootMcp.demo;
 const listed = listServers().map((s) => ({ name: s.name, kind: s.kind, toolCount: s.toolCount, tools: s.tools }));
 const hits = searchTools("add two");
+const fuzzyHits = searchTools("numbrs");
+const camelHits = searchTools("addNumbers");
 const loadedFromHit = hits[0] ? await hits[0].load() : null;
 const res1 = await demo.addNumbers({ a: 19, b: 23 });
 const res2 = await demoNs.echo({ message: "hello" });
@@ -319,6 +321,8 @@ console.log(JSON.stringify({
   metaToolCount: demoNs.meta.tools.length,
   listed,
   hitTool: hits[0]?.tool.name ?? null,
+  fuzzyHitTool: fuzzyHits[0]?.tool.name ?? null,
+  camelHitTool: camelHits[0]?.tool.name ?? null,
   serverNames,
 }));
 `,
@@ -349,6 +353,8 @@ console.log(JSON.stringify({
           },
         ],
         hitTool: "addNumbers",
+        fuzzyHitTool: "addNumbers",
+        camelHitTool: "addNumbers",
         serverNames: ["demo"],
       };
       expect(JSON.parse(unixOut)).toEqual(expectedRunOut);

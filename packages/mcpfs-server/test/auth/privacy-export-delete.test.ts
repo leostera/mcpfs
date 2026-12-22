@@ -17,7 +17,11 @@ import {
   deleteAccountFromDurableObject,
   exportAccountDataFromSql,
 } from "../../src/account/identity/privacy-data.js";
-import { ensureAccountSchema, type SqlExecLike } from "../../src/account/store.js";
+import {
+  ensureAccountSchema,
+  searchToolCatalogFts,
+  type SqlExecLike,
+} from "../../src/account/store.js";
 import { getDoReadTokenCache } from "../../src/projection/artifacts-cache.js";
 import { handleWorkerRequest } from "../../src/index.js";
 import type { AccountStub } from "../../src/routes/context.js";
@@ -401,6 +405,12 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
       `INSERT INTO repo_summaries (repo_name, head_oid, last_commit_json, file_count, updated_at_ms)
        VALUES ('u-ada-skills', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, 2, 1743552000000)`,
     );
+    sql.exec(
+      `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+       VALUES ('linear', 'list_issues', 'List issues', '{}', NULL, '2026-04-02T00:00:00Z')`,
+    );
+    // Warm FTS5 virtual tables before account deletion
+    expect(searchToolCatalogFts(sql, "list_issues", 5).totalMatches).toBe(1);
 
     const deletedRepos: string[] = [];
     let alarmDeleted = false;
@@ -444,6 +454,15 @@ describe("GDPR Privacy Policy, Data Export, and Account Deletion", () => {
     expect(sql.exec("SELECT * FROM device_sessions").toArray()).toEqual([]);
     expect(sql.exec("SELECT * FROM repo_summaries").toArray()).toEqual([]);
     expect(sql.exec("SELECT * FROM account_owner").toArray()).toEqual([]);
+    expect(sql.exec("SELECT * FROM tool_catalog").toArray()).toEqual([]);
+    expect(sql.exec("SELECT * FROM tool_catalog_fts").toArray()).toEqual([]);
+    expect(sql.exec("SELECT * FROM tool_catalog_trigram").toArray()).toEqual([]);
+    // FTS5 virtual tables remain uncorrupted and usable on the warm DO after wipe!
+    sql.exec(
+      `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+       VALUES ('github', 'create_pr', 'Create a pull request', '{}', NULL, '2026-04-03T00:00:00Z')`,
+    );
+    expect(searchToolCatalogFts(sql, "pull request", 5).tools[0]?.tool).toBe("create_pr");
     // Durability migration markers MUST survive!
     expect(sql.exec("SELECT name FROM durability_migrations").toArray()).toEqual([{ name: "init_v1" }]);
 

@@ -142,7 +142,7 @@ import {
   requirePublicServerInfo,
   revokeAllSessionsAndPauseAgentsAtomic,
   revokeSessionAndPauseAgentAtomic,
-  searchToolCatalogRows,
+  searchToolCatalogFts,
   touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
   upsertServerRowAtomic,
@@ -2035,8 +2035,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         });
       }
 
-      const catalogRows = queryToolCatalogRows(this.ctx.storage.sql, allowedServers);
-      return searchToolCatalogRows(catalogRows, query.query, query.limit);
+      return searchToolCatalogFts(this.ctx.storage.sql, query.query, query.limit, allowedServers);
     });
   }
 

@@ -340,14 +340,28 @@ export type AccountLifecycleActionResult =
  * requests after deletion (e.g., stale bearer tokens cleanly get 401 and a
  * re-registered email/username starts cleanly).
  */
+const FTS_SHADOW_SUFFIXES = ["_data", "_idx", "_content", "_docsize", "_config"] as const;
+
 export function eraseAllSqlRowsPreservingSchema(sql: SqlStorage): void {
   const tables = sql
-    .exec<{ [key: string]: SqlStorageValue; name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+    .exec<{ [key: string]: SqlStorageValue; name: string; sql: string | null }>(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
     )
     .toArray();
+  const shadowTables = new Set<string>();
+  for (const row of tables) {
+    if (typeof row.sql === "string" && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(row.sql)) {
+      for (const suffix of FTS_SHADOW_SUFFIXES) {
+        shadowTables.add(`${row.name}${suffix}`);
+      }
+    }
+  }
   for (const { name } of tables) {
-    if (name === "durability_migrations" || name.endsWith("_migrations")) {
+    if (
+      name === "durability_migrations" ||
+      name.endsWith("_migrations") ||
+      shadowTables.has(name)
+    ) {
       continue;
     }
     sql.exec(`DELETE FROM "${name.replaceAll('"', '""')}"`);

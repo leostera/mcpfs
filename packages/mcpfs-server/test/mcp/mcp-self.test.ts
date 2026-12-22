@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
@@ -6,7 +7,13 @@ vi.mock("cloudflare:workers", () => ({
   WorkerEntrypoint: class WorkerEntrypoint {},
 }));
 
-import { searchToolCatalogRows, type ToolCatalogRow } from "../../src/account/store";
+import {
+  ensureAccountSchema,
+  searchToolCatalogFts,
+  searchToolCatalogRows,
+  type SqlExecLike,
+  type ToolCatalogRow,
+} from "../../src/account/store";
 import {
   McpfsToolBridge,
   applyOutputBudget,
@@ -345,6 +352,107 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
 
     const multi = searchToolCatalogRows(rows, "linear list", 10);
     expect(multi.tools.map((t) => t.tool)).toEqual(["list_issues"]);
+  });
+
+  it("searchToolCatalogFts supports SQLite FTS5 Porter stemming, BM25 ranking, camelCase, OR fallback, trigram typos, lazy backfill, and allowedServers scoping", () => {
+    const db = new DatabaseSync(":memory:");
+    const isSqlVal = (v: unknown): v is SqlStorageValue =>
+      v === null || typeof v === "string" || typeof v === "number" || v instanceof ArrayBuffer;
+    const isRow = (v: unknown): v is Record<string, SqlStorageValue> =>
+      typeof v === "object" && v !== null && Object.values(v).every(isSqlVal);
+    const sql: SqlExecLike = {
+      exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
+        const trimmed = query.trim();
+        if (trimmed.includes(";") && bindings.length === 0 && !/^\s*SELECT\b/i.test(trimmed)) {
+          db.exec(trimmed);
+          return { toArray: () => [] };
+        }
+        const stmt = db.prepare(trimmed);
+        const args = bindings.map((v) =>
+          v === undefined ? null : typeof v === "string" || typeof v === "number" || v === null ? v : String(v),
+        );
+        if (/^\s*SELECT\b/i.test(trimmed)) {
+          const out: T[] = [];
+          for (const raw of stmt.all(...args)) {
+            if (isRow(raw)) {
+              const plain: Record<string, SqlStorageValue> = {};
+              for (const [k, v] of Object.entries(raw)) {
+                plain[k] = v;
+              }
+              out.push(Object.assign(Object.create(null), plain));
+            }
+          }
+          return { toArray: () => out };
+        }
+        stmt.run(...args);
+        return { toArray: () => [] };
+      },
+    };
+    ensureAccountSchema(sql);
+
+    // Seed directly into tool_catalog (simulating pre-FTS5 legacy DO rows) to verify lazy backfill
+    const seedRows = [
+      ["github", "create_comment", "Add a comment to a pull request or issue"],
+      ["linear", "list_issues", "List Linear issues for a team"],
+      ["linear", "create_issue", "Create a new issue in Linear"],
+      ["linear", "issue", "Fetch one issue"],
+      ["shotkit", "shotkitGetSession", "Fetch storyboard session state"],
+    ] as const;
+    for (const [server, tool, desc] of seedRows) {
+      sql.exec(
+        `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+         VALUES (?, ?, ?, '{}', NULL, '2030-01-01T00:00:00Z')`,
+        server,
+        tool,
+        desc,
+      );
+    }
+
+    // 1. Exact match ranks #1, followed by identifier match, then description match
+    const exact = searchToolCatalogFts(sql, "issue", 10);
+    expect(exact.totalMatches).toBe(4);
+    expect(exact.tools[0]?.tool).toBe("issue");
+
+    // 2. Porter stemming: "creating linear" -> create_issue; "listing" -> list_issues
+    const stemmed = searchToolCatalogFts(sql, "creating linear", 10);
+    expect(stemmed.tools[0]?.tool).toBe("create_issue");
+    const listing = searchToolCatalogFts(sql, "listing issues", 10);
+    expect(listing.tools[0]?.tool).toBe("list_issues");
+
+    // 3. camelCase / snake_case cross-matching
+    const camelQuery = searchToolCatalogFts(sql, "listIssues", 10);
+    expect(camelQuery.tools[0]?.tool).toBe("list_issues");
+    const snakeQuery = searchToolCatalogFts(sql, "get_session", 10);
+    expect(snakeQuery.tools[0]?.tool).toBe("shotkitGetSession");
+
+    // 4. Multi-term OR fallback when one word doesn't exist in catalog
+    const partial = searchToolCatalogFts(sql, "linear create nonexistentword", 10);
+    expect(partial.totalMatches).toBeGreaterThan(0);
+    expect(partial.tools[0]?.tool).toBe("create_issue");
+
+    // 5. Trigram fuzzy typo & mid-word substring fallback
+    const typoIssue = searchToolCatalogFts(sql, "isue", 10);
+    expect(typoIssue.tools.some((t) => t.server === "linear")).toBe(true);
+    const typoShotkit = searchToolCatalogFts(sql, "shoktit", 10);
+    expect(typoShotkit.tools[0]?.tool).toBe("shotkitGetSession");
+    const midSubstring = searchToolCatalogFts(sql, "oryboa", 10);
+    expect(midSubstring.tools[0]?.tool).toBe("shotkitGetSession");
+
+    // 6. Special FTS5 syntax characters never throw
+    const special = searchToolCatalogFts(sql, 'issue* OR "evil":^()', 10);
+    expect(special.totalMatches).toBeGreaterThan(0);
+
+    // 7. Compound hyphenated identifier ("auth-demo") stays a phrase and does not cross-match demo.reflect_auth
+    sql.exec(
+      `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+       VALUES ('demo', 'reflect_auth', 'Reflect authorization header', '{}', NULL, '2030-01-01T00:00:00Z')`,
+    );
+    expect(searchToolCatalogFts(sql, "auth-demo", 10).totalMatches).toBe(0);
+
+    // 8. allowedServers strictly filters results
+    const scoped = searchToolCatalogFts(sql, "issue", 10, ["github"]);
+    expect(scoped.tools.map((t) => `${t.server}.${t.tool}`)).toEqual(["github.create_comment"]);
+    expect(searchToolCatalogFts(sql, "issue", 10, []).tools).toEqual([]);
   });
 });
 
