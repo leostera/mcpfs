@@ -1,5 +1,14 @@
 import { Hono } from "hono";
 import {
+  EVENT_SUB_ALLOWED_SERVERS_HEADER,
+  EVENT_SUB_ALLOWED_SKILLS_HEADER,
+  EVENT_SUB_ALLOWED_WORKSPACES_HEADER,
+  EVENT_SUB_ORIGIN_HEADER,
+  EVENT_SUB_USER_ID_HEADER,
+  INTERNAL_EVENT_SUBS_PREFIX,
+  INTERNAL_EVENTS_HISTORY_PATH,
+} from "../account/event-subscriptions.js";
+import {
   ELICITATION_INTERNAL_ALLOWED_SERVERS_HEADER,
   INTERNAL_ELICITATIONS_PREFIX,
 } from "../account/mcp/elicitations.js";
@@ -62,6 +71,33 @@ function buildWebhookManagementHeaders(params: {
   return headers;
 }
 
+function buildEventSubscriptionHeaders(params: {
+  readonly userId: string;
+  readonly origin: string;
+  readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
+  readonly allowedWorkspaces?: readonly string[];
+  readonly contentType?: string;
+}): Headers {
+  const headers = new Headers({
+    [EVENT_SUB_USER_ID_HEADER]: params.userId,
+    [EVENT_SUB_ORIGIN_HEADER]: params.origin,
+  });
+  if (params.allowedServers !== undefined) {
+    headers.set(EVENT_SUB_ALLOWED_SERVERS_HEADER, JSON.stringify(params.allowedServers));
+  }
+  if (params.allowedSkills !== undefined) {
+    headers.set(EVENT_SUB_ALLOWED_SKILLS_HEADER, JSON.stringify(params.allowedSkills));
+  }
+  if (params.allowedWorkspaces !== undefined) {
+    headers.set(EVENT_SUB_ALLOWED_WORKSPACES_HEADER, JSON.stringify(params.allowedWorkspaces));
+  }
+  if (params.contentType) {
+    headers.set("Content-Type", params.contentType);
+  }
+  return headers;
+}
+
 export function createEventsRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
 
@@ -104,6 +140,134 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
       topics,
     });
     return auth.stub.fetch(internalReq);
+  });
+
+  app.get("/api/events/subscriptions", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Event subscriptions are not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_EVENT_SUBS_PREFIX}`, {
+          method: "GET",
+          headers: buildEventSubscriptionHeaders({
+            userId: auth.userId,
+            origin: webhookOrigin,
+            allowedServers: auth.allowedServers,
+            allowedSkills: auth.allowedSkills,
+            allowedWorkspaces: auth.allowedWorkspaces,
+          }),
+        }),
+      ),
+    );
+  });
+
+  app.post("/api/events/subscriptions", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Event subscriptions are not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    const bodyText = await c.req.raw.text();
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_EVENT_SUBS_PREFIX}`, {
+          method: "POST",
+          headers: buildEventSubscriptionHeaders({
+            userId: auth.userId,
+            origin: webhookOrigin,
+            allowedServers: auth.allowedServers,
+            allowedSkills: auth.allowedSkills,
+            allowedWorkspaces: auth.allowedWorkspaces,
+            contentType: "application/json",
+          }),
+          body: bodyText,
+        }),
+      ),
+    );
+  });
+
+  app.patch("/api/events/subscriptions/:id", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Event subscriptions are not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    const id = decodePathParam(c.req.param("id"), "subscription id");
+    const bodyText = await c.req.raw.text();
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_EVENT_SUBS_PREFIX}/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          headers: buildEventSubscriptionHeaders({
+            userId: auth.userId,
+            origin: webhookOrigin,
+            allowedServers: auth.allowedServers,
+            allowedSkills: auth.allowedSkills,
+            allowedWorkspaces: auth.allowedWorkspaces,
+            contentType: "application/json",
+          }),
+          body: bodyText,
+        }),
+      ),
+    );
+  });
+
+  app.delete("/api/events/subscriptions/:id", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Event subscriptions are not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    const id = decodePathParam(c.req.param("id"), "subscription id");
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_EVENT_SUBS_PREFIX}/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: buildEventSubscriptionHeaders({
+            userId: auth.userId,
+            origin: webhookOrigin,
+            allowedServers: auth.allowedServers,
+            allowedSkills: auth.allowedSkills,
+            allowedWorkspaces: auth.allowedWorkspaces,
+          }),
+        }),
+      ),
+    );
+  });
+
+  app.get("/api/events/history", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Event history is not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_EVENTS_HISTORY_PATH}${url.search}`, {
+          method: "GET",
+          headers: buildEventSubscriptionHeaders({
+            userId: auth.userId,
+            origin: webhookOrigin,
+            allowedServers: auth.allowedServers,
+            allowedSkills: auth.allowedSkills,
+            allowedWorkspaces: auth.allowedWorkspaces,
+          }),
+        }),
+      ),
+    );
   });
 
   app.get("/api/webhooks", async (c) => {

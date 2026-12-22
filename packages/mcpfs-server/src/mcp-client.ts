@@ -41,9 +41,14 @@ export interface McpElicitationRequestEvent {
   readonly respond: (response: McpElicitationResponse) => Promise<void>;
 }
 
+export type McpUpstreamNotification =
+  | { readonly method: "notifications/resources/updated"; readonly uri: string }
+  | { readonly method: "notifications/tools/list_changed" };
+
 export interface McpHttpClientOptions {
   readonly timeoutMs?: number;
   readonly onElicitationRequest?: (event: McpElicitationRequestEvent) => void | Promise<void>;
+  readonly onNotification?: (notification: McpUpstreamNotification) => void | Promise<void>;
 }
 
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -155,6 +160,7 @@ export class McpHttpClient {
   private readonly timeoutMs: number;
   private readonly allowedOrigin: string;
   private readonly onElicitationRequest?: (event: McpElicitationRequestEvent) => void | Promise<void>;
+  private readonly onNotification?: (notification: McpUpstreamNotification) => void | Promise<void>;
 
   constructor(
     private readonly url: string,
@@ -166,6 +172,9 @@ export class McpHttpClient {
     this.allowedOrigin = new URL(url).origin;
     if (options.onElicitationRequest) {
       this.onElicitationRequest = options.onElicitationRequest;
+    }
+    if (options.onNotification) {
+      this.onNotification = options.onNotification;
     }
   }
 
@@ -455,19 +464,28 @@ export class McpHttpClient {
 
       const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
       let msg: JsonRpcResponse;
-      if (contentType.includes("text/event-stream") && response.body && this.onElicitationRequest) {
+      if (
+        contentType.includes("text/event-stream") &&
+        response.body &&
+        (this.onElicitationRequest || this.onNotification)
+      ) {
         msg = await readSseRpcResponseStream({
           body: response.body,
           expectedId: id,
           sessionId: this.sessionId,
-          onElicitation: async (ev) => {
-            extendDeadline(ELICITATION_WAIT_EXTENSION_MS);
-            await this.onElicitationRequest?.(ev);
-          },
+          ...(this.onElicitationRequest
+            ? {
+                onElicitation: async (ev) => {
+                  extendDeadline(ELICITATION_WAIT_EXTENSION_MS);
+                  await this.onElicitationRequest?.(ev);
+                },
+              }
+            : {}),
+          ...(this.onNotification ? { onNotification: this.onNotification } : {}),
           sendElicitationResponse: (reqId, res) => this.sendJsonRpcResponse(reqId, res),
         });
       } else if (contentType.includes("text/event-stream")) {
-        msg = parseSseRpcResponse(await response.text(), id);
+        msg = await parseSseRpcResponse(await response.text(), id, this.onNotification);
       } else {
         msg = parseHttpJsonRpcResponse(await response.text(), id);
       }
@@ -664,11 +682,43 @@ function parseElicitationServerRequest(
   };
 }
 
+function parseUpstreamNotification(decoded: unknown): McpUpstreamNotification | null {
+  if (!isRecord(decoded)) return null;
+  if (typeof decoded.method !== "string" || decoded.id !== undefined) return null;
+
+  if (decoded.method === "notifications/resources/updated") {
+    if (!isRecord(decoded.params)) return null;
+    if (typeof decoded.params.uri !== "string" || decoded.params.uri.trim().length === 0) {
+      return null;
+    }
+    return { method: "notifications/resources/updated", uri: decoded.params.uri };
+  }
+
+  if (decoded.method === "notifications/tools/list_changed") {
+    return { method: "notifications/tools/list_changed" };
+  }
+
+  return null;
+}
+
+async function deliverNotification(
+  onNotification: ((notification: McpUpstreamNotification) => void | Promise<void>) | undefined,
+  notification: McpUpstreamNotification,
+): Promise<void> {
+  if (!onNotification) return;
+  try {
+    await onNotification(notification);
+  } catch {
+    // Best-effort: notification handler errors never break the primary RPC call.
+  }
+}
+
 async function readSseRpcResponseStream(params: {
   readonly body: ReadableStream<Uint8Array>;
   readonly expectedId: number;
   readonly sessionId: string | null;
-  readonly onElicitation: (event: McpElicitationRequestEvent) => Promise<void>;
+  readonly onElicitation?: (event: McpElicitationRequestEvent) => Promise<void>;
+  readonly onNotification?: (notification: McpUpstreamNotification) => void | Promise<void>;
   readonly sendElicitationResponse: (
     requestId: string | number,
     response: McpElicitationResponse,
@@ -690,26 +740,37 @@ async function readSseRpcResponseStream(params: {
     }
     const items = Array.isArray(decoded) ? decoded : [decoded];
     const elicitationPromises: Promise<void>[] = [];
+    const notificationPromises: Promise<void>[] = [];
     let matchedMsg: JsonRpcResponse | null = null;
     for (const item of items) {
-      const elicitReq = parseElicitationServerRequest(
-        item,
-        params.sessionId,
-        params.sendElicitationResponse,
-      );
-      if (elicitReq) {
-        elicitationPromises.push(params.onElicitation(elicitReq));
+      if (params.onElicitation) {
+        const elicitReq = parseElicitationServerRequest(
+          item,
+          params.sessionId,
+          params.sendElicitationResponse,
+        );
+        if (elicitReq) {
+          elicitationPromises.push(params.onElicitation(elicitReq));
+          continue;
+        }
+      }
+      const notification = parseUpstreamNotification(item);
+      if (notification) {
+        notificationPromises.push(deliverNotification(params.onNotification, notification));
         continue;
       }
       const msg = tryParseJsonRpcResponse(item);
       if (!msg) continue;
-      if (matchesRpcId(msg.id, params.expectedId)) {
+      if (!matchedMsg && matchesRpcId(msg.id, params.expectedId)) {
         matchedMsg = msg;
-        break;
+        continue;
       }
       if (msg.error && (msg.id === null || msg.id === undefined)) {
         errorFallback = msg;
       }
+    }
+    if (notificationPromises.length > 0) {
+      await Promise.all(notificationPromises);
     }
     if (elicitationPromises.length > 0) {
       await Promise.all(elicitationPromises);
@@ -753,19 +814,18 @@ async function readSseRpcResponseStream(params: {
   throw new McpRpcError(-32700, `No matching JSON-RPC response in SSE stream for id ${params.expectedId}`);
 }
 
-function parseSseRpcResponse(raw: string, expectedId: number): JsonRpcResponse {
+async function parseSseRpcResponse(
+  raw: string,
+  expectedId: number,
+  onNotification?: (notification: McpUpstreamNotification) => void | Promise<void>,
+): Promise<JsonRpcResponse> {
   const events = raw.split(/\r?\n\r?\n/);
   let errorFallback: JsonRpcResponse | null = null;
+  let matchedResponse: JsonRpcResponse | null = null;
+  const notificationPromises: Promise<void>[] = [];
 
   for (const event of events) {
-    const dataLines: string[] = [];
-    for (const line of event.split(/\r?\n/)) {
-      if (!line.startsWith("data:")) continue;
-      // Per WHATWG SSE spec, strip at most one leading U+0020 space after "data:".
-      dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
-    }
-    if (dataLines.length === 0) continue;
-    const payload = dataLines.join("\n").trim();
+    const payload = extractSseEventData(event);
     if (!payload) continue;
     let decoded: unknown;
     try {
@@ -773,12 +833,30 @@ function parseSseRpcResponse(raw: string, expectedId: number): JsonRpcResponse {
     } catch {
       continue;
     }
-    const matched = matchJsonRpcPayload(decoded, expectedId);
-    if (!matched) continue;
-    if (matchesRpcId(matched.id, expectedId)) return matched;
-    if (matched.error) errorFallback = matched;
+    const items = Array.isArray(decoded) ? decoded : [decoded];
+    for (const item of items) {
+      const notification = parseUpstreamNotification(item);
+      if (notification) {
+        notificationPromises.push(deliverNotification(onNotification, notification));
+        continue;
+      }
+      const msg = tryParseJsonRpcResponse(item);
+      if (!msg) continue;
+      if (!matchedResponse && matchesRpcId(msg.id, expectedId)) {
+        matchedResponse = msg;
+        continue;
+      }
+      if (msg.error && (msg.id === null || msg.id === undefined)) {
+        errorFallback = msg;
+      }
+    }
   }
 
+  if (notificationPromises.length > 0) {
+    await Promise.all(notificationPromises);
+  }
+
+  if (matchedResponse) return matchedResponse;
   if (errorFallback) return errorFallback;
   throw new McpRpcError(-32700, `No matching JSON-RPC response for id ${expectedId} in SSE stream`);
 }

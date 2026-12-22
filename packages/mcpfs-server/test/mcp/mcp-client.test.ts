@@ -11,6 +11,7 @@ import {
   McpTimeoutError,
   resolveSameOriginRedirect,
   type FetchLike,
+  type McpUpstreamNotification,
 } from "../../src/mcp-client";
 import {
   reconcileSyncDiscoveryOutcomes,
@@ -452,5 +453,190 @@ describe("McpHttpClient", () => {
     expect(readServerRow(sql, "gitbench")?.last_error).toBe("This MCP server is protected by Cloudflare Access");
     expect(readServerRow(sql, "linear")?.status).toBe("needs_sign_in");
     expect(readServerRow(sql, "linear")?.oauth_grant_enc).toBeNull();
+  });
+
+  it("captures notifications/resources/updated on an SSE stream before a tools/call response", async () => {
+    const notifications: McpUpstreamNotification[] = [];
+    const fetchMock: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "tools/call") {
+        const sse = [
+          "event: message",
+          'data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///docs/readme.md"}}',
+          "",
+          "event: message",
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } })}`,
+          "",
+        ].join("\n");
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return jsonRpcOk(body.id, {});
+    };
+
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, fetchMock, {
+      onNotification: (notification) => {
+        notifications.push(notification);
+      },
+    });
+    const result = await client.callTool("write_doc", { path: "readme.md" });
+
+    expect(result).toEqual({ content: [{ type: "text", text: "ok" }] });
+    expect(notifications).toEqual([
+      { method: "notifications/resources/updated", uri: "file:///docs/readme.md" },
+    ]);
+  });
+
+  it("captures notifications/tools/list_changed on an SSE stream and returns the RPC result", async () => {
+    const notifications: McpUpstreamNotification[] = [];
+    const fetchMock: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "tools/call") {
+        const sse = [
+          "event: message",
+          'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}',
+          "",
+          "event: message",
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "reloaded" }] } })}`,
+          "",
+        ].join("\n");
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return jsonRpcOk(body.id, {});
+    };
+
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, fetchMock, {
+      onNotification: async (notification) => {
+        notifications.push(notification);
+      },
+    });
+    const result = await client.callTool("enable_plugin", {});
+
+    expect(result).toEqual({ content: [{ type: "text", text: "reloaded" }] });
+    expect(notifications).toEqual([{ method: "notifications/tools/list_changed" }]);
+  });
+
+  it("does not fail the RPC call when onNotification throws synchronously or rejects asynchronously", async () => {
+    let callCount = 0;
+    const fetchMock: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const sse = [
+        "event: message",
+        'data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"mcp://item/1"}}',
+        "",
+        "event: message",
+        'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}',
+        "",
+        "event: message",
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "done" }] } })}`,
+        "",
+      ].join("\n");
+      return new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, fetchMock, {
+      onNotification: () => {
+        callCount++;
+        if (callCount === 1) {
+          throw new Error("sync notification boom");
+        }
+        return Promise.reject(new Error("async notification boom"));
+      },
+    });
+
+    const result = await client.callTool("update", {});
+    expect(result).toEqual({ content: [{ type: "text", text: "done" }] });
+    expect(callCount).toBe(2);
+  });
+
+  it("safely ignores malformed notifications/resources/updated on streaming and buffered SSE responses", async () => {
+    const buildMalformedSse = (id: unknown, label: string) =>
+      [
+        "event: message",
+        'data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{}}',
+        "",
+        "event: message",
+        'data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"   "}}',
+        "",
+        "event: message",
+        'data: {"jsonrpc":"2.0","id":77,"method":"notifications/resources/updated","params":{"uri":"mcp://has-id"}}',
+        "",
+        "event: message",
+        'data: {"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"mcp://valid/uri"}}',
+        "",
+        "event: message",
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: label }] } })}`,
+        "",
+      ].join("\n");
+
+    // 1. Streaming SSE path (response.body present)
+    const streamingNotifications: McpUpstreamNotification[] = [];
+    const streamingFetch: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return new Response(buildMalformedSse(body.id, "streamed"), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+    const streamingClient = new McpHttpClient("https://mcp.example/mcp", {}, streamingFetch, {
+      onNotification: (notification) => {
+        streamingNotifications.push(notification);
+      },
+    });
+    expect(await streamingClient.callTool("check", {})).toEqual({
+      content: [{ type: "text", text: "streamed" }],
+    });
+    expect(streamingNotifications).toEqual([
+      { method: "notifications/resources/updated", uri: "mcp://valid/uri" },
+    ]);
+
+    // 2. Buffered SSE path (response.body is null)
+    const bufferedNotifications: McpUpstreamNotification[] = [];
+    const bufferedFetch: FetchLike = async (_input, init) => {
+      const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+      const body = isRecord(parsed) ? parsed : {};
+      if (body.method === "initialize") return jsonRpcOk(body.id, {});
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const sse = buildMalformedSse(body.id, "buffered");
+      const bufferedResponse = new Response(null, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+      Object.defineProperty(bufferedResponse, "text", {
+        value: async () => sse,
+      });
+      return bufferedResponse;
+    };
+    const bufferedClient = new McpHttpClient("https://mcp.example/mcp", {}, bufferedFetch, {
+      onNotification: (notification) => {
+        bufferedNotifications.push(notification);
+      },
+    });
+    expect(await bufferedClient.callTool("check", {})).toEqual({
+      content: [{ type: "text", text: "buffered" }],
+    });
+    expect(bufferedNotifications).toEqual([
+      { method: "notifications/resources/updated", uri: "mcp://valid/uri" },
+    ]);
   });
 });

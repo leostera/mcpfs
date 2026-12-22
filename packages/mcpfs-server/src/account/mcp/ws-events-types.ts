@@ -15,7 +15,8 @@ export interface ResourceChangedEvent {
   readonly type: "resource.changed";
   readonly topic: "resources";
   readonly at: string;
-  readonly scope: "skills" | "workspace";
+  readonly scope: "skills" | "workspace" | "upstream";
+  readonly server?: string;
   readonly workspace?: string;
   readonly path: string;
   readonly uri: string;

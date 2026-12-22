@@ -210,6 +210,10 @@ export function canDeliverEventToAttachment(
     if (event.scope === "skills") {
       return isSkillPathAllowed(attachment.allowedSkills, event.path);
     }
+    if (event.scope === "upstream") {
+      if (attachment.allowedServers === undefined) return true;
+      return event.server !== undefined && attachment.allowedServers.includes(event.server);
+    }
   }
   return true;
 }
@@ -447,7 +451,27 @@ export function handleAccountEventWebSocketMessage(
   });
 }
 
+export type AccountEventSink = (event: AccountEvent) => void;
+
+const accountEventSinks = new WeakMap<WebSocketHostContext, AccountEventSink>();
+
+export function registerAccountEventSink(
+  ctx: WebSocketHostContext,
+  sink: AccountEventSink,
+): void {
+  accountEventSinks.set(ctx, sink);
+}
+
 export function broadcastAccountEvent(ctx: WebSocketHostContext, event: AccountEvent): number {
+  const sink = accountEventSinks.get(ctx);
+  if (sink) {
+    try {
+      sink(event);
+    } catch {
+      // Event sinks (durable log / outbound webhooks) must never break primary mutations.
+    }
+  }
+
   const sockets = ctx.getWebSockets();
   if (sockets.length === 0) return 0;
 

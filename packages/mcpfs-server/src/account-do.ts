@@ -34,8 +34,20 @@ import {
   type RegisteredElicitationHandle,
 } from "./account/mcp/elicitations.js";
 import {
+  EVENT_SUB_ORIGIN_HEADER,
+  EVENT_SUB_USER_ID_HEADER,
+  INTERNAL_EVENT_SUBS_PREFIX,
+  INTERNAL_EVENTS_HISTORY_PATH,
+  ensureEventSubscriptionsSchema,
+  handleInternalEventSubscriptionsRequest,
+  processDueEventDeliveries,
+  recordAndFanoutAccountEvent,
+} from "./account/event-subscriptions.js";
+import {
   handleInternalWebhookRequest,
   INTERNAL_WEBHOOKS_PREFIX,
+  WEBHOOK_INTERNAL_ORIGIN_HEADER,
+  WEBHOOK_INTERNAL_USER_ID_HEADER,
 } from "./account/upstream-webhooks.js";
 import {
   buildConnectorAuthorizationUrl,
@@ -81,6 +93,7 @@ import {
   emitAgentMutationEvent,
   emitResourceFileEvents,
   handleAccountEventWebSocketMessage,
+  registerAccountEventSink,
   updateDeviceWebSocketScopes,
   WS_PING_TEXT,
   WS_PONG_TEXT,
@@ -411,6 +424,28 @@ async function runUpstreamToolCall(params: {
     {
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
       onElicitationRequest,
+      onNotification: (notification) => {
+        if (notification.method === "notifications/resources/updated") {
+          emitAccountEventNow(ctx, {
+            type: "resource.changed",
+            topic: "resources",
+            at: new Date().toISOString(),
+            scope: "upstream",
+            server: targetRow.name,
+            path: notification.uri,
+            uri: notification.uri,
+            effect: "updated",
+          });
+        } else if (notification.method === "notifications/tools/list_changed") {
+          emitAccountEventNow(ctx, {
+            type: "server.changed",
+            topic: "servers",
+            at: new Date().toISOString(),
+            server: targetRow.name,
+            effect: "synced",
+          });
+        }
+      },
     },
   );
 
@@ -464,6 +499,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     readonly rpcLimiter: DeviceConcurrencyLimiter;
     readonly refreshing: Map<string, Promise<OAuthGrant | null>>;
   };
+  private lastKnownAccountId = "";
+  private lastKnownOrigin = "";
 
   constructor(ctx: DurableObjectState, env: McpfsDurableEnv) {
     super(ctx, env);
@@ -544,6 +581,24 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           pruneExpiredPendingOAuthRows(this.ctx.storage.sql, Date.now());
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "pendingOAuth");
         },
+        deliverEventWebhooks: async () => {
+          const meta = readAccountMetaRow(this.ctx.storage.sql);
+          const accountId = meta?.user_id || this.lastKnownAccountId || "account";
+          const origin = meta?.self_origin || this.lastKnownOrigin || "https://mcpfs.xyz";
+          await processDueEventDeliveries({
+            sql: this.ctx.storage.sql,
+            env: this.env,
+            accountId,
+            origin,
+            scheduleNextAlarm: async (nextAtMs) => {
+              if (nextAtMs !== null) {
+                await this.runtime.alarms.deliverEventWebhooks(Math.max(nextAtMs, Date.now() + 500));
+              } else {
+                await this.runtime.alarms.deliverEventWebhooks.cancel();
+              }
+            },
+          });
+        },
       },
     });
 
@@ -569,9 +624,31 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       );
     }
 
+    registerAccountEventSink(this.ctx, (event) => {
+      const meta = readAccountMetaRow(this.ctx.storage.sql);
+      const accountId = meta?.user_id || this.lastKnownAccountId || "account";
+      const origin = meta?.self_origin || this.lastKnownOrigin || "https://mcpfs.xyz";
+      recordAndFanoutAccountEvent({
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        accountId,
+        origin,
+        event,
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+        scheduleNextAlarm: async (nextAtMs) => {
+          if (nextAtMs !== null) {
+            await this.runtime.alarms.deliverEventWebhooks(Math.max(nextAtMs, Date.now() + 500));
+          } else {
+            await this.runtime.alarms.deliverEventWebhooks.cancel();
+          }
+        },
+      });
+    });
+
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
       ensureAccountOwnerSchema(this.ctx.storage.sql);
+      ensureEventSubscriptionsSchema(this.ctx.storage.sql);
       await reconcileAccountDurability(this.ctx.storage, this.runtime.alarms, this.runtime.ops);
     });
   }
@@ -588,7 +665,26 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         request,
       });
     }
+    if (
+      reqPathname === INTERNAL_EVENT_SUBS_PREFIX ||
+      reqPathname.startsWith(`${INTERNAL_EVENT_SUBS_PREFIX}/`) ||
+      reqPathname === INTERNAL_EVENTS_HISTORY_PATH
+    ) {
+      const hdrUser = request.headers.get(EVENT_SUB_USER_ID_HEADER)?.trim();
+      const hdrOrigin = request.headers.get(EVENT_SUB_ORIGIN_HEADER)?.trim();
+      if (hdrUser) this.lastKnownAccountId = hdrUser;
+      if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
+      return handleInternalEventSubscriptionsRequest({
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        request,
+      });
+    }
     if (reqPathname === INTERNAL_WEBHOOKS_PREFIX || reqPathname.startsWith(`${INTERNAL_WEBHOOKS_PREFIX}/`)) {
+      const hdrUser = request.headers.get(WEBHOOK_INTERNAL_USER_ID_HEADER)?.trim();
+      const hdrOrigin = request.headers.get(WEBHOOK_INTERNAL_ORIGIN_HEADER)?.trim();
+      if (hdrUser) this.lastKnownAccountId = hdrUser;
+      if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
       return handleInternalWebhookRequest({
         ctx: this.ctx,
         sql: this.ctx.storage.sql,

@@ -1235,6 +1235,70 @@ describe("McpfsAccount runtime trace conformance (vitest-spock + cf dev + Artifa
     );
     expect(afterStruct.totalMatches).toBe(0);
 
+    // 10. Outbound Event Subscriptions + Cursor Replay History end-to-end on real DO SQLite
+    const subCreateRes = await rawFetch("/api/events/subscriptions", {
+      method: "POST",
+      headers: { ...bearerHeaders(ownerToken), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        externalId: "axo:spock-test",
+        callbackUrl: "https://axo.leostera.dev/api/v1/webhooks/mcpfs/test/hook1",
+        secret: "whsec_spock_conformance_test_secret_1234567890",
+        topics: ["upstream", "resources", "servers", "elicitations"],
+        label: "axo-cloud",
+      }),
+    });
+    expect(subCreateRes.status).toBe(201);
+    const createdSub = requireObject(JSON.parse(subCreateRes.text), "createdSub");
+    const subId = requireString(createdSub, "id");
+    expect(createdSub.secret).toBe("whsec_spock_conformance_test_secret_1234567890");
+
+    // Idempotent upsert via externalId preserves id & omits secret when unchanged
+    const subUpsertRes = await rawFetch("/api/events/subscriptions", {
+      method: "POST",
+      headers: { ...bearerHeaders(ownerToken), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        externalId: "axo:spock-test",
+        callbackUrl: "https://axo.leostera.dev/api/v1/webhooks/mcpfs/test/hook2",
+        topics: ["upstream", "servers"],
+      }),
+    });
+    expect(subUpsertRes.status).toBe(200);
+    const upsertedSub = requireObject(JSON.parse(subUpsertRes.text), "upsertedSub");
+    expect(upsertedSub.id).toBe(subId);
+    expect(upsertedSub.secret).toBeUndefined();
+
+    // List omits secrets
+    const subList = await jsonFetch("/api/events/subscriptions", {
+      headers: bearerHeaders(ownerToken),
+    });
+    expect(JSON.stringify(subList)).toContain(subId);
+    expect(JSON.stringify(subList)).not.toContain("whsec_spock_conformance_test_secret");
+
+    // PATCH updates active flag & topics
+    const subPatch = await jsonFetch(`/api/events/subscriptions/${encodeURIComponent(subId)}`, {
+      method: "PATCH",
+      headers: { ...bearerHeaders(ownerToken), "Content-Type": "application/json" },
+      body: JSON.stringify({ active: false, topics: ["servers"] }),
+    });
+    expect(subPatch.active).toBe(false);
+
+    // Durable event history cursor replay returns real recorded server.changed events
+    const history = await jsonFetch("/api/events/history?afterSeq=0&limit=50&topics=servers", {
+      headers: bearerHeaders(ownerToken),
+    });
+    expect(Array.isArray(history.events)).toBe(true);
+    if (Array.isArray(history.events)) {
+      expect(history.events.length).toBeGreaterThan(0);
+    }
+    expect(typeof history.lastSeq).toBe("number");
+
+    // DELETE cleans up subscription
+    const subDel = await jsonFetch(`/api/events/subscriptions/${encodeURIComponent(subId)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(ownerToken),
+    });
+    expect(subDel.deleted).toBe(true);
+
     // Cleanup sessions
     await jsonFetch(`/api/sessions/${encodeURIComponent(scopedDeviceId)}`, {
       method: "DELETE",

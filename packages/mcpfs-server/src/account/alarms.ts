@@ -11,6 +11,7 @@ import {
   computeNextPruneAlarmTime,
 } from "../sync-lock.js";
 import type { SyncRecord } from "../types.js";
+import { queryEarliestEventDeliveryAttempt } from "./event-subscriptions.js";
 import {
   backfillCallLogForExpiredSessions,
   pruneExpiredPendingOAuthRows,
@@ -33,7 +34,8 @@ export type MaintenanceAlarmChannel =
   | "pruneExpiredSessions"
   | "refreshOAuthGrants"
   | "pruneCallLog"
-  | "prunePendingOAuth";
+  | "prunePendingOAuth"
+  | "deliverEventWebhooks";
 
 export async function healFailedMaintenanceAlarms(
   sql: SqlStorage,
@@ -41,13 +43,14 @@ export async function healFailedMaintenanceAlarms(
 ): Promise<void> {
   const failed = readFailedMaintenanceAlarmNames(sql);
   if (failed.length === 0) return;
-  const scopeByName: Record<string, "sessions" | "oauth" | "audit" | "pendingOAuth"> = {
+  const scopeByName: Record<string, "sessions" | "oauth" | "audit" | "pendingOAuth" | "events"> = {
     pruneExpiredSessions: "sessions",
     refreshOAuthGrants: "oauth",
     pruneCallLog: "audit",
     prunePendingOAuth: "pendingOAuth",
+    deliverEventWebhooks: "events",
   };
-  const scopes = new Set<"sessions" | "oauth" | "audit" | "pendingOAuth">();
+  const scopes = new Set<"sessions" | "oauth" | "audit" | "pendingOAuth" | "events">();
   for (const name of failed) {
     const scope = scopeByName[name];
     if (scope) scopes.add(scope);
@@ -98,7 +101,7 @@ export async function reconcileAccountDurability(
 export async function rescheduleAccountAlarms(
   sql: SqlStorage,
   alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
-  scope: "all" | "sessions" | "oauth" | "audit" | "pendingOAuth",
+  scope: "all" | "sessions" | "oauth" | "audit" | "pendingOAuth" | "events",
 ): Promise<void> {
   const now = Date.now();
   if (scope === "all" || scope === "sessions") {
@@ -135,6 +138,14 @@ export async function rescheduleAccountAlarms(
       await alarms.prunePendingOAuth(nextAt);
     } else if (scope === "pendingOAuth") {
       await alarms.prunePendingOAuth.cancel();
+    }
+  }
+  if (scope === "all" || scope === "events") {
+    const nextDeliveryAt = queryEarliestEventDeliveryAttempt(sql);
+    if (nextDeliveryAt !== null) {
+      await alarms.deliverEventWebhooks(Math.max(nextDeliveryAt, now + 500));
+    } else if (scope === "events") {
+      await alarms.deliverEventWebhooks.cancel();
     }
   }
 }
