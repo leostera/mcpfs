@@ -1299,6 +1299,67 @@ describe("McpfsAccount runtime trace conformance (vitest-spock + cf dev + Artifa
     });
     expect(subDel.deleted).toBe(true);
 
+    // 10b. SEP-3415 io.modelcontextprotocol/events over POST /mcp on real DO SQLite
+    const discoverRes = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "server/discover",
+      params: {},
+    });
+    const discoverCaps = requireObject(
+      requireObject(discoverRes.result, "discover.result").capabilities,
+      "discover.capabilities",
+    );
+    const discoverExts = requireObject(discoverCaps.extensions, "discover.extensions");
+    expect(discoverExts["io.modelcontextprotocol/events"]).toEqual({ listChanged: false });
+
+    const eventsListRes = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 13,
+      method: "events/list",
+      params: {},
+    });
+    const eventsListResult = requireObject(eventsListRes.result, "eventsList.result");
+    expect(eventsListResult.resultType).toBe("complete");
+    expect(Array.isArray(eventsListResult.events)).toBe(true);
+    if (Array.isArray(eventsListResult.events)) {
+      expect(eventsListResult.events.length).toBeGreaterThanOrEqual(5);
+    }
+
+    const eventsPollRes = await callMcp(ownerToken, {
+      jsonrpc: "2.0",
+      id: 14,
+      method: "events/poll",
+      params: { name: "server.changed", cursor: "seq:0", maxEvents: 20 },
+    });
+    const eventsPollResult = requireObject(eventsPollRes.result, "eventsPoll.result");
+    expect(eventsPollResult.resultType).toBe("complete");
+    expect(typeof eventsPollResult.cursor).toBe("string");
+    expect(Array.isArray(eventsPollResult.events)).toBe(true);
+    if (Array.isArray(eventsPollResult.events)) {
+      expect(eventsPollResult.events.length).toBeGreaterThan(0);
+    }
+
+    // Mcp-Name header mismatch returns HTTP 400 + SEP-3415 HeaderMismatch (-32020)
+    const headerMismatchRes = await rawFetch("/mcp", {
+      method: "POST",
+      headers: {
+        ...bearerHeaders(ownerToken),
+        "Content-Type": "application/json",
+        "Mcp-Name": "wrong.event",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 15,
+        method: "events/poll",
+        params: { name: "server.changed", cursor: null },
+      }),
+    });
+    expect(headerMismatchRes.status).toBe(400);
+    expect(JSON.parse(headerMismatchRes.text)).toMatchObject({
+      error: { code: -32020 },
+    });
+
     // Cleanup sessions
     await jsonFetch(`/api/sessions/${encodeURIComponent(scopedDeviceId)}`, {
       method: "DELETE",

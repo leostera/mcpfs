@@ -12,6 +12,7 @@ import {
 } from "../sync-lock.js";
 import type { SyncRecord } from "../types.js";
 import { queryEarliestEventDeliveryAttempt } from "./event-subscriptions.js";
+import { queryEarliestSep3415AlarmMs } from "./sep3415-events.js";
 import {
   backfillCallLogForExpiredSessions,
   pruneExpiredPendingOAuthRows,
@@ -141,7 +142,11 @@ export async function rescheduleAccountAlarms(
     }
   }
   if (scope === "all" || scope === "events") {
-    const nextDeliveryAt = queryEarliestEventDeliveryAttempt(sql);
+    const candidates = [
+      queryEarliestEventDeliveryAttempt(sql),
+      queryEarliestSep3415AlarmMs(sql),
+    ].filter((v): v is number => v !== null);
+    const nextDeliveryAt = candidates.length > 0 ? Math.min(...candidates) : null;
     if (nextDeliveryAt !== null) {
       await alarms.deliverEventWebhooks(Math.max(nextDeliveryAt, now + 500));
     } else if (scope === "events") {

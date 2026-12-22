@@ -6,6 +6,18 @@ import {
 } from "../codemode-runner.js";
 import { McpRpcError } from "../mcp-client.js";
 import {
+  EVENTS_EXTENSION_ID,
+  INTERNAL_MCP_EVENTS_PATH,
+  MCP_EVENTS_ALLOWED_SERVERS_HEADER,
+  MCP_EVENTS_ALLOWED_SKILLS_HEADER,
+  MCP_EVENTS_ALLOWED_WORKSPACES_HEADER,
+  MCP_EVENTS_ORIGIN_HEADER,
+  MCP_EVENTS_PRINCIPAL_HEADER,
+  MCP_EVENTS_USER_ID_HEADER,
+  SEP3415_ERR_HEADER_MISMATCH,
+  SEP3415_EVENT_TYPES,
+} from "./sep3415-events.js";
+import {
   handleResourcesDelete,
   handleResourcesStat,
   handleResourcesWrite,
@@ -104,6 +116,7 @@ export interface McpSelfAccountStub {
       readonly requestMeta?: SessionRequestMeta;
     },
   ): Promise<McpDoResult<McpToolCallResult>>;
+  fetch?(request: Request): Promise<Response>;
 }
 
 export interface McpSelfAuthContext {
@@ -135,6 +148,9 @@ const SERVER_CAPABILITIES = {
     },
     [RESOURCE_OPS_EXTENSION_ID]: {
       directoryRead: true,
+    },
+    [EVENTS_EXTENSION_ID]: {
+      listChanged: false,
     },
   },
 };
@@ -373,7 +389,92 @@ export async function handleSelfMcpRequest(
     return resourceOrSkillResponse;
   }
 
+  const eventsResponse = await dispatchSep3415EventsMethod(id, rpc.method, rpc.params, request, url, auth);
+  if (eventsResponse !== null) {
+    return eventsResponse;
+  }
+
   return jsonRpcError(id, -32601, `Unsupported MCP method: ${rpc.method}`);
+}
+
+const SEP3415_NAMED_METHODS = new Set([
+  "events/poll",
+  "events/subscribe",
+  "events/unsubscribe",
+]);
+
+async function dispatchSep3415EventsMethod(
+  id: string | number | null,
+  method: string,
+  params: Record<string, unknown>,
+  request: Request,
+  url: URL,
+  auth: McpSelfAuthContext,
+): Promise<Response | null> {
+  if (method !== "events/list" && !SEP3415_NAMED_METHODS.has(method)) {
+    return null;
+  }
+  if (SEP3415_NAMED_METHODS.has(method)) {
+    const mcpNameHeader = request.headers.get("mcp-name");
+    if (mcpNameHeader !== null) {
+      const expectedName = typeof params.name === "string" ? params.name : "";
+      if (mcpNameHeader.trim() !== expectedName) {
+        return jsonRpcError(
+          id,
+          SEP3415_ERR_HEADER_MISMATCH,
+          `Mcp-Name header "${mcpNameHeader}" does not match params.name "${expectedName}"`,
+          400,
+        );
+      }
+    }
+  }
+  if (method === "events/list" && typeof auth.stub.fetch !== "function") {
+    return jsonRpcResult(id, {
+      resultType: "complete",
+      events: SEP3415_EVENT_TYPES,
+    });
+  }
+  if (typeof auth.stub.fetch !== "function") {
+    return jsonRpcError(id, MCP_INTERNAL_ERROR_CODE, "MCP Events are not available on this AccountStub");
+  }
+
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    [MCP_EVENTS_PRINCIPAL_HEADER]: auth.userId,
+    [MCP_EVENTS_USER_ID_HEADER]: auth.userId,
+    [MCP_EVENTS_ORIGIN_HEADER]: url.origin,
+  });
+  if (auth.allowedServers !== undefined) {
+    headers.set(MCP_EVENTS_ALLOWED_SERVERS_HEADER, JSON.stringify(auth.allowedServers));
+  }
+  if (auth.allowedSkills !== undefined) {
+    headers.set(MCP_EVENTS_ALLOWED_SKILLS_HEADER, JSON.stringify(auth.allowedSkills));
+  }
+  if (auth.allowedWorkspaces !== undefined) {
+    headers.set(MCP_EVENTS_ALLOWED_WORKSPACES_HEADER, JSON.stringify(auth.allowedWorkspaces));
+  }
+
+  const res = await auth.stub.fetch(
+    new Request(`${url.origin}${INTERNAL_MCP_EVENTS_PATH}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ method, params }),
+    }),
+  );
+  let payload: unknown;
+  try {
+    payload = await res.json();
+  } catch {
+    return jsonRpcError(id, MCP_INTERNAL_ERROR_CODE, "Invalid response from events backend");
+  }
+  if (isRecord(payload) && payload.ok === true) {
+    return jsonRpcResult(id, payload.result);
+  }
+  const code = isRecord(payload) && typeof payload.code === "number" ? payload.code : MCP_INTERNAL_ERROR_CODE;
+  const message =
+    isRecord(payload) && typeof payload.message === "string" ? payload.message : "Events request failed";
+  const data = isRecord(payload) ? payload.data : undefined;
+  return jsonRpcError(id, code, message, 200, data);
 }
 
 async function dispatchResourceOrSkillMethod(

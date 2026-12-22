@@ -41,8 +41,19 @@ import {
   ensureEventSubscriptionsSchema,
   handleInternalEventSubscriptionsRequest,
   processDueEventDeliveries,
+  queryEarliestEventDeliveryAttempt,
   recordAndFanoutAccountEvent,
 } from "./account/event-subscriptions.js";
+import {
+  INTERNAL_MCP_EVENTS_PATH,
+  MCP_EVENTS_ORIGIN_HEADER,
+  MCP_EVENTS_USER_ID_HEADER,
+  ensureSep3415EventsSchema,
+  fanoutSep3415Event,
+  handleInternalSep3415Request,
+  processDueSep3415Deliveries,
+  queryEarliestSep3415AlarmMs,
+} from "./account/sep3415-events.js";
 import {
   handleInternalWebhookRequest,
   INTERNAL_WEBHOOKS_PREFIX,
@@ -590,14 +601,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             env: this.env,
             accountId,
             origin,
-            scheduleNextAlarm: async (nextAtMs) => {
-              if (nextAtMs !== null) {
-                await this.runtime.alarms.deliverEventWebhooks(Math.max(nextAtMs, Date.now() + 500));
-              } else {
-                await this.runtime.alarms.deliverEventWebhooks.cancel();
-              }
-            },
           });
+          await processDueSep3415Deliveries({
+            sql: this.ctx.storage.sql,
+            env: this.env,
+            origin,
+          });
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");
         },
       },
     });
@@ -624,24 +634,41 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       );
     }
 
+    const scheduleCombinedEventsAlarm = async (): Promise<void> => {
+      const candidates = [
+        queryEarliestEventDeliveryAttempt(this.ctx.storage.sql),
+        queryEarliestSep3415AlarmMs(this.ctx.storage.sql),
+      ].filter((v): v is number => v !== null);
+      const nextAtMs = candidates.length > 0 ? Math.min(...candidates) : null;
+      if (nextAtMs !== null) {
+        await this.runtime.alarms.deliverEventWebhooks(Math.max(nextAtMs, Date.now() + 500));
+      } else {
+        await this.runtime.alarms.deliverEventWebhooks.cancel();
+      }
+    };
+
     registerAccountEventSink(this.ctx, (event) => {
       const meta = readAccountMetaRow(this.ctx.storage.sql);
       const accountId = meta?.user_id || this.lastKnownAccountId || "account";
       const origin = meta?.self_origin || this.lastKnownOrigin || "https://mcpfs.xyz";
-      recordAndFanoutAccountEvent({
+      const recorded = recordAndFanoutAccountEvent({
         sql: this.ctx.storage.sql,
         env: this.env,
         accountId,
         origin,
         event,
         waitUntil: (promise) => this.ctx.waitUntil(promise),
-        scheduleNextAlarm: async (nextAtMs) => {
-          if (nextAtMs !== null) {
-            await this.runtime.alarms.deliverEventWebhooks(Math.max(nextAtMs, Date.now() + 500));
-          } else {
-            await this.runtime.alarms.deliverEventWebhooks.cancel();
-          }
-        },
+        scheduleNextAlarm: () => scheduleCombinedEventsAlarm(),
+      });
+      fanoutSep3415Event({
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        eventSeq: recorded.seq,
+        eventId: recorded.id,
+        event,
+        origin,
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+        scheduleNextAlarm: () => scheduleCombinedEventsAlarm(),
       });
     });
 
@@ -649,6 +676,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       ensureAccountSchema(this.ctx.storage.sql);
       ensureAccountOwnerSchema(this.ctx.storage.sql);
       ensureEventSubscriptionsSchema(this.ctx.storage.sql);
+      ensureSep3415EventsSchema(this.ctx.storage.sql);
       await reconcileAccountDurability(this.ctx.storage, this.runtime.alarms, this.runtime.ops);
     });
   }
@@ -663,6 +691,21 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         ctx: this.ctx,
         sql: this.ctx.storage.sql,
         request,
+      });
+    }
+    if (reqPathname === INTERNAL_MCP_EVENTS_PATH) {
+      const hdrUser = request.headers.get(MCP_EVENTS_USER_ID_HEADER)?.trim();
+      const hdrOrigin = request.headers.get(MCP_EVENTS_ORIGIN_HEADER)?.trim();
+      if (hdrUser) this.lastKnownAccountId = hdrUser;
+      if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
+      return handleInternalSep3415Request({
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        request,
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+        scheduleNextAlarm: async () => {
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");
+        },
       });
     }
     if (
