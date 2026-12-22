@@ -416,7 +416,7 @@ describe("MCP Resources (resources/*) & Final SEP-2640 Skills Extension (io.mode
           },
         },
       },
-      serverInfo: { name: "mcpfs", version: "0.15.0" },
+      serverInfo: { name: "mcpfs", version: "0.16.0" },
     });
 
     const discover = await callMcpJson(
