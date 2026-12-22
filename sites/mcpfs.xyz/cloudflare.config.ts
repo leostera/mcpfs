@@ -9,7 +9,7 @@ export default defineConfig(({ mode }) => {
       name: "mcpfs",
       entrypoint,
       compatibilityDate: "2026-12-08",
-      compatibilityFlags: ["nodejs_compat"],
+      compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
       observability: { enabled: true },
       workersDev: false,
       previewUrls: false,

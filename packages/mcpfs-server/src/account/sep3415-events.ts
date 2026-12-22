@@ -1357,7 +1357,14 @@ async function tryVerifyViaWellKnown(params: {
       signal: AbortSignal.timeout(WELL_KNOWN_TIMEOUT_MS),
       headers: { Accept: "application/json" },
     });
-  } catch {
+  } catch (err) {
+    console.warn(
+      "[sep3415] well-known fetch failed",
+      JSON.stringify({
+        origin: params.parsedUrl.origin,
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      }),
+    );
     return false;
   }
   if (res.status < 200 || res.status >= 300) {
@@ -1407,6 +1414,13 @@ async function verifyViaChallengePost(params: {
       body: rawBody,
     });
   } catch (err) {
+    console.warn(
+      "[sep3415] challenge fetch failed",
+      JSON.stringify({
+        origin: new URL(params.callbackUrl).origin,
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      }),
+    );
     throw new Sep3415EventsError(
       SEP3415_ERR_CALLBACK_ENDPOINT,
       "Callback endpoint verification request failed",
