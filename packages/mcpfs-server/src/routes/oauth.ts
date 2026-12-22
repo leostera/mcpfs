@@ -26,7 +26,11 @@ import {
 import { extractSessionRequestMeta } from "../account/web-auth.js";
 import { isLoopbackHost } from "../auth.js";
 import { extractTenantSubdomain, isPublicDomainHost, resolvePublicDomain } from "../email-auth.js";
-import { readCookieValue } from "../mcp-oauth.js";
+import {
+  buildOAuthClientMetadataDocument,
+  OAUTH_CLIENT_METADATA_PATH,
+  readCookieValue,
+} from "../mcp-oauth.js";
 import { resolveMasterKeyMaterial } from "../secrets.js";
 import { HttpError } from "../types.js";
 import {
@@ -85,6 +89,25 @@ export function createOAuthRoutes(): Hono<McpfsAppEnv> {
   app.get("/.well-known/oauth-authorization-server", (c) => serveAuthServer(c));
   app.get("/.well-known/oauth-authorization-server/mcp", (c) => serveAuthServer(c));
   app.get("/.well-known/openid-configuration", (c) => serveAuthServer(c));
+
+  app.on(["GET", "HEAD"], OAUTH_CLIENT_METADATA_PATH, (c) => {
+    const url = c.get("reqUrl");
+    return servePublicCachedResponse({
+      request: c.req.raw,
+      cacheKeyUrl: `${url.origin}${OAUTH_CLIENT_METADATA_PATH}`,
+      cacheControl: WELL_KNOWN_CACHE_CONTROL,
+      etagPrefix: "oauth-cimd",
+      options: c.get("runtimeOptions"),
+      extraHeaders: {
+        ...buildMcpCorsHeaders(),
+        "X-Content-Type-Options": "nosniff",
+      },
+      build: () => ({
+        body: JSON.stringify(buildOAuthClientMetadataDocument(url.origin)),
+        contentType: "application/json; charset=utf-8",
+      }),
+    });
+  });
 
   const lookupOAuthClient = async (
     clientId: string,

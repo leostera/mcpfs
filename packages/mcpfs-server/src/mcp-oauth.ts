@@ -1,3 +1,4 @@
+import { isLoopbackHost } from "./auth.js";
 import { timingSafeEqualHex } from "./email-auth.js";
 import type { FetchLike } from "./mcp-client.js";
 import {
@@ -13,6 +14,7 @@ export const OAUTH_FLOW_COOKIE_NAME = "mcpfs_oauth_flow";
 export const OAUTH_FLOW_TOKEN_PREFIX = "mcpfs_flow_";
 export const OAUTH_FLOW_TTL_MS = 10 * 60 * 1000;
 export const OAUTH_HTTP_TIMEOUT_MS = 15_000;
+export const OAUTH_CLIENT_METADATA_PATH = "/oauth/client.json";
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const encoder = new TextEncoder();
@@ -24,7 +26,18 @@ export interface OAuthDiscovery {
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
   readonly registrationEndpoint: string | null;
+  readonly clientIdMetadataDocumentSupported?: boolean;
   readonly scopes: readonly string[];
+}
+
+export interface OAuthClientMetadataDocument {
+  readonly client_id: string;
+  readonly client_name: string;
+  readonly client_uri: string;
+  readonly redirect_uris: readonly string[];
+  readonly grant_types: readonly ["authorization_code", "refresh_token"];
+  readonly response_types: readonly ["code"];
+  readonly token_endpoint_auth_method: "none";
 }
 
 export interface OAuthClient {
@@ -204,6 +217,41 @@ export function buildOAuthStartUrl(origin: string, flowToken: string): string {
 }
 
 /**
+ * Return the HTTPS URL of this origin's OAuth Client ID Metadata Document (CIMD)
+ * per draft-ietf-oauth-client-id-metadata-document and MCP 2025-11-25, or `null`
+ * when the origin is not a publicly addressable HTTPS origin (e.g. local http/loopback).
+ */
+export function buildOAuthClientMetadataUrl(origin: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || isLoopbackHost(parsed.hostname)) {
+    return null;
+  }
+  return `${parsed.origin}${OAUTH_CLIENT_METADATA_PATH}`;
+}
+
+/**
+ * Build the public OAuth Client ID Metadata Document JSON payload served at
+ * `GET /oauth/client.json` for a given origin.
+ */
+export function buildOAuthClientMetadataDocument(origin: string): OAuthClientMetadataDocument {
+  const normalizedOrigin = new URL(origin).origin;
+  return {
+    client_id: `${normalizedOrigin}${OAUTH_CLIENT_METADATA_PATH}`,
+    client_name: "mcpfs",
+    client_uri: normalizedOrigin,
+    redirect_uris: [buildOAuthCallbackUrl(normalizedOrigin)],
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  };
+}
+
+/**
  * Discover OAuth 2.1 metadata for a remote MCP server:
  * 1. RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
  * 2. RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
@@ -226,6 +274,7 @@ export async function discoverOAuthMetadata(
     typeof asMeta.registration_endpoint === "string"
       ? validateHttpUrl(asMeta.registration_endpoint, "registration_endpoint")
       : null;
+  const clientIdMetadataDocumentSupported = asMeta.client_id_metadata_document_supported === true;
 
   if (
     Array.isArray(asMeta.code_challenge_methods_supported) &&
@@ -240,8 +289,32 @@ export async function discoverOAuthMetadata(
     authorizationEndpoint: authEndpoint,
     tokenEndpoint,
     registrationEndpoint: regEndpoint,
+    clientIdMetadataDocumentSupported,
     scopes: resourceMeta.scopes,
   };
+}
+
+/**
+ * Resolve an OAuth client for an upstream MCP server following MCP 2025-11-25 precedence:
+ * 1. Client ID Metadata Document (CIMD) when advertised by the AS and `selfOrigin` is HTTPS non-loopback.
+ * 2. RFC 7591 Dynamic Client Registration when `registrationEndpoint` is advertised.
+ * 3. `null` so callers can transition cleanly to `needs_client`.
+ */
+export async function resolveOAuthClientForDiscovery(
+  discovery: OAuthDiscovery,
+  selfOrigin: string,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<OAuthClient | null> {
+  if (discovery.clientIdMetadataDocumentSupported === true) {
+    const metadataUrl = buildOAuthClientMetadataUrl(selfOrigin);
+    if (metadataUrl) {
+      return { clientId: metadataUrl, clientSecret: null };
+    }
+  }
+  if (discovery.registrationEndpoint) {
+    return registerOAuthClient(discovery, buildOAuthCallbackUrl(selfOrigin), fetchImpl);
+  }
+  return null;
 }
 
 /**
@@ -397,6 +470,7 @@ export function parseStoredDiscovery(rawJson: string | null): OAuthDiscovery | n
       tokenEndpoint: parsed.tokenEndpoint,
       registrationEndpoint:
         typeof parsed.registrationEndpoint === "string" ? parsed.registrationEndpoint : null,
+      clientIdMetadataDocumentSupported: parsed.clientIdMetadataDocumentSupported === true,
       scopes,
     };
   } catch {

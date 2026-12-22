@@ -3,6 +3,8 @@ import { executeSingleOAuthRefresh } from "../../src/account/oauth-flow";
 import type { FetchLike } from "../../src/mcp-client";
 import {
   buildOAuthAuthorizationUrl,
+  buildOAuthClientMetadataDocument,
+  buildOAuthClientMetadataUrl,
   computePkceChallenge,
   discoverOAuthMetadata,
   exchangeOAuthCode,
@@ -11,10 +13,12 @@ import {
   generatePkceVerifier,
   OAuthGrantRefusedError,
   parseOAuthFlowToken,
+  parseStoredDiscovery,
   readCookieValue,
   refreshOAuthToken,
   registerOAuthClient,
   renderOAuthResultHtml,
+  resolveOAuthClientForDiscovery,
   sealFlowState,
   unsealFlowState,
   verifyFlowCookieMatchesState,
@@ -57,6 +61,7 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
       authorizationEndpoint: "https://auth.example/authorize",
       tokenEndpoint: "https://auth.example/token",
       registrationEndpoint: "https://auth.example/register",
+      clientIdMetadataDocumentSupported: false,
       scopes: ["tools:read", "tools:call"],
     });
 
@@ -349,5 +354,119 @@ describe("MCP OAuth 2.1 discovery, DCR, sealed flow state, and refresh", () => {
     });
     expect(untrustedHtml).not.toContain("evil.example");
     expect(untrustedHtml).toContain("<span>CU</span>");
+  });
+
+  it("discovers and resolves OAuth Client ID Metadata Documents (CIMD) for servers without DCR (e.g. Wise)", async () => {
+    const fetchMock: FetchLike = async (input) => {
+      const url = String(input);
+      if (url === "https://mcp.wise.com/.well-known/oauth-protected-resource") {
+        return Response.json({
+          resource: "https://mcp.wise.com",
+          authorization_servers: ["https://mcp.wise.com"],
+          bearer_methods_supported: ["header"],
+        });
+      }
+      if (url === "https://mcp.wise.com/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: "https://mcp.wise.com",
+          authorization_endpoint: "https://wise.com/v2/oauth/authorize?utm_source=mcp&utm_medium=agent",
+          token_endpoint: "https://api.wise.com/oauth/token",
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+          client_id_metadata_document_supported: true,
+          authorization_response_iss_parameter_supported: true,
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const discovery = await discoverOAuthMetadata(
+      "https://mcp.wise.com/mcp",
+      'Bearer resource_metadata="https://mcp.wise.com/.well-known/oauth-protected-resource"',
+      fetchMock,
+    );
+    expect(discovery).toEqual({
+      resource: "https://mcp.wise.com",
+      issuer: "https://mcp.wise.com",
+      authorizationEndpoint: "https://wise.com/v2/oauth/authorize?utm_source=mcp&utm_medium=agent",
+      tokenEndpoint: "https://api.wise.com/oauth/token",
+      registrationEndpoint: null,
+      clientIdMetadataDocumentSupported: true,
+      scopes: [],
+    });
+
+    // Stored discovery round-trips clientIdMetadataDocumentSupported (and defaults legacy JSON to false)
+    expect(parseStoredDiscovery(JSON.stringify(discovery))?.clientIdMetadataDocumentSupported).toBe(true);
+    const legacy = { ...discovery };
+    delete legacy.clientIdMetadataDocumentSupported;
+    expect(parseStoredDiscovery(JSON.stringify(legacy))?.clientIdMetadataDocumentSupported).toBe(false);
+
+    // CIMD URL & document generation
+    expect(buildOAuthClientMetadataUrl("https://alice.mcpfs.xyz")).toBe(
+      "https://alice.mcpfs.xyz/oauth/client.json",
+    );
+    expect(buildOAuthClientMetadataUrl("http://127.0.0.1:8787")).toBeNull();
+    expect(buildOAuthClientMetadataUrl("https://localhost:8787")).toBeNull();
+    expect(buildOAuthClientMetadataDocument("https://alice.mcpfs.xyz")).toEqual({
+      client_id: "https://alice.mcpfs.xyz/oauth/client.json",
+      client_name: "mcpfs",
+      client_uri: "https://alice.mcpfs.xyz",
+      redirect_uris: ["https://alice.mcpfs.xyz/auth/mcp/callback"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+
+    // Precedence: CIMD is preferred over DCR on public HTTPS origins without hitting DCR endpoint
+    const dcrSpy = vi.fn(async () =>
+      Response.json({ client_id: "dcr-fallback" }, { status: 201 }),
+    );
+    const cimdClient = await resolveOAuthClientForDiscovery(
+      { ...discovery, registrationEndpoint: "https://mcp.wise.com/register" },
+      "https://alice.mcpfs.xyz",
+      dcrSpy,
+    );
+    expect(cimdClient).toEqual({
+      clientId: "https://alice.mcpfs.xyz/oauth/client.json",
+      clientSecret: null,
+    });
+    expect(dcrSpy).not.toHaveBeenCalled();
+
+    // Local loopback HTTP origin cannot use CIMD; falls back to DCR when available, else null
+    const dcrFallback = await resolveOAuthClientForDiscovery(
+      { ...discovery, registrationEndpoint: "https://mcp.wise.com/register" },
+      "http://127.0.0.1:8787",
+      dcrSpy,
+    );
+    expect(dcrFallback).toEqual({ clientId: "dcr-fallback", clientSecret: null });
+    expect(dcrSpy).toHaveBeenCalledTimes(1);
+
+    const noClientOnLoopback = await resolveOAuthClientForDiscovery(
+      discovery,
+      "http://127.0.0.1:8787",
+      dcrSpy,
+    );
+    expect(noClientOnLoopback).toBeNull();
+
+    if (!cimdClient) {
+      throw new Error("Expected CIMD client to resolve");
+    }
+    // Authorization URL preserves existing query params on Wise's authorization_endpoint
+    const authUrl = buildOAuthAuthorizationUrl({
+      discovery,
+      client: cimdClient,
+      callbackUrl: "https://alice.mcpfs.xyz/auth/mcp/callback",
+      codeChallenge: "test-challenge",
+      state: "test-state",
+    });
+    const parsedAuth = new URL(authUrl);
+    expect(parsedAuth.origin + parsedAuth.pathname).toBe("https://wise.com/v2/oauth/authorize");
+    expect(parsedAuth.searchParams.get("utm_source")).toBe("mcp");
+    expect(parsedAuth.searchParams.get("utm_medium")).toBe("agent");
+    expect(parsedAuth.searchParams.get("client_id")).toBe("https://alice.mcpfs.xyz/oauth/client.json");
+    expect(parsedAuth.searchParams.get("redirect_uri")).toBe("https://alice.mcpfs.xyz/auth/mcp/callback");
+    expect(parsedAuth.searchParams.get("resource")).toBe("https://mcp.wise.com");
   });
 });

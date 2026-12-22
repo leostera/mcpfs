@@ -136,6 +136,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/.well-known/oauth-authorization-server": ["GET", "OPTIONS"],
   "/.well-known/oauth-authorization-server/mcp": ["GET", "OPTIONS"],
   "/.well-known/openid-configuration": ["GET", "OPTIONS"],
+  "/oauth/client.json": ["GET", "HEAD", "OPTIONS"],
   "/oauth/register": ["POST", "OPTIONS"],
   "/oauth/authorize": ["GET", "POST", "OPTIONS"],
   "/oauth/token": ["POST", "OPTIONS"],
@@ -325,7 +326,11 @@ async function serveSpaIndex(
   );
 }
 
-const PUBLIC_API_CACHEABLE_PATHS = new Set(["/api/catalog", "/api/connectors/templates"]);
+const PUBLIC_API_CACHEABLE_PATHS = new Set([
+  "/api/catalog",
+  "/api/connectors/templates",
+  "/oauth/client.json",
+]);
 
 function isPrivateNoStorePath(pathname: string): boolean {
   if (PUBLIC_API_CACHEABLE_PATHS.has(pathname)) return false;

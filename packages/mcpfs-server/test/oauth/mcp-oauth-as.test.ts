@@ -332,4 +332,44 @@ describe("MCP OAuth 2.1 Protected Resource & Authorization Server", () => {
     expect(denyLoc.searchParams.get("error")).toBe("access_denied");
     expect(denyLoc.searchParams.get("state")).toBe("st-1");
   });
+
+  it("serves public OAuth Client ID Metadata Document at GET/HEAD/OPTIONS /oauth/client.json", async () => {
+    const stub = makeAccountStub({});
+
+    const getRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/oauth/client.json"),
+      {},
+      () => stub,
+    );
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("Content-Type")).toContain("application/json");
+    expect(getRes.headers.get("Cache-Control")).toContain("public");
+    expect(getRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(getRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(await getRes.json()).toEqual({
+      client_id: "https://alice.mcpfs.xyz/oauth/client.json",
+      client_name: "mcpfs",
+      client_uri: "https://alice.mcpfs.xyz",
+      redirect_uris: ["https://alice.mcpfs.xyz/auth/mcp/callback"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+
+    const headRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/oauth/client.json", { method: "HEAD" }),
+      {},
+      () => stub,
+    );
+    expect(headRes.status).toBe(200);
+    expect(await headRes.text()).toBe("");
+
+    const optRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/oauth/client.json", { method: "OPTIONS" }),
+      {},
+      () => stub,
+    );
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  });
 });

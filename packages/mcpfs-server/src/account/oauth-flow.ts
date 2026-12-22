@@ -12,7 +12,6 @@ import {
   type StoredConnectorConfig,
 } from "../connectors/types.js";
 import {
-  buildOAuthCallbackUrl,
   buildOAuthStartUrl,
   discoverOAuthMetadata,
   generateOAuthFlowToken,
@@ -21,7 +20,7 @@ import {
   OAuthGrantRefusedError,
   parseStoredDiscovery,
   refreshOAuthToken,
-  registerOAuthClient,
+  resolveOAuthClientForDiscovery,
   type OAuthClient,
   type OAuthDiscovery,
   type OAuthGrant,
@@ -408,21 +407,19 @@ export async function stagePendingOAuthServer(params: {
   const masterKey = resolveMasterKeyForEnv(params.env, params.selfOrigin);
 
   let clientEnc: string | null = null;
-  if (discovery.registrationEndpoint) {
-    const registered = await registerOAuthClient(
-      discovery,
-      buildOAuthCallbackUrl(params.selfOrigin),
-      oauthFetch,
-    );
-    if (registered) {
-      clientEnc = await encryptJsonEnvelope({
-        payload: registered,
-        purpose: "oauth-client",
-        accountId: params.userId,
-        serverName: params.serverName,
-        masterKeyMaterial: masterKey,
-      });
-    }
+  const resolvedClient = await resolveOAuthClientForDiscovery(
+    discovery,
+    params.selfOrigin,
+    oauthFetch,
+  );
+  if (resolvedClient) {
+    clientEnc = await encryptJsonEnvelope({
+      payload: resolvedClient,
+      purpose: "oauth-client",
+      accountId: params.userId,
+      serverName: params.serverName,
+      masterKeyMaterial: masterKey,
+    });
   }
 
   const now = Date.now();
@@ -508,15 +505,27 @@ export async function prepareOAuthForServerRow(
 
   const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(env));
   let discovery = isConnector ? null : parseStoredDiscovery(row.oauth_discovery_json);
-  if (!isConnector && !discovery) {
-    discovery = await discoverOAuthMetadata(row.url, wwwAuthenticate, oauthFetch);
-    sql.exec(
-      "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
-      JSON.stringify(discovery),
-      new Date().toISOString(),
-      serverName,
-      guardGen,
-    );
+  const needsDiscoveryRefresh =
+    !isConnector &&
+    (!discovery ||
+      (!row.oauth_client_enc &&
+        !discovery.clientIdMetadataDocumentSupported &&
+        !discovery.registrationEndpoint));
+  if (needsDiscoveryRefresh) {
+    try {
+      discovery = await discoverOAuthMetadata(row.url, wwwAuthenticate, oauthFetch);
+      sql.exec(
+        "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        JSON.stringify(discovery),
+        new Date().toISOString(),
+        serverName,
+        guardGen,
+      );
+    } catch (err) {
+      if (!discovery) {
+        throw err;
+      }
+    }
   }
 
   let clientEnc = row.oauth_client_enc;
@@ -540,15 +549,15 @@ export async function prepareOAuthForServerRow(
         guardGen,
       );
     }
-  } else if (!isConnector && !clientEnc && discovery?.registrationEndpoint) {
-    const registered = await registerOAuthClient(
+  } else if (!isConnector && !clientEnc && discovery) {
+    const resolvedClient = await resolveOAuthClientForDiscovery(
       discovery,
-      buildOAuthCallbackUrl(selfOrigin),
+      selfOrigin,
       oauthFetch,
     );
-    if (registered) {
+    if (resolvedClient) {
       clientEnc = await encryptJsonEnvelope({
-        payload: registered,
+        payload: resolvedClient,
         purpose: "oauth-client",
         accountId: userId,
         serverName,
@@ -574,7 +583,7 @@ export async function prepareOAuthForServerRow(
        WHERE name = ? AND oauth_generation = ?`,
       isConnector
         ? "Connector requires an OAuth client ID before signing in"
-        : "Server does not support Dynamic Client Registration; register an OAuth client ID",
+        : "Server does not support OAuth Client ID Metadata Documents or Dynamic Client Registration; register an OAuth client ID",
       new Date().toISOString(),
       serverName,
       guardGen,
