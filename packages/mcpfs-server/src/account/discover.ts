@@ -94,7 +94,9 @@ export async function discoverOneServer(
   }
   const client = createUpstreamClient(srv, selfOrigin, authEnv);
   const tools = await client.listTools();
-  if (!client.hasResourcesCapability()) {
+  const hasResources = client.hasResourcesCapability();
+  const hasEvents = client.hasEventsCapability();
+  if (!hasResources && !hasEvents) {
     return {
       name: srv.name,
       url: srv.url,
@@ -107,17 +109,23 @@ export async function discoverOneServer(
     }
     return fallback;
   };
-  const [resources, resourceTemplates] = await Promise.all([
-    client.listResources().catch((err) => ignoreNonAuthError(err, [])),
-    client.listResourceTemplates().catch((err) => ignoreNonAuthError(err, [])),
+  const [resources, resourceTemplates, events] = await Promise.all([
+    hasResources
+      ? client.listResources().catch((err) => ignoreNonAuthError(err, []))
+      : Promise.resolve(undefined),
+    hasResources
+      ? client.listResourceTemplates().catch((err) => ignoreNonAuthError(err, []))
+      : Promise.resolve(undefined),
+    hasEvents
+      ? client.listEvents().catch((err) => ignoreNonAuthError(err, []))
+      : Promise.resolve(undefined),
   ]);
   return {
     name: srv.name,
     url: srv.url,
     tools,
-    hasResources: true,
-    resources,
-    resourceTemplates,
+    ...(hasResources ? { hasResources: true, resources, resourceTemplates } : {}),
+    ...(hasEvents ? { hasEvents: true, events } : {}),
   };
 }
 

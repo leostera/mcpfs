@@ -13,6 +13,7 @@ import {
 import type { SyncRecord } from "../types.js";
 import { queryEarliestEventDeliveryAttempt } from "./event-subscriptions.js";
 import { queryEarliestSep3415AlarmMs } from "./sep3415-events.js";
+import { queryEarliestUpstreamSep3415RefreshMs } from "./sep3415-upstream.js";
 import {
   backfillCallLogForExpiredSessions,
   pruneExpiredPendingOAuthRows,
@@ -145,6 +146,7 @@ export async function rescheduleAccountAlarms(
     const candidates = [
       queryEarliestEventDeliveryAttempt(sql),
       queryEarliestSep3415AlarmMs(sql),
+      queryEarliestUpstreamSep3415RefreshMs(sql),
     ].filter((v): v is number => v !== null);
     const nextDeliveryAt = candidates.length > 0 ? Math.min(...candidates) : null;
     if (nextDeliveryAt !== null) {

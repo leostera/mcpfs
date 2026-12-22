@@ -6,6 +6,7 @@ import {
   type McpResourceTemplate,
   type McpTool,
   type McpToolCallResult,
+  type McpUpstreamEventDefinition,
 } from "./types.js";
 
 interface JsonRpcError {
@@ -44,6 +45,27 @@ export interface McpElicitationRequestEvent {
 export type McpUpstreamNotification =
   | { readonly method: "notifications/resources/updated"; readonly uri: string }
   | { readonly method: "notifications/tools/list_changed" };
+
+export interface McpUpstreamSubscribeParams {
+  readonly name: string;
+  readonly arguments?: Record<string, unknown>;
+  readonly delivery: {
+    readonly method: "webhook";
+    readonly url: string;
+    readonly secret: string;
+    readonly ttlMs?: number | null;
+  };
+}
+
+export interface McpUpstreamSubscribeResult {
+  readonly subscriptionId: string;
+  readonly status?: string;
+  readonly expiresAt?: string | null;
+  readonly refreshBefore?: string | null;
+  readonly cursor?: string | null;
+}
+
+export const SEP3415_EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 
 export interface McpHttpClientOptions {
   readonly timeoutMs?: number;
@@ -156,6 +178,7 @@ export class McpHttpClient {
   private nextId = 1;
   private initialized = false;
   private serverHasResources = false;
+  private serverHasEvents = false;
   private initPromise: Promise<void> | null = null;
   private readonly timeoutMs: number;
   private readonly allowedOrigin: string;
@@ -194,6 +217,9 @@ export class McpHttpClient {
       if (isRecord(initResult) && isRecord(initResult.capabilities)) {
         const resCap = initResult.capabilities.resources;
         this.serverHasResources = resCap !== undefined && resCap !== null && resCap !== false;
+        const extensions = initResult.capabilities.extensions;
+        const eventsExt = isRecord(extensions) ? extensions[SEP3415_EVENTS_EXTENSION_ID] : undefined;
+        this.serverHasEvents = eventsExt !== undefined && eventsExt !== null && eventsExt !== false;
       }
       await this.notify("notifications/initialized", {}).catch(() => {});
       this.initialized = true;
@@ -210,6 +236,52 @@ export class McpHttpClient {
 
   hasResourcesCapability(): boolean {
     return this.serverHasResources;
+  }
+
+  hasEventsCapability(): boolean {
+    return this.serverHasEvents;
+  }
+
+  async listEvents(): Promise<McpUpstreamEventDefinition[]> {
+    await this.initialize();
+    try {
+      return await this.collectPages<McpUpstreamEventDefinition>(
+        "events/list",
+        "events",
+        parseUpstreamEventDefinition,
+      );
+    } catch (err) {
+      if (isMethodNotFound(err)) return [];
+      throw err;
+    }
+  }
+
+  async subscribeEvent(params: McpUpstreamSubscribeParams): Promise<McpUpstreamSubscribeResult> {
+    await this.initialize();
+    const res = await this.rpc("events/subscribe", {
+      name: params.name,
+      ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+      delivery: params.delivery,
+    });
+    if (!isRecord(res) || typeof res.subscriptionId !== "string" || res.subscriptionId.trim() === "") {
+      throw new McpRpcError(-32000, "Upstream events/subscribe response missing subscriptionId");
+    }
+    return {
+      subscriptionId: res.subscriptionId,
+      ...(typeof res.status === "string" ? { status: res.status } : {}),
+      ...(typeof res.expiresAt === "string" || res.expiresAt === null
+        ? { expiresAt: res.expiresAt }
+        : {}),
+      ...(typeof res.refreshBefore === "string" || res.refreshBefore === null
+        ? { refreshBefore: res.refreshBefore }
+        : {}),
+      ...(typeof res.cursor === "string" || res.cursor === null ? { cursor: res.cursor } : {}),
+    };
+  }
+
+  async unsubscribeEvent(subscriptionId: string): Promise<void> {
+    await this.initialize();
+    await this.rpc("events/unsubscribe", { subscriptionId });
   }
 
   async listTools(): Promise<McpTool[]> {
@@ -889,6 +961,25 @@ function parseResourceTemplate(raw: unknown): McpResourceTemplate | null {
     name: typeof raw.name === "string" ? raw.name : raw.uriTemplate,
     description: typeof raw.description === "string" ? raw.description : undefined,
     mimeType: typeof raw.mimeType === "string" ? raw.mimeType : undefined,
+  };
+}
+
+function parseUpstreamEventDefinition(raw: unknown): McpUpstreamEventDefinition | null {
+  if (!isRecord(raw) || typeof raw.name !== "string" || raw.name.trim() === "") return null;
+  const delivery = Array.isArray(raw.delivery)
+    ? raw.delivery.filter((item): item is string => typeof item === "string")
+    : undefined;
+  const schema = isRecord(raw.inputSchema)
+    ? raw.inputSchema
+    : isRecord(raw.argumentsSchema)
+      ? raw.argumentsSchema
+      : undefined;
+  return {
+    name: raw.name.trim(),
+    ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+    ...(typeof raw.description === "string" ? { description: raw.description } : {}),
+    ...(delivery !== undefined ? { delivery } : {}),
+    ...(schema !== undefined ? { inputSchema: schema } : {}),
   };
 }
 

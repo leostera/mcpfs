@@ -238,6 +238,52 @@ function makeChallengeFetch(options?: {
   return { fetchImpl, calls };
 }
 
+function readOccurrences(raw: unknown): Sep3415EventOccurrence[] {
+  if (!Array.isArray(raw)) throw new Error("Expected events array");
+  const out: Sep3415EventOccurrence[] = [];
+  for (const item of raw) {
+    if (
+      isRecord(item) &&
+      typeof item.eventId === "string" &&
+      typeof item.name === "string" &&
+      typeof item.timestamp === "string" &&
+      isRecord(item.data)
+    ) {
+      out.push({
+        eventId: item.eventId,
+        name: item.name,
+        timestamp: item.timestamp,
+        data: item.data,
+        ...("cursor" in item && (typeof item.cursor === "string" || item.cursor === null)
+          ? { cursor: item.cursor }
+          : {}),
+      });
+    }
+  }
+  return out;
+}
+
+function readDeliveryStatus(raw: unknown): Sep3415DeliveryStatus {
+  if (!isRecord(raw) || typeof raw.active !== "boolean") {
+    throw new Error("Expected deliveryStatus object");
+  }
+  const lastErr =
+    raw.lastError === "connection_refused" ||
+    raw.lastError === "timeout" ||
+    raw.lastError === "tls_error" ||
+    raw.lastError === "http_4xx" ||
+    raw.lastError === "http_5xx" ||
+    raw.lastError === "challenge_failed"
+      ? raw.lastError
+      : null;
+  return {
+    active: raw.active,
+    ...(typeof raw.lastDeliveryAt === "string" ? { lastDeliveryAt: raw.lastDeliveryAt } : {}),
+    lastError: lastErr,
+    ...(typeof raw.failedSince === "string" ? { failedSince: raw.failedSince } : {}),
+  };
+}
+
 async function expectSep3415Error(
   promise: Promise<unknown>,
   expectedCode: number,
@@ -495,7 +541,7 @@ describe("events/poll (stateless polling)", () => {
     expect(page1.hasMore).toBe(true);
     expect(page1.truncated).toBe(false);
     expect(page1.cursor).toBe("seq:4");
-    const page1Events = page1.events as Sep3415EventOccurrence[];
+    const page1Events = readOccurrences(page1.events);
     expect(page1Events.map((e) => e.eventId)).toEqual(["evt_gh_2", "evt_gh_4"]);
     // Per SEP-3415, poll items MUST NOT carry per-item cursor
     for (const ev of page1Events) {
@@ -521,7 +567,7 @@ describe("events/poll (stateless polling)", () => {
     });
     expect(page2.hasMore).toBe(false);
     expect(page2.cursor).toBe("seq:5");
-    expect((page2.events as Sep3415EventOccurrence[]).map((e) => e.eventId)).toEqual(["evt_gh_5"]);
+    expect(readOccurrences(page2.events).map((e) => e.eventId)).toEqual(["evt_gh_5"]);
 
     // maxAgeMs skips older events and sets truncated: true
     const bounded = await handleSep3415Method({
@@ -540,7 +586,7 @@ describe("events/poll (stateless polling)", () => {
       nowMs: t0 + 50_000,
     });
     expect(bounded.truncated).toBe(true);
-    expect((bounded.events as Sep3415EventOccurrence[]).map((e) => e.eventId)).toEqual(["evt_gh_5"]);
+    expect(readOccurrences(bounded.events).map((e) => e.eventId)).toEqual(["evt_gh_5"]);
 
     // Token scope filtering (allowedServers: ["stripe"] hides github events)
     const scoped = await handleSep3415Method({
@@ -557,7 +603,7 @@ describe("events/poll (stateless polling)", () => {
       },
       nowMs: t0 + 50_000,
     });
-    expect((scoped.events as Sep3415EventOccurrence[]).map((e) => e.eventId)).toEqual(["evt_st_3"]);
+    expect(readOccurrences(scoped.events).map((e) => e.eventId)).toEqual(["evt_st_3"]);
 
     // Explicitly polling a disallowed server returns Forbidden (-32024)
     await expectSep3415Error(
@@ -714,7 +760,7 @@ describe("events/subscribe & endpoint verification", () => {
     expect(refreshRes.id).toBe(subRes.id);
     expect(goodMock.calls.length).toBe(2); // cached verification!
     expect(refreshRes.refreshBefore).toBe(new Date(nowMs + 10_000 + 120_000).toISOString());
-    const status = refreshRes.deliveryStatus as Sep3415DeliveryStatus;
+    const status = readDeliveryStatus(refreshRes.deliveryStatus);
     expect(status).toEqual({ active: true, lastError: null });
   });
 
@@ -1159,7 +1205,7 @@ describe("Webhook delivery, dual-sig rotation, retries, 410/413, watermarks, & T
       fetchImpl,
     });
     expect(refreshed.cursor).toBe("seq:2");
-    expect((refreshed.deliveryStatus as Sep3415DeliveryStatus).lastError).toBeNull();
+    expect(readDeliveryStatus(refreshed.deliveryStatus).lastError).toBeNull();
   });
 
   it("abandons a single delivery on 410 or 413 without deleting the subscription", async () => {

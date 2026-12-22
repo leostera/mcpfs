@@ -277,6 +277,14 @@ export interface McpResourceContent {
   readonly blob?: string;
 }
 
+export interface McpUpstreamEventDefinition {
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly delivery?: readonly string[];
+  readonly inputSchema?: Record<string, unknown>;
+}
+
 export interface DiscoveredServer {
   readonly name: string;
   readonly url: string;
@@ -284,6 +292,8 @@ export interface DiscoveredServer {
   readonly resources?: readonly McpResource[];
   readonly resourceTemplates?: readonly McpResourceTemplate[];
   readonly hasResources?: boolean;
+  readonly hasEvents?: boolean;
+  readonly events?: readonly McpUpstreamEventDefinition[];
   readonly localConfig?: LocalMcpTransport;
 }
 

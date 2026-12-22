@@ -61,6 +61,15 @@ import {
   WEBHOOK_INTERNAL_USER_ID_HEADER,
 } from "./account/upstream-webhooks.js";
 import {
+  INTERNAL_SEP3415_UPSTREAM_PREFIX,
+  SEP3415_UPSTREAM_ORIGIN_HEADER,
+  SEP3415_UPSTREAM_USER_ID_HEADER,
+  deleteUpstreamSep3415ForServer,
+  handleInternalSep3415UpstreamRequest,
+  reconcileUpstreamSep3415ForDiscoveredServers,
+  refreshDueUpstreamSep3415Subscriptions,
+} from "./account/sep3415-upstream.js";
+import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
   buildConnectorOAuthStartUrl,
@@ -607,6 +616,26 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             env: this.env,
             origin,
           });
+          await refreshDueUpstreamSep3415Subscriptions({
+            sql: this.ctx.storage.sql,
+            env: this.env,
+            userId: accountId,
+            selfOrigin: origin,
+            authEnv: extractAuthEnv(this.env),
+            resolveServerConfig: async (serverName) => {
+              const row = readServerRow(this.ctx.storage.sql, serverName);
+              if (!row) return null;
+              const decrypted = await decryptServerRowsWithOAuth({
+                sql: this.ctx.storage.sql,
+                env: this.env,
+                userId: accountId,
+                rows: [row],
+                selfOrigin: origin,
+                renewGrant: (r, force) => this.renewOAuthGrant(accountId, r, origin, force),
+              });
+              return decrypted.servers[0] ?? null;
+            },
+          });
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");
         },
       },
@@ -729,6 +758,21 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       if (hdrUser) this.lastKnownAccountId = hdrUser;
       if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
       return handleInternalWebhookRequest({
+        ctx: this.ctx,
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        request,
+      });
+    }
+    if (
+      reqPathname === INTERNAL_SEP3415_UPSTREAM_PREFIX ||
+      reqPathname.startsWith(`${INTERNAL_SEP3415_UPSTREAM_PREFIX}/`)
+    ) {
+      const hdrUser = request.headers.get(SEP3415_UPSTREAM_USER_ID_HEADER)?.trim();
+      const hdrOrigin = request.headers.get(SEP3415_UPSTREAM_ORIGIN_HEADER)?.trim();
+      if (hdrUser) this.lastKnownAccountId = hdrUser;
+      if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
+      return handleInternalSep3415UpstreamRequest({
         ctx: this.ctx,
         sql: this.ctx.storage.sql,
         env: this.env,
@@ -1325,10 +1369,41 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const name = parseValidName(rawName, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
 
+      const existingRowBeforeDelete = readServerRow(this.ctx.storage.sql, name);
+      const removedSep3415Subs = deleteUpstreamSep3415ForServer(this.ctx.storage.sql, name);
+
       // Atomically delete server + pending OAuth flows and bump config_version so a
       // storage fault can never leave a deleted server lingering in Artifacts HEAD.
       if (!deleteServerRowAtomic(this.ctx.storage, name)) {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
+      }
+      if (existingRowBeforeDelete && removedSep3415Subs.length > 0) {
+        const remoteIds = removedSep3415Subs
+          .map((s) => s.remoteSubscriptionId)
+          .filter((id) => id.length > 0);
+        if (remoteIds.length > 0) {
+          const authEnv = extractAuthEnv(this.env);
+          this.ctx.waitUntil(
+            (async () => {
+              try {
+                const decrypted = await decryptServerRowsWithOAuth({
+                  sql: this.ctx.storage.sql,
+                  env: this.env,
+                  userId,
+                  rows: [existingRowBeforeDelete],
+                  selfOrigin,
+                  renewGrant: (r, force) => this.renewOAuthGrant(userId, r, selfOrigin, force),
+                });
+                const cfg = decrypted.servers[0];
+                if (!cfg) return;
+                const client = createUpstreamClient(cfg, selfOrigin, authEnv, { timeoutMs: 8_000 });
+                await Promise.allSettled(remoteIds.map((id) => client.unsubscribeEvent(id)));
+              } catch {
+                // Best-effort upstream unsubscribe; deleted local row also returns 410 Gone.
+              }
+            })(),
+          );
+        }
       }
       try {
         await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
@@ -2412,6 +2487,24 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         postPushMeta.config_version,
         selfOrigin,
       );
+    }
+
+    const reconciledSep3415 = await reconcileUpstreamSep3415ForDiscoveredServers({
+      sql: this.ctx.storage.sql,
+      env: this.env,
+      userId,
+      selfOrigin,
+      authEnv: extractAuthEnv(this.env),
+      discovered,
+      decryptedServers,
+      redactionPatterns,
+    });
+    if (reconciledSep3415) {
+      try {
+        await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");
+      } catch {
+        // Best-effort alarm scheduling
+      }
     }
 
     emitAccountEventNow(this.ctx, { type: "server.changed", topic: "servers", at: record.syncedAt, effect: "synced" });

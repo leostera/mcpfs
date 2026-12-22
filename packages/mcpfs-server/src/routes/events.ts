@@ -23,6 +23,13 @@ import {
   WEBHOOK_INTERNAL_ORIGIN_HEADER,
   WEBHOOK_INTERNAL_USER_ID_HEADER,
 } from "../account/upstream-webhooks.js";
+import {
+  INTERNAL_SEP3415_UPSTREAM_PREFIX,
+  SEP3415_UPSTREAM_ALLOWED_SERVERS_HEADER,
+  SEP3415_UPSTREAM_CALLBACK_PREFIX,
+  SEP3415_UPSTREAM_ORIGIN_HEADER,
+  SEP3415_UPSTREAM_USER_ID_HEADER,
+} from "../account/sep3415-upstream.js";
 import { extractTenantSubdomain, isPublicDomainHost, resolvePublicDomain } from "../email-auth.js";
 import { HttpError, parseValidName } from "../types.js";
 import {
@@ -100,6 +107,109 @@ function buildEventSubscriptionHeaders(params: {
 
 export function createEventsRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
+
+  app.get("/.well-known/mcp-webhook-receiver.json", (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
+    if (isPublicDomainHost(url.hostname, publicDomain)) {
+      const tenant = extractTenantSubdomain(url.hostname, publicDomain);
+      if (!tenant) {
+        return Response.json(
+          { error: "SEP-3415 webhook receiver metadata requires an account subdomain" },
+          { status: 404 },
+        );
+      }
+    }
+    return Response.json(
+      {
+        allowedCallbackPrefixes: [`${url.origin}${SEP3415_UPSTREAM_CALLBACK_PREFIX}`],
+      },
+      {
+        status: 200,
+        headers: {
+          "Cache-Control": "public, max-age=300",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
+    );
+  });
+
+  app.get("/api/events/upstream", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Upstream event subscriptions are not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    const headers = new Headers({
+      [SEP3415_UPSTREAM_USER_ID_HEADER]: auth.userId,
+      [SEP3415_UPSTREAM_ORIGIN_HEADER]: webhookOrigin,
+    });
+    if (auth.allowedServers !== undefined) {
+      headers.set(SEP3415_UPSTREAM_ALLOWED_SERVERS_HEADER, JSON.stringify(auth.allowedServers));
+    }
+    return cloneMutableResponse(
+      await auth.stub.fetch(
+        new Request(`${url.origin}${INTERNAL_SEP3415_UPSTREAM_PREFIX}`, {
+          method: "GET",
+          headers,
+        }),
+      ),
+    );
+  });
+
+  app.post("/api/webhooks/sep3415/:server/:id", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const resolveAccountStub = c.get("resolveAccountStub");
+    const publicDomain = resolvePublicDomain(authEnv.MCPFS_PUBLIC_DOMAIN);
+    const tenant = extractTenantSubdomain(url.hostname, publicDomain);
+    if (!tenant) {
+      throw new HttpError(404, "SEP-3415 webhook endpoint requires an account subdomain");
+    }
+    const server = parseValidName(decodePathParam(c.req.param("server"), "server name"), "server name");
+    const id = decodePathParam(c.req.param("id"), "subscription id");
+    const declaredLen = Number(c.req.raw.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_WEBHOOK_BODY_BYTES) {
+      throw new HttpError(413, "Webhook payload too large");
+    }
+    const rawBody = await c.req.raw.arrayBuffer();
+    if (rawBody.byteLength > MAX_WEBHOOK_BODY_BYTES) {
+      throw new HttpError(413, "Webhook payload too large");
+    }
+    const stub = resolveAccountStub(tenant);
+    if (typeof stub.fetch !== "function") {
+      throw new HttpError(501, "Webhooks are not available on this AccountStub");
+    }
+    const headers = new Headers({
+      [SEP3415_UPSTREAM_USER_ID_HEADER]: tenant,
+      [SEP3415_UPSTREAM_ORIGIN_HEADER]: url.origin,
+    });
+    for (const hdr of [
+      "content-type",
+      "webhook-id",
+      "webhook-timestamp",
+      "webhook-signature",
+      "x-mcp-subscription-id",
+    ]) {
+      const val = c.req.raw.headers.get(hdr);
+      if (val !== null) headers.set(hdr, val);
+    }
+    return cloneMutableResponse(
+      await stub.fetch(
+        new Request(
+          `${url.origin}${INTERNAL_SEP3415_UPSTREAM_PREFIX}/deliver/${encodeURIComponent(server)}/${encodeURIComponent(id)}`,
+          {
+            method: "POST",
+            headers,
+            body: rawBody,
+          },
+        ),
+      ),
+    );
+  });
 
   app.get("/api/events", async (c) => {
     const upgrade = c.req.raw.headers.get("Upgrade")?.trim().toLowerCase();
