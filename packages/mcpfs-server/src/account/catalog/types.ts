@@ -23,7 +23,6 @@ export interface CuratedAppEntry {
   readonly auth: AppAuthMode;
   readonly badge: string;
   readonly color: string;
-  readonly iconSvg: string;
   readonly logoUrl: string;
   readonly description: string;
 }
@@ -64,8 +63,8 @@ export function isAppCategoryId(value: string): value is AppCategoryId {
   return APP_CATEGORY_ID_SET.has(value);
 }
 
-export function buildCatalogLogoUrl(id: string): string {
-  return `https://${MCPFS_CDN_HOST}/logos/${id}.png`;
+export function buildCatalogLogoUrl(id: string, ext: "png" | "svg" = "png"): string {
+  return `https://${MCPFS_CDN_HOST}/logos/${id}.${ext}`;
 }
 
 export function buildCatalogServerUrl(entry: Pick<CuratedAppEntry, "host" | "path">): string {

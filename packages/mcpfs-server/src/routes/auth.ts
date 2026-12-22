@@ -116,7 +116,6 @@ function resolveConnectedServerBranding(result: {
         label: curated.title,
         logoUrl: curated.logoUrl,
         color: curated.color,
-        iconSvg: curated.iconSvg,
       },
     };
   }
@@ -126,8 +125,8 @@ function resolveConnectedServerBranding(result: {
       displayName: tpl.title,
       serverLogo: {
         label: tpl.title,
+        logoUrl: tpl.logoUrl,
         color: tpl.color,
-        iconSvg: tpl.iconSvg,
       },
     };
   }

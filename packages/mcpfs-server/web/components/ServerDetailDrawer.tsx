@@ -449,7 +449,7 @@ export function ServerDetailDrawer({
   }
 
   const iconColor = app?.curated?.color ?? app?.connectorTemplate?.color;
-  const iconSvg = app?.curated?.iconSvg ?? app?.connectorTemplate?.iconSvg;
+  const logoUrl = app?.curated?.logoUrl ?? app?.connectorTemplate?.logoUrl;
 
   return (
     <Drawer
@@ -467,8 +467,8 @@ export function ServerDetailDrawer({
               <div className="drawer-title-row">
                 <AppLogo
                   curated={app.curated}
+                  logoUrl={logoUrl}
                   fallbackColor={iconColor}
-                  fallbackSvg={iconSvg}
                   title={app.title}
                   size="lg"
                 />

@@ -35,7 +35,7 @@ export function serializeConnectorTemplatesForClient(env?: unknown): PublicConne
       reference: tpl.reference,
       badge: tpl.badge,
       color: tpl.color,
-      iconSvg: tpl.iconSvg,
+      logoUrl: tpl.logoUrl,
       description: tpl.description,
       toolsCount: toolNames.length,
       toolNames,

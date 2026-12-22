@@ -6,6 +6,10 @@ function httpsUrl(host: string, path = ""): string {
   return `https://${host}${path}`;
 }
 
+function cdnLogo(file: string): string {
+  return httpsUrl("cdn.mcpfs.xyz", `/logos/${file}`);
+}
+
 const GOOGLE_SCOPE_PREFIX = httpsUrl("www.googleapis.com", "/auth/");
 
 const googleOAuthBase = {
@@ -72,8 +76,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("developers.google.com", "/gmail/api/reference/rest"),
     badge: "GM",
     color: "#ea4335",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
+    logoUrl: cdnLogo("gmail.svg"),
     description: "Search, read, label, and send Gmail messages via OAuth 2.0.",
     oauth: {
       ...googleOAuthBase,
@@ -176,8 +179,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("developers.google.com", "/calendar/api/v3/reference"),
     badge: "GC",
     color: "#4285f4",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>',
+    logoUrl: cdnLogo("google-calendar.svg"),
     description: "List calendars, inspect upcoming events, and create events.",
     oauth: {
       ...googleOAuthBase,
@@ -267,8 +269,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("developers.google.com", "/drive/api/reference/rest/v3"),
     badge: "GD",
     color: "#0f9d58",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 19h6l9-16Z"/><path d="m12 3 9 16h-6l-6-10.5"/><path d="M3 19h18"/></svg>',
+    logoUrl: cdnLogo("google-drive.svg"),
     description: "Search and inspect Google Drive files and folders.",
     oauth: {
       ...googleOAuthBase,
@@ -322,8 +323,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("developer.spotify.com", "/documentation/web-api"),
     badge: "SP",
     color: "#1db954",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 10.5c2.5-.8 5.5-.5 8 .8"/><path d="M8.5 13.5c2-.6 4.5-.4 6.5.6"/><path d="M9 16.5c1.5-.4 3.5-.2 5 .5"/></svg>',
+    logoUrl: cdnLogo("spotify.svg"),
     description: "Inspect playback, search tracks, browse playlists, and control Spotify.",
     oauth: {
       authorizeUrl: httpsUrl("accounts.spotify.com", "/authorize"),
@@ -424,8 +424,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("developers.strava.com", "/docs/reference/"),
     badge: "SV",
     color: "#fc4c02",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 4-9 4 9"/><path d="m13 15 2.5 5 2.5-5"/></svg>',
+    logoUrl: cdnLogo("strava.svg"),
     description: "Inspect athlete profile, recent workouts, and activity stats.",
     oauth: {
       authorizeUrl: httpsUrl("www.strava.com", "/oauth/authorize"),
@@ -488,8 +487,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("docs.github.com", "/en/rest"),
     badge: "GR",
     color: "#24292f",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M6 9v6"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+    logoUrl: cdnLogo("github.png"),
     description: "Call GitHub REST API v3 with OAuth 2.0 for repos, issues, PRs, and search.",
     defaultHeaders: {
       Accept: "application/vnd.github+json",
@@ -598,8 +596,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("discord.com", "/developers/docs/reference"),
     badge: "DC",
     color: "#5865f2",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a5 5 0 0 0-3-1.5l-.5 1a10 10 0 0 0-5 0L9 7.5A5 5 0 0 0 6 9c-1.5 2.5-2 5-1.5 8a6 6 0 0 0 4 2l1-1.5c1.5.3 3.5.3 5 0l1 1.5a6 6 0 0 0 4-2c.5-3 0-5.5-1.5-8Z"/><circle cx="9.5" cy="13" r="1"/><circle cx="14.5" cy="13" r="1"/></svg>',
+    logoUrl: cdnLogo("discord.png"),
     description: "Read Discord user profile, servers (guilds), and channels.",
     oauth: {
       authorizeUrl: httpsUrl("discord.com", "/oauth2/authorize"),
@@ -643,8 +640,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("api.slack.com", "/methods"),
     badge: "SL",
     color: "#4a154b",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="13" y="2" width="3" height="8" rx="1.5"/><path d="M19 8.5V10h1.5A1.5 1.5 0 1 0 19 8.5"/><rect x="8" y="14" width="3" height="8" rx="1.5"/><path d="M5 15.5V14H3.5A1.5 1.5 0 1 0 5 15.5"/><rect x="14" y="13" width="8" height="3" rx="1.5"/><rect x="2" y="8" width="8" height="3" rx="1.5"/></svg>',
+    logoUrl: cdnLogo("slack.png"),
     description: "List channels, read messages, and post updates to Slack.",
     oauth: {
       authorizeUrl: httpsUrl("slack.com", "/oauth/v2/authorize"),
@@ -732,8 +728,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("docs.hetzner.cloud", "/"),
     badge: "HZ",
     color: "#d50c2d",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01"/><path d="M7 17h.01"/></svg>',
+    logoUrl: cdnLogo("hetzner.svg"),
     description: "Manage Hetzner Cloud servers, volumes, locations, and firewalls.",
     apiKey: {
       helpUrl: httpsUrl("console.hetzner.cloud", "/"),
@@ -782,8 +777,7 @@ export const CONNECTOR_TEMPLATES: readonly ConnectorTemplate[] = [
     reference: httpsUrl("docs.wise.com", "/api-docs/api-reference"),
     badge: "WS",
     color: "#163300",
-    iconSvg:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>',
+    logoUrl: cdnLogo("wise.png"),
     description: "Inspect Wise profiles, multi-currency balances, exchange rates, and transfers.",
     apiKey: {
       helpUrl: httpsUrl("wise.com", "/settings/api-tokens"),

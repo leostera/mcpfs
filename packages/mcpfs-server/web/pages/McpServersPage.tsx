@@ -687,7 +687,7 @@ export function McpServersPage({
                 );
                 const connCount = model.connections.length;
                 const iconColor = model.curated?.color ?? model.connectorTemplate?.color;
-                const iconSvg = model.curated?.iconSvg ?? model.connectorTemplate?.iconSvg;
+                const logoUrl = model.curated?.logoUrl ?? model.connectorTemplate?.logoUrl;
 
                 return (
                   <button
@@ -700,8 +700,8 @@ export function McpServersPage({
                     <div className="app-card-head">
                       <AppLogo
                         curated={model.curated}
+                        logoUrl={logoUrl}
                         fallbackColor={iconColor}
-                        fallbackSvg={iconSvg}
                         title={model.title}
                       />
 

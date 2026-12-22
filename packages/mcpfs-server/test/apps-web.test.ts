@@ -16,6 +16,7 @@ import {
   serializeCatalogForClient,
   suggestNextConnectionAlias,
 } from "../src/account/catalog/apps-catalog";
+import { CONNECTOR_TEMPLATES } from "../src/connectors/templates";
 import { runAuditedRpcCall } from "../src/account/repos";
 import {
   ensureAccountSchema,
@@ -704,7 +705,6 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       expect(entry.description.trim().length, `description for ${entry.id}`).toBeGreaterThan(10);
       expect(entry.description.length, `description length for ${entry.id}`).toBeLessThanOrEqual(120);
       expect(entry.description.includes("\n"), `single-line description for ${entry.id}`).toBe(false);
-      expect(entry.iconSvg.startsWith("<svg "), `iconSvg for ${entry.id}`).toBe(true);
       expect(entry.logoUrl).toBe(`https://cdn.mcpfs.xyz/logos/${entry.id}.png`);
 
       const url = buildCatalogServerUrl(entry);
@@ -724,6 +724,12 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(findCuratedAppByUrl("https://mcp.stripe.com/")?.id).toBe("stripe");
     expect(findCuratedAppByUrl("https://mcp.vercel.com")?.id).toBe("vercel");
     expect(serializeCatalogForClient().length).toBe(CURATED_MCP_APPS.length);
+
+    for (const tpl of CONNECTOR_TEMPLATES) {
+      expect(tpl.logoUrl, `logoUrl for connector ${tpl.id}`).toMatch(
+        /^https:\/\/cdn\.mcpfs\.xyz\/logos\/[a-z0-9-]+\.(?:png|svg)$/,
+      );
+    }
   });
 
   it("normalizes upstream MCP URLs for multi-connection grouping, suggests aliases, and serves /api/servers/:name/tools", async () => {

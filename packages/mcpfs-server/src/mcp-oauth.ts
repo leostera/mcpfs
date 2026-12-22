@@ -506,7 +506,6 @@ export interface OAuthResultServerLogo {
   readonly label: string;
   readonly logoUrl?: string;
   readonly color?: string;
-  readonly iconSvg?: string;
 }
 
 function renderOAuthServerLogoHtml(logo: OAuthResultServerLogo): string {
@@ -518,10 +517,6 @@ function renderOAuthServerLogoHtml(logo: OAuthResultServerLogo): string {
     logo.color && SAFE_HEX_COLOR_RE.test(logo.color)
       ? ` style="background:${logo.color};color:#ffffff;border-color:transparent"`
       : "";
-  const trimmedSvg = logo.iconSvg?.trim() ?? "";
-  if (trimmedSvg.startsWith("<svg ") && trimmedSvg.endsWith("</svg>")) {
-    return `<div class="hero"><div class="server-logo server-logo-badge" role="img" aria-label="${safeLabel}"${bgStyle}>${trimmedSvg}</div></div>`;
-  }
   const monogram = escapeHtml(logo.label.trim().slice(0, 2).toUpperCase() || "MC");
   return `<div class="hero"><div class="server-logo server-logo-badge" role="img" aria-label="${safeLabel}"${bgStyle}><span>${monogram}</span></div></div>`;
 }

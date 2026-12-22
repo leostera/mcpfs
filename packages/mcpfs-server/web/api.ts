@@ -73,7 +73,7 @@ export interface ConnectorTemplateInfo {
   readonly reference: string;
   readonly badge: string;
   readonly color: string;
-  readonly iconSvg: string;
+  readonly logoUrl: string;
   readonly description: string;
   readonly toolsCount: number;
   readonly toolNames: readonly string[];

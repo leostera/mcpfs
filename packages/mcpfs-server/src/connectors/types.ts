@@ -116,7 +116,7 @@ export interface ConnectorTemplate {
   readonly reference: string;
   readonly badge: string;
   readonly color: string;
-  readonly iconSvg: string;
+  readonly logoUrl: string;
   readonly description: string;
   readonly defaultHeaders?: Readonly<Record<string, string>>;
   readonly oauth?: ConnectorOAuthTemplateConfig;
@@ -136,7 +136,7 @@ export interface PublicConnectorTemplate {
   readonly reference: string;
   readonly badge: string;
   readonly color: string;
-  readonly iconSvg: string;
+  readonly logoUrl: string;
   readonly description: string;
   readonly toolsCount: number;
   readonly toolNames: readonly string[];

@@ -1,36 +1,36 @@
 import { useEffect, useState } from "react";
 import type { CuratedAppEntry } from "../../src/account/catalog/types";
-import { SvgIcon } from "./SvgIcon";
 
 interface AppLogoProps {
   readonly curated?: CuratedAppEntry;
+  readonly logoUrl?: string;
   readonly fallbackColor?: string;
-  readonly fallbackSvg?: string;
   readonly title: string;
   readonly size?: "md" | "lg";
 }
 
 export function AppLogo({
   curated,
+  logoUrl,
   fallbackColor,
-  fallbackSvg,
   title,
   size = "md",
 }: AppLogoProps) {
+  const resolvedLogoUrl = logoUrl ?? curated?.logoUrl;
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [curated?.logoUrl]);
+  }, [resolvedLogoUrl]);
 
   const sizeClass = size === "lg" ? " app-icon-lg" : "";
 
-  if (curated && !imgFailed) {
+  if (resolvedLogoUrl && !imgFailed) {
     const px = size === "lg" ? 28 : 22;
     return (
       <span className={`app-icon-badge app-icon-logo${sizeClass}`} aria-hidden="true">
         <img
-          src={curated.logoUrl}
+          src={resolvedLogoUrl}
           alt=""
           width={px}
           height={px}
@@ -44,7 +44,6 @@ export function AppLogo({
   }
 
   const color = curated?.color ?? fallbackColor;
-  const svg = curated?.iconSvg ?? fallbackSvg;
 
   return (
     <span
@@ -52,7 +51,7 @@ export function AppLogo({
       style={color ? { backgroundColor: color, color: "#ffffff" } : undefined}
       aria-hidden="true"
     >
-      <SvgIcon svg={svg} fallback={title.slice(0, 2).toUpperCase()} />
+      <span>{title.slice(0, 2).toUpperCase()}</span>
     </span>
   );
 }
