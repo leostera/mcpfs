@@ -1815,7 +1815,7 @@ export async function processDueEventDeliveries(
 
   const nowMs = params.nowMs ?? Date.now();
   const maxBatch = Math.max(1, params.maxBatch ?? DEFAULT_DELIVERY_BATCH_SIZE);
-  const fetchImpl = params.fetchImpl ?? fetch;
+  const fetchImpl: typeof fetch = params.fetchImpl ?? ((input, init) => fetch(input, init));
 
   // Clean up dead-letter deliveries older than 7 days.
   sql.exec(

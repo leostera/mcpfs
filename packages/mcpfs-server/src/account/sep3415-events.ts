@@ -1349,9 +1349,10 @@ async function tryVerifyViaWellKnown(params: {
   } catch {
     return false;
   }
+  const { fetchImpl } = params;
   let res: Response;
   try {
-    res = await params.fetchImpl(wellKnownUrl, {
+    res = await fetchImpl(wellKnownUrl, {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(WELL_KNOWN_TIMEOUT_MS),
@@ -1398,9 +1399,10 @@ async function verifyViaChallengePost(params: {
   const rawBody = JSON.stringify({ type: "verification", challenge });
   const signature = await signStandardWebhook([params.secret], webhookId, timestampSec, rawBody);
 
+  const { fetchImpl } = params;
   let res: Response;
   try {
-    res = await params.fetchImpl(params.callbackUrl, {
+    res = await fetchImpl(params.callbackUrl, {
       method: "POST",
       redirect: "manual",
       signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
@@ -2119,7 +2121,7 @@ export async function handleSep3415Method(params: {
 }): Promise<Record<string, unknown>> {
   ensureSep3415EventsSchema(params.sql);
   const nowMs = params.nowMs ?? Date.now();
-  const fetchImpl = params.fetchImpl ?? fetch;
+  const fetchImpl: typeof fetch = params.fetchImpl ?? ((input, init) => fetch(input, init));
 
   switch (params.method) {
     case "events/list":
@@ -2582,7 +2584,7 @@ export async function processDueSep3415Deliveries(params: {
 
   const nowMs = params.nowMs ?? Date.now();
   const maxBatch = Math.max(1, params.maxBatch ?? DEFAULT_DELIVERY_BATCH_SIZE);
-  const fetchImpl = params.fetchImpl ?? fetch;
+  const fetchImpl: typeof fetch = params.fetchImpl ?? ((input, init) => fetch(input, init));
 
   const expiredSubscriptions = pruneExpiredSubscriptions(sql, nowMs);
 
