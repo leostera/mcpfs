@@ -131,9 +131,11 @@ describe("SEP-3415 upstream relay client", () => {
             jsonrpc: "2.0",
             id: body.id,
             result: {
-              subscriptionId: "sub_clank_1",
-              status: "active",
+              resultType: "complete",
+              id: "sub_clank_1",
+              refreshBefore: null,
               cursor: "seq:10",
+              truncated: false,
             },
           });
         }
@@ -154,15 +156,21 @@ describe("SEP-3415 upstream relay client", () => {
       name: "mail.received",
       arguments: {},
       delivery: {
-        method: "webhook",
+        mode: "webhook",
         url: "https://leostera.mcpfs.xyz/api/webhooks/sep3415/clankmail/usep_123",
         secret: "whsec_dGVzdHNlY3JldGtleWZvcnNlcDM0MTUxMjM0NTY=",
       },
+      cursor: null,
+      ttlMs: null,
     });
-    expect(sub.subscriptionId).toBe("sub_clank_1");
+    expect(sub.id).toBe("sub_clank_1");
     expect(sub.cursor).toBe("seq:10");
 
-    await client.unsubscribeEvent("sub_clank_1");
+    await client.unsubscribeEvent({
+      name: "mail.received",
+      arguments: {},
+      delivery: { url: "https://leostera.mcpfs.xyz/api/webhooks/sep3415/clankmail/usep_123" },
+    });
     expect(rpcLog.map((r) => r.method)).toEqual([
       "initialize",
       "notifications/initialized",
@@ -193,10 +201,8 @@ describe("SEP-3415 upstream relay client", () => {
     );
     expect(tenantRes.status).toBe(200);
     expect(tenantRes.headers.get("access-control-allow-origin")).toBe("*");
-    const tenantJson = (await tenantRes.json()) as { allowedCallbackPrefixes: string[] };
-    expect(tenantJson.allowedCallbackPrefixes).toEqual([
-      "https://leostera.mcpfs.xyz/api/webhooks/sep3415/",
-    ]);
+    const tenantJson = (await tenantRes.json()) as { receivers: string[] };
+    expect(tenantJson.receivers).toEqual(["/api/webhooks/sep3415/"]);
 
     const apexRes = await fetchFn(
       new Request("https://mcpfs.xyz/.well-known/mcp-webhook-receiver.json"),
@@ -222,8 +228,11 @@ describe("SEP-3415 upstream relay client", () => {
       subscribeEvent: async (params: {
         readonly name: string;
         readonly arguments?: Record<string, unknown>;
-        readonly delivery: { readonly method: "webhook"; readonly url: string; readonly secret: string };
+        readonly delivery: { readonly mode: "webhook"; readonly url: string; readonly secret: string };
+        readonly cursor?: string | null;
+        readonly ttlMs?: number | null;
       }) => {
+        expect(params.delivery.mode).toBe("webhook");
         const parts = params.delivery.url.split("/");
         const localId = parts[parts.length - 1] ?? "";
         subscribedCalls.push({
@@ -239,7 +248,7 @@ describe("SEP-3415 upstream relay client", () => {
           challenge: "chk_clankmail_999",
         });
         const tsSec = String(Math.floor(Date.now() / 1000));
-        const whId = `msg_verify_${subscribedCalls.length}`;
+        const whId = `msg_verification_${subscribedCalls.length}`;
         const sig = await signStandardWebhookPayload(
           params.delivery.secret,
           whId,
@@ -261,6 +270,7 @@ describe("SEP-3415 upstream relay client", () => {
                 "webhook-id": whId,
                 "webhook-timestamp": tsSec,
                 "webhook-signature": sig,
+                "x-mcp-subscription-id": "sub_clank_live_1",
               },
               body: challengeBody,
             },
@@ -270,14 +280,12 @@ describe("SEP-3415 upstream relay client", () => {
         const challengeJson = (await challengeRes.json()) as { challenge: string };
         expect(challengeJson.challenge).toBe("chk_clankmail_999");
 
-        const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
         const refreshBefore = new Date(Date.now() + 50 * 60 * 1000).toISOString();
         return {
-          subscriptionId: "sub_clank_live_1",
-          status: "active",
-          expiresAt,
+          id: "sub_clank_live_1",
           refreshBefore,
-          cursor: "seq:1",
+          cursor: "cm_ev_1_1",
+          truncated: false,
         };
       },
       unsubscribeEvent: async () => {},
@@ -345,23 +353,17 @@ describe("SEP-3415 upstream relay client", () => {
     });
     expect(subscribedCalls).toHaveLength(1);
 
-    // 2. Deliver a signed SEP-3415 EventDeliveryPayload -> re-emitted into mcpfs upstream.event!
+    // 2. Deliver a signed normative SEP-3415 single EventOccurrence -> re-emitted into mcpfs upstream.event!
     const deliveryBody = JSON.stringify({
-      subscriptionId: "sub_clank_live_1",
-      cursor: "seq:2",
-      events: [
-        {
-          eventId: "evt_mail_001",
-          name: "mail.received",
-          timestamp: "2026-12-22T23:00:00.000Z",
-          data: {
-            from: "alice@clank.im",
-            subject: "Hello from Clankmail",
-            uri: "clankmail://inbox/msg_001",
-          },
-          cursor: "seq:2",
-        },
-      ],
+      eventId: "evt_mail_001",
+      name: "mail.received",
+      timestamp: "2026-12-22T23:00:00.000Z",
+      data: {
+        address: "leo@clank.im",
+        count: 1,
+        uri: "clankmail://inbox/msg_001",
+      },
+      cursor: "cm_ev_1_2",
     });
     const tsSec = String(Math.floor(Date.now() / 1000));
     const sig1 = await signStandardWebhookPayload(firstSub!.secret, "msg_deliv_1", tsSec, deliveryBody);
@@ -404,8 +406,8 @@ describe("SEP-3415 upstream relay client", () => {
       deliveryId: "evt_mail_001",
       uri: "clankmail://inbox/msg_001",
       payload: {
-        from: "alice@clank.im",
-        subject: "Hello from Clankmail",
+        address: "leo@clank.im",
+        count: 1,
         uri: "clankmail://inbox/msg_001",
       },
     });
@@ -439,7 +441,34 @@ describe("SEP-3415 upstream relay client", () => {
     expect(listText).not.toContain("whsec_");
     const listJson = JSON.parse(listText) as { subscriptions: Array<{ server: string; cursor: string }> };
     expect(listJson.subscriptions).toHaveLength(1);
-    expect(listJson.subscriptions[0]?.cursor).toBe("seq:2");
+    expect(listJson.subscriptions[0]?.cursor).toBe("cm_ev_1_2");
+
+    // 3b. Gap control envelope advances cursor without emitting an event
+    const gapBody = JSON.stringify({ type: "gap", cursor: "cm_ev_1_9" });
+    const gapSig = await signStandardWebhookPayload(firstSub!.secret, "msg_gap_1", tsSec, gapBody);
+    const gapRes = await handleInternalSep3415UpstreamRequest({
+      ctx,
+      sql,
+      env: TEST_ENV,
+      request: new Request(
+        `https://leostera.mcpfs.xyz${INTERNAL_SEP3415_UPSTREAM_PREFIX}/deliver/clankmail/${encodeURIComponent(firstSub!.localId)}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [SEP3415_UPSTREAM_USER_ID_HEADER]: "leostera",
+            [SEP3415_UPSTREAM_ORIGIN_HEADER]: "https://leostera.mcpfs.xyz",
+            "webhook-id": "msg_gap_1",
+            "webhook-timestamp": tsSec,
+            "webhook-signature": gapSig,
+            "x-mcp-subscription-id": "sub_clank_live_1",
+          },
+          body: gapBody,
+        },
+      ),
+    });
+    expect(gapRes.status).toBe(200);
+    expect(emitted).toHaveLength(1);
 
     const scopedListRes = await handleInternalSep3415UpstreamRequest({
       ctx,
@@ -476,9 +505,11 @@ describe("SEP-3415 upstream relay client", () => {
 
     // Delivery signed with PREVIOUS secret still succeeds inside grace window!
     const graceBody = JSON.stringify({
-      subscriptionId: "sub_clank_live_1",
-      cursor: "seq:3",
-      events: [{ eventId: "evt_mail_002", name: "mail.received", timestamp: "2026-12-22T23:05:00.000Z", data: { subject: "Grace window" } }],
+      eventId: "evt_mail_002",
+      name: "mail.received",
+      timestamp: "2026-12-22T23:05:00.000Z",
+      data: { address: "leo@clank.im", count: 2 },
+      cursor: "cm_ev_1_10",
     });
     const graceSig = await signStandardWebhookPayload(firstSub!.secret, "msg_grace_1", tsSec, graceBody);
     const graceRes = await handleInternalSep3415UpstreamRequest({

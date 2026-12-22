@@ -50,19 +50,28 @@ export interface McpUpstreamSubscribeParams {
   readonly name: string;
   readonly arguments?: Record<string, unknown>;
   readonly delivery: {
-    readonly method: "webhook";
+    readonly mode: "webhook";
     readonly url: string;
     readonly secret: string;
-    readonly ttlMs?: number | null;
+  };
+  readonly cursor?: string | null;
+  readonly maxAgeMs?: number;
+  readonly ttlMs?: number | null;
+}
+
+export interface McpUpstreamUnsubscribeParams {
+  readonly name: string;
+  readonly arguments?: Record<string, unknown>;
+  readonly delivery: {
+    readonly url: string;
   };
 }
 
 export interface McpUpstreamSubscribeResult {
-  readonly subscriptionId: string;
-  readonly status?: string;
-  readonly expiresAt?: string | null;
+  readonly id: string;
   readonly refreshBefore?: string | null;
   readonly cursor?: string | null;
+  readonly truncated?: boolean;
 }
 
 export const SEP3415_EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
@@ -262,26 +271,40 @@ export class McpHttpClient {
       name: params.name,
       ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
       delivery: params.delivery,
+      ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
+      ...(params.maxAgeMs !== undefined ? { maxAgeMs: params.maxAgeMs } : {}),
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
     });
-    if (!isRecord(res) || typeof res.subscriptionId !== "string" || res.subscriptionId.trim() === "") {
-      throw new McpRpcError(-32000, "Upstream events/subscribe response missing subscriptionId");
+    const rawId =
+      isRecord(res) && typeof res.id === "string" && res.id.trim() !== ""
+        ? res.id.trim()
+        : isRecord(res) && typeof res.subscriptionId === "string" && res.subscriptionId.trim() !== ""
+          ? res.subscriptionId.trim()
+          : "";
+    if (!isRecord(res) || !rawId) {
+      throw new McpRpcError(-32000, "Upstream events/subscribe response missing id");
     }
+    const refreshBeforeRaw =
+      typeof res.refreshBefore === "string" || res.refreshBefore === null
+        ? res.refreshBefore
+        : typeof res.expiresAt === "string" || res.expiresAt === null
+          ? res.expiresAt
+          : undefined;
     return {
-      subscriptionId: res.subscriptionId,
-      ...(typeof res.status === "string" ? { status: res.status } : {}),
-      ...(typeof res.expiresAt === "string" || res.expiresAt === null
-        ? { expiresAt: res.expiresAt }
-        : {}),
-      ...(typeof res.refreshBefore === "string" || res.refreshBefore === null
-        ? { refreshBefore: res.refreshBefore }
-        : {}),
+      id: rawId,
+      ...(refreshBeforeRaw !== undefined ? { refreshBefore: refreshBeforeRaw } : {}),
       ...(typeof res.cursor === "string" || res.cursor === null ? { cursor: res.cursor } : {}),
+      ...(typeof res.truncated === "boolean" ? { truncated: res.truncated } : {}),
     };
   }
 
-  async unsubscribeEvent(subscriptionId: string): Promise<void> {
+  async unsubscribeEvent(params: McpUpstreamUnsubscribeParams): Promise<void> {
     await this.initialize();
-    await this.rpc("events/unsubscribe", { subscriptionId });
+    await this.rpc("events/unsubscribe", {
+      name: params.name,
+      ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+      delivery: params.delivery,
+    });
   }
 
   async listTools(): Promise<McpTool[]> {

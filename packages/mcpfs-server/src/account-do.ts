@@ -64,10 +64,12 @@ import {
   INTERNAL_SEP3415_UPSTREAM_PREFIX,
   SEP3415_UPSTREAM_ORIGIN_HEADER,
   SEP3415_UPSTREAM_USER_ID_HEADER,
+  buildUpstreamSep3415CallbackUrl,
   deleteUpstreamSep3415ForServer,
   handleInternalSep3415UpstreamRequest,
   reconcileUpstreamSep3415ForDiscoveredServers,
   refreshDueUpstreamSep3415Subscriptions,
+  resolveSep3415ReceiverOrigin,
 } from "./account/sep3415-upstream.js";
 import {
   buildConnectorAuthorizationUrl,
@@ -297,6 +299,7 @@ import {
   type ToolCatalogResult,
   type UpstreamResourceRequest,
   type UpstreamResourceResult,
+  isRecord,
   type UpstreamUploadRequest,
   type UpstreamUploadResult,
   type UpstreamServerConfig,
@@ -1378,32 +1381,49 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
       if (existingRowBeforeDelete && removedSep3415Subs.length > 0) {
-        const remoteIds = removedSep3415Subs
-          .map((s) => s.remoteSubscriptionId)
-          .filter((id) => id.length > 0);
-        if (remoteIds.length > 0) {
-          const authEnv = extractAuthEnv(this.env);
-          this.ctx.waitUntil(
-            (async () => {
-              try {
-                const decrypted = await decryptServerRowsWithOAuth({
-                  sql: this.ctx.storage.sql,
-                  env: this.env,
-                  userId,
-                  rows: [existingRowBeforeDelete],
-                  selfOrigin,
-                  renewGrant: (r, force) => this.renewOAuthGrant(userId, r, selfOrigin, force),
-                });
-                const cfg = decrypted.servers[0];
-                if (!cfg) return;
-                const client = createUpstreamClient(cfg, selfOrigin, authEnv, { timeoutMs: 8_000 });
-                await Promise.allSettled(remoteIds.map((id) => client.unsubscribeEvent(id)));
-              } catch {
-                // Best-effort upstream unsubscribe; deleted local row also returns 410 Gone.
-              }
-            })(),
-          );
-        }
+        const authEnv = extractAuthEnv(this.env);
+        const receiverOrigin = resolveSep3415ReceiverOrigin(
+          selfOrigin,
+          userId,
+          authEnv.MCPFS_PUBLIC_DOMAIN,
+        );
+        this.ctx.waitUntil(
+          (async () => {
+            try {
+              const decrypted = await decryptServerRowsWithOAuth({
+                sql: this.ctx.storage.sql,
+                env: this.env,
+                userId,
+                rows: [existingRowBeforeDelete],
+                selfOrigin,
+                renewGrant: (r, force) => this.renewOAuthGrant(userId, r, selfOrigin, force),
+              });
+              const cfg = decrypted.servers[0];
+              if (!cfg) return;
+              const client = createUpstreamClient(cfg, selfOrigin, authEnv, { timeoutMs: 8_000 });
+              await Promise.allSettled(
+                removedSep3415Subs.map((sub) => {
+                  let argsObj: Record<string, unknown> = {};
+                  try {
+                    const parsed: unknown = JSON.parse(sub.argumentsJson);
+                    if (isRecord(parsed)) argsObj = parsed;
+                  } catch {
+                    argsObj = {};
+                  }
+                  return client.unsubscribeEvent({
+                    name: sub.eventName,
+                    arguments: argsObj,
+                    delivery: {
+                      url: buildUpstreamSep3415CallbackUrl(receiverOrigin, name, sub.localId),
+                    },
+                  });
+                }),
+              );
+            } catch {
+              // Best-effort upstream unsubscribe; deleted local row also returns 410 Gone.
+            }
+          })(),
+        );
       }
       try {
         await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");

@@ -78,19 +78,23 @@ export interface UpstreamSep3415ClientFactory {
       readonly name: string;
       readonly arguments?: Record<string, unknown>;
       readonly delivery: {
-        readonly method: "webhook";
+        readonly mode: "webhook";
         readonly url: string;
         readonly secret: string;
-        readonly ttlMs?: number | null;
       };
+      readonly cursor?: string | null;
+      readonly ttlMs?: number | null;
     }) => Promise<{
-      readonly subscriptionId: string;
-      readonly status?: string;
-      readonly expiresAt?: string | null;
+      readonly id: string;
       readonly refreshBefore?: string | null;
       readonly cursor?: string | null;
+      readonly truncated?: boolean;
     }>;
-    unsubscribeEvent: (subscriptionId: string) => Promise<void>;
+    unsubscribeEvent: (params: {
+      readonly name: string;
+      readonly arguments?: Record<string, unknown>;
+      readonly delivery: { readonly url: string };
+    }) => Promise<void>;
   };
 }
 
@@ -453,19 +457,16 @@ async function subscribeOneUpstreamEvent(params: {
       name: eventName,
       arguments: argumentsObj,
       delivery: {
-        method: "webhook",
+        mode: "webhook",
         url: callbackUrl,
         secret: newSecret,
-        ttlMs: null,
       },
+      cursor: existing?.cursor ?? null,
+      ttlMs: null,
     });
     const completedAtMs = Date.now();
-    const expiresAtMs = parseIsoMs(result.expiresAt);
-    const refreshBeforeMs = computeRefreshBeforeMs(
-      expiresAtMs,
-      parseIsoMs(result.refreshBefore),
-      completedAtMs,
-    );
+    const grantedRefreshMs = parseIsoMs(result.refreshBefore);
+    const refreshBeforeMs = computeRefreshBeforeMs(grantedRefreshMs, null, completedAtMs);
     sql.exec(
       `UPDATE upstream_sep3415_subscriptions
        SET remote_subscription_id = ?,
@@ -476,9 +477,9 @@ async function subscribeOneUpstreamEvent(params: {
            last_error = NULL,
            updated_at = ?
        WHERE local_id = ?`,
-      result.subscriptionId,
+      result.id,
       result.cursor ?? null,
-      expiresAtMs,
+      grantedRefreshMs,
       refreshBeforeMs,
       new Date(completedAtMs).toISOString(),
       localId,
@@ -629,11 +630,21 @@ export async function refreshDueUpstreamSep3415Subscriptions(params: {
 export function deleteUpstreamSep3415ForServer(
   sql: SqlExecLike,
   server: string,
-): Array<{ readonly localId: string; readonly remoteSubscriptionId: string }> {
+): Array<{
+  readonly localId: string;
+  readonly eventName: string;
+  readonly argumentsJson: string;
+  readonly remoteSubscriptionId: string;
+}> {
   ensureUpstreamSep3415Tables(sql);
   const rows = sql
-    .exec<{ local_id: string; remote_subscription_id: string }>(
-      `SELECT local_id, remote_subscription_id
+    .exec<{
+      local_id: string;
+      event_name: string;
+      arguments_json: string;
+      remote_subscription_id: string;
+    }>(
+      `SELECT local_id, event_name, arguments_json, remote_subscription_id
        FROM upstream_sep3415_subscriptions
        WHERE server = ?`,
       server,
@@ -645,6 +656,8 @@ export function deleteUpstreamSep3415ForServer(
   sql.exec("DELETE FROM upstream_sep3415_subscriptions WHERE server = ?", server);
   return rows.map((r) => ({
     localId: r.local_id,
+    eventName: r.event_name,
+    argumentsJson: r.arguments_json,
     remoteSubscriptionId: r.remote_subscription_id,
   }));
 }
@@ -827,9 +840,38 @@ async function handleDeliverSep3415Webhook(params: {
     return Response.json({ error: "Body must be a JSON object" }, { status: 400 });
   }
 
-  // SEP-3415 §6.1 signed verification challenge
-  if (body.type === "verification" && typeof body.challenge === "string" && body.challenge.length > 0) {
-    return Response.json({ challenge: body.challenge }, { status: 200 });
+  // SEP-3415 non-event control envelopes (top-level `type` field)
+  if (typeof body.type === "string") {
+    if (body.type === "verification" && typeof body.challenge === "string" && body.challenge.length > 0) {
+      return Response.json({ challenge: body.challenge }, { status: 200 });
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    if (body.type === "gap") {
+      const freshCursor = typeof body.cursor === "string" && body.cursor.length > 0 ? body.cursor : null;
+      if (freshCursor !== null) {
+        sql.exec(
+          "UPDATE upstream_sep3415_subscriptions SET cursor = ?, updated_at = ? WHERE local_id = ?",
+          freshCursor,
+          nowIso,
+          row.local_id,
+        );
+      }
+      return Response.json({ ok: true, control: "gap" }, { status: 200 });
+    }
+    if (body.type === "terminated") {
+      const errMsg =
+        isRecord(body.error) && typeof body.error.message === "string"
+          ? body.error.message.slice(0, 300)
+          : "Subscription terminated by upstream server";
+      sql.exec(
+        "UPDATE upstream_sep3415_subscriptions SET status = 'terminated', last_error = ?, updated_at = ? WHERE local_id = ?",
+        errMsg,
+        nowIso,
+        row.local_id,
+      );
+      return Response.json({ ok: true, control: "terminated" }, { status: 200 });
+    }
+    return Response.json({ ok: true, control: body.type }, { status: 200 });
   }
 
   // Validate subscription ID match if we already know the remote subscription ID.
@@ -844,7 +886,13 @@ async function handleDeliverSep3415Webhook(params: {
     return Response.json({ error: "Subscription ID mismatch" }, { status: 401 });
   }
 
-  const eventsRaw = Array.isArray(body.events) ? body.events : [];
+  // Normative SEP-3415 sends a single top-level EventOccurrence ({ eventId, name, timestamp, data, cursor }).
+  // Also accept legacy/batch `{ events: [...] }` envelopes defensively.
+  const eventsRaw: readonly unknown[] = Array.isArray(body.events)
+    ? body.events
+    : typeof body.eventId === "string" || typeof body.name === "string"
+      ? [body]
+      : [];
   let emitted = 0;
   let deduplicated = 0;
   let latestCursor: string | null =

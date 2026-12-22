@@ -123,7 +123,7 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
     }
     return Response.json(
       {
-        allowedCallbackPrefixes: [`${url.origin}${SEP3415_UPSTREAM_CALLBACK_PREFIX}`],
+        receivers: [SEP3415_UPSTREAM_CALLBACK_PREFIX],
       },
       {
         status: 200,
