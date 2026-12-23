@@ -472,6 +472,11 @@ export function broadcastAccountEvent(ctx: WebSocketHostContext, event: AccountE
     }
   }
 
+  return broadcastRecordedAccountEvent(ctx, event);
+}
+
+/** Broadcast an already-durable event without recording it a second time. */
+export function broadcastRecordedAccountEvent(ctx: WebSocketHostContext, event: AccountEvent): number {
   const sockets = ctx.getWebSockets();
   if (sockets.length === 0) return 0;
 

@@ -55,6 +55,12 @@ import {
   queryEarliestSep3415AlarmMs,
 } from "./account/sep3415-events.js";
 import {
+  handleInternalIncomingWebhookRequest,
+  INTERNAL_INCOMING_WEBHOOKS_PREFIX,
+  INCOMING_WEBHOOK_ORIGIN_HEADER,
+  INCOMING_WEBHOOK_USER_ID_HEADER,
+} from "./account/incoming-webhooks.js";
+import {
   handleInternalWebhookRequest,
   INTERNAL_WEBHOOKS_PREFIX,
   WEBHOOK_INTERNAL_ORIGIN_HEADER,
@@ -753,6 +759,21 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         sql: this.ctx.storage.sql,
         env: this.env,
         request,
+      });
+    }
+    if (reqPathname === INTERNAL_INCOMING_WEBHOOKS_PREFIX || reqPathname.startsWith(`${INTERNAL_INCOMING_WEBHOOKS_PREFIX}/`)) {
+      const hdrUser = request.headers.get(INCOMING_WEBHOOK_USER_ID_HEADER)?.trim();
+      const hdrOrigin = request.headers.get(INCOMING_WEBHOOK_ORIGIN_HEADER)?.trim();
+      if (hdrUser) this.lastKnownAccountId = hdrUser;
+      if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
+      return handleInternalIncomingWebhookRequest({
+        ctx: this.ctx,
+        storage: this.ctx.storage,
+        env: this.env,
+        request,
+        scheduleNextAlarm: async () => {
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");
+        },
       });
     }
     if (reqPathname === INTERNAL_WEBHOOKS_PREFIX || reqPathname.startsWith(`${INTERNAL_WEBHOOKS_PREFIX}/`)) {
