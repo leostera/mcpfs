@@ -311,6 +311,76 @@ describe("seeded production-code reliability schedules", () => {
   });
 });
 
+describe("queued payload upgrade, ownership and unrecoverable diagnostics", () => {
+  it("backfills pre-upgrade queues before first pruning write and cleans up only after BOTH consumers finish", async () => {
+    const { storage, publish, pump } = await fixture();
+    const first = publish("pre-upgrade");
+    // Reconstruct the previous schema: queue rows + replay payload, no snapshot table.
+    storage.sql.exec("DROP TABLE account_event_delivery_payloads");
+    storage.reopen();
+    const now = START + EVENT_RETENTION_MS + 1;
+    publish("first-upgraded-write", now);
+    expect(storage.count("account_events")).toBe(1);
+    expect(storage.rows("SELECT id FROM account_event_delivery_payloads")).toEqual([{ id: first.eventId }]);
+    storage.reopen();
+    const seen: string[] = [];
+    const legacy = await pump(now, async (_url, init) => {
+      seen.push((JSON.parse(String(init?.body)) as { id: string }).id);
+      return new Response(null, { status: 204 });
+    }, 1);
+    expect(legacy.delivered).toBe(1);
+    expect(seen).toEqual([first.eventId]);
+    // One queue's acknowledgement cannot collect the other queue's only payload.
+    expect(storage.rows("SELECT id FROM account_event_delivery_payloads")).toEqual([{ id: first.eventId }]);
+    storage.reopen();
+    const sep = await processDueSep3415Deliveries({
+      ...ACCOUNT, sql: storage.sql, nowMs: now, maxBatch: 1,
+      fetchImpl: async (_url, init) => {
+        seen.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);
+        return new Response(null, { status: 204 });
+      },
+    });
+    expect(sep.delivered).toBe(1);
+    expect(seen).toEqual([first.eventId, first.eventId]);
+    expect(storage.count("account_event_delivery_payloads")).toBe(0);
+    storage.reopen();
+    expect(storage.count("account_event_delivery_payloads")).toBe(0);
+  });
+
+  it.each(["legacy", "sep"])("%s: pre-upgrade missing payload becomes explicit terminal evidence, never a callback or a second attempt", async (mode) => {
+    const { storage, publish, pump } = await fixture();
+    publish("already-lost-before-upgrade");
+    storage.sql.exec("DROP TABLE account_event_delivery_payloads");
+    storage.sql.exec("DELETE FROM account_events");
+    storage.reopen();
+    let callbacks = 0;
+    const receiver: typeof fetch = async () => {
+      callbacks++;
+      return new Response(null, { status: 204 });
+    };
+    const deliver = () => mode === "legacy" ? pump(START, receiver) : processDueSep3415Deliveries({
+      ...ACCOUNT, sql: storage.sql, nowMs: START, fetchImpl: receiver,
+    });
+    expect(await deliver()).toMatchObject(mode === "legacy" ? { attempted: 1, deadLettered: 1 } : { attempted: 1, abandoned: 1 });
+    const table = mode === "legacy" ? "event_deliveries" : "mcp_event_deliveries";
+    const diagnostic = storage.rows(`SELECT * FROM ${table}`)[0];
+    expect(diagnostic).toMatchObject({ attempts: 1, last_status: null, status: mode === "legacy" ? "dead_letter" : "abandoned" });
+    if (mode === "legacy") {
+      expect(diagnostic?.last_error).toBe("Stored event payload missing");
+      expect(storage.rows("SELECT last_error FROM event_subscriptions")[0]?.last_error).toBe("Stored event payload missing");
+    } else {
+      expect(diagnostic?.last_error_category).toBe("stored_event_missing");
+      expect(storage.rows("SELECT last_error_category, consecutive_failures FROM mcp_event_subscriptions")[0]).toMatchObject({
+        last_error_category: "stored_event_missing", consecutive_failures: 1,
+      });
+    }
+    storage.reopen();
+    expect(await deliver()).toMatchObject({ attempted: 0 });
+    expect(storage.rows(`SELECT * FROM ${table}`)[0]).toEqual(diagnostic);
+    expect(callbacks).toBe(0);
+  });
+});
+
 describe("outbound delivery deterministic acknowledgement and retry schedules", () => {
   it.each([
     ["legacy", "row-cap"], ["sep", "row-cap"], ["legacy", "age"], ["sep", "age"],
