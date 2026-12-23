@@ -11,8 +11,10 @@ importable mcpfs configuration**. Its disabled/policy fields are intentions, not
 runtime switches or enforcement. The baseline already has a `google-maps`
 catalog entry in `packages/mcpfs-server/src/account/catalog/apps-catalog.ts`,
 labelled `oauth`. **That existing listing remains discoverable, unvalidated and
-not launch-approved.** This work neither changes nor disables it. Its advertised
-auth mode is not proof of verified automatic OAuth. The catalog's `CuratedAppEntry`
+not launch-approved.** These documentation/config/test files neither change nor
+disable it. A separately integrated description-only preview warning would not
+hide the listing or validate its OAuth flow. Its advertised auth mode is not proof
+of verified automatic OAuth. The catalog's `CuratedAppEntry`
 schema has no readiness, visibility or disabled flag; the example's
 `catalogCandidate.published: false` describes only this proposed example.
 Do not feed it to `mcpfs migrate`: migration is
@@ -80,17 +82,20 @@ HTTP body excerpts and JSON-RPC provider messages in thrown errors.
 `packages/mcpfs-server/src/account/repos.ts` writes the error message into
 `error_summary` in the call log (30-day retention). Successful invocation audit
 records are metadata-only, but failed responses can therefore persist provider
-content. This must be remediated and independently tested before launch; an
-error-summary fix alone does not approve downstream host retention.
+content. Launch requires the independently tested remediation below to be
+included in the running code; its local integration alone does not establish
+installation/deployment or approve downstream host retention.
 
 A separate sink-only remediation, `dee74efaa2534d0cbb4c78b82624d43dccfd0e54`,
 makes future audit error writes use finite metadata summaries instead of provider
 or caller exception details. Independent QA verified HTTP-body/RPC-message errors,
 unknown `Error`, local `HttpError` message/errorCode, and thrown strings: the
 unchanged regression improved from 5 failures/8 passes on baseline `7db579a` to
-13 passes on the candidate. This is a reviewed candidate, not a claim of
-installation/deployment, historical-log cleanup, or Maps launch approval. It does
-not solve other logs, downstream host/provider retention or attribution rendering.
+13 passes on the candidate. Code including this reviewed fix closes that audit
+sink for future writes; the baseline finding above does not describe the fixed
+sink. This is not a claim of installation/deployment, historical-log cleanup, or
+Maps launch approval. It does not solve other logs, downstream host/provider
+retention or attribution rendering.
 
 No automatic raw-result-file cache was found in the inspected forwarding paths,
 but this **does not mean no provider content is persisted**, as errors demonstrate.
