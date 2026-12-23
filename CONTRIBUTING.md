@@ -10,7 +10,7 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 - **git** with **`git twig`** for linked worktrees
 - **Spock 0.20.0** (pinned project devDependency `spock-cli`) — model checks, proofs and native webhook DST; use `pnpm exec spock` (no global installation)
 - **Bun** on `PATH` — native webhook DST and Maps readiness tests
-- **`semguard`** (`~/.local/bin/semguard`) — static invariant checker (`semguard.toml`)
+- **SemGuard 0.11.0** (exact project devDependency `semguard`) — static invariant checker (`semguard.toml`); use `pnpm semguard:check`
 
 ## Repository Layout
 
@@ -34,6 +34,7 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 ```bash
 pnpm install --frozen-lockfile
 pnpm exec spock --version # spock 0.20.0
+pnpm exec semguard --version
 pnpm types
 ```
 
@@ -75,7 +76,7 @@ pnpm spock:check
 pnpm spock:prove
 pnpm spock:dst # real SQLite webhook simulation: seeds 0–7, 32 steps/seed, strict coverage
 pnpm spock:dst --seed 0 # deterministic replay
-~/.local/bin/semguard check
+pnpm semguard:check
 
 # 4. End-to-end live Worker + volume smoke tests
 pnpm smoke:e2e
@@ -85,6 +86,8 @@ pnpm smoke:volume
 pnpm --dir sites/mcpfs.leostera.dev test
 pnpm --dir sites/mcpfs.leostera.dev build
 ```
+
+SemGuard is installed locally by `pnpm install --frozen-lockfile`, including its optional platform binary; no global install is needed. Keep optional dependencies enabled and leave `SEMGUARD_BIN` unset to use the pinned binary. `pnpm semguard:test` verifies the actual CLI and custom-rule failure path in an isolated fixture. See [SemGuard tooling](docs/tooling/semguard.md) for the full check, existing findings, and CI status. The check remains strict; the fixture smoke is not a substitute for it.
 
 > Note: `smoke:e2e` and `smoke:volume` spawn isolated `cf dev` instances on dedicated ports (`8791` / `8792`) and temporary mount directories so they do not disturb a running dev gateway on `8787` or `/Users/Shared/mcpfs`.
 

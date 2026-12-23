@@ -8,6 +8,9 @@ importers:
 
   .:
     devDependencies:
+      semguard:
+        specifier: 0.11.0
+        version: 0.11.0
       spock-cli:
         specifier: 0.20.0
         version: 0.20.0
@@ -700,6 +703,31 @@ packages:
 
   '@keystonedb/shared@0.1.0':
     resolution: {integrity: sha512-xPU/4fusG9KT54KsBsvkGK/QAnt5Ksv9UOq06WLNmrE+gBBeQTL/c8RVnt5oKKhpyjzizpJ4mTNlBCr3vovAsg==}
+
+  '@leostera/semguard-darwin-arm64@0.11.0':
+    resolution: {integrity: sha512-W2mDSJjKYGaaSXwmBw8YmUv83eu3QGWJ1/Hje4lWuKTinl2SvYHoij5I/oHRaIuOpx1n6tbZRfgOKVIP3qTXwg==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@leostera/semguard-darwin-x64@0.11.0':
+    resolution: {integrity: sha512-e4O+/bKk1CXh+aBo2y+i9HTtz5I5OWUT24rjaLwgTxOR5mHI21T9lE2KmUnWpdBxIkBFP1LW2G+a5a8Aj7wVWQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@leostera/semguard-linux-arm64@0.11.0':
+    resolution: {integrity: sha512-NnBuTeSi8xjLF4HlmvwzpykUcSFYNONHkOwqFpGGctFpRWxBJaLnEzZ3ONuBX+JI5FiZ5jfnQ2hq7VfgPURMDA==}
+    cpu: [arm64]
+    os: [linux]
+
+  '@leostera/semguard-linux-x64@0.11.0':
+    resolution: {integrity: sha512-VtGAcOKX8XoplLEbxGm3N1oBaR8d2RbzWutYtk91PtwPBm4zwDLmWgkoZtCEDUVkRjnTHaob7FAeORwJ0qu2HA==}
+    cpu: [x64]
+    os: [linux]
+
+  '@leostera/semguard-win32-x64@0.11.0':
+    resolution: {integrity: sha512-Nks8d68V4h4spAExeIb41O82JLG5gqPDxqYCLRC+MaszeJthY5xD5Phi6OE8YyD7v043TqBPaFIgaKXFeZyIqw==}
+    cpu: [x64]
+    os: [win32]
 
   '@monaco-editor/loader@1.7.0':
     resolution: {integrity: sha512-gIwR1HrJrrx+vfyOhYmCZ0/JcWqG5kbfG7+d3f/C1LXk2EvzAbHSg3MQ5lO2sMlo9izoAZ04shohfKLVT6crVA==}
@@ -1947,6 +1975,11 @@ packages:
   scheduler@0.28.0:
     resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
+  semguard@0.11.0:
+    resolution: {integrity: sha512-/ApR2cDL5bTdUYWqRdFFMWIQG92s4EsM6j7HcykOXsx1HfqS2mRS8eByKq+GFo+4Qge5whwKZ8bPKtgMwr5QkA==}
+    engines: {node: '>=18'}
+    hasBin: true
+
   semver@6.3.2:
     resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
     hasBin: true
@@ -2688,6 +2721,21 @@ snapshots:
       - wrangler
 
   '@keystonedb/shared@0.1.0': {}
+
+  '@leostera/semguard-darwin-arm64@0.11.0':
+    optional: true
+
+  '@leostera/semguard-darwin-x64@0.11.0':
+    optional: true
+
+  '@leostera/semguard-linux-arm64@0.11.0':
+    optional: true
+
+  '@leostera/semguard-linux-x64@0.11.0':
+    optional: true
+
+  '@leostera/semguard-win32-x64@0.11.0':
+    optional: true
 
   '@monaco-editor/loader@1.7.0':
     dependencies:
@@ -3718,6 +3766,14 @@ snapshots:
   safe-buffer@5.2.1: {}
 
   scheduler@0.28.0: {}
+
+  semguard@0.11.0:
+    optionalDependencies:
+      '@leostera/semguard-darwin-arm64': 0.11.0
+      '@leostera/semguard-darwin-x64': 0.11.0
+      '@leostera/semguard-linux-arm64': 0.11.0
+      '@leostera/semguard-linux-x64': 0.11.0
+      '@leostera/semguard-win32-x64': 0.11.0
 
   semver@6.3.2: {}
 

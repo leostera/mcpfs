@@ -135,7 +135,7 @@ When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`
 ## Formal Verification & Static Guardrails
 
 - **Spock (`spock 0.20.0`):** `specs/` contains **19 formal specs** checked with both bounded state exploration (`spock check specs`) and unbounded SMT inductive proofs (`spock prove specs --filter safe`), including `oauth_connector.spock`, `cloud_codemode.spock`, `agents_and_files.spock`, `account_sync.spock`, `mcp_oauth_as.spock`, `secret_redaction.spock`, and `daemon_lifecycle.spock`, paired with `vitest-spock` and Rust `spock_trace` conformance suites. Native SQLite-backed webhook DST lives in `specs-dst/` and runs with the same project-local CLI via `pnpm spock:dst`.
-- **SemGuard (`semguard.toml`):** Enforces all **10 built-in language packs** (`typescript`, `rust`, `json`, `spock`, `structure`, `toml`, `yaml`, `python`, `datalog`, `bash`) plus **52 custom Datalog rules** under `.semguard/rules/*.dl` — including `require-global-outbound-null-in-codemode`, `require-allowed-servers-in-codemode-bridge`, `require-ephemeral-isolate-id-in-codemode`, `require-host-allowlist-in-connector-http`, `require-redirect-guard-in-connector-http`, `require-encrypt-provider-secret`, `no-payload-columns-in-call-log`, `no-infra-jargon-in-user-ui`, `no-dangerously-set-inner-html`, and workspace `MAJOR.MINOR.0` version checks.
+- **SemGuard 0.11.0 (`semguard.toml`):** Exact project-local npm pin and platform binaries in `pnpm-lock.yaml`; `pnpm semguard:check` runs the full strict check in-process (no background server). [Setup, smoke test, existing findings and CI status](docs/tooling/semguard.md). Enforces all **10 built-in language packs** (`typescript`, `rust`, `json`, `spock`, `structure`, `toml`, `yaml`, `python`, `datalog`, `bash`) plus **54 custom Datalog rules** under `.semguard/rules/*.dl` — including `require-global-outbound-null-in-codemode`, `require-allowed-servers-in-codemode-bridge`, `require-ephemeral-isolate-id-in-codemode`, `require-host-allowlist-in-connector-http`, `require-redirect-guard-in-connector-http`, `require-encrypt-provider-secret`, `no-payload-columns-in-call-log`, `no-infra-jargon-in-user-ui`, `no-dangerously-set-inner-html`, and workspace `MAJOR.MINOR.0` version checks.
 - **Loom concurrency verification:** `crates/mcpfs-sync-core/` exhaustively tests daemon synchronization state under `RUSTFLAGS='--cfg loom'`.
 
 ## Key Files
@@ -155,4 +155,4 @@ When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`
 | `crates/mcpfs-sync-core/` | Loom-verifiable concurrent state primitives |
 | `packages/mcpfs-cli/` | Fat `mcpfs-cli` npm launcher package |
 | `sites/mcpfs.leostera.dev/` | Public site, `/llms.txt`, `/setup.md`, and `install.sh` |
-| `specs/` & `.semguard/rules/` | 14 Spock formal specs and 52 custom SemGuard invariant rules |
+| `specs/` & `.semguard/rules/` | 19 Spock formal specs and 54 custom SemGuard invariant rules |
