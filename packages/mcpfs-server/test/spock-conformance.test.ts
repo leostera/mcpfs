@@ -1040,7 +1040,43 @@ describe("McpfsAccount runtime trace conformance (vitest-spock + cf dev + Artifa
 
     const listed = await callMcp(ownerToken, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const listResult = requireObject(listed.result, "listed.result");
-    expect(Array.isArray(listResult.tools) && listResult.tools.length).toBe(11);
+    expect(Array.isArray(listResult.tools)).toBe(true);
+    if (!Array.isArray(listResult.tools)) throw new Error("Expected tools/list result.tools array");
+    expect(listResult.tools).toHaveLength(27);
+    const toolNames = listResult.tools.map((tool) => requireString(requireObject(tool, "listed tool"), "name"));
+    expect(new Set(toolNames).size).toBe(27);
+    // Pin legacy compatibility independently from the additive native file catalog.
+    expect(toolNames).toEqual(expect.arrayContaining([
+      "list_mcp_servers",
+      "add_mcp_server",
+      "remove_mcp_server",
+      "sync_mcp_servers",
+      "list_workspaces",
+      "create_workspace",
+      "audit_log",
+      "search_tools",
+      "describe_tool",
+      "call_tool",
+      "run_code",
+    ]));
+    expect(toolNames).toEqual(expect.arrayContaining([
+      "mcpfs_skills_list",
+      "mcpfs_skills_read",
+      "mcpfs_skills_history",
+      "mcpfs_skills_write",
+      "mcpfs_skills_delete",
+      "mcpfs_skills_import",
+      "mcpfs_workspaces_list",
+      "mcpfs_workspaces_create",
+      "mcpfs_workspaces_delete",
+      "mcpfs_workspaces_tree",
+      "mcpfs_workspaces_read",
+      "mcpfs_workspaces_history",
+      "mcpfs_workspaces_write",
+      "mcpfs_workspaces_delete_file",
+      "mcpfs_workspaces_import",
+      "mcpfs_workspaces_export",
+    ]));
 
     // 3. add_mcp_server via POST /mcp: OAuth server returns pending_auth + signInUrl without polluting list_mcp_servers
     const addOAuth = await callMcp(ownerToken, {
