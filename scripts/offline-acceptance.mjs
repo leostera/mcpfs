@@ -16,7 +16,7 @@ export function acceptanceSteps(root, node = process.execPath) {
     { name: "Acceptance runner contracts", cwd: root, command: node, args: ["--test", "scripts/offline-acceptance.test.mjs"] },
     { name: "Root Worker typecheck", cwd: worker, command: node, args: [tsc(worker), "--noEmit"] },
     { name: "Root web typecheck", cwd: worker, command: node, args: [tsc(worker), "--noEmit", "-p", "tsconfig.web.json"] },
-    { name: "Root tests", cwd: worker, command: node, args: [vitest(worker), "run"] },
+    { name: "Root tests", cwd: worker, command: node, args: [vitest(worker), "run", "--maxWorkers=4"] },
     { name: "Separate groceries typecheck", cwd: groceries, command: node, args: [tsc(groceries), "--noEmit"] },
     { name: "Separate groceries tests", cwd: groceries, command: node, args: [vitest(groceries), "run"] },
     { name: "Maps offline readiness", cwd: root, command: "bun", args: ["test", "docs/google-maps/readiness.test.ts"] },

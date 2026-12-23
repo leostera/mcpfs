@@ -38,7 +38,7 @@ test("plan covers runner, both root typechecks, all root tests, separate groceri
   ]);
   assert.equal(steps[3].cwd, "/checkout/packages/mcpfs-server");
   assert.equal(steps[5].cwd, "/checkout/integrations/groceries");
-  assert.deepEqual(steps[3].args, ["/checkout/packages/mcpfs-server/node_modules/vitest/vitest.mjs", "run"]);
+  assert.deepEqual(steps[3].args, ["/checkout/packages/mcpfs-server/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4"]);
   assert.deepEqual(steps[5].args, ["/checkout/integrations/groceries/node_modules/vitest/vitest.mjs", "run"]);
   assert.deepEqual(steps[6].args, ["test", "docs/google-maps/readiness.test.ts"]);
   assert.ok(steps.every((step) => !["npm", "pnpm", "npx", "mcpfs", "cf"].includes(step.command)));

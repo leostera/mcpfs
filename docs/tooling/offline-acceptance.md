@@ -36,12 +36,12 @@ For isolated worktrees, already provisioned dependency trees and generated decla
 | Runner contract tests | Root; `node --test scripts/offline-acceptance.test.mjs` |
 | Root Worker typecheck | `packages/mcpfs-server`; local `tsc --noEmit` |
 | Root web typecheck | Same; local `tsc --noEmit -p tsconfig.web.json` |
-| Complete root Worker tests | Same; local `vitest run` |
+| Complete root Worker tests | Same; local `vitest run --maxWorkers=4` |
 | Separate groceries typecheck | `integrations/groceries`; its local `tsc --noEmit` |
 | Complete separate groceries tests | Same; its local `vitest run`, including independent QA |
 | Maps offline readiness | Root; `bun test docs/google-maps/readiness.test.ts` |
 
-Local executables are addressed directly rather than via package lifecycle scripts. No test-count thresholds are hardcoded: complete suites run, so new tests are included naturally. Test output and failures stream directly to the terminal; the final summary lists every scope. Every check has a five-minute timeout. Ordinary failures, launch errors and timeouts remain failures, but the remaining independent scopes still run. A child interrupted by a signal stops scheduling new checks and reports remaining checks as not run.
+Local executables are addressed directly rather than via package lifecycle scripts. Root Vitest concurrency is capped at four workers to avoid flooding shared development hosts with the local Git-backed simulations; no tests, seeds, assertions or test timeouts are changed. No test-count thresholds are hardcoded: complete suites run, so new tests are included naturally. Test output and failures stream directly to the terminal; the final summary lists every scope. Every check has a five-minute timeout. Ordinary failures, launch errors and timeouts remain failures, but the remaining independent scopes still run. A child interrupted by a signal stops scheduling new checks and reports remaining checks as not run.
 
 The runner prints the absolute worktree, exact HEAD, branch, Git cleanliness (including untracked files), and runtime versions. It checks Git identity/status again at completion and fails if they changed. A stable dirty checkout is allowed for development and clearly labelled **DIRTY**, not clean evidence. Git-ignored/generated files and changes that leave identical Git status are not detected. For final acceptance, commit your changes first and run on a clean, stable checkout. Do not edit or commit concurrently with acceptance.
 
