@@ -1,4 +1,8 @@
+import { runInNewContext } from "node:vm";
+import { ModuleKind, transpileModule } from "typescript";
 import { describe, expect, it } from "vitest";
+import { unwrapMcpToolCallResult } from "../../src/codemode-runner.js";
+import { projectCodeMode } from "../../src/projection/projector.js";
 import { McpHttpClient, type FetchLike } from "../../src/mcp-client.js";
 import { runAuditedRpcCall } from "../../src/account/repos.js";
 import type { SqlExecLike } from "../../src/account/store.js";
@@ -113,4 +117,49 @@ describe("independent everyday Google-readiness QA", () => {
       expect(JSON.stringify(harness.writes)).not.toContain(argumentContent);
     },
   );
+});
+
+describe("independent attribution extraction evidence (not Google launch approval)", () => {
+  const sourceMarker = "SYNTHETIC_COMPANION_ATTRIBUTION_SOURCE_ONLY";
+  const result: McpToolCallResult = {
+    content: [{ type: "text", text: sourceMarker }],
+    structuredContent: { routes: [{ duration: "120s" }] },
+  };
+
+  it("actual generated raw helper preserves companion content; convenience helper extracts structured data", async () => {
+    const clientFile = projectCodeMode({ servers: [] }).files.find((file) => file.path === "client.ts");
+    expect(clientFile).toBeDefined();
+    const source = new TextDecoder().decode(clientFile!.content);
+    const javascript = transpileModule(source, { compilerOptions: { module: ModuleKind.CommonJS } }).outputText;
+    const generated: {
+      callMCPToolRaw?: (server: string, tool: string) => Promise<unknown>;
+      callMCPTool?: (server: string, tool: string) => Promise<unknown>;
+    } = {};
+    // Isolated lexical environment: neither real process.env, sockets nor network are available.
+    runInNewContext(javascript, {
+      exports: generated,
+      require: (id: string) => {
+        expect(["node:crypto", "node:http", "node:os", "node:path"]).toContain(id);
+        return {}; // Imported modules are inert; this remote-branch fixture must not use them.
+      },
+      process: { env: { MCPFS_URL: "https://synthetic.example.test", MCPFS_TOKEN: "synthetic-token" } },
+      fetch: async () => Response.json(result),
+    });
+    const raw = await generated.callMCPToolRaw!("synthetic-maps", "compute_routes");
+    const extracted = await generated.callMCPTool!("synthetic-maps", "compute_routes");
+    expect(raw).toEqual(result);
+    expect(JSON.stringify(raw)).toContain(sourceMarker);
+    expect(extracted).toEqual(result.structuredContent);
+    expect(JSON.stringify(extracted)).not.toContain(sourceMarker);
+  });
+
+  it("actual native client preserves companion content before codemode structured unwrapping loses it", async () => {
+    const client = new McpHttpClient("https://synthetic.example.test/mcp", {}, mockUpstream((id) => rpcResponse(id, result)));
+    const normalized = await client.callTool("compute_routes", {});
+    expect(normalized).toEqual(result);
+    expect(JSON.stringify(normalized)).toContain(sourceMarker);
+    const unwrapped = unwrapMcpToolCallResult(normalized);
+    expect(unwrapped).toBe(normalized.structuredContent);
+    expect(JSON.stringify(unwrapped)).not.toContain(sourceMarker);
+  });
 });

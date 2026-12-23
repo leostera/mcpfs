@@ -100,6 +100,24 @@ Other independent cases pass:
 
 Residual limits are explicit in product docs: budgets are per app/process/isolate, not global distributed/per-egress-IP enforcement; creating multiple processes/isolates/restarting can reset them. Local-only delivery is not approval for public production exposure. Missing country proof data suppresses rather than guesses.
 
+## Independent source/attribution extraction evidence
+
+Added two bounded synthetic tests to `packages/mcpfs-server/test/mcp/everyday-readiness.qa.test.ts` without product changes. Fixture has `structuredContent.routes[].duration` plus a source marker **only in companion `content`**.
+
+1. Transpile/evaluate the actual generated `client.ts` from `projectCodeMode` in an isolated VM. Synthetic process configuration and injected fetch only; imported Node modules are inert stubs (no real environment, socket, filesystem or network access). Actual `callMCPToolRaw` returns both channels and retains the marker; actual `callMCPTool` returns only structured data, losing it.
+2. Actual `McpHttpClient.callTool` preserves both fixture channels; actual code-mode `unwrapMcpToolCallResult` returns structuredContent alone and loses the marker.
+
+Exact paths on shared baseline:
+
+- `projection/projector.ts:794–816`: generated normalized raw helper keeps content + structuredContent.
+- `projection/projector.ts:980–994`: convenience helper calls raw, then prefers structuredContent.
+- `projection/projector.ts:1030,1049`: generated ordinary wrappers import/call that convenience helper.
+- `codemode-runner.ts:1084,1156–1162`: dispatch calls the unwrap helper, which prefers structuredContent.
+
+This is the designed generic structured-value extraction contract, not a newly introduced groceries regression. For Google it is a separate launch gate: a consumer must preserve/render required companion source attribution, not merely assume the typed wrapper does so. No output shapes/contracts were redesigned. Terms may allow narrowly purpose-limited Grounded Output; this report does not claim all persistence is forbidden.
+
+`pnpm --dir packages/mcpfs-server exec vitest run test/mcp/everyday-readiness.qa.test.ts`: **15 PASS** (13 unchanged forwarding/retention + 2 extraction-evidence tests), `/tmp/mcpfs-qa-attribution-focused-final.log`. `pnpm typecheck`: PASS (`/tmp/mcpfs-qa-attribution-typecheck.log`). Initial isolated-VM test harness omitted an inert require stub; corrected only the harness and reran. No product failure hidden or assertions weakened.
+
 ## Maps documentation review: APPROVED readiness documentation, not launch
 
 Reviewed and locally cherry-picked docs-only commits `a180b1e9bcb0a2ee380fb951bd41e2a8cd9ca80d`, `4a9b1ccdf91f1990c9c5af6edb80bbb76fdc9f98`, `0f63f46e7a7e22a19747ffbe8a081108f6a17129`. Exactly three files under `docs/google-maps`, no runtime changes.
