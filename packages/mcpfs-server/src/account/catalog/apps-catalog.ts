@@ -398,7 +398,7 @@ const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["google-gke", "Google GKE", "cloud", "container.googleapis.com", "/mcp", "oauth", "GK", "#2563eb",
     "Inspect and operate Google Kubernetes Engine clusters and node pools."],
   ["google-maps", "Google Maps", "ai-data", "mapstools.googleapis.com", "/mcp", "oauth", "GM", "#1e8e3e",
-    "Ground locations with places search, routes, and weather data."],
+    "Unverified preview: review OAuth setup, attribution preservation, and retention policy before connecting."],
   ["google-stitch", "Google Stitch", "design", "stitch.googleapis.com", "/mcp", "oauth", "ST", "#4285f4",
     "Generate UI layouts, screens, and frontend design systems with Stitch."],
   ["grafana", "Grafana", "observability", "mcp.grafana.com", "/mcp", "oauth", "GF", "#e05d19",
