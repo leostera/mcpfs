@@ -1,5 +1,5 @@
 // Native Spock 0.18 DST target. Production code, file-backed SQLite, no live traffic.
-// The model owner defines test blocks in specs/inbound_webhooks.spock.
+// The model owner defines test blocks in specs-dst/inbound_webhooks.spock.
 // Entry exports the run(ctx) protocol required by Spock's built-in Bun driver.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -155,7 +155,7 @@ export async function run(ctx: DstContext): Promise<void> {
         sql.exec("DELETE FROM incoming_webhook_deliveries WHERE accepted_at_ms <= ?", now - INCOMING_WEBHOOK_DEDUP_RETENTION_MS);
         expired = true;
       }
-      ctx.step(`IngressState::${action}`, observe(), r === undefined ? [] : [r]);
+      ctx.step(`hooks::IngressState::${action}`, observe(), r === undefined ? [] : [r]);
     }
   }
 
