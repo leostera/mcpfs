@@ -67,7 +67,7 @@ describe("bounded anonymous provider client", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["-1", "1.5", "+1", "-0", "1e2", "0x10", "2026-12-23", "12/23/2026", "Wed, 31 Feb 2026 12:02:00 GMT", "Thu, 23 Dec 2026 12:02:00 GMT", "9999999999999999999999999999999999999999"])("reserves the conservative shared cooldown for malformed Retry-After %s", async (retry) => {
+  it.each(["-1", "1.5", "+1", "-0", "1e2", "0x10", "2026-12-23", "12/23/2026", "Wed, 31 Feb 2026 12:02:00 GMT", "Thu, 23 Dec 2026 12:02:00 GMT", "9999999999999999999999999999999999999999", "1" + "0".repeat(308)])("reserves the conservative shared cooldown for malformed Retry-After %s", async (retry) => {
     let now = Date.parse("2026-12-23T12:00:00Z");
     const fetchImpl = vi.fn(async () => json({}, { status: 429, headers: { "Retry-After": retry } }));
     const client = new GroceryProviderClient(config, { fetchImpl, now: () => now });
