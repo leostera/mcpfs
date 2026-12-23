@@ -1,0 +1,3 @@
+{"state":{"oldest_expired":false,"polled":false,"after_seq":0,"returned_first":false,"returned_second":false,"cursor":0,"truncated":false}}
+{"action":"ReplayState::expire_oldest","args":[],"state":{"oldest_expired":true,"polled":false,"after_seq":0,"returned_first":false,"returned_second":false,"cursor":0,"truncated":false}}
+{"action":"ReplayState::poll","args":[0],"state":{"oldest_expired":true,"polled":true,"after_seq":0,"returned_first":false,"returned_second":true,"cursor":2,"truncated":false}}

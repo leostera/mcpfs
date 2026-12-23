@@ -1,0 +1,34 @@
+// Spock 0.18-only test configuration kept OUTSIDE specs/ so the existing pinned
+// 0.15 checker continues to parse/check all legacy finite models unchanged.
+// Run from repo root with --root . so this import has one explicit source root.
+use specs::inbound_webhooks as hooks {
+    const RECHECK_AT_COMMIT = true;
+    const ATOMIC_ROLLBACK = true;
+    const KEEP_QUEUE_ON_ACK_FAILURE = true;
+    const CONSERVATIVE_CURSOR = true;
+    const REPORT_TRUNCATION = true;
+    const PRESERVE_PENDING_PAYLOAD = true;
+}
+
+// Reuse the model's state/actions, not a duplicate transition implementation.
+model ingress_dst {
+    init = hooks::IngressState::init;
+    next = hooks::IngressState::next;
+    invariants = [
+        hooks::IngressState::retained_window_dedup,
+        hooks::IngressState::atomic_log_and_both_queues,
+    ];
+    step_properties = [hooks::IngressState::durable_counts];
+    deadlock = false;
+}
+
+test ingress_sqlite_dst {
+    model = ingress_dst;
+    mode = dst;
+    runtime = bun;
+    entry = "packages/mcpfs-server/test/inbound-webhook-dst.ts";
+    seeds = 8;
+    steps = 32;
+    coverage = strict;
+    expect = ok;
+}

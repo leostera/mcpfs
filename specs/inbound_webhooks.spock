@@ -1,0 +1,733 @@
+// Offline functional reliability only. No HTTP/signature/security state is modeled.
+// Two overlapping calls use ONE source-scoped delivery ID. Atomic commit is the
+// transactionSync linearization point; begin models asynchronous pre-transaction work.
+// Two commits are allowed across ONE retention expiry, never twice within a window.
+const RECHECK_AT_COMMIT: Bool;
+const ATOMIC_ROLLBACK: Bool;
+
+type Request = 0..=1;
+
+type EventCount = 0..=2;
+
+struct IngressState {
+    pending: Map<Request, Bool>,
+    observed_absent: Map<Request, Bool>,
+    retained: Bool,
+    expired: Bool,
+    events: EventCount,
+    legacy_queued: EventCount,
+    sep_queued: EventCount,
+    window_commits: EventCount,
+    rolled_back: Bool,
+    restarted: Bool,
+    duplicate_after_restart: Bool,
+}
+
+impl IngressState {
+    action init() -> IngressState {
+        IngressState {
+            pending: {r -> false for r: Request},
+            observed_absent: {r -> false for r: Request},
+            retained: false,
+            expired: false,
+            events: 0,
+            legacy_queued: 0,
+            sep_queued: 0,
+            window_commits: 0,
+            rolled_back: false,
+            restarted: false,
+            duplicate_after_restart: false,
+        }
+    }
+
+    action begin(self, r: Request) -> IngressState {
+        require !self.pending[r];
+        Self {
+            ..self,
+            pending: self.pending.update(r, true),
+            observed_absent: self.observed_absent.update(r, !self.retained),
+        }
+    }
+
+    action commit(self, r: Request) -> IngressState {
+        require self.pending[r];
+        let already_seen = if RECHECK_AT_COMMIT { self.retained } else { !self.observed_absent[r] };
+        if already_seen {
+            Self {
+                ..self,
+                pending: self.pending.update(r, false),
+                duplicate_after_restart: self.duplicate_after_restart || self.restarted,
+            }
+        } else {
+            require self.events < 2;
+            Self {
+                ..self,
+                pending: self.pending.update(r, false),
+                retained: true,
+                events: self.events + 1,
+                legacy_queued: self.legacy_queued + 1,
+                sep_queued: self.sep_queued + 1,
+                window_commits: self.window_commits + 1,
+            }
+        }
+    }
+
+    // Throw after event/fanout work but before writing the delivery key. A real
+    // SQLite transaction must undo ALL three writes, not merely the key insert.
+    action rollback(self, r: Request) -> IngressState {
+        require self.pending[r];
+        require !self.retained;
+        require self.events < 2;
+        Self {
+            ..self,
+            pending: self.pending.update(r, false),
+            rolled_back: true,
+            events: if ATOMIC_ROLLBACK { self.events } else { self.events + 1 },
+        }
+    }
+
+    action restart(self) -> IngressState {
+        require !self.restarted;
+        Self {
+            ..self,
+            pending: {r -> false for r: Request},
+            restarted: true,
+        }
+    }
+
+    // Production cutoff is accepted_at_ms <= now - retention. No live key is
+    // evicted to admit another. This action represents exactly that boundary.
+    action expire(self) -> IngressState {
+        require self.retained && !self.expired;
+        Self {
+            ..self,
+            retained: false,
+            expired: true,
+            window_commits: 0,
+        }
+    }
+
+    action next(self) -> IngressState {
+        any {
+            any r: Request { self.begin(r), self.commit(r), self.rollback(r) },
+            self.restart(),
+            self.expire(),
+        }
+    }
+
+    fn retained_window_dedup(self) -> Bool {
+        self.window_commits <= 1
+    }
+
+    fn atomic_log_and_both_queues(self) -> Bool {
+        self.events == self.legacy_queued && self.events == self.sep_queued
+    }
+
+    fn no_lifetime_exactly_once_claim(self) -> Bool {
+        self.events <= 1
+    }
+
+    fn durable_counts(self, next: IngressState) -> Bool {
+        next.events >= self.events
+        && next.legacy_queued >= self.legacy_queued
+        && next.sep_queued >= self.sep_queued
+    }
+
+    fn concurrent_requests(self) -> Bool {
+        self.pending[0] && self.pending[1]
+    }
+
+    fn rollback_retry(self) -> Bool {
+        self.rolled_back && self.events == 1 && self.retained
+    }
+
+    fn restart_dedup(self) -> Bool {
+        self.duplicate_after_restart && self.events == 1
+    }
+
+    fn expiry_reaccept(self) -> Bool {
+        self.expired && self.events == 2 && self.retained
+    }
+
+    fn concurrent_requests_reachable() -> Temporal {
+        possibly(IngressState::concurrent_requests)
+    }
+
+    fn rollback_retry_reachable() -> Temporal {
+        possibly(IngressState::rollback_retry)
+    }
+
+    fn restart_dedup_reachable() -> Temporal {
+        possibly(IngressState::restart_dedup)
+    }
+
+    fn expiry_reaccept_reachable() -> Temporal {
+        possibly(IngressState::expiry_reaccept)
+    }
+}
+
+model ingress_bounded {
+    const KEEP_QUEUE_ON_ACK_FAILURE = true;
+    const CONSERVATIVE_CURSOR = true;
+    const REPORT_TRUNCATION = true;
+    const PRESERVE_PENDING_PAYLOAD = true;
+    const RECHECK_AT_COMMIT = true;
+    const ATOMIC_ROLLBACK = true;
+    init = IngressState::init;
+    next = IngressState::next;
+    invariants = [
+        IngressState::retained_window_dedup,
+        IngressState::atomic_log_and_both_queues,
+    ];
+    step_properties = [IngressState::durable_counts];
+    properties = [
+        IngressState::concurrent_requests_reachable,
+        IngressState::rollback_retry_reachable,
+        IngressState::restart_dedup_reachable,
+        IngressState::expiry_reaccept_reachable,
+    ];
+    deadlock = false;
+}
+
+model bug_stale_pretransaction_dedup {
+    ..ingress_bounded;
+    const RECHECK_AT_COMMIT = false;
+    properties = [];
+    expect = invariant(IngressState::retained_window_dedup);
+}
+
+model bug_partial_rollback {
+    ..ingress_bounded;
+    const ATOMIC_ROLLBACK = false;
+    properties = [];
+    expect = invariant(IngressState::atomic_log_and_both_queues);
+}
+
+// Expected counterexample: retry after retention is a NEW event, by design.
+model not_lifetime_exactly_once {
+    ..ingress_bounded;
+    invariants = [IngressState::no_lifetime_exactly_once_claim];
+    properties = [];
+    expect = invariant(IngressState::no_lifetime_exactly_once_claim);
+}
+
+// Callback acceptance and durable acknowledgement are DIFFERENT steps. A lost
+// response, failed queue delete, or worker restart can repeat the external effect.
+// One worker batch is serialized per subscription; different subscriptions are
+// independent. This does not prove cross-batch mutual exclusion or infinite retry.
+const KEEP_QUEUE_ON_ACK_FAILURE: Bool;
+const CONSERVATIVE_CURSOR: Bool;
+
+type EventSeq = 1..=2;
+
+type CursorSeq = 0..=2;
+
+type ReceiptCount = 0..=2;
+
+struct DeliveryState {
+    pending: Map<EventSeq, Bool>,
+    receipts: Map<EventSeq, ReceiptCount>,
+    inflight: CursorSeq,
+    sent_cursor: CursorSeq,
+    watermark: CursorSeq,
+    active: Bool,
+    alarm: Bool,
+    alarm_failed: Bool,
+    ack_failed: Bool,
+    restarted: Bool,
+    acknowledged: Map<EventSeq, Bool>,
+    recovered_send: Bool,
+    cursor_skipped_pending: Bool,
+}
+
+impl DeliveryState {
+    action init() -> DeliveryState {
+        DeliveryState {
+            pending: {e -> true for e: EventSeq},
+            receipts: {e -> 0 for e: EventSeq},
+            inflight: 0,
+            sent_cursor: 0,
+            watermark: 0,
+            active: true,
+            alarm: false,
+            alarm_failed: false,
+            ack_failed: false,
+            restarted: false,
+            acknowledged: {e -> false for e: EventSeq},
+            recovered_send: false,
+            cursor_skipped_pending: false,
+        }
+    }
+
+    action arm(self) -> DeliveryState {
+        require self.active;
+        require self.pending[1] || self.pending[2];
+        Self {
+            ..self,
+            alarm: true,
+        }
+    }
+
+    action alarm_failure(self) -> DeliveryState {
+        require self.active;
+        require self.pending[1] || self.pending[2];
+        Self {
+            ..self,
+            alarm: false,
+            alarm_failed: true,
+        }
+    }
+
+    action send(self, e: EventSeq) -> DeliveryState {
+        require self.active && self.alarm && self.inflight == 0;
+        require self.pending[e] && self.receipts[e] < 2;
+        let gap = e == 2 && self.pending[1];
+        let cursor = if CONSERVATIVE_CURSOR && gap {
+            0
+        } else {
+            if e > self.watermark { e } else { self.watermark }
+        };
+        Self {
+            ..self,
+            inflight: e,
+            sent_cursor: cursor,
+            receipts: self.receipts.update(e, self.receipts[e] + 1),
+            recovered_send: self.recovered_send || self.alarm_failed,
+            cursor_skipped_pending: self.cursor_skipped_pending || (gap && cursor >= 1),
+        }
+    }
+
+    action ack_success(self) -> DeliveryState {
+        require self.inflight != 0;
+        let e = self.inflight;
+        Self {
+            ..self,
+            pending: self.pending.update(e, false),
+            inflight: 0,
+            acknowledged: self.acknowledged.update(e, true),
+            watermark:
+                if self.sent_cursor > self.watermark { self.sent_cursor } else { self.watermark },
+        }
+    }
+
+    action ack_failure(self) -> DeliveryState {
+        require self.inflight != 0;
+        let e = self.inflight;
+        Self {
+            ..self,
+            inflight: 0,
+            ack_failed: true,
+            pending:
+                if KEEP_QUEUE_ON_ACK_FAILURE {
+                    self.pending
+                } else {
+                    self.pending.update(e, false)
+                },
+        }
+    }
+
+    action restart(self) -> DeliveryState {
+        require !self.restarted;
+        Self {
+            ..self,
+            inflight: 0,
+            restarted: true,
+        }
+    }
+
+    // TTL policy intentionally ends delivery obligations. Already-started network
+    // calls may finish; this bounded scenario expires only between worker calls.
+    action expire_subscription(self) -> DeliveryState {
+        require self.active && self.inflight == 0;
+        Self {
+            ..self,
+            active: false,
+            pending: {e -> false for e: EventSeq},
+        }
+    }
+
+    action next(self) -> DeliveryState {
+        any {
+            self.arm(),
+            self.alarm_failure(),
+            any e: EventSeq {
+                self.send(e)
+            },
+            self.ack_success(),
+            self.ack_failure(),
+            self.restart(),
+            self.expire_subscription(),
+        }
+    }
+
+    fn no_loss_before_ack(self) -> Bool {
+        all e: EventSeq {
+            !self.active || self.pending[e] || self.acknowledged[e]
+        }
+    }
+
+    fn cursor_does_not_skip_pending(self) -> Bool {
+        !self.cursor_skipped_pending
+    }
+
+    fn no_expired_queue(self) -> Bool {
+        self.active || (!self.pending[1] && !self.pending[2])
+    }
+
+    fn no_exactly_once_callback_claim(self) -> Bool {
+        self.receipts[1] <= 1 && self.receipts[2] <= 1
+    }
+
+    fn watermark_monotonic(self, next: DeliveryState) -> Bool {
+        next.watermark >= self.watermark
+    }
+
+    fn duplicate_callback(self) -> Bool {
+        self.ack_failed
+        && self.restarted
+        && self.receipts[1] == 2
+        && !self.pending[1]
+        && self.active
+    }
+
+    fn alarm_recovery(self) -> Bool {
+        self.recovered_send && self.acknowledged[1] && self.active
+    }
+
+    fn gap_cursor(self) -> Bool {
+        self.inflight == 2 && self.pending[1] && self.sent_cursor == 0
+    }
+
+    fn expired_subscription(self) -> Bool {
+        !self.active
+    }
+
+    fn duplicate_callback_reachable() -> Temporal {
+        possibly(DeliveryState::duplicate_callback)
+    }
+
+    fn alarm_recovery_reachable() -> Temporal {
+        possibly(DeliveryState::alarm_recovery)
+    }
+
+    fn gap_cursor_reachable() -> Temporal {
+        possibly(DeliveryState::gap_cursor)
+    }
+
+    fn expiry_reachable() -> Temporal {
+        possibly(DeliveryState::expired_subscription)
+    }
+}
+
+model delivery_bounded {
+    const RECHECK_AT_COMMIT = true;
+    const ATOMIC_ROLLBACK = true;
+    const REPORT_TRUNCATION = true;
+    const PRESERVE_PENDING_PAYLOAD = true;
+    const KEEP_QUEUE_ON_ACK_FAILURE = true;
+    const CONSERVATIVE_CURSOR = true;
+    init = DeliveryState::init;
+    next = DeliveryState::next;
+    invariants = [
+        DeliveryState::no_loss_before_ack,
+        DeliveryState::cursor_does_not_skip_pending,
+        DeliveryState::no_expired_queue,
+    ];
+    step_properties = [DeliveryState::watermark_monotonic];
+    properties = [
+        DeliveryState::duplicate_callback_reachable,
+        DeliveryState::alarm_recovery_reachable,
+        DeliveryState::gap_cursor_reachable,
+        DeliveryState::expiry_reachable,
+    ];
+    deadlock = false;
+}
+
+model bug_drop_queue_on_ack_failure {
+    ..delivery_bounded;
+    const KEEP_QUEUE_ON_ACK_FAILURE = false;
+    properties = [];
+    expect = invariant(DeliveryState::no_loss_before_ack);
+}
+
+model bug_cursor_skips_pending {
+    ..delivery_bounded;
+    const CONSERVATIVE_CURSOR = false;
+    properties = [];
+    expect = invariant(DeliveryState::cursor_does_not_skip_pending);
+}
+
+// Expected counterexample, NOT an implementation bug: external callbacks are
+// at-least-once within retry/retention policy, even when ingress is deduplicated.
+model not_exactly_once_callbacks {
+    ..delivery_bounded;
+    invariants = [DeliveryState::no_exactly_once_callback_claim];
+    properties = [];
+    expect = invariant(DeliveryState::no_exactly_once_callback_claim);
+}
+
+// Polling is independent of callback acknowledgement. Old cursors replay retained
+// events; retention truncation must be visible, rather than silently claiming a gapless log.
+const REPORT_TRUNCATION: Bool;
+
+struct ReplayState {
+    oldest_expired: Bool,
+    polled: Bool,
+    after_seq: 0..=1,
+    returned_first: Bool,
+    returned_second: Bool,
+    cursor: CursorSeq,
+    truncated: Bool,
+}
+
+impl ReplayState {
+    action init() -> ReplayState {
+        ReplayState {
+            oldest_expired: false,
+            polled: false,
+            after_seq: 0,
+            returned_first: false,
+            returned_second: false,
+            cursor: 0,
+            truncated: false,
+        }
+    }
+
+    action expire_oldest(self) -> ReplayState {
+        require !self.oldest_expired;
+        // Clear the last response observation; it described the PRE-expiry log.
+        Self {
+            ..self,
+            oldest_expired: true,
+            polled: false,
+        }
+    }
+
+    action poll(self, after: 0..=1) -> ReplayState {
+        Self {
+            ..self,
+            polled: true,
+            after_seq: after,
+            returned_first: after == 0 && !self.oldest_expired,
+            returned_second: true,
+            cursor: 2,
+            truncated: REPORT_TRUNCATION && self.oldest_expired && after == 0,
+        }
+    }
+
+    action next(self) -> ReplayState {
+        any {
+            self.expire_oldest(),
+            any after: 0..=1 {
+                self.poll(after)
+            },
+        }
+    }
+
+    fn truthful_page(self) -> Bool {
+        !self.polled
+        || (
+            self.returned_second
+            && self.cursor == 2
+            && self.returned_first == (self.after_seq == 0 && !self.oldest_expired)
+            && self.truncated == (self.oldest_expired && self.after_seq == 0)
+        )
+    }
+
+    fn full_replay(self) -> Bool {
+        self.polled && self.returned_first && self.returned_second && !self.truncated
+    }
+
+    fn truncated_replay(self) -> Bool {
+        self.polled && !self.returned_first && self.returned_second && self.truncated
+    }
+
+    fn retained_boundary(self) -> Bool {
+        self.oldest_expired && self.polled && self.after_seq == 1 && !self.truncated
+    }
+
+    fn full_replay_reachable() -> Temporal {
+        possibly(ReplayState::full_replay)
+    }
+
+    fn truncated_replay_reachable() -> Temporal {
+        possibly(ReplayState::truncated_replay)
+    }
+
+    fn retained_boundary_reachable() -> Temporal {
+        possibly(ReplayState::retained_boundary)
+    }
+}
+
+model replay_bounded {
+    const PRESERVE_PENDING_PAYLOAD = true;
+    const RECHECK_AT_COMMIT = true;
+    const ATOMIC_ROLLBACK = true;
+    const KEEP_QUEUE_ON_ACK_FAILURE = true;
+    const CONSERVATIVE_CURSOR = true;
+    const REPORT_TRUNCATION = true;
+    init = ReplayState::init;
+    next = ReplayState::next;
+    invariants = [ReplayState::truthful_page];
+    properties = [
+        ReplayState::full_replay_reachable,
+        ReplayState::truncated_replay_reachable,
+        ReplayState::retained_boundary_reachable,
+    ];
+    deadlock = false;
+}
+
+model bug_silent_replay_gap {
+    ..replay_bounded;
+    const REPORT_TRUNCATION = false;
+    properties = [];
+    expect = invariant(ReplayState::truthful_page);
+}
+
+// Public replay eviction is NOT a terminal delivery outcome or dedup expiry.
+// Bound: history cap 2, 3 accepted events, one durable subscriber. The real
+// regression is cap 1000 + 1001 events; the shortest small-cap witness is the same.
+// payload_available abstracts either pinning history while referenced OR storing
+// a private queue copy. It does not prescribe the production retention mechanism.
+const PRESERVE_PENDING_PAYLOAD: Bool;
+
+type HistorySeq = 1..=3;
+
+struct HistoryState {
+    accepted: 0..=3,
+    replay: Map<HistorySeq, Bool>,
+    payload_available: Map<HistorySeq, Bool>,
+    pending: Map<HistorySeq, Bool>,
+    delivered: Map<HistorySeq, Bool>,
+    restarted: Bool,
+    evicted_delivered_after_restart: Bool,
+}
+
+impl HistoryState {
+    action init() -> HistoryState {
+        HistoryState {
+            accepted: 0,
+            replay: {e -> false for e: HistorySeq},
+            payload_available: {e -> false for e: HistorySeq},
+            pending: {e -> false for e: HistorySeq},
+            delivered: {e -> false for e: HistorySeq},
+            restarted: false,
+            evicted_delivered_after_restart: false,
+        }
+    }
+
+    action publish(self) -> HistoryState {
+        require self.accepted < 3;
+        let e = self.accepted + 1;
+        let rows = self.replay.update(e, true);
+        let payloads = self.payload_available.update(e, true);
+        Self {
+            ..self,
+            accepted: e,
+            pending: self.pending.update(e, true),
+            replay: if e == 3 { rows.update(1, false) } else { rows },
+            payload_available:
+                if e == 3 && !PRESERVE_PENDING_PAYLOAD {
+                    payloads.update(1, false)
+                } else {
+                    payloads
+                },
+        }
+    }
+
+    action restart(self) -> HistoryState {
+        require !self.restarted;
+        Self {
+            ..self,
+            restarted: true,
+        }
+    }
+
+    // Old code deletes a queue row when the shared account_events row is missing.
+    // That removes an obligation WITHOUT a callback or explicit terminal outcome.
+    action drain(self, e: HistorySeq) -> HistoryState {
+        require self.pending[e];
+        Self {
+            ..self,
+            pending: self.pending.update(e, false),
+            delivered: self.delivered.update(e, self.payload_available[e]),
+            evicted_delivered_after_restart:
+                self.evicted_delivered_after_restart
+                || (self.restarted && !self.replay[e] && self.payload_available[e]),
+        }
+    }
+
+    action next(self) -> HistoryState {
+        any {
+            self.publish(),
+            self.restart(),
+            any e: HistorySeq {
+                self.drain(e)
+            },
+        }
+    }
+
+    fn accepted_delivery_not_lost(self) -> Bool {
+        all e: HistorySeq {
+            e > self.accepted || self.pending[e] || self.delivered[e]
+        }
+    }
+
+    fn pending_payload_available(self) -> Bool {
+        all e: HistorySeq {
+            !self.pending[e] || self.payload_available[e]
+        }
+    }
+
+    fn eviction_with_pending(self) -> Bool {
+        self.accepted == 3 && !self.replay[1] && self.pending[1]
+    }
+
+    fn evicted_delivery_after_restart(self) -> Bool {
+        self.evicted_delivered_after_restart
+    }
+
+    fn eviction_with_pending_reachable() -> Temporal {
+        possibly(HistoryState::eviction_with_pending)
+    }
+
+    fn evicted_delivery_after_restart_reachable() -> Temporal {
+        possibly(HistoryState::evicted_delivery_after_restart)
+    }
+}
+
+model history_bounded {
+    const RECHECK_AT_COMMIT = true;
+    const ATOMIC_ROLLBACK = true;
+    const KEEP_QUEUE_ON_ACK_FAILURE = true;
+    const CONSERVATIVE_CURSOR = true;
+    const REPORT_TRUNCATION = true;
+    const PRESERVE_PENDING_PAYLOAD = true;
+    init = HistoryState::init;
+    next = HistoryState::next;
+    invariants = [
+        HistoryState::accepted_delivery_not_lost,
+        HistoryState::pending_payload_available,
+    ];
+    properties = [
+        HistoryState::eviction_with_pending_reachable,
+        HistoryState::evicted_delivery_after_restart_reachable,
+    ];
+    deadlock = false;
+}
+
+model bug_history_eviction_loses_pending_payload {
+    ..history_bounded;
+    const PRESERVE_PENDING_PAYLOAD = false;
+    properties = [];
+    expect = invariant(HistoryState::pending_payload_available);
+}
+
+// Same old behavior, continued until the callback disappears from the queue.
+model bug_history_eviction_silently_drops_delivery {
+    ..history_bounded;
+    const PRESERVE_PENDING_PAYLOAD = false;
+    invariants = [HistoryState::accepted_delivery_not_lost];
+    properties = [];
+    expect = invariant(HistoryState::accepted_delivery_not_lost);
+}

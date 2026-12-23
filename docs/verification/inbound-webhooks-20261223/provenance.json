@@ -1,0 +1,20 @@
+{
+  "recordedAtUtc": "2026-12-23T21:05:55Z",
+  "originalBase": "3a63daf",
+  "verificationProductionBase": "8a0f3271dfba776879d033182a47b76c0e29a4b4",
+  "verificationAdapterRevision": "202643ac101c8168fe0976a5154c5b4fc5e078f2",
+  "spock": { "path": "/Users/leostera/.cargo/bin/spock", "version": "0.18.0" },
+  "compatibilitySpock": { "path": "../test-webhook-reliability/node_modules/.bin/spock", "version": "0.15.0" },
+  "bunVersion": "1.4.4",
+  "nodeVersion": "v26.13.0",
+  "sourceGitBlobs": {
+    "specs/inbound_webhooks.spock": "f92f20baf8c80065ec30196bed3b0953e4e248bf",
+    "specs-dst/inbound_webhooks.spock": "3a0059d41c24ab23ca9296eb7a8ed4cd0de9f5b8",
+    "packages/mcpfs-server/test/inbound-webhook-dst.ts": "d7a283a364515415d8deb4ab6e080604e40cd22e"
+  },
+  "modelCheck": { "mode": "exact finite exhaustive BFS", "workers": 1, "maxMemory": "1G", "maxDistinct": 100000, "noCache": true, "modelCount": 13, "matchedExpectations": 13, "reachabilityWitnesses": 13, "exit": 0 },
+  "dst": { "runtime": "bun", "mode": "dst", "test": "ingress_sqlite_dst", "seedStart": 0, "seeds": 8, "stepsPerSeed": 32, "coverage": "strict", "actionsCovered": 5, "actionsTotal": 5, "fieldsCovered": 11, "fieldsTotal": 11, "exit": 0 },
+  "dstReplay": { "seed": 0, "steps": 32, "exit": 0 },
+  "counterexampleReplay": { "count": 9, "outcome": "intended named invariant violation", "exitPerTrace": 12 },
+  "scope": "offline functional reliability; no live network or deployment"
+}
