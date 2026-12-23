@@ -58,9 +58,18 @@ pnpm --dir packages/mcpfs-server exec vitest run \
 
 **7 files / 94 tests passed**, including all 13 independent protocol QA tests.
 `git diff --check 1b14092..HEAD` passed.
-`pnpm --dir packages/mcpfs-server exec tsc --noEmit` reports only the pre-existing
-`src/index.ts(826,3): TS2589` deep-instantiation error, reproduced on the accepted
-base with the same cached dependencies/generated types; no new QA/type errors.
+The reviewer's symlink-based local setup reported
+`src/index.ts(826,3): TS2589` on both the accepted-base checkout and candidate;
+this is **not an established product-baseline failure**. Provenance: Node
+`v26.13.0`, pnpm `10.34.9`, TypeScript `5.9.3`, Hono `5.0.0`; root and server
+`node_modules`, plus server `.cloudflare`, were symlinked to the accepted NEXT
+worktree `feat-next-offline-acceptance`. Its generated
+`.cloudflare/types/index.d.ts` imports `../../cloudflare.config`, so resolving
+through that symlink can introduce cross-checkout type identities. No new QA
+or native-module diagnostics appeared in that setup. The integrator subsequently
+reports full Worker and web typechecks **passing** with locally copied dependency
+and generated-type trees; those current integrated gates supersede this local
+symlink artifact. No dependency installation was performed.
 Raw local logs: `/tmp/mcpfs-builtins-final-focused.log` and
 `/tmp/mcpfs-builtins-final-typecheck.log`.
 
