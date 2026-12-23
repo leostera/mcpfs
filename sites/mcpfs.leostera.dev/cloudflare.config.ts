@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       entrypoint,
       assets: {
         notFoundHandling: 'none',
-        runWorkerFirst: ['/', '/privacy', '/changelog', '/changelog/*', '/llms.txt', '/setup.md'],
+        runWorkerFirst: true,
       },
       domains: local ? [] : ['mcpfs.leostera.dev'],
       workersDev: false,

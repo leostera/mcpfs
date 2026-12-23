@@ -445,8 +445,8 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
       tagline: "self-hostable mcpfs for all your agents",
       description:
         "Use mcpfs-cli to give your agents mcpfs tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.",
-      docs: "https://mcpfs.leostera.dev",
-      llmsTxt: "https://mcpfs.leostera.dev/llms.txt",
+      docs: "https://mcpfs.xyz",
+      llmsTxt: "https://mcpfs.xyz/llms.txt",
       setupGuide: "https://mcpfs.xyz/setup.md",
       getStarted: ["npx mcpfs-cli setup", "mcpfs add linear https://mcp.linear.app/mcp"],
       usage: 'import linear from "/Users/Shared/mcpfs/servers/linear"; await linear.listIssues();',
@@ -495,7 +495,7 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
       account: "leo",
     });
 
-    // Unauthenticated browser Accept: text/html on GET / -> 302 /auth/login?next=%2Fmcp_servers
+    // Unauthenticated browser Accept: text/html on apex GET / -> 200 landing page
     const browserApex = await handleWorkerRequest(
       new Request("https://mcpfs.xyz/", {
         headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
@@ -503,10 +503,35 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
       {},
       resolve,
     );
-    expect(browserApex.status).toBe(302);
-    expect(browserApex.headers.get("Location")).toBe("/auth/login?next=%2Fmcp_servers");
+    expect(browserApex.status).toBe(200);
+    expect(browserApex.headers.get("Content-Type")).toContain("text/html");
     expect(browserApex.headers.get("Vary")).toBe("Accept");
+    const landingHtml = await browserApex.text();
+    expect(landingHtml).toContain("Onboard your agent");
+    expect(landingHtml).toContain("SEP-3415");
 
+    // Migrated docs pages served directly from mcpfs.xyz
+    const changelogRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/changelog"), {}, resolve);
+    expect(changelogRes.status).toBe(200);
+    expect(await changelogRes.text()).toContain("v0.17.0");
+
+    const changelogPostRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/changelog/v0.17"),
+      {},
+      resolve,
+    );
+    expect(changelogPostRes.status).toBe(200);
+    expect(await changelogPostRes.text()).toContain("SEP-3415");
+
+    const llmsRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/llms.txt"), {}, resolve);
+    expect(llmsRes.status).toBe(200);
+    expect(await llmsRes.text()).toContain("https://mcpfs.xyz/install.sh");
+
+    const installRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/install.sh"), {}, resolve);
+    expect(installRes.status).toBe(200);
+    expect(await installRes.text()).toContain("install.sh");
+
+    // Unauthenticated browser Accept: text/html on tenant GET / -> 302 /auth/login?next=%2Fmcp_servers
     const browserTenant = await handleWorkerRequest(
       new Request("https://leo.mcpfs.xyz/", {
         headers: { Accept: "text/html" },
@@ -567,7 +592,7 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
       resolve,
     );
     expect(wrongRoot.status).toBe(405);
-    expect(wrongRoot.headers.get("Allow")).toBe("GET");
+    expect(wrongRoot.headers.get("Allow")).toBe("GET, HEAD");
 
     const wrongServer = await handleWorkerRequest(
       new Request("https://mcpfs.xyz/api/servers/linear", { method: "PUT" }),

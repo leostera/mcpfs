@@ -2,7 +2,7 @@
  * Canonical agent setup instructions served at https://mcpfs.xyz/setup.md.
  */
 
-const DOCS_DOMAIN = "mcpfs.leostera.dev";
+const DOCS_DOMAIN = "mcpfs.xyz";
 const REPO_PATH = "github.com/leostera/mcpfs";
 const DOCS_ORIGIN = `https://${DOCS_DOMAIN}`;
 const REPO_URL = `https://${REPO_PATH}`;

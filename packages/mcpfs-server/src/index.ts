@@ -77,6 +77,7 @@ import {
 } from "./routes/context.js";
 import { createMcpRoutes } from "./routes/mcp.js";
 import { createOAuthRoutes } from "./routes/oauth.js";
+import { createSiteRoutes, renderLandingResponse } from "./routes/site.js";
 import { HttpError, isRecord, type McpfsDurableEnv } from "./types.js";
 
 /**
@@ -120,16 +121,20 @@ export type {
   WorkerRuntimeOptions,
 };
 
-const DEFAULT_DOCS_DOMAIN = "mcpfs.leostera.dev";
+const DEFAULT_DOCS_DOMAIN = "mcpfs.xyz";
 const EXAMPLE_MCP_DOMAIN = "mcp.linear.app";
 
 const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
-  "/": ["GET"],
+  "/": ["GET", "HEAD"],
   "/health": ["GET"],
   "/favicon.svg": ["GET"],
   "/setup.md": ["GET", "HEAD"],
   "/privacy": ["GET", "HEAD"],
   "/privacy/": ["GET", "HEAD"],
+  "/changelog": ["GET", "HEAD"],
+  "/changelog/": ["GET", "HEAD"],
+  "/llms.txt": ["GET", "HEAD"],
+  "/install.sh": ["GET", "HEAD"],
   "/mcp": ["GET", "POST", "DELETE", "OPTIONS"],
   "/.well-known/oauth-protected-resource": ["GET", "OPTIONS"],
   "/.well-known/oauth-protected-resource/mcp": ["GET", "OPTIONS"],
@@ -225,6 +230,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^\/changelog\/.+$/, ["GET", "HEAD"]],
   [/^\/agents\/.+$/, ["GET"]],
   [/^\/skills\/.+$/, ["GET"]],
   [/^\/workspaces\/.+$/, ["GET"]],
@@ -472,12 +478,16 @@ function buildHonoApp(
   };
   app.on(["GET", "HEAD"], "/privacy", handlePrivacyPage);
   app.on(["GET", "HEAD"], "/privacy/", handlePrivacyPage);
+  app.route("/", createSiteRoutes());
 
-  app.get("/", async (c) => {
+  app.on(["GET", "HEAD"], "/", async (c) => {
     const url = c.get("reqUrl");
     const account = extractTenantSubdomain(url.hostname, publicDomain);
     const accept = c.req.raw.headers.get("Accept")?.toLowerCase() ?? "";
     if (accept.includes("text/html")) {
+      if (url.searchParams.get("landing") === "1") {
+        return renderLandingResponse(c.req.raw);
+      }
       const session = await resolveWebSessionForPage(
         c.req.raw,
         url,
@@ -506,14 +516,17 @@ function buildHonoApp(
       if (apexRedirect) {
         return buildApexHintRedirectResponse(apexRedirect, true);
       }
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: buildLoginRedirectUrl(DEFAULT_APP_PATH),
-          Vary: "Accept",
-          "Cache-Control": "private, no-store",
-        },
-      });
+      if (account) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: buildLoginRedirectUrl(DEFAULT_APP_PATH),
+            Vary: "Accept",
+            "Cache-Control": "private, no-store",
+          },
+        });
+      }
+      return renderLandingResponse(c.req.raw);
     }
     const docsOrigin = `https://${DEFAULT_DOCS_DOMAIN}`;
     return Response.json(

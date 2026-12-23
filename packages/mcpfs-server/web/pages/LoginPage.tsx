@@ -9,7 +9,7 @@ import {
 } from "../api";
 import { McpfsLogo } from "../components/Logo";
 
-const DOCS_DOMAIN = "mcpfs.leostera.dev";
+const DOCS_DOMAIN = "mcpfs.xyz";
 const DOCS_ORIGIN = `https://${DOCS_DOMAIN}`;
 
 interface LoginPageProps {

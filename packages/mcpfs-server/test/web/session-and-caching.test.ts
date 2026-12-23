@@ -342,8 +342,9 @@ describe("session persistence, apex hint redirect, and edge caching", () => {
         {},
         resolve,
       );
-      expect(res.status).toBe(302);
-      expect(res.headers.get("Location")).toBe("/auth/login?next=%2Fmcp_servers");
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("text/html");
+      expect(res.headers.get("Location")).toBeNull();
     }
 
     // Explicit logout clears both mcpfs_session and mcpfs_account

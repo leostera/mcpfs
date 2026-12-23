@@ -143,13 +143,13 @@ export function renderPrivacyHtml(): string {
       <nav class="nav-links" aria-label="Privacy navigation">
         <a href="/auth/login">Sign in</a>
         <a href="/settings">Settings</a>
-        <a href="https://mcpfs.leostera.dev">Docs</a>
+        <a href="/">Home</a>
       </nav>
     </header>
 
     <main>
       <h1>Privacy Policy</h1>
-      <p class="meta">Last updated: ${PRIVACY_UPDATED_DATE} · Applies to <code>mcpfs.xyz</code> and <code>mcpfs.leostera.dev</code></p>
+      <p class="meta">Last updated: ${PRIVACY_UPDATED_DATE} · Applies to <code>mcpfs.xyz</code></p>
 
       <div class="callout">
         <strong>Summary:</strong> We collect the minimum data needed to run your mcpfs account.
