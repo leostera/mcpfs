@@ -1,0 +1,67 @@
+# Signed incoming webhooks → MCP events
+
+Turn a generic signed JSON delivery into the existing `upstream.event` stream. No provider registration, polling connector, UI, or new MCP tool is required.
+
+## Run the disposable local example
+
+With the repository's existing Worker dependencies and Node.js 22.18+/24+ available:
+
+```sh
+node scripts/smoke-inbound-webhooks.mjs
+```
+
+The example starts a local Worker on **127.0.0.1:8791** (must be unused), creates disposable accounts and an incoming source, signs an HTTP delivery, and subscribes through the real `/mcp` `events/subscribe` method to an ephemeral loopback receiver. It checks concurrent delivery retries, rejection, safe metadata, filters, cursor replay through `events/poll`, account/session isolation, revocation, and existing MCP discovery. The receiver deliberately returns one 503 to exercise the existing durable outbound retry.
+
+No real keys, provider requests, installs, mount changes, or deployments. Generated secrets stay in memory; the printed temporary directory retains isolated local state for inspection. Processes started by the example stop when it finishes. Full offline regression checks remain:
+
+```sh
+node scripts/offline-acceptance.mjs
+```
+
+## API flow
+
+Use an **unscoped authenticated account session** for management:
+
+- `POST /api/events/sources` with `{"name":"orders"}` creates a source and returns its ID, `webhookUrl`, and a **one-time `webhookSecret`**. Keep that secret in your sender's secret store.
+- `GET /api/events/sources` lists safe source metadata, never secrets.
+- `DELETE /api/events/sources/:id` revokes the source; future deliveries fail. Existing replay history is not deleted.
+
+Deliver `POST` JSON objects to the returned URL with Standard Webhooks v1 headers:
+
+```text
+Content-Type: application/json
+webhook-id: <stable delivery ID reused for retries>
+webhook-timestamp: <Unix seconds>
+webhook-signature: v1,<base64 HMAC-SHA256>
+```
+
+Decode the `whsec_` secret's base64 suffix as the HMAC key. Sign the exact bytes of `<webhook-id>.<webhook-timestamp>.<raw request body>`. The five-minute timestamp tolerance applies even to retries; re-sign an old retry with a fresh timestamp but the same delivery ID. Bodies are capped at 65,536 bytes. Invalid signatures, timestamps, content types and JSON objects are rejected before publication.
+
+Public ingress resolves the account from its tenant subdomain, never sender-supplied identity headers. Only exact loopback hosts support the generated `?account=` local-example routing parameter. Always use the returned `webhookUrl`.
+
+Subscribe or poll using existing MCP methods on `/mcp`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "events/poll",
+  "params": {
+    "name": "upstream.event",
+    "arguments": {"server": "incoming:orders", "eventType": "incoming.order.created"},
+    "cursor": "seq:0"
+  }
+}
+```
+
+`events/subscribe` uses those same arguments and the existing `delivery: {mode:"webhook", url, secret}` contract. In production that callback requires the existing HTTPS/endpoint-verification safeguards; the example uses loopback only. Save returned cursors for replay; replay is subject to existing event retention/truncation rules. Polling without a cursor establishes the current head rather than returning past events.
+
+## Guarantees and limits
+
+- One account-scoped, durable event per `(source ID, delivery ID)` within the **24-hour dedup window**. Dedup, replay history, and existing durable subscription queues commit together. Live callbacks retain their existing at-least-once behavior; consumers deduplicate by event ID.
+- At most **64 sources** per account, including revoked tombstones, and **4,096 unexpired delivery IDs**. Capacity exhaustion rejects new deliveries rather than evicting retry protection.
+- Source attribution is reserved as `incoming:<name>`; it cannot impersonate a configured MCP connector. Existing server-scope filtering applies. A session scoped only to other servers cannot observe these events or manage sources.
+- Only bounded metadata is published: source identity/name, byte count, stable delivery identity and a safe event-type label. A JSON body's lowercase `type` label becomes `incoming.<type>`; unsupported labels fall back to `incoming.event`. Raw fields, text, URLs, authorization/cookie headers, and sender instructions are **not** forwarded or executed. This is notification ingestion, not lossless payload storage.
+- Revocation destroys the stored source secret. Source names/identities are not recycled; create a differently named source to replace one.
+
+This is a local implementation/acceptance example, not external-provider, production-launch, release, or deployment approval.
