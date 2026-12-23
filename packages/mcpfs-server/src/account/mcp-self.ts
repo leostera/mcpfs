@@ -1,4 +1,5 @@
 import { isSessionScoped, isWorkspaceAllowed } from "../auth.js";
+import { executeNativeFileTool, isNativeFileTool, NATIVE_FILE_TOOLS } from "./mcp/native-file-tools.js";
 import {
   parseCodeRunInput,
   runAccountCodemode,
@@ -90,7 +91,9 @@ export interface McpSelfAccountStub {
   ensureWorkspace(
     userId: string,
     rawName: string,
+    options?: { readonly allowRecreateDeleted?: boolean },
   ): Promise<McpDoResult<WorkspaceRepoInfo & { created: boolean }>>;
+  deleteWorkspace(rawName: string): Promise<McpDoResult<{ deleted: true }>>;
   repoFiles(
     userId: string,
     action: RepoFileAction,
@@ -165,6 +168,7 @@ interface McpSelfToolDefinition {
 }
 
 const MCPFS_SELF_TOOLS: readonly McpSelfToolDefinition[] = [
+  ...NATIVE_FILE_TOOLS,
   {
     name: "list_mcp_servers",
     description:
@@ -583,7 +587,9 @@ async function executeSelfTool(
       });
       return toJsonToolResult(outcome, !outcome.ok);
     }
-    const payload = await dispatchManagementOrSearchTool(toolName, args, url, auth);
+    const payload = isNativeFileTool(toolName)
+      ? await executeNativeFileTool(toolName, args, url, auth)
+      : await dispatchManagementOrSearchTool(toolName, args, url, auth);
     return toJsonToolResult(payload, false);
   } catch (err) {
     return formatToolExecutionError(err);

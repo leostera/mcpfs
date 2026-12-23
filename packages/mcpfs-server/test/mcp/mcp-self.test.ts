@@ -24,6 +24,7 @@ import {
 } from "../../src/codemode-runner";
 import { handleWorkerRequest, type AccountStub } from "../../src/index";
 import { generateDeviceToken } from "../../src/secrets";
+import { NATIVE_FILE_TOOLS } from "../../src/account/mcp/native-file-tools";
 import { isRecord, type McpToolCallResult, type ToolSearchHit } from "../../src/types";
 
 function makeStub(overrides: Partial<AccountStub>): AccountStub {
@@ -190,7 +191,8 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
       "run_code",
       "search_tools",
       "sync_mcp_servers",
-    ]);
+      ...NATIVE_FILE_TOOLS.map((tool) => tool.name),
+    ].sort());
 
     // list_workspaces must NOT leak short-lived Git write tokens into LLM context
     const wsRes = await handleWorkerRequest(
