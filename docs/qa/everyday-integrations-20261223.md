@@ -84,7 +84,11 @@ Confirmed new failures in the Retry-After parser:
 - Headers `-1` and `1.5` are accepted by permissive JavaScript `Date.parse` as historical dates, returning a 1-second pause instead of the documented conservative 60-second malformed-header fallback.
 - Added a 57th independent invariant case: header `1` followed by 308 zeros parses as finite seconds but multiplying by 1000 overflows to Infinity. The provider budget becomes indefinitely blocked and JSON `retryAfterSeconds` becomes null. Assertion requires only a finite positive numeric delay, not a particular cap/fallback. Independent rerun: 54 PASS / 3 FAIL (`/tmp/mcpfs-qa-groceries-overflow-repro.log`).
 
-Sent exact repros to lead/coordinator; product source fix pending. Assertions are not relaxed.
+### Retry-After remediation independently APPROVED
+
+Candidate `e7966c8188d19142b62107d14f658b08144cb1cc`, imported only into QA as `2cff505`. Reviewed exact two-file diff: the parser now accepts only the three HTTP-date productions with canonical date/weekday round-trip, or integer delta-seconds with safe integer delay/deadline guards. Other inputs use the conservative fallback. Fixed-date and finite-output behavior remains shared across provider tools.
+
+The **same unchanged 57-case independent file**, SHA-256 `78af36884cfc084c216fdd7c56f22a2f94596b73eed0968651c5562596314106` before/after, now passes **57/57**, including all three discovered failures. Full subtree `npm test`: **113/113 PASS** (56 implementation + 57 independent), 4 files, 409ms. `npm run typecheck`: PASS. Logs `/tmp/mcpfs-qa-groceries-retryfix-{test,typecheck,independent}.log`. Assertions are not relaxed. No product source was edited by QA.
 
 Other independent cases pass:
 
@@ -125,3 +129,41 @@ Reviewed and locally cherry-picked docs-only commits `a180b1e9bcb0a2ee380fb951bd
 `bun test docs/google-maps/readiness.test.ts`: **10 PASS / 0 FAIL**, 109 assertions (`/tmp/mcpfs-qa-maps-readiness.log`). All upstream responses and keys are synthetic. The shell-stdin test defines a lexical fake `mcpfs` function: it does not run the real CLI or register/discover a server.
 
 Inert disabled/non-live config and docs correctly distinguish native forwarding from connection, documentation intentions from runtime spending controls, existing catalog presence from launch approval, ordinary-wrapper attribution loss from raw-helper limitations, UK versus EEA billing-address terms, and local versus downstream retention. No Google call, actual config import, connection or paid probe was performed. Google remains blocked on external retention, end-to-end attribution and owner/commercial gates.
+
+New README-only delta `4594e94245c62ce7b39702e996b93a1590082eb6` independently **APPROVED**: reviewed only its 12 insertions / 7 deletions against the previously approved docs. Correctly distinguishes docs scope from a separate catalog warning and locally integrated code from installed/deployed code, historical cleanup or Maps approval. Imported into QA as `7e1f9b4`; reran the same 10 checks / 109 assertions PASS (`/tmp/mcpfs-qa-maps-delta4594.log`). Docs may freeze without reopening the three prior approved commits.
+
+## Catalog preview-warning delta: independently APPROVED
+
+Explicitly fetched separate `/tmp/mcpfs-google-maps-catalog-warning-20261223`, branch `fix/google-maps-catalog-warning-20261223`; verified commit `70939cc1bc6a10be275e19a664392befafdeed08`, exact parent `7db579a`. Exactly two files: one description string in `account/catalog/apps-catalog.ts` plus a serialized-catalog regression test. All tuple fields including OAuth label/URL/discoverability are unchanged. The leading warning names unverified preview, OAuth setup, attribution and retention review; it is informational, not a visibility gate or verified connection.
+
+Imported into QA as `3d0eb78`; `pnpm --dir packages/mcpfs-server exec vitest run test/apps-web.test.ts test/google-maps-catalog-warning.test.ts`: **20/20 PASS**. `pnpm typecheck`: PASS. Logs `/tmp/mcpfs-qa-catalog-warning-{focused,typecheck}.log`.
+
+## Final groceries hardening: independently APPROVED
+
+Fetched exact lead branch and resolved test-only overflow delta `0800f3377e50a97bd123e461f00dec6ccd619363`: a single provider-test table entry, no product changes. Then reviewed final source hardening `5dfab756030401e9e2de6270b55f5155b41d3906`: exactly `groceries.ts`, its implementation-owned test file and README (41 insertions / 3 deletions). Imported into QA as `05e14db` and `8a63dc1` respectively.
+
+The implementation now verifies response page/size/item bounds, requested barcode/date constraints for retained country-scoped rows, and consistency between embedded proof ID and proof_id. Null dates remain unknown without date bounds and fail closed when a requested bound cannot be established; zero-padded barcode equivalence is preserved. No new request/join/write capability or root product changes.
+
+First rerun with the SAME 57 independent cases (unchanged SHA-256 above) passed **122/122** (65 implementation + 57 independent) plus subtree typecheck. Logs `/tmp/mcpfs-qa-groceries-hardening-{test-first,typecheck-first}.log`.
+
+Added **13 disjoint protocol-level hardening cases**, without weakening/modifying the existing 57: wrong returned page/size, excessive items, wrong/missing barcode, lower/upper date violations, null date with either bound, embedded proof mismatch in detail/search, preservation of null date without bounds, and canonical zero-padding/inclusive endpoint acceptance. These exercise actual tools/call, not only direct service methods. Final independent groceries count: **70 cases**.
+
+README's proof-detail validation is lead-reported public unauthenticated evidence, not an independent QA live call. QA made no duplicate public probes and fetched no receipt images.
+
+## FINAL reviewer verdict and combined commands
+
+**APPROVE** the reviewed local groceries implementation + Retry-After/hardening deltas, bounded audit-retention sink fix, Maps readiness documentation and informative catalog warning. No unresolved failure in this reviewed code scope. Historical red baselines above are preserved as evidence of bugs found and fixed, not current failures.
+
+Executed in isolated QA clone after all reviewed deltas:
+
+| Exact command | Final result |
+| --- | --- |
+| `pnpm test` | **50 files / 366 PASS**, 24.53s; `/tmp/mcpfs-qa-final-core-test.log` |
+| `pnpm typecheck` | **PASS**; `/tmp/mcpfs-qa-final-core-typecheck.log` |
+| `cd integrations/groceries && npm run typecheck` | **PASS**; `/tmp/mcpfs-qa-final-groceries-typecheck.log` |
+| `cd integrations/groceries && npm test` | **4 files / 135 PASS** (65 implementation + 70 independent), 597ms; `/tmp/mcpfs-qa-final-groceries-test.log` |
+| `bun test docs/google-maps/readiness.test.ts` | **10 PASS**, 109 assertions; `/tmp/mcpfs-qa-final-maps.log` |
+
+**Readiness boundaries remain:** groceries is local-only and not a production/public deployment approval; in-memory budgets are not globally distributed. Google remains disconnected, unprobed and not launch-approved: consuming-host/model retention, attribution preservation/rendering, applicable commercial terms and explicit paid-feature controls still require review/authorization. Informative catalog text does not enforce those gates. No claim of installation/deployment, release, global API quota enforcement or historical-log cleanup.
+
+Active main remains untouched at `988575b86656bead6a223d96aacdc3fb60d1806b`. QA used no credentials or provider requests and made no product-code edits; candidates were cherry-picked only into the isolated review clone. No push or deployment. Rust/formal/live end-to-end release gates were not rerun for this bounded TypeScript/docs/subtree review; the checks above are the exact executed gates.

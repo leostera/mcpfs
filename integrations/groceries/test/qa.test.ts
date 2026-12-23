@@ -311,3 +311,52 @@ describe("independent groceries resource and provider QA", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+describe("independent upstream-filter hardening protocol QA", () => {
+  const page = (items: unknown[] = [price()], overrides: Record<string, unknown> = {}) => ({
+    items, page: 1, pages: 1, size: 10, total: items.length, ...overrides,
+  });
+  const ignoredFilters: { name: string; args: Record<string, unknown>; payload: unknown }[] = [
+    { name: "page", args: { country: "GB", page: 2 }, payload: page() },
+    { name: "size", args: { country: "GB", limit: 1 }, payload: page() },
+    { name: "item limit", args: { country: "GB", limit: 1 }, payload: page([price(), price({ id: 18 })], { size: 1 }) },
+    { name: "barcode", args: { country: "GB", barcode: "87654321" }, payload: page() },
+    { name: "missing barcode", args: { country: "GB", barcode }, payload: page([price({ product_code: null })]) },
+    { name: "lower date bound", args: { country: "GB", observedAfter: "2024-03-01" }, payload: page() },
+    { name: "upper date bound", args: { country: "GB", observedBefore: "2024-02-28" }, payload: page() },
+    { name: "undated lower bound", args: { country: "GB", observedAfter: "2024-01-01" }, payload: page([price({ date: null })]) },
+    { name: "undated upper bound", args: { country: "GB", observedBefore: "2024-03-01" }, payload: page([price({ date: null })]) },
+  ];
+
+  it.each(ignoredFilters)("rejects ignored $name through actual tools/call", async ({ args, payload }) => {
+    const { app, fetchImpl } = appWith(payload);
+    const result = await tool(app, "search_observed_prices", args);
+    expect(result.result?.isError).toBe(true);
+    expect(data(result)).toMatchObject({ status: "error", error: { code: "invalid_upstream" } });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["get_observed_price", "search_observed_prices"])("rejects mismatched embedded proof ID on %s", async (name) => {
+    const inconsistent = price({ proof_id: 21, proof: { id: 22, type: "RECEIPT" } });
+    const { app } = appWith(name === "get_observed_price" ? inconsistent : page([inconsistent]));
+    const result = await tool(app, name, name === "get_observed_price" ? { country: "GB", id: 17 } : { country: "GB" });
+    expect(result.result?.isError).toBe(true);
+    expect(data(result)).toMatchObject({ error: { code: "invalid_upstream" } });
+  });
+
+  it("still preserves an unknown observation date when no date bounds were requested", async () => {
+    const { app } = appWith(page([price({ date: null })]));
+    const output = data(await tool(app, "search_observed_prices", { country: "GB" }));
+    expect(output.status).toBe("ok");
+    expect(output.observations).toEqual([expect.objectContaining({ observedOn: null })]);
+  });
+
+  it("accepts canonical zero-padded barcode equivalence and inclusive date endpoints", async () => {
+    const { app } = appWith(page());
+    const output = data(await tool(app, "search_observed_prices", {
+      country: "GB", barcode: `0${barcode}`, observedAfter: "2024-02-29", observedBefore: "2024-02-29",
+    }));
+    expect(output.status).toBe("ok");
+    expect(output.observations).toHaveLength(1);
+  });
+});
