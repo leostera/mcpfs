@@ -312,6 +312,30 @@ describe("seeded production-code reliability schedules", () => {
 });
 
 describe("queued payload upgrade, ownership and unrecoverable diagnostics", () => {
+  it("mixed-age 1001-row pruning snapshots only expired seq2, while queued seq1 remains solely in replay", async () => {
+    const { storage, publish } = await fixture();
+    const first = publish("fresh-seq1");
+    const second = publish("expired-seq2");
+    for (let i = 2; i < MAX_ACCOUNT_EVENTS_ROWS; i++) publish(`mixed-age-${i}`);
+    expect(storage.count("account_events")).toBe(MAX_ACCOUNT_EVENTS_ROWS);
+    expect(storage.count("account_event_delivery_payloads")).toBe(0);
+    // Seed the persisted mixed-age boundary (e.g. after clock correction). All
+    // acceptance/queue rows came from production publish; only seq2's age changes.
+    storage.sql.exec("UPDATE account_events SET occurred_at_ms = ? WHERE id = ?", START - EVENT_RETENTION_MS - 1, second.eventId);
+    storage.reopen();
+    publish("pruning-write-seq1001");
+    expect(storage.count("account_events")).toBe(MAX_ACCOUNT_EVENTS_ROWS);
+    expect(storage.rows("SELECT id FROM account_events WHERE seq <= 2")).toEqual([{ id: first.eventId }]);
+    expect(storage.rows("SELECT id FROM account_event_delivery_payloads")).toEqual([{ id: second.eventId }]);
+    for (const table of ["event_deliveries", "mcp_event_deliveries"]) {
+      expect(storage.rows(`SELECT event_id FROM ${table} WHERE event_seq <= 2 ORDER BY event_seq`)).toEqual([
+        { event_id: first.eventId }, { event_id: second.eventId },
+      ]);
+    }
+    storage.reopen();
+    expect(storage.rows("SELECT id FROM account_event_delivery_payloads")).toEqual([{ id: second.eventId }]);
+  });
+
   it("backfills pre-upgrade queues before first pruning write and cleans up only after BOTH consumers finish", async () => {
     const { storage, publish, pump } = await fixture();
     const first = publish("pre-upgrade");
