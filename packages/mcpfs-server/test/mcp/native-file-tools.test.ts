@@ -146,6 +146,16 @@ describe("native skills/workspaces tool facade through POST /mcp", () => {
     expect(f.repoFiles).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["mcpfs_skills_delete", { path: "guide/" }, { scope: "skills", op: "delete", path: "guide/" }],
+    ["mcpfs_workspaces_delete_file", { name: "visible", path: "notes/", branch: "qa/review" }, { scope: "workspace", workspace: "visible", op: "delete", path: "notes/", branch: "qa/review" }],
+  ])("%s preserves explicit directory deletion markers", async (name, args, action) => {
+    const f = fixture();
+    const { body } = await f.call(name as string, args as Record<string, unknown>);
+    expect(body.result.isError).not.toBe(true);
+    expect(f.repoFiles).toHaveBeenCalledWith("alice", action, "https://alice.mcpfs.xyz");
+  });
+
   it("keeps account failures inside the existing MCP tool error envelope", async () => {
     const f = fixture();
     f.repoFiles.mockResolvedValue({ ok: false, status: 409, error: "Revision conflict", errorCode: "revision_conflict", extra: { currentRevision: "new" } });

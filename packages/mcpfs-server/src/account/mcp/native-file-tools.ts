@@ -45,7 +45,7 @@ export const NATIVE_FILE_TOOLS = [
   tool("mcpfs_skills_read", "Read a skill file, optionally at a historical commit.", { path, ...read }, ["path"]),
   tool("mcpfs_skills_history", "List commit history for a skill file.", { path, ...history }, ["path"]),
   tool("mcpfs_skills_write", "Save a skill file with secret scanning and optional revision preconditions. Unscoped sessions only.", write, ["path", "content"]),
-  tool("mcpfs_skills_delete", "Delete a skill file. Unscoped sessions only.", { path, message: string }, ["path"]),
+  tool("mcpfs_skills_delete", "Delete a skill file or directory. Unscoped sessions only.", { path, message: string }, ["path"]),
   tool("mcpfs_skills_import", "Import skills from a Git repository using existing account import rules. Unscoped sessions only.", gitImport, ["url"]),
   tool("mcpfs_workspaces_list", "List visible workspaces and summaries without Git credentials."),
   tool("mcpfs_workspaces_create", "Explicitly create or recreate a workspace. Unscoped sessions only.", { name }, ["name"]),
@@ -54,7 +54,7 @@ export const NATIVE_FILE_TOOLS = [
   tool("mcpfs_workspaces_read", "Read a workspace file, optionally at a historical commit.", { name, path, branch, ...read }, ["name", "path"]),
   tool("mcpfs_workspaces_history", "List commit history for a workspace file.", { name, path, branch, ...history }, ["name", "path"]),
   tool("mcpfs_workspaces_write", "Save a workspace file with secret scanning and optional revision preconditions. Unscoped sessions only.", { name, branch, ...write }, ["name", "path", "content"]),
-  tool("mcpfs_workspaces_delete_file", "Delete a workspace file. Unscoped sessions only.", { name, path, branch, message: string }, ["name", "path"]),
+  tool("mcpfs_workspaces_delete_file", "Delete a workspace file or directory. Unscoped sessions only.", { name, path, branch, message: string }, ["name", "path"]),
   tool("mcpfs_workspaces_import", "Import a Git repository as a workspace. Unscoped sessions only.", gitImport, ["url"]),
   tool("mcpfs_workspaces_export", "Explicitly issue temporary Git access credentials for a workspace (sensitive result). Unscoped sessions only.", {
     name, access: { type: "string", enum: ["read", "write"] }, ttlSeconds: { type: "integer", minimum: 300, maximum: 86400 },
@@ -81,6 +81,13 @@ function optionalString(args: Record<string, unknown>, key: string): string | un
   if (args[key] === undefined) return undefined;
   if (typeof args[key] !== "string") throw new HttpError(400, `Field '${key}' must be a string`);
   return args[key];
+}
+
+function parseDeletePath(args: Record<string, unknown>): string {
+  const rawPath = requiredString(args, "path");
+  const path = normalizeRepoRelativePath(rawPath, { allowTrailingSlash: true });
+  // Preserve the explicit directory marker consumed by deleteArtifactsRepoPath.
+  return rawPath.endsWith("/") ? `${path}/` : path;
 }
 
 function revisionOptions(args: Record<string, unknown>, historical: boolean) {
@@ -131,7 +138,7 @@ export async function executeNativeFileTool(
       case "list": action = { scope: "skills", op: "list" }; break;
       case "import": action = { scope: "skills", op: "import", input: parseSkillImportInput(args) }; break;
       case "write": action = { scope: "skills", op: "write", input: parseRepoFileWriteInput(args) }; break;
-      case "delete": action = { scope: "skills", op: "delete", path: normalizeRepoRelativePath(requiredString(args, "path")), message: optionalString(args, "message") }; break;
+      case "delete": action = { scope: "skills", op: "delete", path: parseDeletePath(args), message: optionalString(args, "message") }; break;
       case "read":
       case "history": {
         const path = normalizeRepoRelativePath(requiredString(args, "path"));
@@ -154,7 +161,7 @@ export async function executeNativeFileTool(
       case "read":
       case "history": action = { scope: "workspace", workspace, op, path: normalizeRepoRelativePath(requiredString(args, "path")), ...(branch ? { branch } : {}), ...revisionOptions(args, op === "read") }; break;
       case "write": action = { scope: "workspace", workspace, op, input: parseRepoFileWriteInput(args), ...(branch ? { branch } : {}) }; break;
-      case "delete_file": action = { scope: "workspace", workspace, op: "delete", path: normalizeRepoRelativePath(requiredString(args, "path")), message: optionalString(args, "message"), ...(branch ? { branch } : {}) }; break;
+      case "delete_file": action = { scope: "workspace", workspace, op: "delete", path: parseDeletePath(args), message: optionalString(args, "message"), ...(branch ? { branch } : {}) }; break;
       case "export": action = { scope: "workspace", workspace, op, input: parseWorkspaceExportInput(args) }; break;
       default: throw new HttpError(404, `Unknown mcpfs tool "${toolName}"`);
     }
