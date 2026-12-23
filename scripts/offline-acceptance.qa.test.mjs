@@ -1,22 +1,41 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { acceptanceSteps, runAcceptance } from "./offline-acceptance.mjs";
+import { acceptanceSteps, prerequisiteProblems, runAcceptance } from "./offline-acceptance.mjs";
 
 // These are disposable synthetic checkouts, NOT provisioned product dependencies.
 // Real Node/Bun/Git subprocesses run stand-in local scopes. No network, package
 // installation, credential environment, production state or real suite retries.
+function executableOnPath(name, path) {
+  for (const directory of path.split(delimiter)) {
+    const candidate = resolve(directory || ".", name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
+    } catch (error) {
+      if (!["ENOENT", "EACCES", "ENOTDIR"].includes(error.code)) throw error;
+    }
+  }
+  throw new Error(`Required local executable not on PATH: ${name}`);
+}
+
 function fixture(t, { omit } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "mcpfs-acceptance-qa-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = join(directory, "checkout with spaces");
   const trace = join(directory, "executed-scopes.txt");
   mkdirSync(root);
+  // Preserve executable discovery, not caller credentials/configuration. To prove
+  // absent Bun deterministically, construct a separate PATH containing only Git.
+  const executablePath = process.env.PATH ?? "";
+  const gitOnlyPath = join(directory, "git-only-bin");
+  mkdirSync(gitOnlyPath);
+  symlinkSync(executableOnPath("git", executablePath), join(gitOnlyPath, "git"));
   const env = {
-    PATH: "/opt/homebrew/bin:/usr/bin:/bin",
+    PATH: executablePath,
     HOME: directory,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -38,6 +57,9 @@ function fixture(t, { omit } = {}) {
   const commonJs = (expression) => `const fs = require("node:fs"); const step = ${expression}; ${finish}`;
   const esm = (name) => `import fs from "node:fs"; const step = ${JSON.stringify(name)}; ${finish}`;
   save("scripts/offline-acceptance.test.mjs", `${esm("Acceptance runner contracts")}\nimport { test } from "node:test"; test("synthetic contract", () => {});`);
+  // The widened runner may explicitly execute its independent contracts too.
+  // This harmless stand-in must not recurse or record the scope a second time.
+  save("scripts/offline-acceptance.qa.test.mjs", `import { test } from "node:test"; test("synthetic extra contract", () => {});`);
   save("packages/mcpfs-server/node_modules/typescript/bin/tsc", commonJs(`process.argv.includes("-p") ? "Root web typecheck" : "Root Worker typecheck"`));
   save("packages/mcpfs-server/node_modules/vitest/vitest.mjs", esm("Root tests"));
   save("integrations/groceries/node_modules/typescript/bin/tsc", commonJs(JSON.stringify("Separate groceries typecheck")));
@@ -59,6 +81,7 @@ function fixture(t, { omit } = {}) {
     let gitCalls = 0;
     const code = runAcceptance({
       root,
+      nodeVersion: options.nodeVersion,
       log: (line) => logs.push(line),
       run: (command, args, config) => {
         launches.push({ command, args, config });
@@ -74,10 +97,26 @@ function fixture(t, { omit } = {}) {
     try { executed = readFileSync(trace, "utf8").trim().split("\n"); } catch (error) { if (error.code !== "ENOENT") throw error; }
     return { code, logs: logs.join("\n"), launches, executed };
   };
-  return { root, execute };
+  return { root, execute, gitOnlyPath };
 }
 
 const names = acceptanceSteps("/synthetic").map((step) => step.name);
+
+for (const version of ["23.0.0", "23.5.0"]) {
+  test(`native TypeScript prerequisite rejects pre-default Node ${version}`, (t) => {
+    const { execute } = fixture(t);
+    const result = execute({}, { nodeVersion: version });
+    assert.equal(result.code, 2, result.logs);
+    assert.deepEqual(result.executed, []);
+    assert.match(result.logs, /PREREQUISITE:/);
+  });
+}
+
+for (const nodeVersion of ["22.18.0", "23.6.0", "24.0.0", "26.13.0"]) {
+  test(`native TypeScript prerequisite accepts supported Node ${nodeVersion}`, () => {
+    assert.deepEqual(prerequisiteProblems("/synthetic", { exists: () => true, nodeVersion }), []);
+  });
+}
 
 test("real subprocess orchestration runs all seven exact scopes from paths containing spaces", (t) => {
   const { root, execute } = fixture(t);
@@ -121,8 +160,8 @@ for (const omit of [
 }
 
 test("actual absent Bun blocks rather than installing/falling back", (t) => {
-  const { execute } = fixture(t);
-  const result = execute({ PATH: "/usr/bin:/bin" });
+  const { execute, gitOnlyPath } = fixture(t);
+  const result = execute({ PATH: gitOnlyPath });
   assert.equal(result.code, 2, result.logs);
   assert.deepEqual(result.executed, []);
   assert.match(result.logs, /Bun must already be installed/);

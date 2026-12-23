@@ -6,6 +6,19 @@
 
 This approval is **not** a claim that the complete integrated product acceptance is green. The initial real all-scope run reported by the implementation owner remains failed evidence: root 365 pass / 1 cache-DST timeout at 60,000ms; remaining product scopes passed. The runner correctly returned 1, continued separate scopes and printed the failure. The owner is investigating that underlying test and owns the final clean integrated run. QA did not retry, weaken or mask it.
 
+## Follow-up review: bounded concurrency and native-TypeScript prerequisites
+
+Reviewed runner-only follow-up commits separately from newly integrated DX/lossless product code:
+
+- **APPROVE** `ccab5a810ee564b9e887573f3eead9b23755bcb0`: only root Vitest argv gains `--maxWorkers=4`, with matching contract/docs. Exactly three files, four insertions/four deletions. No test filters, seeds, assertions or test timeouts changed. Imported in QA as `678293b`.
+- `322ef44f92d50c314d25f8906efe7dff52d3a8da` raises the native-TypeScript prerequisite to 22.18, but **needs a small runtime-boundary fix**: its `major > 22` branch admits Node 23.0–23.5, before native type stripping became default in 23.6. The groceries CLI children are invoked without a strip-types flag. No actual Node 23 binary was downloaded or run; injected-version tests directly reproduce the incorrect prerequisite decision.
+
+After these two exact runner deltas, original 30 contracts plus unchanged 19 independent process cases passed **49/49**, `/tmp/mcpfs-next-acceptance-qa-followup.log`. Existing diagnostic `/tmp/mcpfs-next-root-workers4.log` reports full root **366/366 PASS**, 36.29s; the initial default-concurrency failure remains retained. Owner separately reports integrated `b10a2e2` full acceptance green (382 root / 155 groceries / 10 Maps / 30 contracts), `/tmp/mcpfs-next-acceptance-builders.log`; this is owner execution evidence, not a new reviewer full-suite run.
+
+At owner request, the independent fixtures now discover tools using the caller's executable `PATH` only, while all other child environment remains deliberately constructed. The absent-Bun case uses a temporary PATH containing **only a symlink to resolved Git**, so it does not assume Homebrew or Bun absence from `/usr/bin`. A harmless no-marker/no-recursion independent-contract stub is written into each synthetic checkout, supporting the planned explicit second Node contract-test argument. No original failure-propagation assertions were weakened.
+
+Added six native-TypeScript version-boundary cases: reject 23.0/23.5 before checks, accept 22.18/23.6/24/26. On current `322ef44`, the updated independent suite is **23 PASS / 2 FAIL out of 25**; only the two unsupported 23.x decisions fail (`/tmp/mcpfs-next-acceptance-qa-portable-runtime-red.log`). Source owner was notified directly; no implementation edits by reviewer. Re-run the same tests after its narrow prerequisite fix and widened contract argv arrive.
+
 ## Candidate and isolation
 
 - Source reviewed read-only: `/Users/leostera/Developer/github.com/leostera/mcpfs/feat-next-offline-acceptance`.
