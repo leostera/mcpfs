@@ -12,7 +12,7 @@ export class GroceryError extends Error {
   }
 }
 
-const ConfigSchema = z.object({
+export const ConfigSchema = z.object({
   appName: z.string().regex(/^[A-Za-z][A-Za-z0-9._-]{0,63}$/),
   contact: z.string().min(3).max(200).refine((value) => {
     if (z.email().safeParse(value).success) return true;

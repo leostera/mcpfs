@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node src/local.ts",
+    "doctor": "node src/local.ts --doctor",
+    "selftest": "node scripts/selftest.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "smoke": "node scripts/smoke.ts"

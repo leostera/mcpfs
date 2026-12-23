@@ -10,16 +10,30 @@ Requires Node.js 22.18+ (native TypeScript) and npm. From this directory:
 
 ```sh
 npm ci --ignore-scripts
+npm run selftest # offline SDK + fixtures; no identity or listener needed
 npm run typecheck
 npm test
 
 # Supply your real public app identity and contact. Neither value is a secret.
-GROCERY_APP_NAME=my-grocery-assistant \
-GROCERY_CONTACT=https://your-project.example/support \
+export GROCERY_APP_NAME=my-grocery-assistant
+export GROCERY_CONTACT=https://your-project.example/support
+npm run doctor  # checks identity format offline; never prints supplied values
 npm start
 ```
 
-Both configuration values are mandatory: a missing/invalid identity fails before any network request. Contact may be an email or a credential-free HTTPS support URL (no query or fragment). Do not put secrets in the identity/contact.
+Both configuration values are mandatory for `start` and `doctor`: a missing/invalid identity fails before any network request or listener, naming each field to fix without echoing supplied values. App name is 1–64 characters, starts with a letter, and uses letters/digits/dots/underscores/hyphens. Contact may be an email or a credential-free HTTPS support URL (no query or fragment), at most 200 characters. Do not put secrets in the identity/contact.
+
+### Diagnose locally, without provider traffic
+
+| Command | What it checks | What it does not check |
+|---|---|---|
+| `npm run doctor` | Your environment's identity/contact format; prints the fixed endpoint and next steps. | No socket, port availability, identity ownership or upstream access. |
+| `npm run selftest` | Actual SDK initialize/list/call through Hono, all four tools, fixture attribution/privacy/unknowns, shared spacing and Retry-After cooldown. | No environment identity, socket, public requests, live data or upstream health. |
+| `npm start -- --help` | Shows local command usage without requiring identity. | Does not start anything. |
+
+A successful self-test ends with `PASS offline self-test`; a failure identifies the last `CHECK` and exits nonzero. Run `npm test` for detailed assertions. Synthetic fixtures never fall back to the network. The self-test uses injected time rather than sleeping or changing real rate limits.
+
+If startup reports **8796 already in use**, inspect the existing listener (for example `lsof -nP -iTCP:8796 -sTCP:LISTEN`) rather than starting another adapter. Nothing is stopped automatically, and no alternate host/port is opened. `doctor` and `selftest` still work with the port occupied. `/health` only confirms local HTTP readiness, not provider access.
 
 The server binds **127.0.0.1:8796** only; MCP endpoint: `http://127.0.0.1:8796/mcp`. It rejects other Host values and cross-origin requests; no permissive CORS. `/health` is local readiness only. There is no remote access, client connection, account signup or deployment step. Future production exposure needs a separately reviewed authentication/perimeter and shared rate-limiting design; do not expose this unauthenticated example publicly.
 
@@ -77,7 +91,7 @@ Review the providers' terms and API usage/contact requirements before wider reus
 
 ## Validation
 
-`npm test` is mocked/offline by default. `npm run typecheck` covers source, tests and smoke script. Dependencies and npm lockfile are contained in this subtree; no root lock/runtime wiring or global installs.
+`npm test` is mocked/offline by default; local command tests use loopback only. `npm run selftest` is a fast standalone offline check requiring no real app identity. `npm run typecheck` covers source, tests and scripts. Dependencies and npm lockfile are contained in this subtree; no root lock/runtime wiring or global installs.
 
 Optional, explicit real smoke (three anonymous GETs via the adapter, no writes):
 
