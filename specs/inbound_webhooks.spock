@@ -115,6 +115,21 @@ impl IngressState {
         }
     }
 
+    // Witness-only restriction: the restart MUST follow a durable acceptance.
+    // General safety still uses next(), including an empty/early restart.
+    action restart_after_accept(self) -> IngressState {
+        require self.retained && self.events == 1;
+        self.restart()
+    }
+
+    action next_restart_witness(self) -> IngressState {
+        any {
+            any r: Request { self.begin(r), self.commit(r), self.rollback(r) },
+            self.restart_after_accept(),
+            self.expire(),
+        }
+    }
+
     fn retained_window_dedup(self) -> Bool {
         self.window_commits <= 1
     }
@@ -183,10 +198,15 @@ model ingress_bounded {
     properties = [
         IngressState::concurrent_requests_reachable,
         IngressState::rollback_retry_reachable,
-        IngressState::restart_dedup_reachable,
         IngressState::expiry_reaccept_reachable,
     ];
     deadlock = false;
+}
+
+model ingress_restart_witness {
+    ..ingress_bounded;
+    next = IngressState::next_restart_witness;
+    properties = [IngressState::restart_dedup_reachable];
 }
 
 model bug_stale_pretransaction_dedup {
@@ -360,6 +380,28 @@ impl DeliveryState {
         }
     }
 
+    // A first accepted callback and failed durable ack must PRECEDE reopening.
+    // pending[1] + receipts[1] == 1 + idle implies that receipt was not acked.
+    action restart_after_failed_ack(self) -> DeliveryState {
+        require self.active && self.ack_failed && self.inflight == 0;
+        require self.pending[1] && self.receipts[1] == 1;
+        self.restart()
+    }
+
+    action next_restart_witness(self) -> DeliveryState {
+        any {
+            self.arm(),
+            self.alarm_failure(),
+            any e: EventSeq {
+                self.send(e)
+            },
+            self.ack_success(),
+            self.ack_failure(),
+            self.restart_after_failed_ack(),
+            self.expire_subscription(),
+        }
+    }
+
     fn no_loss_before_ack(self) -> Bool {
         all e: EventSeq {
             !self.active || self.pending[e] || self.acknowledged[e]
@@ -435,12 +477,17 @@ model delivery_bounded {
     ];
     step_properties = [DeliveryState::watermark_monotonic];
     properties = [
-        DeliveryState::duplicate_callback_reachable,
         DeliveryState::alarm_recovery_reachable,
         DeliveryState::gap_cursor_reachable,
         DeliveryState::expiry_reachable,
     ];
     deadlock = false;
+}
+
+model delivery_restart_witness {
+    ..delivery_bounded;
+    next = DeliveryState::next_restart_witness;
+    properties = [DeliveryState::duplicate_callback_reachable];
 }
 
 model bug_drop_queue_on_ack_failure {
@@ -667,6 +714,24 @@ impl HistoryState {
         }
     }
 
+    // Reopen only AFTER public eviction while the old payload is still pending.
+    // The normal safety model keeps its unrestricted restart action.
+    action restart_after_eviction(self) -> HistoryState {
+        require self.accepted == 3 && !self.replay[1];
+        require self.pending[1] && self.payload_available[1];
+        self.restart()
+    }
+
+    action next_restart_witness(self) -> HistoryState {
+        any {
+            self.publish(),
+            self.restart_after_eviction(),
+            any e: HistorySeq {
+                self.drain(e)
+            },
+        }
+    }
+
     fn accepted_delivery_not_lost(self) -> Bool {
         all e: HistorySeq {
             e > self.accepted || self.pending[e] || self.delivered[e]
@@ -709,11 +774,14 @@ model history_bounded {
         HistoryState::accepted_delivery_not_lost,
         HistoryState::pending_payload_available,
     ];
-    properties = [
-        HistoryState::eviction_with_pending_reachable,
-        HistoryState::evicted_delivery_after_restart_reachable,
-    ];
+    properties = [HistoryState::eviction_with_pending_reachable];
     deadlock = false;
+}
+
+model history_restart_witness {
+    ..history_bounded;
+    next = HistoryState::next_restart_witness;
+    properties = [HistoryState::evicted_delivery_after_restart_reachable];
 }
 
 model bug_history_eviction_loses_pending_payload {

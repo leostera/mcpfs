@@ -1,0 +1,1 @@
+{"version":1,"spec":"specs-dst/inbound_webhooks.spock","model":"ingress_dst","outcome":{"kind":"ok"},"distinct":297,"generated":899,"depth":13,"seconds":0.001553167,"unchecked":[],"trace":[],"expected":"ok","expectation_matched":true,"passed":true}

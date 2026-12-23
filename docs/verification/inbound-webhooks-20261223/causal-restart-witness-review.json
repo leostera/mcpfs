@@ -1,0 +1,316 @@
+[
+  {
+    "model": "ingress_restart_witness",
+    "passed": true,
+    "distinct": 261,
+    "generated": 723,
+    "depth": 13,
+    "actions": [
+      null,
+      "IngressState::begin",
+      "IngressState::commit",
+      "IngressState::restart",
+      "IngressState::begin",
+      "IngressState::commit"
+    ],
+    "beforeRestart": {
+      "pending": [
+        [
+          0,
+          false
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      "observed_absent": [
+        [
+          0,
+          true
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      "retained": true,
+      "expired": false,
+      "events": 1,
+      "legacy_queued": 1,
+      "sep_queued": 1,
+      "window_commits": 1,
+      "rolled_back": false,
+      "restarted": false,
+      "duplicate_after_restart": false
+    },
+    "afterRestart": {
+      "pending": [
+        [
+          0,
+          false
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      "observed_absent": [
+        [
+          0,
+          true
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      "retained": true,
+      "expired": false,
+      "events": 1,
+      "legacy_queued": 1,
+      "sep_queued": 1,
+      "window_commits": 1,
+      "rolled_back": false,
+      "restarted": true,
+      "duplicate_after_restart": false
+    }
+  },
+  {
+    "model": "delivery_restart_witness",
+    "passed": true,
+    "distinct": 833,
+    "generated": 1699,
+    "depth": 14,
+    "actions": [
+      null,
+      "DeliveryState::arm",
+      "DeliveryState::send",
+      "DeliveryState::ack_failure",
+      "DeliveryState::restart",
+      "DeliveryState::send",
+      "DeliveryState::ack_success"
+    ],
+    "beforeRestart": {
+      "pending": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ]
+      ],
+      "receipts": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          0
+        ]
+      ],
+      "inflight": 0,
+      "sent_cursor": 1,
+      "watermark": 0,
+      "active": true,
+      "alarm": true,
+      "alarm_failed": false,
+      "ack_failed": true,
+      "restarted": false,
+      "acknowledged": [
+        [
+          1,
+          false
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      "recovered_send": false,
+      "cursor_skipped_pending": false
+    },
+    "afterRestart": {
+      "pending": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ]
+      ],
+      "receipts": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          0
+        ]
+      ],
+      "inflight": 0,
+      "sent_cursor": 1,
+      "watermark": 0,
+      "active": true,
+      "alarm": true,
+      "alarm_failed": false,
+      "ack_failed": true,
+      "restarted": true,
+      "acknowledged": [
+        [
+          1,
+          false
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      "recovered_send": false,
+      "cursor_skipped_pending": false
+    }
+  },
+  {
+    "model": "history_restart_witness",
+    "passed": true,
+    "distinct": 23,
+    "generated": 41,
+    "depth": 8,
+    "actions": [
+      null,
+      "HistoryState::publish",
+      "HistoryState::publish",
+      "HistoryState::publish",
+      "HistoryState::restart",
+      "HistoryState::drain"
+    ],
+    "beforeRestart": {
+      "accepted": 3,
+      "replay": [
+        [
+          1,
+          false
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      "payload_available": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      "pending": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      "delivered": [
+        [
+          1,
+          false
+        ],
+        [
+          2,
+          false
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      "restarted": false,
+      "evicted_delivered_after_restart": false
+    },
+    "afterRestart": {
+      "accepted": 3,
+      "replay": [
+        [
+          1,
+          false
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      "payload_available": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      "pending": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      "delivered": [
+        [
+          1,
+          false
+        ],
+        [
+          2,
+          false
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      "restarted": true,
+      "evicted_delivered_after_restart": false
+    }
+  }
+]
