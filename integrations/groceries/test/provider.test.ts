@@ -67,6 +67,24 @@ describe("bounded anonymous provider client", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["-1", "1.5", "+1", "-0", "1e2", "0x10", "2026-12-23", "12/23/2026", "Wed, 31 Feb 2026 12:02:00 GMT", "Thu, 23 Dec 2026 12:02:00 GMT", "9999999999999999999999999999999999999999"])("reserves the conservative shared cooldown for malformed Retry-After %s", async (retry) => {
+    let now = Date.parse("2026-12-23T12:00:00Z");
+    const fetchImpl = vi.fn(async () => json({}, { status: 429, headers: { "Retry-After": retry } }));
+    const client = new GroceryProviderClient(config, { fetchImpl, now: () => now });
+    await expect(client.price(1)).rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: 60 });
+    now += 59_000;
+    await expect(client.proof(1)).rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["0", "000", "2", "Wed, 23 Dec 2026 12:02:00 GMT", "Wednesday, 23-Dec-26 12:02:00 GMT", "Wed Dec 23 12:02:00 2026"])("keeps valid integer and HTTP-date Retry-After behavior: %s", async (retry) => {
+    const now = Date.parse("2026-12-23T12:00:00Z");
+    const client = new GroceryProviderClient(config, {
+      fetchImpl: async () => json({}, { status: 429, headers: { "Retry-After": retry } }), now: () => now,
+    });
+    await expect(client.price(1)).rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: retry === "0" || retry === "000" ? 1 : retry === "2" ? 2 : 120 });
+  });
+
   it("does not overlap provider requests", async () => {
     let resolve!: (value: Response) => void;
     let now = 1000;

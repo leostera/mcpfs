@@ -69,16 +69,53 @@ class ProviderBudget {
 
   defer(retryAfter: string | null): number {
     const now = this.now();
-    const seconds = retryAfter?.trim() && /^\d+$/.test(retryAfter.trim())
-      ? Number(retryAfter) : null;
-    const date = retryAfter ? Date.parse(retryAfter) : NaN;
-    // Missing/malformed Retry-After must not cause an immediate retry storm.
-    const delay = seconds !== null && Number.isFinite(seconds)
-      ? Math.max(1000, seconds * 1000)
-      : Number.isFinite(date) ? Math.max(1000, date - now) : 60_000;
+    const delay = retryAfterDelayMs(retryAfter, now);
     this.blockedUntil = Math.max(this.blockedUntil, now + delay);
     return Math.ceil((this.blockedUntil - now) / 1000);
   }
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const LONG_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function parseHttpDate(value: string, now: number): number | null {
+  // Accept the three HTTP-date productions, NOT Date.parse's permissive numeric/ISO syntax.
+  const imf = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(value);
+  const obsolete = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(value);
+  const asctime = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( [1-9]|[12]\d|3[01]) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(value);
+  if (!imf && !obsolete && !asctime) return null;
+  let weekday: string, day: string, month: string, year: number, time: string;
+  if (imf) {
+    [, weekday = "", day = "", month = "", , time = ""] = imf;
+    year = Number(imf[4]);
+  } else if (obsolete) {
+    weekday = WEEKDAYS[LONG_WEEKDAYS.indexOf(obsolete[1] ?? "")] ?? "";
+    day = obsolete[2] ?? ""; month = obsolete[3] ?? ""; time = obsolete[5] ?? "";
+    const currentYear = new Date(now).getUTCFullYear();
+    year = Math.floor(currentYear / 100) * 100 + Number(obsolete[4]);
+    if (year > currentYear + 50) year -= 100;
+  } else {
+    weekday = asctime?.[1] ?? ""; month = asctime?.[2] ?? "";
+    day = (asctime?.[3] ?? "").trim().padStart(2, "0");
+    time = asctime?.[4] ?? ""; year = Number(asctime?.[5]);
+  }
+  const canonical = `${weekday}, ${day} ${month} ${String(year).padStart(4, "0")} ${time} GMT`;
+  const parsed = Date.parse(canonical);
+  // Round-trip rejects impossible dates, weekday mismatches and rolled-over times.
+  return Number.isFinite(parsed) && new Date(parsed).toUTCString() === canonical ? parsed : null;
+}
+
+function retryAfterDelayMs(raw: string | null, now: number): number {
+  const value = raw?.trim() ?? "";
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    const delay = seconds * 1000;
+    return Number.isSafeInteger(seconds) && Number.isSafeInteger(now + delay)
+      ? Math.max(1000, delay) : 60_000;
+  }
+  const date = parseHttpDate(value, now);
+  // Missing/malformed Retry-After must reserve the same conservative shared cooldown.
+  return date === null ? 60_000 : Math.max(1000, date - now);
 }
 
 /** Anonymous, fixed-route GET client. Never forwards caller headers, URLs or credentials. */
