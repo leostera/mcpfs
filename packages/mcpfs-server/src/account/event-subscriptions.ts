@@ -282,6 +282,7 @@ export function ensureEventSubscriptionsSchema(sql: SqlExecLike): void {
   sql.exec(
     "CREATE INDEX IF NOT EXISTS idx_event_deliveries_subscription_id ON event_deliveries (subscription_id)",
   );
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_event_deliveries_event_seq ON event_deliveries (event_seq)");
 }
 
 function generatePrefixedHexToken(prefix: string, byteLength: number): string {
@@ -1434,7 +1435,9 @@ export function recordAndFanoutAccountEvent(
 
   // Delivery ownership outlives the public replay window. Backfill existing queues
   // before their history rows can disappear, including on the first upgraded write.
-  retainQueuedEventPayloads(sql);
+  retainQueuedEventPayloads(sql, {
+    beforeMs: nowMs - EVENT_RETENTION_MS, newestRows: MAX_ACCOUNT_EVENTS_ROWS,
+  });
   // Prune events older than 7 days or beyond the newest 1,000 rows.
   sql.exec("DELETE FROM account_events WHERE occurred_at_ms < ?", nowMs - EVENT_RETENTION_MS);
   sql.exec(

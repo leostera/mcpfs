@@ -815,6 +815,7 @@ export function ensureSep3415EventsSchema(sql: SqlExecLike): void {
   sql.exec(
     "CREATE INDEX IF NOT EXISTS idx_mcp_event_deliveries_sub_seq ON mcp_event_deliveries (subscription_id, status, event_seq)",
   );
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_mcp_event_deliveries_event_seq ON mcp_event_deliveries (event_seq)");
 }
 
 function readSubscriptionById(sql: SqlExecLike, id: string): McpEventSubscriptionRow | null {

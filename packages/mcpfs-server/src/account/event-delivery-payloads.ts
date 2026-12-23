@@ -27,26 +27,33 @@ function existingDeliveryTables(sql: SqlExecLike): (typeof DELIVERY_TABLES)[numb
 }
 
 /** Preserve queued payloads BEFORE pruning public replay, including pre-upgrade queues. */
-export function retainQueuedEventPayloads(sql: SqlExecLike): void {
+export function retainQueuedEventPayloads(
+  sql: SqlExecLike,
+  replay: { readonly beforeMs: number; readonly newestRows: number },
+): void {
   ensurePayloadSchema(sql);
   for (const table of existingDeliveryTables(sql)) {
+    // Only about-to-be-pruned history needs a snapshot. Probe indexed queue
+    // references, rather than scanning an arbitrarily large delivery backlog.
     sql.exec(`INSERT OR IGNORE INTO account_event_delivery_payloads (seq, id, occurred_at, event_json)
-      SELECT seq, id, occurred_at, event_json FROM account_events
-      WHERE seq IN (SELECT event_seq FROM ${table})`);
+      SELECT e.seq, e.id, e.occurred_at, e.event_json FROM account_events AS e
+      WHERE (e.occurred_at_ms < ? OR e.seq NOT IN (
+        SELECT seq FROM account_events ORDER BY seq DESC LIMIT ?
+      )) AND EXISTS (SELECT 1 FROM ${table} WHERE event_seq = e.seq)`,
+      replay.beforeMs, replay.newestRows);
   }
-  cleanupQueuedEventPayloads(sql);
 }
 
 /** A payload belongs to the union of both queues, not to the capped replay log. */
 export function cleanupQueuedEventPayloads(sql: SqlExecLike): void {
   ensurePayloadSchema(sql);
-  const references = existingDeliveryTables(sql).map((table) => `SELECT event_seq FROM ${table}`);
-  if (references.length === 0) {
-    sql.exec("DELETE FROM account_event_delivery_payloads");
-    return;
-  }
+  const unreferenced = existingDeliveryTables(sql).map((table) =>
+    `NOT EXISTS (SELECT 1 FROM ${table} WHERE event_seq = account_event_delivery_payloads.seq)`);
   // Keep terminal rows' payloads too, until their normal diagnostic retention ends.
-  sql.exec(`DELETE FROM account_event_delivery_payloads WHERE seq NOT IN (${references.join(" UNION ")})`);
+  // Sweeps happen after queue removal, never on the publish hot path.
+  sql.exec(`DELETE FROM account_event_delivery_payloads${
+    unreferenced.length ? ` WHERE ${unreferenced.join(" AND ")}` : ""
+  }`);
 }
 
 export function readQueuedEventPayload(sql: SqlExecLike, seq: number): StoredDeliveryEvent | undefined {
