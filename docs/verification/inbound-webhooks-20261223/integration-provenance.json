@@ -29,11 +29,24 @@
   "negativeCounterexampleReplays": { "count": 9, "eachExit": 12, "expectedOutcome": "named invariant violation" },
   "lifecycleContracts": { "passed": 3, "exit": 0 },
   "offlineAcceptance": { "runnerContracts": 61, "rootTests": 541, "groceriesTests": 155, "mapsTests": 10, "allTypechecksPassed": true, "exit": 0 },
-  "independentReview": {
-    "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a",
-    "productionOriginalRevision": "a1c8d98",
-    "causalModelOriginalRevision": "161eeb6",
-    "productionModelConfigAndDriverApproved": true
+  "independentReviews": {
+    "productionModelConfigNotesAndCausalTraces": {
+      "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a",
+      "productionOriginalRevision": "a1c8d98",
+      "causalModelOriginalRevision": "161eeb6",
+      "approved": true
+    },
+    "nativeDstDriver": {
+      "reviewer": "mac_studio:0a54f4eb-edd3-47a4-a0c2-86e0d0afd943",
+      "driverOriginalRevisions": ["41ed10b", "6b43433"],
+      "approved": true,
+      "strictDstAndReplayValidated": true
+    }
+  },
+  "driverAuthorValidation": {
+    "author": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a",
+    "authoredAndValidated": true,
+    "independentDriverReview": false
   },
   "historicalRegression": { "testRevision": "cddb0c7", "failed": 4, "passed": 22, "exit": 1 },
   "laterChanges": "Evidence/docs only; not represented as another execution on a different HEAD.",
