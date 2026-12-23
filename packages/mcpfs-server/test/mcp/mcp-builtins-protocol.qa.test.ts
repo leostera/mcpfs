@@ -61,7 +61,10 @@ function fixture(scopes: {
       }
       if (action.op === "delete") {
         const path = normalizeRepoRelativePath(action.path, { allowTrailingSlash: true });
-        const deletedFiles = [...files.keys()].filter(key => key === path || key.startsWith(path + "/"));
+        const explicitDirectory = action.path.trim().endsWith("/");
+        const deletedFiles = !explicitDirectory && files.has(path)
+          ? [path]
+          : [...files.keys()].filter(key => key.startsWith(path + "/"));
         if (!deletedFiles.length) return { ok: false as const, status: 404, error: "Missing fixture file", errorCode: "file_not_found" };
         for (const key of deletedFiles) files.delete(key);
         return { ok: true as const, value: { path, deletedFiles, changed: true, commit: "c".repeat(40) } };
@@ -350,6 +353,14 @@ describe("independent /mcp built-in protocol QA", () => {
     f.workspaces.get("visible")!.set("disposable/nested/notes.md", "fixture");
     expect(result(await f.call("mcpfs_workspaces_delete_file", { name: "visible", path: "disposable/" })).isError).not.toBe(true);
     expect([...f.workspaces.get("visible")!.keys()]).toEqual(["notes.md"]);
+    expect(f.repoFiles).toHaveBeenLastCalledWith("alice", expect.objectContaining({ path: "disposable/" }), "https://alice.mcpfs.xyz");
+    for (const [name, args] of [["mcpfs_skills_delete", { path: "visible/SKILL.md/" }], ["mcpfs_workspaces_delete_file", { name: "visible", path: "notes.md/" }]] as const) {
+      const body = await f.call(name, args);
+      expect(result(body).isError).toBe(true);
+      expect(payload(body).status).toBe(404);
+    }
+    expect(f.skills.has("visible/SKILL.md")).toBe(true);
+    expect(f.workspaces.get("visible")!.has("notes.md")).toBe(true);
   });
 
   it("redacts Git tokens in both family and legacy workspace operations", async () => {
