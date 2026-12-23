@@ -49,6 +49,7 @@ import {
   MCP_EVENTS_ORIGIN_HEADER,
   MCP_EVENTS_USER_ID_HEADER,
   ensureSep3415EventsSchema,
+  allowsLoopbackEventCallbackHttp,
   fanoutSep3415Event,
   handleInternalSep3415Request,
   processDueSep3415Deliveries,
@@ -624,6 +625,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             sql: this.ctx.storage.sql,
             env: this.env,
             origin,
+            allowLoopbackHttp: allowsLoopbackEventCallbackHttp(origin),
           });
           await refreshDueUpstreamSep3415Subscriptions({
             sql: this.ctx.storage.sql,
@@ -705,6 +707,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         eventId: recorded.id,
         event,
         origin,
+        allowLoopbackHttp: allowsLoopbackEventCallbackHttp(origin),
         waitUntil: (promise) => this.ctx.waitUntil(promise),
         scheduleNextAlarm: () => scheduleCombinedEventsAlarm(),
       });
@@ -740,6 +743,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         sql: this.ctx.storage.sql,
         env: this.env,
         request,
+        allowLoopbackHttp: allowsLoopbackEventCallbackHttp(hdrOrigin ?? ""),
         waitUntil: (promise) => this.ctx.waitUntil(promise),
         scheduleNextAlarm: async () => {
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");

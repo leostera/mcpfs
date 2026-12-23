@@ -2790,6 +2790,18 @@ function parseOptionalScopeHeader(
   return parsed.filter((item): item is string => typeof item === "string");
 }
 
+/** Trusted account origin only, never a sender flag or the callback's requested URL. */
+export function allowsLoopbackEventCallbackHttp(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" && url.password === "" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+  } catch {
+    return false;
+  }
+}
+
 export async function handleInternalSep3415Request(params: {
   readonly sql: SqlExecLike;
   readonly env: unknown;

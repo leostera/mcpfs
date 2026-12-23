@@ -9,6 +9,7 @@ vi.mock("cloudflare:workers", () => ({
 
 import {
   canonicalJsonStringify,
+  allowsLoopbackEventCallbackHttp,
   deriveSubscriptionId,
   ensureSep3415EventsSchema,
   EVENTS_EXTENSION_ID,
@@ -619,6 +620,96 @@ describe("events/poll (stateless polling)", () => {
       }),
       SEP3415_ERR_FORBIDDEN,
     );
+  });
+});
+
+describe("trusted local account event callbacks", () => {
+  it.each(["http://localhost:8791", "http://127.0.0.1:8791", "http://[::1]:8791", "https://localhost"])(
+    "enables the existing loopback option only for local account origin %s", (origin) => {
+      expect(allowsLoopbackEventCallbackHttp(origin)).toBe(true);
+    },
+  );
+
+  it.each([TEST_ORIGIN, "https://localhost.example.com", "http://127.0.0.1.example.com",
+    "http://192.168.1.1", "http://user@localhost", "file://localhost", "not a URL", ""])(
+    "keeps loopback callback permission disabled for %s", (origin) => {
+      expect(allowsLoopbackEventCallbackHttp(origin)).toBe(false);
+    },
+  );
+
+  async function subscribeLocal(sql: SqlExecLike, origin: string, callback: string, fetchImpl: typeof fetch) {
+    return handleInternalSep3415Request({
+      sql, env: TEST_ENV, fetchImpl,
+      allowLoopbackHttp: allowsLoopbackEventCallbackHttp(origin),
+      request: new Request(`https://account.internal${INTERNAL_MCP_EVENTS_PATH}`, {
+        method: "POST",
+        headers: {
+          [MCP_EVENTS_ORIGIN_HEADER]: origin,
+          [MCP_EVENTS_USER_ID_HEADER]: TEST_USER,
+          [MCP_EVENTS_PRINCIPAL_HEADER]: TEST_PRINCIPAL,
+        },
+        body: JSON.stringify({ method: "events/subscribe", params: {
+          name: "upstream.event", arguments: { server: "incoming:orders" },
+          delivery: { mode: "webhook", url: callback, secret: SECRET_A },
+          // A caller-controlled flag cannot activate the trusted Account option.
+          allowLoopbackHttp: true,
+        } }),
+      }),
+    });
+  }
+
+  it("subscribes and durably delivers through the existing loopback callback path", async () => {
+    const sql = createRealSqliteSql();
+    const origin = "http://127.0.0.1:8791";
+    const { fetchImpl, calls } = makeChallengeFetch();
+    const response = await subscribeLocal(sql, origin, "http://127.0.0.1:54321/hooks", fetchImpl);
+    expect(await response.json()).toMatchObject({ ok: true, result: { resultType: "complete" } });
+    const nowMs = Date.now();
+    const event = makeUpstreamEvent("incoming:orders", "incoming.order.created", new Date(nowMs).toISOString());
+    const recorded = insertAccountEvent(sql, event, { nowMs });
+    fanoutSep3415Event({ sql, env: TEST_ENV, eventSeq: recorded.seq, eventId: recorded.id, event, origin, nowMs });
+    const beforeDelivery = calls.length;
+    await processDueSep3415Deliveries({ sql, env: TEST_ENV, origin, nowMs, fetchImpl,
+      allowLoopbackHttp: allowsLoopbackEventCallbackHttp(origin) });
+    expect(calls.slice(beforeDelivery)).toHaveLength(1);
+    expect(calls.at(-1)?.url).toBe("http://127.0.0.1:54321/hooks");
+    expect(sql.exec("SELECT status FROM mcp_event_deliveries").toArray()).toEqual([]);
+    expect(sql.exec("SELECT last_delivery_at FROM mcp_event_subscriptions").toArray()[0]?.last_delivery_at).toBe(new Date(nowMs).toISOString());
+  });
+
+  it("public accounts reject loopback/private callbacks even with sender-requested opt-in", async () => {
+    for (const callback of ["http://127.0.0.1:54321/hooks", "https://127.0.0.1/hooks", "http://receiver.example.com/hooks"]) {
+      const sql = createRealSqliteSql();
+      const { fetchImpl, calls } = makeChallengeFetch();
+      const response = await subscribeLocal(sql, TEST_ORIGIN, callback, fetchImpl);
+      expect(await response.json()).toMatchObject({ ok: false, code: SEP3415_ERR_INVALID_PARAMS });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it("local accounts still reject non-loopback HTTP and private-network HTTPS callbacks", async () => {
+    for (const callback of ["http://receiver.example.com/hooks", "https://192.168.1.10/hooks"]) {
+      const { fetchImpl, calls } = makeChallengeFetch();
+      const response = await subscribeLocal(createRealSqliteSql(), "http://localhost:8791", callback, fetchImpl);
+      expect(await response.json()).toMatchObject({ ok: false, code: SEP3415_ERR_INVALID_PARAMS });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it("the durable delivery worker also blocks loopback when account origin is public", async () => {
+    const sql = createRealSqliteSql();
+    const localOrigin = "http://127.0.0.1:8791";
+    const { fetchImpl, calls } = makeChallengeFetch();
+    expect(await (await subscribeLocal(sql, localOrigin, "http://127.0.0.1:54321/hooks", fetchImpl)).json()).toMatchObject({ ok: true });
+    const nowMs = Date.now();
+    const event = makeUpstreamEvent("incoming:orders", "incoming.order.created", new Date(nowMs).toISOString());
+    const recorded = insertAccountEvent(sql, event, { nowMs });
+    fanoutSep3415Event({ sql, env: TEST_ENV, eventSeq: recorded.seq, eventId: recorded.id, event, origin: localOrigin, nowMs });
+    const beforeDelivery = calls.length;
+    await processDueSep3415Deliveries({ sql, env: TEST_ENV, origin: TEST_ORIGIN, nowMs, fetchImpl,
+      allowLoopbackHttp: allowsLoopbackEventCallbackHttp(TEST_ORIGIN) });
+    expect(calls).toHaveLength(beforeDelivery);
+    expect(sql.exec("SELECT status FROM mcp_event_deliveries").toArray()[0]?.status).toBe("abandoned");
   });
 });
 
