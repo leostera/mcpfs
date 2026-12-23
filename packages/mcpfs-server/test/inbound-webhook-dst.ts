@@ -106,12 +106,14 @@ export async function run(ctx: DstContext): Promise<void> {
       delivery: { deliveryId: "same-source-delivery", eventType: "order.created", bodyBytes: 42 },
     });
     ctx.init(observe());
-    // Mandatory prefix covers overlap, rollback/retry, restart/dedup, and expiry/reaccept.
-    // Seeded suffix varies enabled request interleavings; faults vary actual SQL cutpoints.
+    // Both stale-snapshot requests COMPLETE before restart: a stale dedup check
+    // would double-publish at commit(0). Rollback/retry is exercised separately.
+    // Seeded suffix varies enabled request interleavings; faults vary SQL cutpoints.
     const prefix: Command[] = [
-      ["begin", 0], ["begin", 1], ["rollback", 0], ["commit", 1],
-      ["restart"], ["begin", 0], ["commit", 0], ["expire"],
-      ["begin", 0], ["rollback", 0], ["begin", 1], ["commit", 1],
+      ["begin", 0], ["begin", 1], ["rollback", 0], ["begin", 0],
+      ["commit", 1], ["commit", 0], ["restart"], ["begin", 0],
+      ["commit", 0], ["expire"], ["begin", 0], ["rollback", 0],
+      ["begin", 1], ["commit", 1],
     ];
     const steps = ctx.steps;
     for (let step = 0; step < steps; step++) {
