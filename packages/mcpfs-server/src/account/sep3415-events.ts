@@ -13,6 +13,11 @@ import {
 } from "../secrets.js";
 import { HttpError, isRecord } from "../types.js";
 import {
+  cleanupQueuedEventPayloads,
+  readQueuedEventPayload,
+  type StoredDeliveryEvent,
+} from "./event-delivery-payloads.js";
+import {
   validateEventCallbackUrl,
   type EventTokenScopes,
 } from "./event-subscriptions.js";
@@ -105,7 +110,8 @@ export type Sep3415WebhookErrorCategory =
   | "tls_error"
   | "http_4xx"
   | "http_5xx"
-  | "challenge_failed";
+  | "challenge_failed"
+  | "stored_event_missing";
 
 export interface Sep3415DeliveryStatus {
   readonly active: boolean;
@@ -436,6 +442,7 @@ const VALID_ERROR_CATEGORIES: ReadonlySet<string> = new Set<Sep3415WebhookErrorC
   "http_4xx",
   "http_5xx",
   "challenge_failed",
+  "stored_event_missing",
 ]);
 
 type AccountEventRow = {
@@ -554,6 +561,7 @@ function parseErrorCategory(raw: string | null): Sep3415WebhookErrorCategory | n
     case "http_4xx":
     case "http_5xx":
     case "challenge_failed":
+    case "stored_event_missing":
       return raw;
     default:
       return null;
@@ -867,6 +875,7 @@ function pruneExpiredSubscriptions(sql: SqlExecLike, nowMs: number): number {
     sql.exec("DELETE FROM mcp_event_deliveries WHERE subscription_id = ?", row.id);
     sql.exec("DELETE FROM mcp_event_subscriptions WHERE id = ?", row.id);
   }
+  if (expired.length > 0) cleanupQueuedEventPayloads(sql);
   return expired.length;
 }
 
@@ -2201,6 +2210,7 @@ async function handleEventsUnsubscribe(params: {
 
   params.sql.exec("DELETE FROM mcp_event_deliveries WHERE subscription_id = ?", id);
   params.sql.exec("DELETE FROM mcp_event_subscriptions WHERE id = ?", id);
+  cleanupQueuedEventPayloads(params.sql);
 
   if (params.scheduleNextAlarm) {
     await params.scheduleNextAlarm(queryEarliestSep3415AlarmMs(params.sql));
@@ -2466,7 +2476,7 @@ async function deliverSingleSep3415Event(params: {
   readonly origin: string;
   readonly delivery: McpEventDeliveryRow;
   readonly sub: McpEventSubscriptionRow;
-  readonly eventRow: AccountEventRow;
+  readonly eventRow: StoredDeliveryEvent;
   readonly nowMs: number;
   readonly fetchImpl: typeof fetch;
   readonly allowLoopbackHttp?: boolean;
@@ -2632,17 +2642,20 @@ async function processSubscriptionDeliveryQueue(params: {
     return processSubscriptionDeliveryQueue({ ...params, index: params.index + 1 });
   }
 
-  const eventRow = params.sql
-    .exec<AccountEventRow>(
-      `SELECT seq, id, topic, event_type, server_name, resource_uri,
-              occurred_at, occurred_at_ms, event_json
-       FROM account_events
-       WHERE seq = ?`,
-      delivery.event_seq,
-    )
-    .toArray()[0];
+  const eventRow = readQueuedEventPayload(params.sql, delivery.event_seq);
   if (!eventRow) {
-    params.sql.exec("DELETE FROM mcp_event_deliveries WHERE id = ?", delivery.id);
+    // Preserve evidence of an unrecoverable pre-upgrade gap; never silently drop it.
+    const nowIso = new Date(params.nowMs).toISOString();
+    params.sql.exec(`UPDATE mcp_event_subscriptions
+      SET last_error_category = 'stored_event_missing', failed_since = COALESCE(failed_since, ?),
+          consecutive_failures = consecutive_failures + 1, updated_at = ? WHERE id = ?`,
+      nowIso, nowIso, sub.id);
+    markDeliveryAbandoned({
+      sql: params.sql, deliveryId: delivery.id, attempts: delivery.attempts + 1,
+      lastStatus: null, category: "stored_event_missing", nowMs: params.nowMs,
+    });
+    params.summary.attempted++;
+    params.summary.abandoned++;
     return processSubscriptionDeliveryQueue({ ...params, index: params.index + 1 });
   }
 
@@ -2746,6 +2759,7 @@ export async function processDueSep3415Deliveries(params: {
     ),
   );
 
+  cleanupQueuedEventPayloads(sql);
   if (params.scheduleNextAlarm) {
     await params.scheduleNextAlarm(queryEarliestSep3415AlarmMs(sql));
   }

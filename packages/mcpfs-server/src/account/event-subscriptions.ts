@@ -1,4 +1,10 @@
 import { parseStoredScopeList } from "../auth.js";
+import {
+  cleanupQueuedEventPayloads,
+  readQueuedEventPayload,
+  retainQueuedEventPayloads,
+  type StoredDeliveryEvent,
+} from "./event-delivery-payloads.js";
 import { isPrivateOrBlockedHostname } from "../projection/git-import.js";
 import { decryptJsonEnvelope, encryptJsonEnvelope } from "../secrets.js";
 import { HttpError, isRecord } from "../types.js";
@@ -944,6 +950,7 @@ function handleDeleteSubscription(params: {
   }
   sql.exec("DELETE FROM event_deliveries WHERE subscription_id = ?", id);
   sql.exec("DELETE FROM event_subscriptions WHERE id = ?", id);
+  cleanupQueuedEventPayloads(sql);
   return Response.json({ deleted: true, id });
 }
 
@@ -1425,6 +1432,9 @@ export function recordAndFanoutAccountEvent(
     .toArray();
   const seq = insertedRows[0]?.seq ?? 0;
 
+  // Delivery ownership outlives the public replay window. Backfill existing queues
+  // before their history rows can disappear, including on the first upgraded write.
+  retainQueuedEventPayloads(sql);
   // Prune events older than 7 days or beyond the newest 1,000 rows.
   sql.exec("DELETE FROM account_events WHERE occurred_at_ms < ?", nowMs - EVENT_RETENTION_MS);
   sql.exec(
@@ -1587,7 +1597,7 @@ async function deliverSingleEvent(params: {
   readonly origin: string;
   readonly delivery: EventDeliveryRow;
   readonly sub: EventSubscriptionRow;
-  readonly eventRow: AccountEventRow;
+  readonly eventRow: StoredDeliveryEvent;
   readonly nowMs: number;
   readonly fetchImpl: typeof fetch;
   readonly allowLoopbackHttp?: boolean;
@@ -1766,17 +1776,17 @@ async function deliverSubscriptionQueue(params: {
     return deliverSubscriptionQueue({ ...params, index: params.index + 1 });
   }
 
-  const eventRow = params.sql
-    .exec<AccountEventRow>(
-      `SELECT seq, id, topic, event_type, server_name, resource_uri,
-              occurred_at, occurred_at_ms, event_json
-       FROM account_events
-       WHERE seq = ?`,
-      delivery.event_seq,
-    )
-    .toArray()[0];
+  const eventRow = readQueuedEventPayload(params.sql, delivery.event_seq);
   if (!eventRow) {
-    params.sql.exec("DELETE FROM event_deliveries WHERE id = ?", delivery.id);
+    // A legacy payload already pruned before this upgrade cannot be reconstructed.
+    // Preserve an explicit diagnostic row instead of silently acknowledging loss.
+    markDeliveryDeadLetter({
+      sql: params.sql, deliveryId: delivery.id, subscriptionId: sub.id,
+      attempts: delivery.attempts + 1, lastStatus: null,
+      lastError: "Stored event payload missing", nowMs: params.nowMs,
+    });
+    params.summary.attempted++;
+    params.summary.deadLettered++;
     return deliverSubscriptionQueue({ ...params, index: params.index + 1 });
   }
 
@@ -1871,6 +1881,7 @@ export async function processDueEventDeliveries(
     ),
   );
 
+  cleanupQueuedEventPayloads(sql);
   if (params.scheduleNextAlarm) {
     await params.scheduleNextAlarm(queryEarliestEventDeliveryAttempt(sql));
   }
