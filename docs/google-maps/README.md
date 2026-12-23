@@ -75,13 +75,22 @@ Paths below are relative to the repository root (baseline `7db579a`):
 | Local forwarding | `crates/mcpfs/src/api/client/http.rs`: `call_rpc` forwards the response body; no automatic result-file write in this function. |
 | CLI interpolation | `crates/mcpfs/src/foundation/secrets_input.rs`: values are passed through except `op://` resolution. `crates/mcpfs/src/ops/migrate.rs` deliberately ignores headers/env. |
 
-**Known unsafe persistence on this baseline:** `mcp-client.ts` includes upstream
+**Historical unsafe persistence on baseline `7db579a`:** `mcp-client.ts` includes upstream
 HTTP body excerpts and JSON-RPC provider messages in thrown errors.
 `packages/mcpfs-server/src/account/repos.ts` writes the error message into
 `error_summary` in the call log (30-day retention). Successful invocation audit
 records are metadata-only, but failed responses can therefore persist provider
 content. This must be remediated and independently tested before launch; an
 error-summary fix alone does not approve downstream host retention.
+
+A separate sink-only remediation, `dee74efaa2534d0cbb4c78b82624d43dccfd0e54`,
+makes future audit error writes use finite metadata summaries instead of provider
+or caller exception details. Independent QA verified HTTP-body/RPC-message errors,
+unknown `Error`, local `HttpError` message/errorCode, and thrown strings: the
+unchanged regression improved from 5 failures/8 passes on baseline `7db579a` to
+13 passes on the candidate. This is a reviewed candidate, not a claim of
+installation/deployment, historical-log cleanup, or Maps launch approval. It does
+not solve other logs, downstream host/provider retention or attribution rendering.
 
 No automatic raw-result-file cache was found in the inspected forwarding paths,
 but this **does not mean no provider content is persisted**, as errors demonstrate.
