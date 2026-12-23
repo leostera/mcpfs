@@ -38,9 +38,9 @@ export function retainQueuedEventPayloads(
     sql.exec(`INSERT OR IGNORE INTO account_event_delivery_payloads (seq, id, occurred_at, event_json)
       SELECT e.seq, e.id, e.occurred_at, e.event_json FROM account_events AS e
       WHERE (e.occurred_at_ms < ? OR e.seq NOT IN (
-        SELECT seq FROM account_events ORDER BY seq DESC LIMIT ?
+        SELECT seq FROM account_events WHERE occurred_at_ms >= ? ORDER BY seq DESC LIMIT ?
       )) AND EXISTS (SELECT 1 FROM ${table} WHERE event_seq = e.seq)`,
-      replay.beforeMs, replay.newestRows);
+      replay.beforeMs, replay.beforeMs, replay.newestRows);
   }
 }
 
