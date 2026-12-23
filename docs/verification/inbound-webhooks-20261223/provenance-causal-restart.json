@@ -1,0 +1,28 @@
+{
+  "recordedAtUtc": "2026-12-23T21:11:19Z",
+  "originalBase": "3a63daf",
+  "verificationProductionBase": "6b43433c60217069acf8d120a31ef062cedee338",
+  "verificationModelRevision": "161eeb6f7a6e740afb21cdd4da9ea501b6c3c264",
+  "spock": { "path": "/Users/leostera/.cargo/bin/spock", "version": "0.18.0" },
+  "compatibilitySpock": { "path": "../test-webhook-reliability/node_modules/.bin/spock", "version": "0.15.0" },
+  "bunVersion": "1.4.4",
+  "sourceGitBlobs": {
+    "specs/inbound_webhooks.spock": "22b0daac6446ab47dae8071fa768d209803a7511",
+    "specs-dst/inbound_webhooks.spock": "3a0059d41c24ab23ca9296eb7a8ed4cd0de9f5b8",
+    "packages/mcpfs-server/test/inbound-webhook-dst.ts": "e7f2e6b7dbce182c52c454c6bb5806dc5b32e529"
+  },
+  "modelCheck": { "mode": "exact finite exhaustive BFS", "workers": 1, "maxMemory": "1G", "maxDistinct": 100000, "noCache": true, "modelCount": 16, "matchedExpectations": 16, "reachabilityWitnesses": 13, "uncheckedProperties": 0, "exit": 0 },
+  "compatibilityModelCheck": { "modelCount": 16, "matchedExpectations": 16, "uncheckedProperties": 0, "exit": 0 },
+  "causalRestartWitnesses": {
+    "ingress_restart_witness": "durable event/dedup commit before restart; duplicate commit afterward",
+    "delivery_restart_witness": "first receiver acceptance and failed ack before restart; second receipt and successful ack afterward",
+    "history_restart_witness": "public replay eviction with oldest payload pending before restart; oldest callback afterward",
+    "generalSafetyRestart": "unrestricted; original state/generated/depth counts unchanged"
+  },
+  "dst": { "runtime": "bun", "mode": "dst", "test": "ingress_sqlite_dst", "seedStart": 0, "seeds": 8, "stepsPerSeed": 32, "coverage": "strict", "actionsCovered": 5, "actionsTotal": 5, "fieldsCovered": 11, "fieldsTotal": 11, "exit": 0, "prefix": "both stale-snapshot requests commit before reopen; separate rollback/retry" },
+  "dstReplay": { "seed": 0, "steps": 32, "exit": 0 },
+  "counterexampleReplay": { "count": 9, "outcome": "intended named invariant violation", "exitPerTrace": 12 },
+  "independentReview": { "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a", "approval": "explicit approval of current revised model, final config, real-code driver and all three witness-only restart guards", "finalCombinedAcceptanceOwner": "mac_studio:72c3a3e0-3a09-4529-8129-628ecefadc52" },
+  "historicalEvidence": "earlier committed raw reports/provenance remain unchanged; old restart witnesses superseded by this causal refresh",
+  "scope": "offline functional reliability; no live network, deployment, unbounded liveness or power-loss claim"
+}
