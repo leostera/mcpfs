@@ -36,6 +36,7 @@ test("plan covers runner, both root typechecks, all root tests, separate groceri
     "Acceptance runner contracts", "Root Worker typecheck", "Root web typecheck", "Root tests",
     "Separate groceries typecheck", "Separate groceries tests", "Maps offline readiness",
   ]);
+  assert.deepEqual(steps[0].args, ["--test", "scripts/offline-acceptance.test.mjs", "scripts/offline-acceptance.qa.test.mjs"]);
   assert.equal(steps[3].cwd, "/checkout/packages/mcpfs-server");
   assert.equal(steps[5].cwd, "/checkout/integrations/groceries");
   assert.deepEqual(steps[3].args, ["/checkout/packages/mcpfs-server/node_modules/vitest/vitest.mjs", "run", "--maxWorkers=4"]);

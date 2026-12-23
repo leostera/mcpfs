@@ -13,7 +13,7 @@ export function acceptanceSteps(root, node = process.execPath) {
   const tsc = (cwd) => join(cwd, "node_modules/typescript/bin/tsc");
   const vitest = (cwd) => join(cwd, "node_modules/vitest/vitest.mjs");
   return [
-    { name: "Acceptance runner contracts", cwd: root, command: node, args: ["--test", "scripts/offline-acceptance.test.mjs"] },
+    { name: "Acceptance runner contracts", cwd: root, command: node, args: ["--test", "scripts/offline-acceptance.test.mjs", "scripts/offline-acceptance.qa.test.mjs"] },
     { name: "Root Worker typecheck", cwd: worker, command: node, args: [tsc(worker), "--noEmit"] },
     { name: "Root web typecheck", cwd: worker, command: node, args: [tsc(worker), "--noEmit", "-p", "tsconfig.web.json"] },
     { name: "Root tests", cwd: worker, command: node, args: [vitest(worker), "run", "--maxWorkers=4"] },
