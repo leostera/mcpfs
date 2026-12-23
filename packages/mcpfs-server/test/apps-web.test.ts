@@ -1483,7 +1483,7 @@ describe("activity IDs, metadata enrichment, backfill, and routes", () => {
 
     const secretErrCall = calls.find((c) => c.tool === "delete_repo");
     expect(secretErrCall?.isError).toBe(true);
-    expect(secretErrCall?.errorSummary).toBe("Upstream error (redacted)");
+    expect(secretErrCall?.errorSummary).toBe("Tool call failed (HTTP 502)");
 
     const rawDump = JSON.stringify(db.prepare("SELECT * FROM call_log").all());
     expect(rawDump).not.toContain(secretArg);

@@ -87,31 +87,43 @@ export async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult
 }
 
 const CALL_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_ERROR_SUMMARY_CHARS = 160;
-const ERROR_SECRET_GUARD_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bsk-(?:proj-|ant-api\d+-|live_|test_)?[A-Za-z0-9_-]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\bmcpfs_(?:dev|tok|code|ho|flow|handoff)_[A-Za-z0-9._-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{16,}\b/i;
 const encoder = new TextEncoder();
 
-function sanitizeAuditErrorSummary(raw: string): string {
-  const collapsed = raw.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!collapsed) return "Tool call failed";
-  if (ERROR_SECRET_GUARD_RE.test(collapsed)) return "Upstream error (redacted)";
-  return collapsed.length > MAX_ERROR_SUMMARY_CHARS
-    ? `${collapsed.slice(0, MAX_ERROR_SUMMARY_CHARS - 1)}…`
-    : collapsed;
-}
-
 function summarizeAuditError(err: unknown): string {
+  // Persistent audit summaries are a finite vocabulary, not redacted excerpts:
+  // messages, errorCode, data, and even unknown throws can contain user/provider payloads.
   if (err instanceof McpTimeoutError) return "Upstream MCP tool call timed out";
   if (err instanceof McpCloudflareAccessError) return "Upstream server requires Cloudflare Access";
   if (err instanceof HttpError) {
-    const label = err.errorCode ? `${err.errorCode}: ${err.message}` : err.message;
-    return sanitizeAuditErrorSummary(label);
+    switch (err.status) {
+      case 400: return "Tool call failed (HTTP 400)";
+      case 401: return "Tool call failed (HTTP 401)";
+      case 403: return "Tool call failed (HTTP 403)";
+      case 404: return "Tool call failed (HTTP 404)";
+      case 408: return "Tool call failed (HTTP 408)";
+      case 409: return "Tool call failed (HTTP 409)";
+      case 413: return "Tool call failed (HTTP 413)";
+      case 422: return "Tool call failed (HTTP 422)";
+      case 429: return "Tool call failed (HTTP 429)";
+      case 500: return "Tool call failed (HTTP 500)";
+      case 502: return "Tool call failed (HTTP 502)";
+      case 503: return "Tool call failed (HTTP 503)";
+      case 504: return "Tool call failed (HTTP 504)";
+      default: return "Tool call failed (HTTP error)";
+    }
   }
   if (err instanceof McpRpcError) {
-    return sanitizeAuditErrorSummary(`MCP error ${err.code}: ${err.message}`);
+    switch (err.code) {
+      case -32700: return "Upstream MCP parse error (-32700)";
+      case -32600: return "Upstream MCP invalid request (-32600)";
+      case -32601: return "Upstream MCP method not found (-32601)";
+      case -32602: return "Upstream MCP invalid parameters (-32602)";
+      case -32603: return "Upstream MCP internal error (-32603)";
+      case -32000: return "Upstream MCP server error (-32000)";
+      default: return "Upstream MCP error";
+    }
   }
-  return sanitizeAuditErrorSummary(err instanceof Error ? err.message : String(err));
+  return "Tool call failed";
 }
 
 export async function runAuditedRpcCall(params: {
