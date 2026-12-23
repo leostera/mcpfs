@@ -115,7 +115,21 @@ function proofMetadata(proof: z.infer<typeof ProofSchema>) {
   };
 }
 
+function sameBarcode(left: string, right: string): boolean {
+  return left.replace(/^0+/, "") === right.replace(/^0+/, "");
+}
+
+function matchesRequestedFilters(price: z.infer<typeof PriceSchema>, input: z.infer<typeof SearchInputSchema>): boolean {
+  if (input.barcode && (!price.product_code || !sameBarcode(price.product_code, input.barcode))) return false;
+  if (input.observedAfter && (!price.date || price.date < input.observedAfter)) return false;
+  if (input.observedBefore && (!price.date || price.date > input.observedBefore)) return false;
+  return true;
+}
+
 function observation(price: z.infer<typeof PriceSchema>) {
+  if (price.proof && price.proof_id && price.proof.id !== price.proof_id) {
+    throw new GroceryError("invalid_upstream", "Provider returned inconsistent proof identifiers");
+  }
   return {
     id: price.id, barcode: price.product_code ?? null,
     productName: price.product_name ?? price.product?.product_name ?? null,
@@ -149,7 +163,7 @@ export class GroceryService {
     }
     const product = result.product;
     // Providers may canonicalize UPCs to EAN-13 by padding zeros; never substitute a different code.
-    if (product.code.replace(/^0+/, "") !== input.barcode.replace(/^0+/, "")) {
+    if (!sameBarcode(product.code, input.barcode)) {
       throw new GroceryError("invalid_upstream", "Provider returned a different barcode");
     }
     return { status: "found", ...base, product: {
@@ -174,7 +188,13 @@ export class GroceryService {
     });
     if (response === null) throw new GroceryError("upstream_error", "Provider price search endpoint was not found");
     const result = parseUpstream(PriceListSchema, response);
+    if (result.page !== input.page || result.size !== input.limit || result.items.length > input.limit) {
+      throw new GroceryError("invalid_upstream", "Provider did not honor the requested pagination bounds");
+    }
     const scoped = result.items.filter((item) => countryOf(item.location) === input.country);
+    if (!scoped.every((item) => matchesRequestedFilters(item, input))) {
+      throw new GroceryError("invalid_upstream", "Provider did not honor the requested barcode/date filters");
+    }
     return {
       status: "ok", country: input.country, observations: scoped.map(observation),
       page: result.page, pages: result.pages, size: result.size, upstreamTotal: result.total,

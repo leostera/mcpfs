@@ -89,6 +89,24 @@ describe("grocery domain boundaries", () => {
     expect(result.excludedUnknownOrOtherCountry).toBe(2);
   });
 
+  it.each([
+    { data: { ...page(), page: 2 }, input: { country: "FR" } },
+    { data: { ...page(), size: 20 }, input: { country: "FR" } },
+    { data: { ...page([price, price]), size: 1 }, input: { country: "FR", limit: 1 } },
+    { data: page(), input: { country: "FR", barcode: "12345678" } },
+    { data: page(), input: { country: "FR", observedAfter: "2026-12-02" } },
+    { data: page(), input: { country: "FR", observedBefore: "2026-11-30" } },
+    { data: page([{ ...price, date: null }]), input: { country: "FR", observedAfter: "2026-01-01" } },
+  ])("rejects upstream responses that ignore explicit search constraints: %j", async ({ data, input }) => {
+    const { service } = setup(data);
+    await expect(service.searchObservedPrices(input)).rejects.toMatchObject({ code: "invalid_upstream" });
+  });
+
+  it("does not attach an inconsistent proof to an observation", async () => {
+    await expect(setup({ ...price, proof_id: 10 }).service.getObservedPrice({ country: "FR", id: 12 }))
+      .rejects.toMatchObject({ code: "invalid_upstream" });
+  });
+
   it("honestly distinguishes product failure, not-found and schema mismatch", async () => {
     expect((await setup({ status: "failure", result: { id: "product_not_found" } }).service.getProduct({ barcode: "3017620422003" })).status).toBe("not_found");
     for (const data of [{ status: "failure" }, { ...product, product: undefined }, { ...product, product: { code: "12345678" } }]) {
