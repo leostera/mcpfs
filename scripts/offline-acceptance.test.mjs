@@ -53,12 +53,12 @@ test("preflight reports both separately provisioned dependency trees and generat
   assert.match(problems.join("\n"), /pnpm types/);
 });
 
-for (const version of ["18.20.0", "22.5.9", "22.17.0", "invalid"]) {
+for (const version of ["18.20.0", "22.5.9", "22.17.0", "23.0.0", "23.5.0", "invalid"]) {
   test(`unsupported Node ${version} blocks all checks`, () => {
     const result = harness({ nodeVersion: version });
     assert.equal(result.code, 2);
     assert.equal(result.checks.length, 0);
-    assert.match(result.logs, /Node.js 22.18\+/);
+    assert.match(result.logs, /Node.js 22.18\+, 23.6\+, or 24\+/);
   });
 }
 
@@ -78,6 +78,12 @@ for (const condition of ["bunMissing", "gitMissing"]) {
     assert.equal(result.code, 2);
     assert.equal(result.checks.length, 0);
     assert.match(result.logs, /PREREQUISITE:/);
+  });
+}
+
+for (const nodeVersion of ["22.18.0", "23.6.0", "24.0.0", "26.13.0"]) {
+  test(`native TypeScript boundary ${nodeVersion} passes preflight`, () => {
+    assert.deepEqual(prerequisiteProblems("/checkout", { exists: () => true, nodeVersion }), []);
   });
 }
 

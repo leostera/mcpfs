@@ -26,7 +26,8 @@ export function acceptanceSteps(root, node = process.execPath) {
 export function prerequisiteProblems(root, { exists = existsSync, nodeVersion = process.versions.node } = {}) {
   const problems = [];
   const [major, minor] = nodeVersion.split(".").map(Number);
-  if (!(major > 22 || (major === 22 && minor >= 18))) problems.push("Node.js 22.18+ is required (groceries CLI tests use native TypeScript).");
+  const nativeTypeScriptAvailable = (major === 22 && minor >= 18) || (major === 23 && minor >= 6) || major >= 24;
+  if (!nativeTypeScriptAvailable) problems.push("Native TypeScript requires Node.js 22.18+, 23.6+, or 24+ for groceries CLI tests.");
   for (const subtree of ["packages/mcpfs-server", "integrations/groceries"]) {
     for (const file of ["typescript/bin/tsc", "vitest/vitest.mjs"]) {
       if (!exists(join(root, subtree, "node_modules", file))) {
