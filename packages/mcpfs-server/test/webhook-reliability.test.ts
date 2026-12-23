@@ -315,6 +315,7 @@ describe("queued payload upgrade, ownership and unrecoverable diagnostics", () =
   it("backfills pre-upgrade queues before first pruning write and cleans up only after BOTH consumers finish", async () => {
     const { storage, publish, pump } = await fixture();
     const first = publish("pre-upgrade");
+    expect(storage.count("account_event_delivery_payloads")).toBe(0);
     // Reconstruct the previous schema: queue rows + replay payload, no snapshot table.
     storage.sql.exec("DROP TABLE account_event_delivery_payloads");
     storage.reopen();
@@ -387,9 +388,15 @@ describe("outbound delivery deterministic acknowledgement and retry schedules", 
   ])("%s/%s: pending payload survives bounded replay history, reopen and retry", async (mode, pruning) => {
     const { storage, source, publish, pump } = await fixture();
     const first = publish("oldest-pending");
+    expect(storage.count("account_event_delivery_payloads")).toBe(0);
     const now = pruning === "age" ? START + EVENT_RETENTION_MS + 1 : START + 2000;
     if (pruning === "age") publish("new-event", now);
-    else for (let i = 0; i < MAX_ACCOUNT_EVENTS_ROWS; i++) publish(`history-${i}`, START + i + 1);
+    else for (let i = 0; i < MAX_ACCOUNT_EVENTS_ROWS; i++) {
+      publish(`history-${i}`, START + i + 1);
+      if (i === MAX_ACCOUNT_EVENTS_ROWS - 2) expect(storage.count("account_event_delivery_payloads")).toBe(0);
+    }
+    // Exactly one shared copy for the evicted event, despite two queue owners.
+    expect(storage.rows("SELECT id FROM account_event_delivery_payloads")).toEqual([{ id: first.eventId }]);
     storage.reopen();
     // Delivery payload retention must not expand public replay's bounded window.
     const replay = await handleSep3415Method({
