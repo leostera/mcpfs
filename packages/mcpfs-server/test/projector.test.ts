@@ -264,6 +264,28 @@ describe("projectCodeMode", () => {
         writeFileSync(dest, f.content);
       }
 
+      // Check default, literal raw, and dynamic-mode return types on required/optional inputs.
+      writeFileSync(join(tmp, "servers/result-types.ts"), `
+import demo from "./demo/index.ts";
+import { callMCPTool, type CallMCPToolOptions, type McpToolCallResult } from "../client.ts";
+async function check(options: CallMCPToolOptions<"value" | "raw">) {
+  const value = await demo.addNumbers({ a: 1, b: 2 });
+  const sum: number = value.sum;
+  const existingOptions: CallMCPToolOptions = { timeoutMs: 1000 };
+  const existingValue: { sum: number } = await demo.addNumbers({ a: 1, b: 2 }, existingOptions);
+  const existingDirect: { sum: number } = await callMCPTool<{ sum: number }>("demo", "add_numbers", {}, existingOptions);
+  const raw: McpToolCallResult = await demo.addNumbers({ a: 1, b: 2 }, { resultMode: "raw", timeoutMs: 1000 });
+  const optional: McpToolCallResult = await demo.echo(undefined, { resultMode: "raw" });
+  const dynamic: { sum: number } | McpToolCallResult = await demo.addNumbers({ a: 1, b: 2 }, options);
+  const direct: McpToolCallResult = await callMCPTool<{ sum: number }>("demo", "add_numbers", {}, { resultMode: "raw" });
+  // @ts-expect-error Raw results do not pretend to be the structured payload.
+  const wrong: number = raw.sum;
+  // @ts-expect-error Required tool arguments remain required in raw mode.
+  await demo.addNumbers(undefined, { resultMode: "raw" });
+  // @ts-expect-error Result modes are a closed set.
+  await demo.echo({}, { resultMode: "other" });
+}
+`);
       // 1) Verify generated TS compiles cleanly under tsc --strict
       const tsconfigPath = join(tmp, "tsconfig.json");
       const typesRoot = resolve(process.cwd(), "node_modules/@types");
@@ -310,11 +332,13 @@ const res1 = await demo.addNumbers({ a: 19, b: 23 });
 const res2 = await demoNs.echo({ message: "hello" });
 const res3 = await demoHash.echo({ message: "subpath" });
 const res4 = await lazyDemo.echo({ message: "lazy" });
+const raw = await demo.addNumbers({ a: 19, b: 23 }, { resultMode: "raw" });
 console.log(JSON.stringify({
   res1,
   res2,
   res3,
   res4,
+  raw,
   memoized: p1 === p2,
   sameRoot: rootDemo === lazyDemo,
   sameHitLoad: loadedFromHit === lazyDemo,
@@ -337,6 +361,7 @@ console.log(JSON.stringify({
         res2: "echo:hello",
         res3: "echo:subpath",
         res4: "echo:lazy",
+        raw: { content: [{ type: "text", text: "42" }], structuredContent: { sum: 42 } },
         memoized: true,
         sameRoot: true,
         sameHitLoad: true,
@@ -372,8 +397,10 @@ console.log(JSON.stringify({
 
       const unixCalls = recordedCalls.filter((c) => c.transport === "unix");
       const httpCalls = recordedCalls.filter((c) => c.transport === "http");
-      expect(unixCalls).toHaveLength(4);
-      expect(httpCalls).toHaveLength(4);
+      expect(unixCalls).toHaveLength(5);
+      expect(httpCalls).toHaveLength(5);
+      // Result mode is client-side only, never a provider tool argument or RPC option.
+      expect(recordedCalls.every((call) => !("resultMode" in call.body))).toBe(true);
       expect(httpCalls[0]?.auth).toBe("Bearer mcpfs_dev_test_token");
     } finally {
       unixServer.close();

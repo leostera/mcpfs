@@ -128,11 +128,14 @@ export interface CodeRunFailure {
 
 export type CodeRunOutcome = CodeRunSuccess | CodeRunFailure;
 
+export type CodemodeResultMode = "value" | "raw";
+
 export type CodemodeToolCaller = (
   server: string,
   tool: string,
   input: Record<string, unknown>,
   run: CodeRunScope,
+  resultMode?: CodemodeResultMode,
 ) => Promise<unknown>;
 
 const utf8Encoder = new TextEncoder();
@@ -420,8 +423,16 @@ export class McpfsToolBridge extends RpcTarget {
     this.logLines.push(bounded);
   }
 
-  async callTool(server: string, tool: string, inputJson: string): Promise<string> {
+  async callTool(
+    server: string,
+    tool: string,
+    inputJson: string,
+    resultMode: CodemodeResultMode = "value",
+  ): Promise<string> {
     this.run.check();
+    if (resultMode !== "value" && resultMode !== "raw") {
+      throw new HttpError(400, 'resultMode must be "value" or "raw"');
+    }
     if (this.closed) {
       throw new Error("Code execution has ended");
     }
@@ -482,7 +493,7 @@ export class McpfsToolBridge extends RpcTarget {
     let callPromise: Promise<unknown>;
     let tracked: Promise<void> | undefined;
     try {
-      callPromise = this.caller(validServer, resolvedTool, parsedInput, this.run);
+      callPromise = this.caller(validServer, resolvedTool, parsedInput, this.run, resultMode);
       tracked = callPromise.then(
         () => undefined,
         () => undefined,
@@ -628,11 +639,12 @@ export default class extends WorkerEntrypoint {
             if (typeof toolName !== "string" || BLOCKED_PROXY_PROPS.has(toolName)) {
               return undefined;
             }
-            return (input = {}) => {
+            return (input = {}, options = {}) => {
               const callPromise = (async () => {
                 await flushLogs();
                 const encoded = safeJsonStringify(input ?? {});
-                const raw = await bridge.callTool(serverName, toolName, encoded ?? "{}");
+                const resultMode = options?.resultMode === undefined ? "value" : options.resultMode;
+                const raw = await bridge.callTool(serverName, toolName, encoded ?? "{}", resultMode);
                 return safeJsonParse(raw);
               })();
               inflightCalls.push(callPromise);
@@ -1066,7 +1078,7 @@ export async function runAccountCodemode(params: {
       requestMeta.location !== undefined ||
       requestMeta.userAgent !== undefined);
 
-  const caller: CodemodeToolCaller = async (server, tool, toolArgs, run) => {
+  const caller: CodemodeToolCaller = async (server, tool, toolArgs, run, resultMode) => {
     const invokePromise = auth.stub.invokeTool(
       auth.userId,
       { server, tool, arguments: toolArgs },
@@ -1081,7 +1093,8 @@ export async function runAccountCodemode(params: {
     if (!res.ok) {
       throw new HttpError(res.status, res.error, res.details, res.errorCode, res.extra);
     }
-    return unwrapMcpToolCallResult(res.value);
+    // Raw mode mirrors the generated client's callMCPToolRaw, including isError.
+    return resultMode === "raw" ? res.value : unwrapMcpToolCallResult(res.value);
   };
 
   return executeCodemode({

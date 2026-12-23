@@ -614,8 +614,10 @@ export interface McpToolCallResult {
   isError?: boolean;
 }
 
-export interface CallMCPToolOptions {
+export interface CallMCPToolOptions<Mode extends "value" | "raw" = "value"> {
   readonly timeoutMs?: number;
+  /** "raw" retains content alongside structuredContent, including attribution and isError. */
+  readonly resultMode?: Mode;
 }
 
 export interface UploadMCPFileBytesOptions {
@@ -690,7 +692,7 @@ const MAX_RPC_TIMEOUT_MS = 360_000;
 
 function resolveEffectiveTimeoutMs(
   input: object,
-  options?: CallMCPToolOptions,
+  options?: CallMCPToolOptions<"value" | "raw">,
 ): number | undefined {
   if (
     options?.timeoutMs !== undefined &&
@@ -795,7 +797,7 @@ export async function callMCPToolRaw(
   server: string,
   tool: string,
   input: object = {},
-  options?: CallMCPToolOptions,
+  options?: CallMCPToolOptions<"value" | "raw">,
 ): Promise<McpToolCallResult> {
   const timeoutMs = resolveEffectiveTimeoutMs(input, options);
   const parsed = await postJsonToMcpfs(
@@ -977,13 +979,36 @@ export async function uploadMCPFile(
   };
 }
 
+export function callMCPTool<T = unknown>(
+  server: string,
+  tool: string,
+  input: object | undefined,
+  options: CallMCPToolOptions<"raw"> & { readonly resultMode: "raw" },
+): Promise<McpToolCallResult>;
+export function callMCPTool<T = unknown>(
+  server: string,
+  tool: string,
+  input?: object,
+  options?: CallMCPToolOptions,
+): Promise<T>;
+export function callMCPTool<T = unknown>(
+  server: string,
+  tool: string,
+  input: object | undefined,
+  options?: CallMCPToolOptions<"value" | "raw">,
+): Promise<T | McpToolCallResult>;
 export async function callMCPTool<T = unknown>(
   server: string,
   tool: string,
   input: object = {},
-  options?: CallMCPToolOptions,
-): Promise<T> {
+  options?: CallMCPToolOptions<"value" | "raw">,
+): Promise<T | McpToolCallResult> {
+  if (options?.resultMode !== undefined && options.resultMode !== "value" && options.resultMode !== "raw") {
+    throw new Error('resultMode must be "value" or "raw"');
+  }
   const result = await callMCPToolRaw(server, tool, input, options);
+  // Match callMCPToolRaw: callers inspect isError; transport failures still throw.
+  if (options?.resultMode === "raw") return result;
   if (result.isError) {
     const errText = result.content
       .map((b) => (typeof b.text === "string" ? b.text : JSON.stringify(b)))
@@ -1027,7 +1052,7 @@ function renderToolModule(params: {
         inputInterface,
       ]
     : [
-        `import { callMCPTool, type CallMCPToolOptions } from "../../client.ts";`,
+        `import { callMCPTool, type CallMCPToolOptions, type McpToolCallResult } from "../../client.ts";`,
         "",
         inputInterface,
       ];
@@ -1038,17 +1063,29 @@ function renderToolModule(params: {
   }
 
   lines.push("");
-  if (tool.description) {
-    lines.push(renderJsDoc(tool.description, ""));
+  const resultModeDoc = localConfig ? "" : 'Pass { resultMode: "raw" } to retain content alongside structuredContent; inspect isError.';
+  const description = [tool.description, resultModeDoc].filter(Boolean).join("\n\n");
+  if (description) {
+    lines.push(renderJsDoc(description, ""));
   }
   const paramDecl = hasRequired ? `input: ${inputTypeName}` : `input: ${inputTypeName} = {}`;
-  const fullParams = localConfig ? paramDecl : `${paramDecl}, options?: CallMCPToolOptions`;
+  const fullParams = localConfig ? paramDecl : `${paramDecl}, options?: CallMCPToolOptions<"value" | "raw">`;
   const returnType = outputTypeName ?? "unknown";
   const callExpr = localConfig
     ? `callLocalMCPTool<${returnType}>(${JSON.stringify(serverName)}, LOCAL_TRANSPORT, ${JSON.stringify(tool.name)}, input)`
     : `callMCPTool<${returnType}>(${JSON.stringify(serverName)}, ${JSON.stringify(tool.name)}, input, options)`;
+  if (!localConfig) {
+    const overloadInput = `input: ${inputTypeName}${hasRequired ? "" : " | undefined"}`;
+    const valueInput = `input${hasRequired ? "" : "?"}: ${inputTypeName}`;
+    lines.push(
+      `export function ${fnName}(${overloadInput}, options: CallMCPToolOptions<"raw"> & { readonly resultMode: "raw" }): Promise<McpToolCallResult>;`,
+      `export function ${fnName}(${valueInput}, options?: CallMCPToolOptions): Promise<${returnType}>;`,
+      `export function ${fnName}(${overloadInput}, options?: CallMCPToolOptions<"value" | "raw">): Promise<${returnType} | McpToolCallResult>;`,
+    );
+  }
+  const implementationReturn = localConfig ? returnType : `${returnType} | McpToolCallResult`;
   lines.push(
-    `export async function ${fnName}(${fullParams}): Promise<${returnType}> {`,
+    `export async function ${fnName}(${fullParams}): Promise<${implementationReturn}> {`,
     `  return ${callExpr};`,
     `}`,
     "",
