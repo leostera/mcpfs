@@ -6,7 +6,7 @@ import { acceptanceSteps, prerequisiteProblems, repositoryRoot, runAcceptance } 
 
 // The harness executes no checks, network calls or package managers. Child outcomes
 // are controlled here; the CLI tests below use only --help / invalid arguments.
-function harness({ missing = [], nodeVersion = "22.6.0", bunMissing = false, gitMissing = false, outcome, drift, dirty = "" } = {}) {
+function harness({ missing = [], nodeVersion = "22.18.0", bunMissing = false, gitMissing = false, outcome, drift, dirty = "" } = {}) {
   const root = "/synthetic checkout with spaces";
   const calls = [];
   const logs = [];
@@ -45,19 +45,19 @@ test("plan covers runner, both root typechecks, all root tests, separate groceri
 });
 
 test("preflight reports both separately provisioned dependency trees and generated types", () => {
-  const problems = prerequisiteProblems("/checkout", { exists: () => false, nodeVersion: "22.6.0" });
+  const problems = prerequisiteProblems("/checkout", { exists: () => false, nodeVersion: "22.18.0" });
   assert.equal(problems.length, 5);
   assert.match(problems.join("\n"), /packages\/mcpfs-server/);
   assert.match(problems.join("\n"), /integrations\/groceries/);
   assert.match(problems.join("\n"), /pnpm types/);
 });
 
-for (const version of ["18.20.0", "22.5.9", "invalid"]) {
+for (const version of ["18.20.0", "22.5.9", "22.17.0", "invalid"]) {
   test(`unsupported Node ${version} blocks all checks`, () => {
     const result = harness({ nodeVersion: version });
     assert.equal(result.code, 2);
     assert.equal(result.checks.length, 0);
-    assert.match(result.logs, /Node.js 22.6\+/);
+    assert.match(result.logs, /Node.js 22.18\+/);
   });
 }
 

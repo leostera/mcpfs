@@ -12,7 +12,7 @@ The direct Node command does not require a package-manager executable. It resolv
 
 ## Prerequisites (explicit setup, not part of acceptance)
 
-- Node.js 22.6+ and Git already installed; Bun already installed and on `PATH` for the existing Maps readiness suite.
+- Node.js 22.18+ (the groceries CLI tests require native TypeScript execution) and Git already installed; Bun already installed and on `PATH` for the existing Maps readiness suite.
 - Root workspace dependencies provisioned from `pnpm-lock.yaml`, including `packages/mcpfs-server/node_modules/{typescript,vitest}`.
 - **Separate** groceries dependencies provisioned from `integrations/groceries/package-lock.json`, including that subtree's own TypeScript and Vitest. Root pnpm installation does not cover this standalone package.
 - Generated local Worker declarations at `packages/mcpfs-server/.cloudflare/types/index.d.ts`.
