@@ -44,7 +44,7 @@ function fixture(scopes: {
       if (action.scope === "skills") return { ok: true as const, value: { skill: action.input.name ?? "imported", sourceUrl: action.input.url, commit: "a".repeat(40), fileCount: 0, files: [] } };
       return { ok: true as const, value: { workspace: action.workspace, repo: `u-alice-ws-${action.workspace}`, remote: "https://artifacts.invalid/import.git", sourceUrl: action.input.url, commit: "a".repeat(40), fileCount: 0, created: true as const } };
     }
-    if (action.op === "export") return { ok: true as const, value: { workspace: action.workspace, repo: `u-alice-ws-${action.workspace}`, remote: "https://artifacts.invalid/export.git", token: gitToken, expiresAt: "2030-01-01T00:00:00Z", access: action.input.access ?? "read", cloneUrl: "https://artifacts.invalid/export.git", cloneCommand: "fixture-only" } }; 
+    if (action.op === "export") return { ok: true as const, value: { workspace: action.workspace, repo: `u-alice-ws-${action.workspace}`, remote: "https://artifacts.invalid/export.git", token: gitToken, expiresAt: "2030-01-01T00:00:00Z", access: action.input.access ?? "read", cloneUrl: "https://artifacts.invalid/export.git", cloneCommand: "fixture-only" } };
     if (action.op === "tree") return { ok: true as const, value: { workspace: action.workspace, repo: `u-alice-ws-${action.workspace}`, commit: "a".repeat(40), files: entries, commits: [] } };
     try {
       if (action.op === "read") {
@@ -163,7 +163,8 @@ describe("independent /mcp built-in protocol QA", () => {
     const tools = result((await f.rpc("tools/list")).body).tools as { name: string; inputSchema: Record<string, unknown> }[];
     const names = tools.map(tool => tool.name);
     expect(new Set(names).size).toBe(names.length);
-    for (const name of ["list_workspaces", "create_workspace", "call_tool", "run_code", "search_tools", "describe_tool"]) expect(names).toContain(name);
+    expect(names.filter(name => name.startsWith("mcpfs_skills_") || name.startsWith("mcpfs_workspaces_")).sort()).toEqual(Object.keys(operations).sort());
+    for (const name of ["list_mcp_servers", "add_mcp_server", "remove_mcp_server", "sync_mcp_servers", "list_workspaces", "create_workspace", "audit_log", "call_tool", "run_code", "search_tools", "describe_tool"]) expect(names).toContain(name);
     for (const [name, required] of Object.entries(operations)) {
       const tool = tools.find(tool => tool.name === name);
       expect(tool, name).toBeDefined();
@@ -338,6 +339,17 @@ describe("independent /mcp built-in protocol QA", () => {
     }
     expect([...f.skills.keys()]).toEqual(["visible/SKILL.md", "hidden/SKILL.md"]);
     expect(f.ensureWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("preserves existing trailing-slash directory deletion semantics", async () => {
+    const f = fixture();
+    f.skills.set("disposable/SKILL.md", "fixture");
+    f.skills.set("disposable/nested/notes.md", "fixture");
+    expect(result(await f.call("mcpfs_skills_delete", { path: "disposable/" })).isError).not.toBe(true);
+    expect([...f.skills.keys()].some(path => path.startsWith("disposable/"))).toBe(false);
+    f.workspaces.get("visible")!.set("disposable/nested/notes.md", "fixture");
+    expect(result(await f.call("mcpfs_workspaces_delete_file", { name: "visible", path: "disposable/" })).isError).not.toBe(true);
+    expect([...f.workspaces.get("visible")!.keys()]).toEqual(["notes.md"]);
   });
 
   it("redacts Git tokens in both family and legacy workspace operations", async () => {
