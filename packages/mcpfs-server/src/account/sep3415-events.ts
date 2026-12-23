@@ -24,6 +24,11 @@ import {
   type AccountEventTopic,
   type WsEventAttachment,
 } from "./mcp/ws-events-hub.js";
+import {
+  EVENT_DISPLAY_META_KEY,
+  sanitizeEventDisplayMetadata,
+  type EventDisplayMetadata,
+} from "./mcp/ws-events-types.js";
 
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 export const INTERNAL_MCP_EVENTS_PATH = "/internal/mcp-events";
@@ -1123,6 +1128,7 @@ function parseStoredAccountEvent(rawJson: string): AccountEvent | null {
     typeof parsed.eventType === "string" &&
     isRecord(parsed.payload)
   ) {
+    const display = sanitizeEventDisplayMetadata(parsed.display);
     return {
       type: "upstream.event",
       topic: "upstream",
@@ -1132,6 +1138,7 @@ function parseStoredAccountEvent(rawJson: string): AccountEvent | null {
       eventType: parsed.eventType,
       ...(typeof parsed.deliveryId === "string" ? { deliveryId: parsed.deliveryId } : {}),
       ...(typeof parsed.uri === "string" ? { uri: parsed.uri } : {}),
+      ...(display !== undefined ? { display } : {}),
       payload: parsed.payload,
     };
   }
@@ -1182,6 +1189,101 @@ function parseStoredAccountEvent(rawJson: string): AccountEvent | null {
     };
   }
   return null;
+}
+
+function buildSep3415EventDisplay(event: AccountEvent): EventDisplayMetadata | undefined {
+  switch (event.type) {
+    case "upstream.event": {
+      if (event.display !== undefined) {
+        return sanitizeEventDisplayMetadata(event.display);
+      }
+      return sanitizeEventDisplayMetadata({
+        title: `${event.server}: ${event.eventType}`,
+        ...(event.uri !== undefined ? { detail: event.uri } : {}),
+        tone: "info",
+        icon: "bolt",
+      });
+    }
+    case "server.changed": {
+      const title =
+        event.effect === "synced"
+          ? "Tools synced"
+          : event.effect === "upserted"
+            ? "Server connected"
+            : event.effect === "deleted"
+              ? "Server removed"
+              : "Server signed in";
+      const tone =
+        event.effect === "upserted" || event.effect === "oauth_updated"
+          ? "success"
+          : event.effect === "deleted"
+            ? "neutral"
+            : "info";
+      const icon = event.effect === "upserted" || event.effect === "oauth_updated" ? "check" : "bolt";
+      return sanitizeEventDisplayMetadata({
+        title,
+        ...(event.server !== undefined ? { detail: event.server } : {}),
+        tone,
+        icon,
+      });
+    }
+    case "resource.changed": {
+      const title =
+        event.effect === "created"
+          ? "Resource created"
+          : event.effect === "deleted"
+            ? "Resource deleted"
+            : "Resource updated";
+      const detail = event.server ?? event.workspace ?? event.path;
+      return sanitizeEventDisplayMetadata({
+        title,
+        ...(detail ? { detail } : {}),
+        tone: event.effect === "deleted" ? "neutral" : "info",
+        icon: "doc",
+      });
+    }
+    case "workspace.changed":
+      return sanitizeEventDisplayMetadata({
+        title: event.effect === "created" ? "Workspace created" : "Workspace deleted",
+        detail: event.workspace,
+        tone: event.effect === "created" ? "success" : "neutral",
+        icon: "folder",
+      });
+    case "elicitation.requested":
+      return sanitizeEventDisplayMetadata({
+        title: "Approval requested",
+        detail: event.server,
+        tone: "warning",
+        icon: "bell",
+      });
+    case "elicitation.resolved":
+      return sanitizeEventDisplayMetadata({
+        title:
+          event.action === "accept"
+            ? "Approval accepted"
+            : event.action === "timeout"
+              ? "Approval timed out"
+              : "Approval declined",
+        detail: event.server,
+        tone: event.action === "accept" ? "success" : "neutral",
+        icon: event.action === "accept" ? "check" : "bell",
+      });
+    case "activity.recorded":
+      return sanitizeEventDisplayMetadata({
+        title: `${event.server}.${event.tool}`,
+        detail: event.status,
+        tone: event.status === "ok" ? "success" : "danger",
+        icon: event.status === "ok" ? "check" : "warning",
+      });
+    default:
+      return undefined;
+  }
+}
+
+function buildSep3415EventMeta(event: AccountEvent): Readonly<Record<string, unknown>> | undefined {
+  const display = buildSep3415EventDisplay(event);
+  if (!display) return undefined;
+  return { [EVENT_DISPLAY_META_KEY]: display };
 }
 
 function extractSep3415EventData(event: AccountEvent): Record<string, unknown> {
@@ -1659,6 +1761,7 @@ function handleEventsPoll(params: {
     const event = parseStoredAccountEvent(row.event_json);
     if (!event || !matchesSep3415Args(name, args, event)) continue;
     if (!canDeliverEventToAttachment(event, scopeAttachment)) continue;
+    const meta = buildSep3415EventMeta(event);
     matched.push({
       seq: row.seq,
       occurrence: {
@@ -1666,6 +1769,7 @@ function handleEventsPoll(params: {
         name: event.type,
         timestamp: row.occurred_at,
         data: extractSep3415EventData(event),
+        ...(meta !== undefined ? { _meta: meta } : {}),
       },
     });
     if (matched.length > maxEvents) break;
@@ -2414,12 +2518,14 @@ async function deliverSingleSep3415Event(params: {
       ? Math.max(0, Math.min(sub.watermark_seq, earlierPending - 1))
       : Math.max(sub.watermark_seq, delivery.event_seq);
 
+  const meta = buildSep3415EventMeta(event);
   const occurrence: Sep3415EventOccurrence = {
     eventId: delivery.event_id,
     name: event.type,
     timestamp: eventRow.occurred_at,
     data: extractSep3415EventData(event),
     cursor: `seq:${safeCursorSeq}`,
+    ...(meta !== undefined ? { _meta: meta } : {}),
   };
   const rawBody = JSON.stringify(occurrence);
   const timestampSec = Math.floor(nowMs / 1000);

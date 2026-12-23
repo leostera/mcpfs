@@ -353,7 +353,7 @@ describe("SEP-3415 upstream relay client", () => {
     });
     expect(subscribedCalls).toHaveLength(1);
 
-    // 2. Deliver a signed normative SEP-3415 single EventOccurrence -> re-emitted into mcpfs upstream.event!
+    // 2. Deliver a signed normative SEP-3415 single EventOccurrence with _meta["io.modelcontextprotocol/display"] -> re-emitted into mcpfs upstream.event!
     const deliveryBody = JSON.stringify({
       eventId: "evt_mail_001",
       name: "mail.received",
@@ -364,6 +364,15 @@ describe("SEP-3415 upstream relay client", () => {
         uri: "clankmail://inbox/msg_001",
       },
       cursor: "cm_ev_1_2",
+      _meta: {
+        "io.modelcontextprotocol/display": {
+          title: "You got mail!\n",
+          detail: "leo@clank.im",
+          tone: "info",
+          icon: "mail",
+          url: "javascript:alert(1)",
+        },
+      },
     });
     const tsSec = String(Math.floor(Date.now() / 1000));
     const sig1 = await signStandardWebhookPayload(firstSub!.secret, "msg_deliv_1", tsSec, deliveryBody);
@@ -405,6 +414,12 @@ describe("SEP-3415 upstream relay client", () => {
       eventType: "mail.received",
       deliveryId: "evt_mail_001",
       uri: "clankmail://inbox/msg_001",
+      display: {
+        title: "You got mail!",
+        detail: "leo@clank.im",
+        tone: "info",
+        icon: "mail",
+      },
       payload: {
         address: "leo@clank.im",
         count: 1,

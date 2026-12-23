@@ -11,6 +11,10 @@ import {
 } from "../types.js";
 import { createUpstreamClient } from "./discover.js";
 import { emitAccountEventNow, type WebSocketHostContext } from "./mcp/ws-events-hub.js";
+import {
+  EVENT_DISPLAY_META_KEY,
+  sanitizeEventDisplayMetadata,
+} from "./mcp/ws-events-types.js";
 import { resolveMasterKeyForEnv } from "./oauth-flow.js";
 import { readServerRow, type SqlExecLike } from "./store.js";
 
@@ -930,6 +934,9 @@ async function handleDeliverSep3415Webhook(params: {
         : typeof occData.resourceUri === "string" && occData.resourceUri.length > 0
           ? occData.resourceUri
           : undefined;
+    const display = isRecord(item._meta)
+      ? sanitizeEventDisplayMetadata(item._meta[EVENT_DISPLAY_META_KEY])
+      : undefined;
 
     emitAccountEventNow(ctx, {
       type: "upstream.event",
@@ -940,6 +947,7 @@ async function handleDeliverSep3415Webhook(params: {
       eventType: occName,
       deliveryId: occEventId,
       ...(uri !== undefined ? { uri } : {}),
+      ...(display !== undefined ? { display } : {}),
       payload: occData,
     });
     emitted++;

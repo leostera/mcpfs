@@ -67,6 +67,95 @@ export interface ActivityRecordedEvent {
   readonly status: "ok" | "error";
 }
 
+export const EVENT_DISPLAY_META_KEY = "io.modelcontextprotocol/display" as const;
+
+export type EventDisplayTone = "neutral" | "info" | "success" | "warning" | "danger";
+
+export interface EventDisplayMetadata {
+  readonly title: string;
+  readonly detail?: string;
+  readonly tone?: EventDisplayTone;
+  readonly icon?: string;
+  readonly url?: string;
+}
+
+const NAMED_DISPLAY_ICONS: ReadonlySet<string> = new Set([
+  "mail",
+  "bell",
+  "check",
+  "warning",
+  "clock",
+  "bolt",
+  "doc",
+  "folder",
+  "message",
+]);
+
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+
+function cleanDisplayText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim();
+  if (cleaned.length === 0) return undefined;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function cleanDisplayIcon(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(CONTROL_CHARS_RE, "").trim();
+  if (cleaned.length === 0) return undefined;
+  if (NAMED_DISPLAY_ICONS.has(cleaned)) return cleaned;
+  if (cleaned.length <= 8 && !/[<>"'\\/\s]/.test(cleaned)) {
+    return cleaned;
+  }
+  return undefined;
+}
+
+function cleanDisplayUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 512) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return undefined;
+    if (parsed.username !== "" || parsed.password !== "") return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function parseDisplayTone(raw: unknown): EventDisplayTone | undefined {
+  switch (raw) {
+    case "neutral":
+    case "info":
+    case "success":
+    case "warning":
+    case "danger":
+      return raw;
+    default:
+      return undefined;
+  }
+}
+
+export function sanitizeEventDisplayMetadata(raw: unknown): EventDisplayMetadata | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const obj = Object.fromEntries(Object.entries(raw));
+  const title = cleanDisplayText(obj.title, 120);
+  if (!title) return undefined;
+  const detail = cleanDisplayText(obj.detail, 80);
+  const tone = parseDisplayTone(obj.tone);
+  const icon = cleanDisplayIcon(obj.icon);
+  const url = cleanDisplayUrl(obj.url);
+  return {
+    title,
+    ...(detail !== undefined ? { detail } : {}),
+    ...(tone !== undefined ? { tone } : {}),
+    ...(icon !== undefined ? { icon } : {}),
+    ...(url !== undefined ? { url } : {}),
+  };
+}
+
 export interface UpstreamWebhookEvent {
   readonly type: "upstream.event";
   readonly topic: "upstream";
@@ -76,6 +165,7 @@ export interface UpstreamWebhookEvent {
   readonly eventType: string;
   readonly deliveryId?: string;
   readonly uri?: string;
+  readonly display?: EventDisplayMetadata;
   readonly payload: Readonly<Record<string, unknown>>;
 }
 

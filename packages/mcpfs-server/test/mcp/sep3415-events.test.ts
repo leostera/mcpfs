@@ -1443,4 +1443,116 @@ describe("Webhook delivery, dual-sig rotation, retries, 410/413, watermarks, & T
     expect(errBody.ok).toBe(false);
     expect(errBody.code).toBe(SEP3415_ERR_FORBIDDEN);
   });
+
+  it("carries _meta['io.modelcontextprotocol/display'] through upstream.event and attaches it to native mcpfs events", async () => {
+    const sql = createRealSqliteSql();
+    ensureSep3415EventsSchema(sql);
+    const { fetchImpl, calls } = makeChallengeFetch({ wellKnownReceivers: ["/hooks/"] });
+    const nowMs = Date.UTC(2026, 11, 23, 0, 30, 0);
+
+    // Subscribe to upstream.event and server.changed
+    await handleSep3415Method({
+      sql,
+      env: TEST_ENV,
+      principal: TEST_PRINCIPAL,
+      userId: TEST_USER,
+      origin: TEST_ORIGIN,
+      scopes: {},
+      method: "events/subscribe",
+      rpcParams: {
+        name: "upstream.event",
+        arguments: { server: "clankmail" },
+        delivery: { mode: "webhook", url: TEST_CALLBACK, secret: SECRET_A },
+        cursor: null,
+        ttlMs: null,
+      },
+      nowMs,
+      fetchImpl,
+    });
+
+    const upstreamEv: AccountEvent = {
+      type: "upstream.event",
+      topic: "upstream",
+      at: new Date(nowMs + 1000).toISOString(),
+      server: "clankmail",
+      subscriptionId: "sub_clank_1",
+      eventType: "mail.received",
+      deliveryId: "evt_mail_display_1",
+      display: {
+        title: "You got mail!",
+        detail: "leo@clank.im",
+        tone: "info",
+        icon: "mail",
+      },
+      payload: { address: "leo@clank.im", count: 1 },
+    };
+    const recordedUp = insertAccountEvent(sql, upstreamEv, { nowMs: nowMs + 1000 });
+    fanoutSep3415Event({
+      sql,
+      env: TEST_ENV,
+      eventSeq: recordedUp.seq,
+      eventId: recordedUp.id,
+      event: upstreamEv,
+      origin: TEST_ORIGIN,
+      nowMs: nowMs + 1000,
+      fetchImpl,
+    });
+    await processDueSep3415Deliveries({
+      sql,
+      env: TEST_ENV,
+      origin: TEST_ORIGIN,
+      nowMs: nowMs + 1000,
+      fetchImpl,
+    });
+
+    const webhookCall = calls.find((c) => c.url === TEST_CALLBACK);
+    expect(webhookCall).toBeDefined();
+    const webhookBody = JSON.parse(webhookCall?.rawBody ?? "{}") as {
+      _meta?: Record<string, unknown>;
+    };
+    expect(webhookBody._meta).toEqual({
+      "io.modelcontextprotocol/display": {
+        title: "You got mail!",
+        detail: "leo@clank.im",
+        tone: "info",
+        icon: "mail",
+      },
+    });
+
+    // Native server.changed event also attaches _meta["io.modelcontextprotocol/display"] on events/poll
+    const syncedEv: AccountEvent = {
+      type: "server.changed",
+      topic: "servers",
+      at: new Date(nowMs + 2000).toISOString(),
+      server: "clankmail",
+      effect: "synced",
+    };
+    insertAccountEvent(sql, syncedEv, { nowMs: nowMs + 2000 });
+    const pollRes = await handleSep3415Method({
+      sql,
+      env: TEST_ENV,
+      principal: TEST_PRINCIPAL,
+      userId: TEST_USER,
+      origin: TEST_ORIGIN,
+      scopes: {},
+      method: "events/poll",
+      rpcParams: {
+        name: "server.changed",
+        arguments: {},
+        cursor: "seq:0",
+      },
+      nowMs: nowMs + 2500,
+      fetchImpl,
+    });
+    const polledEvents = (pollRes as { events?: Array<{ _meta?: Record<string, unknown> }> }).events ?? [];
+    expect(polledEvents).toHaveLength(1);
+    expect(polledEvents[0]?._meta).toEqual({
+      "io.modelcontextprotocol/display": {
+        title: "Tools synced",
+        detail: "clankmail",
+        tone: "info",
+        icon: "bolt",
+      },
+    });
+  });
 });
