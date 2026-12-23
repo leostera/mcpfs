@@ -71,8 +71,39 @@ Verified locally on `7db579a`:
 
 Not established by this repository review: consuming harness/session transcripts, tool-result files, backups, model-provider retention, training policy, live Google authentication/OAuth refresh, commercial eligibility or attribution rendering. These remain separate launch gates. Google remains disconnected, unprobed and not launch-approved.
 
-## Groceries and Maps candidate review
+## Groceries candidate review
 
-Pending implementation commits and independent protocol/adversarial execution. Reserved groceries test path: `integrations/groceries/test/qa.test.ts`.
+Candidate `810f70408bb729e36228609ae3b834bb78111f2b`, cherry-picked only into QA as `20abc2c`. Reviewed all product source, package scripts, local bootstrap, README and lock structure. Exactly 14 new files under `integrations/groceries`; no root dependency, auth/UI/Rust/production wiring. SDK `1.32.3`, fixed-host GET-only provider client, four tools, stateless Streamable HTTP SDK transport, loopback-only local bootstrap. No generic request/write escape hatch.
 
-Maps draft reviewed read-only: inert disabled/non-live config and docs correctly distinguish native forwarding from connection, documentation intentions from runtime spending controls, ordinary wrapper attribution loss from raw-helper limitations, UK versus EEA billing-address terms, and local versus downstream retention. No import, connection or paid probe was performed.
+Lock v3 contains registry.npmjs.org resolutions only, no link/git/file dependencies; optional `fsevents` is the only package marked with an install script. `npm ci --ignore-scripts` PASS, audit reported zero vulnerabilities; `npm run typecheck` PASS. These are subtree commands, not root dependency changes.
+
+Independent `integrations/groceries/test/qa.test.ts` adds 56 synthetic cases. First candidate `npm test`: **93 PASS / 2 FAIL** across 4 files (39 existing + 56 independent), 421ms. Raw logs: `/tmp/mcpfs-qa-groceries-{install,typecheck-first,test-first}.log`.
+
+Confirmed new failures in the Retry-After parser:
+
+- Headers `-1` and `1.5` are accepted by permissive JavaScript `Date.parse` as historical dates, returning a 1-second pause instead of the documented conservative 60-second malformed-header fallback.
+- Added a 57th independent invariant case: header `1` followed by 308 zeros parses as finite seconds but multiplying by 1000 overflows to Infinity. The provider budget becomes indefinitely blocked and JSON `retryAfterSeconds` becomes null. Assertion requires only a finite positive numeric delay, not a particular cap/fallback. Independent rerun: 54 PASS / 3 FAIL (`/tmp/mcpfs-qa-groceries-overflow-repro.log`).
+
+Sent exact repros to lead/coordinator; product source fix pending. Assertions are not relaxed.
+
+Other independent cases pass:
+
+- Real SDK Client + StreamableHTTPClientTransport exchanges actual HTTP Request/Response messages against Hono: initialize, notification, list, call, normalized product result. No external network/listener.
+- Exactly four read-only tool annotations; unknown generic/write-style tool fails without upstream work.
+- Invalid country aliases/outside countries, malformed barcode/date/range, unsafe IDs, pagination limits and unknown input fields fail before upstream work. All 28 accepted countries exactly match GB + EU27.
+- Fixed GET origin/path/query, explicit date/barcode/size filters, `items` pagination, independent mixed/unknown response-country exclusion, truthful upstream total and historical-price/ODbL caveats.
+- Detail/proof unknown/wrong-country suppression; mismatched IDs/barcode and malformed upstream schemas fail closed.
+- Zero price, false discount and nullable currency/date/unit/regular-price semantics remain distinct. Missing product data remains not-found with allergen caveat.
+- Owner/image/OCR/receipt-total extras are stripped, no image subrequest; 404 differs from provider failure, malformed JSON/HTML errors do not echo bodies or retry.
+- Delta-seconds/valid HTTP-date backoff shared across fresh HTTP requests and all three price/proof tools; facts have a separate budget; concurrent provider requests reject even after the time gap elapses; 503 Retry-After honored.
+- 8-second stalled-header/body timeout aborts; declared and streamed 256 KiB caps cancel; incoming 16 KiB body cap; forged Host and cross-origin requests reject.
+
+Residual limits are explicit in product docs: budgets are per app/process/isolate, not global distributed/per-egress-IP enforcement; creating multiple processes/isolates/restarting can reset them. Local-only delivery is not approval for public production exposure. Missing country proof data suppresses rather than guesses.
+
+## Maps documentation review: APPROVED readiness documentation, not launch
+
+Reviewed and locally cherry-picked docs-only commits `a180b1e9bcb0a2ee380fb951bd41e2a8cd9ca80d`, `4a9b1ccdf91f1990c9c5af6edb80bbb76fdc9f98`, `0f63f46e7a7e22a19747ffbe8a081108f6a17129`. Exactly three files under `docs/google-maps`, no runtime changes.
+
+`bun test docs/google-maps/readiness.test.ts`: **10 PASS / 0 FAIL**, 109 assertions (`/tmp/mcpfs-qa-maps-readiness.log`). All upstream responses and keys are synthetic. The shell-stdin test defines a lexical fake `mcpfs` function: it does not run the real CLI or register/discover a server.
+
+Inert disabled/non-live config and docs correctly distinguish native forwarding from connection, documentation intentions from runtime spending controls, existing catalog presence from launch approval, ordinary-wrapper attribution loss from raw-helper limitations, UK versus EEA billing-address terms, and local versus downstream retention. No Google call, actual config import, connection or paid probe was performed. Google remains blocked on external retention, end-to-end attribution and owner/commercial gates.
