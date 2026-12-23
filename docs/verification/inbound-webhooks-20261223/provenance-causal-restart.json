@@ -22,7 +22,13 @@
   "dst": { "runtime": "bun", "mode": "dst", "test": "ingress_sqlite_dst", "seedStart": 0, "seeds": 8, "stepsPerSeed": 32, "coverage": "strict", "actionsCovered": 5, "actionsTotal": 5, "fieldsCovered": 11, "fieldsTotal": 11, "exit": 0, "prefix": "both stale-snapshot requests commit before reopen; separate rollback/retry" },
   "dstReplay": { "seed": 0, "steps": 32, "exit": 0 },
   "counterexampleReplay": { "count": 9, "outcome": "intended named invariant violation", "exitPerTrace": 12 },
-  "independentReview": { "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a", "approval": "explicit approval of current revised model, final config, real-code driver and all three witness-only restart guards", "finalCombinedAcceptanceOwner": "mac_studio:72c3a3e0-3a09-4529-8129-628ecefadc52" },
+  "independentReviews": {
+    "modelConfigAndWitnesses": { "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a", "approval": "explicit approval of revised model, final config/notes and all three causal restart witnesses" },
+    "productionFix": { "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a", "approval": "production a1c8d98 independently reviewed and approved" },
+    "nativeDstDriver": { "reviewer": "mac_studio:0a54f4eb-edd3-47a4-a0c2-86e0d0afd943", "approval": "independent approval of real SQLite driver including 41ed10b; durable versus ghost fields, rollback, reopen, lazy expiry and strengthened prefix reviewed; strict 8x32 and seed0 independently passed" }
+  },
+  "driverAuthorValidation": { "author": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a", "assessment": "driver passing-run/coverage assessment is author validation, not independent driver review" },
+  "finalCombinedAcceptanceOwner": "mac_studio:72c3a3e0-3a09-4529-8129-628ecefadc52",
   "historicalEvidence": "earlier committed raw reports/provenance remain unchanged; old restart witnesses superseded by this causal refresh",
   "scope": "offline functional reliability; no live network, deployment, unbounded liveness or power-loss claim"
 }
