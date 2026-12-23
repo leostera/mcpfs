@@ -1,0 +1,48 @@
+{
+  "kind": "documentation-only-not-importable",
+  "enabled": false,
+  "readiness": "blocked-retention-and-attribution-review",
+  "connection": {
+    "name": "google-maps",
+    "url": "https://mapstools.googleapis.com/mcp",
+    "transport": "streamable-http",
+    "headers": {
+      "X-Goog-Api-Key": "${GOOGLE_MAPS_API_KEY}"
+    },
+    "expansion": "shell-before-header-stdin-not-cli-interpolation"
+  },
+  "oauthAlternative": {
+    "accessToken": "${GOOGLE_MAPS_ACCESS_TOKEN}",
+    "scope": "https://www.googleapis.com/auth/maps-platform.mapstools",
+    "automaticSignInVerified": false
+  },
+  "catalogCandidate": {
+    "id": "google-maps",
+    "title": "Google Maps",
+    "description": "Find places and plan routes; live traffic requires paid Pro opt-in.",
+    "published": false
+  },
+  "policy": {
+    "automaticResultFileCaching": false,
+    "preserveContentAndStructuredContent": true,
+    "preserveAttributionAndSourceLinks": true,
+    "modelTrainingAllowed": false,
+    "liveTrafficProOptIn": false,
+    "enforcedByRuntime": false
+  },
+  "routeExample": {
+    "tool": "compute_routes",
+    "arguments": {
+      "origin": { "address": "London King's Cross station, UK" },
+      "destination": { "address": "London Waterloo station, UK" },
+      "travel_mode": "DRIVE",
+      "routing_preference": "ROUTING_PREFERENCE_TRAFFIC_UNAWARE",
+      "include_polyline": false
+    }
+  },
+  "liveTrafficProOption": {
+    "enabled": false,
+    "requiresExplicitPaidConsent": true,
+    "routing_preference": "ROUTING_PREFERENCE_TRAFFIC_AWARE_OPTIMAL"
+  }
+}
