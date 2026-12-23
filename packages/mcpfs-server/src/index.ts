@@ -58,6 +58,7 @@ import { servePublicCachedResponse } from "./routes/edge-cache.js";
 import { createApiRoutes } from "./routes/api.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createEventsRoutes } from "./routes/events.js";
+import { createIncomingWebhookRoutes } from "./routes/incoming-webhooks.js";
 import { createFilesRoutes } from "./routes/files.js";
 import { createProvidersRoutes } from "./routes/providers.js";
 import {
@@ -199,6 +200,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/servers": ["GET"],
   "/api/sync": ["POST"],
   "/api/events/upstream": ["GET"],
+  "/api/events/sources": ["GET", "POST"],
   "/api/agents": ["GET", "POST"],
   "/api/providers": ["GET"],
   "/api/providers/openai/pair/start": ["POST"],
@@ -248,6 +250,8 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/events\/subscriptions\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/webhooks\/upstream\/[^/]+\/[^/]+$/, ["POST"]],
   [/^\/api\/webhooks\/sep3415\/[^/]+\/[^/]+$/, ["POST"]],
+  [/^\/api\/webhooks\/incoming\/[^/]+$/, ["POST"]],
+  [/^\/api\/events\/sources\/[^/]+$/, ["DELETE"]],
   [/^\/api\/webhooks\/[^/]+$/, ["DELETE"]],
   [/^\/api\/workspaces\/[^/]+\/tree$/, ["GET"]],
   [/^\/api\/workspaces\/[^/]+\/history$/, ["GET"]],
@@ -672,6 +676,7 @@ function buildHonoApp(
   app.route("/", createCatalogRoutes());
   app.route("/", createApiRoutes());
   app.route("/", createEventsRoutes());
+  app.route("/", createIncomingWebhookRoutes());
   app.route("/", createFilesRoutes());
   app.route("/", createAgentsRoutes());
   app.route("/", createProvidersRoutes());
