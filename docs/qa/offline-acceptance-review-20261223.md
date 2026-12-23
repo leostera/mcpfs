@@ -11,13 +11,21 @@ This approval is **not** a claim that the complete integrated product acceptance
 Reviewed runner-only follow-up commits separately from newly integrated DX/lossless product code:
 
 - **APPROVE** `ccab5a810ee564b9e887573f3eead9b23755bcb0`: only root Vitest argv gains `--maxWorkers=4`, with matching contract/docs. Exactly three files, four insertions/four deletions. No test filters, seeds, assertions or test timeouts changed. Imported in QA as `678293b`.
-- `322ef44f92d50c314d25f8906efe7dff52d3a8da` raises the native-TypeScript prerequisite to 22.18, but **needs a small runtime-boundary fix**: its `major > 22` branch admits Node 23.0–23.5, before native type stripping became default in 23.6. The groceries CLI children are invoked without a strip-types flag. No actual Node 23 binary was downloaded or run; injected-version tests directly reproduce the incorrect prerequisite decision.
+- Historical finding on `322ef44f92d50c314d25f8906efe7dff52d3a8da` (now fixed by `6177337`, reviewed below): it raises the native-TypeScript prerequisite to 22.18, but had a runtime-boundary hole: its `major > 22` branch admits Node 23.0–23.5, before native type stripping became default in 23.6. The groceries CLI children are invoked without a strip-types flag. No actual Node 23 binary was downloaded or run; injected-version tests directly reproduce the incorrect prerequisite decision.
 
 After these two exact runner deltas, original 30 contracts plus unchanged 19 independent process cases passed **49/49**, `/tmp/mcpfs-next-acceptance-qa-followup.log`. Existing diagnostic `/tmp/mcpfs-next-root-workers4.log` reports full root **366/366 PASS**, 36.29s; the initial default-concurrency failure remains retained. Owner separately reports integrated `b10a2e2` full acceptance green (382 root / 155 groceries / 10 Maps / 30 contracts), `/tmp/mcpfs-next-acceptance-builders.log`; this is owner execution evidence, not a new reviewer full-suite run.
 
 At owner request, the independent fixtures now discover tools using the caller's executable `PATH` only, while all other child environment remains deliberately constructed. The absent-Bun case uses a temporary PATH containing **only a symlink to resolved Git**, so it does not assume Homebrew or Bun absence from `/usr/bin`. A harmless no-marker/no-recursion independent-contract stub is written into each synthetic checkout, supporting the planned explicit second Node contract-test argument. No original failure-propagation assertions were weakened.
 
-Added six native-TypeScript version-boundary cases: reject 23.0/23.5 before checks, accept 22.18/23.6/24/26. On current `322ef44`, the updated independent suite is **23 PASS / 2 FAIL out of 25**; only the two unsupported 23.x decisions fail (`/tmp/mcpfs-next-acceptance-qa-portable-runtime-red.log`). Source owner was notified directly; no implementation edits by reviewer. Re-run the same tests after its narrow prerequisite fix and widened contract argv arrive.
+Added six native-TypeScript version-boundary cases: reject 23.0/23.5 before checks, accept 22.18/23.6/24/26. On current `322ef44`, the updated independent suite is **23 PASS / 2 FAIL out of 25**; only the two unsupported 23.x decisions fail (`/tmp/mcpfs-next-acceptance-qa-portable-runtime-red.log`). Source owner was notified directly; no implementation edits by reviewer. This red result is retained as historical regression evidence, not the current fixed status.
+
+### FINAL follow-up verdict: APPROVE
+
+Independently reviewed exact source deltas `13ab3441a9a68aa11ade525c1bd134b6adcc930f` and `6177337ff91cf083942c48ca890588256c745f50`; imported only those runner/docs/contract changes into QA as `a7010d0` and `558b316`. The default contract scope now explicitly runs both original and independent files; synthetic fixtures supply the harmless second-file stub and do not recurse or duplicate scope markers. Documentation correctly qualifies Node spawnSync cancellation rather than claiming process-tree hard killing. The fixed prerequisite accepts 22.18+, 23.6+ and 24+ and rejects 23.0–23.5 before checks.
+
+**Same unchanged 25-case independent file**, SHA-256 `cc972487c6141e4e13b0c6cf5ed3530483066677b1f8cd1f81eb02bed84000f0` before/after the two source picks: historical 23 PASS / 2 FAIL becomes **25 PASS**. Combined command `node --test scripts/offline-acceptance.test.mjs scripts/offline-acceptance.qa.test.mjs` now passes **61/61** (36 source contracts + 25 independent), 11.23s; `/tmp/mcpfs-next-acceptance-qa-runtime-fixed.log`. Before/after hashes recorded separately in `/tmp/mcpfs-next-acceptance-qa-runtime-{before,after}.sha256`. `git diff --check` PASS.
+
+**Approve** the worker cap, widened contract scope and fixed native-TypeScript prerequisite. No remaining runner-review blocker. Reviewer does not claim a new full integrated product run: owner still owns the clean final-HEAD acceptance evidence after integrating these QA commits. Prior default-concurrency failure and the historical `322ef44` false prerequisite are not erased, retried away or represented as current failures. No implementation edits, installs, provider calls, credentials or deployment by QA.
 
 ## Candidate and isolation
 
@@ -54,7 +62,7 @@ From the independent clone unless stated otherwise:
 | `node --test scripts/offline-acceptance.test.mjs scripts/offline-acceptance.qa.test.mjs` | **48 PASS** (29 original + 19 independent), 12.05s; `/tmp/mcpfs-next-acceptance-qa-combined.log` |
 | `git diff --check` | PASS |
 
-The independent file is disjoint from the implementation's 29-case contract file. It is run explicitly by the command above; the current runner's first scope still names only its original contract file. No implementation-scope change is silently introduced by this review.
+The independent file is disjoint from the original implementation's 29-case contract file. At initial `dc67e9c` it ran explicitly via the combined command, not the runner's first scope. Subsequently the source owner widened that scope in reviewed `13ab344` to name both files; this review did not silently edit the implementation plan. Final source contracts count is 36, as recorded above.
 
 ## Static review and boundaries
 
