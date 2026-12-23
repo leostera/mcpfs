@@ -10,8 +10,10 @@ entry, credential registration, connection, or paid probe. No core behavior chan
 importable mcpfs configuration**. Its disabled/policy fields are intentions, not
 runtime switches or enforcement. The baseline already has a `google-maps`
 catalog entry in `packages/mcpfs-server/src/account/catalog/apps-catalog.ts`,
-labelled `oauth`. This work neither changes nor disables that listing; it must
-not be treated as proof of readiness or verified automatic OAuth. The example's
+labelled `oauth`. **That existing listing remains discoverable, unvalidated and
+not launch-approved.** This work neither changes nor disables it. Its advertised
+auth mode is not proof of verified automatic OAuth. The catalog's `CuratedAppEntry`
+schema has no readiness, visibility or disabled flag; the example's
 `catalogCandidate.published: false` describes only this proposed example.
 Do not feed it to `mcpfs migrate`: migration is
 secret-blind and does not import headers. There is no new `mcpfs maps` command.
