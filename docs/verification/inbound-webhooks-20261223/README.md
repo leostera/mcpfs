@@ -112,3 +112,42 @@ $SPOCK test specs-dst/inbound_webhooks.spock --root . --mode=dst \
 ```
 
 Bun was `1.4.4`, Node was `v26.13.0`. The initial imported-config run exposed only a namespace error (seed 0, bare `IngressState::begin` versus imported `hooks::IngressState::begin`); the peer-owned adapter correction fixed it before the recorded passing runs. The independent functional suite reproduced the public history-loss defect before the integrator's correction; the safe history model does not claim the original `3a63daf` baseline already preserved pending payloads.
+
+## Final clean combined integration verification
+
+Checked code HEAD: **`07a4a2cb94ce68e25fa64c0fdda9959d09c5a349`**, branch `test/webhook-spock-dst-integration`, clean and unchanged before/after. All gates below ran **sequentially**, exit **0** overall. Subsequent commits add evidence/documentation only, not another claimed execution on a different HEAD. See [`integration-provenance.json`](integration-provenance.json), [`integration-sequential-validation.log`](integration-sequential-validation.log) and [`integration-offline-acceptance.log`](integration-offline-acceptance.log).
+
+| Gate | Result |
+|---|---|
+| Pinned Spock 0.15 full `check specs` | **149/149** expectations matched; no unchecked scope |
+| Pinned Spock 0.15 existing `prove specs --filter safe` | **33/33 proved**; no unchecked scope |
+| Spock 0.18 exhaustive webhook models | **16/16** expectations; seven expected-ok models, nine expected invariant violations, 13 reachability witnesses |
+| Spock 0.18 imported native-DST model | **1/1** expected-ok |
+| **Actual Spock native Bun DST** | **8 seeds (0–7) × 32 steps**, strict **5/5 actions, 11/11 fields**, no missing coverage |
+| Actual Spock seed **0** replay | **PASS**, same strict coverage |
+| Counterexample replays | All **9** fail the intended invariant (exit **12**), not a driver/parser error |
+| Existing process-lifecycle contracts | **3/3 PASS** |
+| Complete `node scripts/offline-acceptance.mjs` | **61** runner contracts; Worker/web/groceries typechecks; **541 root / 155 groceries / 10 Maps PASS** |
+
+Exact principal commands, from repository root:
+
+```sh
+node_modules/.bin/spock check specs --workers 2 --no-config --no-cache --json
+node_modules/.bin/spock prove specs --filter safe --workers 2 --no-cache --json
+/Users/leostera/.cargo/bin/spock test specs-dst/inbound_webhooks.spock --root . \
+  --mode=dst --test ingress_sqlite_dst --seed-start 0 --seeds 8 --steps 32 --local --json
+node --test scripts/smoke-inbound-webhooks.test.mjs
+node scripts/offline-acceptance.mjs
+```
+
+The ordinary offline bundle is **not Spock DST**. Historical clean acceptance on `3a63daf` passed 511 root / 155 groceries / 10 Maps plus 61 runner contracts, but did not invoke `spock check`, `prove` or `test`. That baseline selected **zero** native DST tests; zero-test exit 0 was not accepted as evidence. The repository's pinned Spock 0.15 rejects `spock test` (exit 2); the explicitly named, already-installed 0.18 runner was used without changing dependencies. An initial combined validation attempt stopped on an unsupported 0.15 `prove --no-config` flag (exit 2); the invocation was corrected without source changes. All preparatory logs remain under `/tmp/mcpfs-webhook-dst-integration-20261223/`, including `attempt1-*`.
+
+### Confirmed defect and independent review
+
+Independent file-backed SQLite regression at `cddb0c7`: **four failures / 22 passes**, preserved in [`integration-reliability-red.log`](integration-reliability-red.log). Both delivery engines silently lost pending callbacks after either the 1,000-row replay cap or seven-day age pruning removed their shared payload. Each regression now passes through replay pruning, database reopen, callback 503, another reopen and successful retry, while public replay remains bounded.
+
+The minimal production correction uses a private shared payload table for referenced events **about to leave** public replay. It captures existing queued payloads before pruning, indexes queue references, preserves ownership across both engines, and collects private payloads only after all queue references disappear. Mixed nonmonotone timestamps follow the same age-then-row pruning order. Missing payloads already pruned before upgrade are **unrecoverable**; retained terminal diagnostics replace silent queue deletion. No production data was inspected or modified. Queue spool storage can exceed the public replay cap; no throughput or unlimited-capacity claim is made.
+
+Independent reviewer `mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a` explicitly approved final production `a1c8d98` and causal model `161eeb6`, including configuration, real-code driver and actual causal witness traces. The combined root suite includes **30** new functional cases: upgrade backfill, shared ownership/cleanup, unrecoverable-gap diagnostics, mixed-age pruning and six handwritten schedules with seeds `[1, 17, 3415, 0x5eed, 0xc0ffee, 0xdecafbad]` × 128 commands. Those Vitest schedules are distinct from the actual Spock DST reports [`integration-dst-8x32.json`](integration-dst-8x32.json) and [`integration-dst-seed0.json`](integration-dst-seed0.json).
+
+Historical raw artifacts are preserved. Native DST remains **ingress-only**; delivery/replay/history have finite model checks and independent functional conformance, not native DST. No power-loss, fairness-liveness, full Cloudflare-runtime, live-provider, security-probing, release, deployment or external-launch approval is claimed.

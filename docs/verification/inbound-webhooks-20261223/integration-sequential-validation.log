@@ -1,0 +1,25 @@
+Clean code HEAD: 07a4a2cb94ce68e25fa64c0fdda9959d09c5a349
+spock 0.15.0
+spock 0.18.0
+v26.13.0
+1.4.4
+PASS pinned Spock check (all specs)
+PASS pinned Spock prove (existing safe filter)
+PASS Spock 0.18 exhaustive webhook models
+PASS Spock 0.18 imported DST model
+PASS actual Spock DST: seeds 0-7, 32 steps/seed
+PASS actual Spock DST seed 0 replay
+final-actual-dst-8x32.json: 8 seeds, actions 5/5, fields 11/11
+final-actual-dst-seed0.json: 1 seeds, actions 5/5, fields 11/11
+PASS negative-control replay bug_cursor_skips_pending (intended invariant exit 12)
+PASS negative-control replay bug_drop_queue_on_ack_failure (intended invariant exit 12)
+PASS negative-control replay bug_history_eviction_loses_pending_payload (intended invariant exit 12)
+PASS negative-control replay bug_history_eviction_silently_drops_delivery (intended invariant exit 12)
+PASS negative-control replay bug_partial_rollback (intended invariant exit 12)
+PASS negative-control replay bug_silent_replay_gap (intended invariant exit 12)
+PASS negative-control replay bug_stale_pretransaction_dedup (intended invariant exit 12)
+PASS negative-control replay not_exactly_once_callbacks (intended invariant exit 12)
+PASS negative-control replay not_lifetime_exactly_once (intended invariant exit 12)
+PASS existing lifecycle contracts
+PASS complete sequential offline acceptance
+PASS unchanged clean code HEAD: 07a4a2cb94ce68e25fa64c0fdda9959d09c5a349

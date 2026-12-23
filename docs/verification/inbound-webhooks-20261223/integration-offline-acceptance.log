@@ -1,0 +1,218 @@
+Offline acceptance: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration
+Local fixtures only. No install, provider probes, deployment or live smoke commands.
+
+HEAD: 07a4a2cb94ce68e25fa64c0fdda9959d09c5a349
+Branch: test/webhook-spock-dst-integration
+Worktree: clean
+Node 26.13.0; Bun 1.4.4; per-check timeout 300s
+
+RUN: Acceptance runner contracts
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration
+  "/opt/homebrew/Cellar/node/26.13.0_2/bin/node" "--test" "scripts/offline-acceptance.test.mjs" "scripts/offline-acceptance.qa.test.mjs"
+✔ native TypeScript prerequisite rejects pre-default Node 23.0.0 (159.478ms)
+✔ native TypeScript prerequisite rejects pre-default Node 23.5.0 (147.121833ms)
+✔ native TypeScript prerequisite accepts supported Node 22.18.0 (0.1665ms)
+✔ native TypeScript prerequisite accepts supported Node 23.6.0 (0.077458ms)
+✔ native TypeScript prerequisite accepts supported Node 24.0.0 (0.064583ms)
+✔ native TypeScript prerequisite accepts supported Node 26.13.0 (0.07ms)
+✔ real subprocess orchestration runs all seven exact scopes from paths containing spaces (806.201375ms)
+✔ real failure in Acceptance runner contracts cannot become green and does not skip independent scopes (761.054334ms)
+✔ real failure in Root Worker typecheck cannot become green and does not skip independent scopes (767.12775ms)
+✔ real failure in Root web typecheck cannot become green and does not skip independent scopes (757.743333ms)
+✔ real failure in Root tests cannot become green and does not skip independent scopes (750.379625ms)
+✔ real failure in Separate groceries typecheck cannot become green and does not skip independent scopes (748.959791ms)
+✔ real failure in Separate groceries tests cannot become green and does not skip independent scopes (740.026458ms)
+✔ real failure in Maps offline readiness cannot become green and does not skip independent scopes (732.674708ms)
+✔ actual missing prerequisite packages/mcpfs-server/node_modules/typescript/bin/tsc blocks all seven scopes (155.952333ms)
+✔ actual missing prerequisite packages/mcpfs-server/node_modules/vitest/vitest.mjs blocks all seven scopes (154.587291ms)
+✔ actual missing prerequisite integrations/groceries/node_modules/typescript/bin/tsc blocks all seven scopes (148.490167ms)
+✔ actual missing prerequisite integrations/groceries/node_modules/vitest/vitest.mjs blocks all seven scopes (157.779083ms)
+✔ actual missing prerequisite packages/mcpfs-server/.cloudflare/types/index.d.ts blocks all seven scopes (147.902834ms)
+✔ actual absent Bun blocks rather than installing/falling back (141.4525ms)
+✔ actual child SIGINT propagates 130 and marks remaining scopes not run (566.060708ms)
+✔ actual child SIGTERM propagates 143 and marks remaining scopes not run (590.868125ms)
+✔ actual child SIGKILL propagates 1 and marks remaining scopes not run (579.826167ms)
+✔ actual worktree drift fails after green scopes (824.627292ms)
+✔ missing final Git evidence cannot certify otherwise green scopes (747.854167ms)
+✔ plan covers runner, both root typechecks, all root tests, separate groceries and Maps (1.116375ms)
+✔ preflight reports both separately provisioned dependency trees and generated types (0.258625ms)
+✔ unsupported Node 18.20.0 blocks all checks (0.493209ms)
+✔ unsupported Node 22.5.9 blocks all checks (0.134833ms)
+✔ unsupported Node 22.17.0 blocks all checks (0.093542ms)
+✔ unsupported Node 23.0.0 blocks all checks (0.091458ms)
+✔ unsupported Node 23.5.0 blocks all checks (0.078375ms)
+✔ unsupported Node invalid blocks all checks (0.060041ms)
+✔ missing packages/mcpfs-server/node_modules/typescript/bin/tsc blocks without installing or partial success (0.130375ms)
+✔ missing integrations/groceries/node_modules/vitest/vitest.mjs blocks without installing or partial success (0.11825ms)
+✔ missing .cloudflare/types/index.d.ts blocks without installing or partial success (0.067916ms)
+✔ bunMissing blocks all checks (0.112958ms)
+✔ gitMissing blocks all checks (0.055666ms)
+✔ native TypeScript boundary 22.18.0 passes preflight (0.0565ms)
+✔ native TypeScript boundary 23.6.0 passes preflight (0.036625ms)
+✔ native TypeScript boundary 24.0.0 passes preflight (0.052917ms)
+✔ native TypeScript boundary 26.13.0 passes preflight (0.033833ms)
+✔ successful plan prints exact identity, runs every check with inherited output, and returns zero (0.20975ms)
+✔ failure in check 1 propagates while remaining checks still run (0.147375ms)
+✔ failure in check 2 propagates while remaining checks still run (0.085584ms)
+✔ failure in check 3 propagates while remaining checks still run (0.065958ms)
+✔ failure in check 4 propagates while remaining checks still run (0.058833ms)
+✔ failure in check 5 propagates while remaining checks still run (0.055708ms)
+✔ failure in check 6 propagates while remaining checks still run (0.065709ms)
+✔ failure in check 7 propagates while remaining checks still run (0.09ms)
+✔ spawn failure never becomes a pass (0.104875ms)
+✔ timeout remains a failure and still checks other independent scopes (0.087416ms)
+✔ SIGINT stops scheduling checks and propagates interruption (0.094125ms)
+✔ SIGTERM stops scheduling checks and propagates interruption (0.06125ms)
+✔ SIGKILL stops scheduling checks and propagates interruption (0.074375ms)
+✔ checkout head drift fails otherwise green checks (0.0855ms)
+✔ checkout branch drift fails otherwise green checks (0.162583ms)
+✔ checkout status drift fails otherwise green checks (0.059833ms)
+✔ an explicitly labelled stable dirty tree is testable, not represented as clean (0.14575ms)
+✔ CLI help works from outside the repository without dependencies or checks (73.801583ms)
+✔ CLI rejects unknown options rather than silently skipping scope (70.795583ms)
+ℹ tests 61
+ℹ suites 0
+ℹ pass 61
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 10687.766958
+PASS: Acceptance runner contracts
+
+RUN: Root Worker typecheck
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server
+  "/opt/homebrew/Cellar/node/26.13.0_2/bin/node" "/Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server/node_modules/typescript/bin/tsc" "--noEmit"
+PASS: Root Worker typecheck
+
+RUN: Root web typecheck
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server
+  "/opt/homebrew/Cellar/node/26.13.0_2/bin/node" "/Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server/node_modules/typescript/bin/tsc" "--noEmit" "-p" "tsconfig.web.json"
+PASS: Root web typecheck
+
+RUN: Root tests
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server
+  "/opt/homebrew/Cellar/node/26.13.0_2/bin/node" "/Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server/node_modules/vitest/vitest.mjs" "run" "--maxWorkers=4"
+
+ RUN  v4.1.12 /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server
+
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-LrbSht/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-LrbSht/u-alice-skills.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-yi7UGk/seed-u-alice-ws-demo-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-yi7UGk/u-alice-ws-demo.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-hC6y3m/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-hC6y3m/u-alice-skills.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-XrohQb/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-XrohQb/u-alice-skills.git
+ * [new branch]      main -> main
+From http://127.0.0.1:53073/git/mcpfs/u-local-dev-08846e81-servers
+   5ba2431..b1d3705  main       -> origin/main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-DTezAu/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-DTezAu/u-alice-skills.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-Dv9nIN/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-Dv9nIN/u-alice-skills.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-WiD14a/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-WiD14a/u-alice-skills.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-YSiizV/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-YSiizV/u-alice-skills.git
+ * [new branch]      main -> main
+Cloning into '/var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-4VsONN/seed-u-alice-skills-1'...
+warning: You appear to have cloned an empty repository.
+done.
+Switched to a new branch 'main'
+To /var/folders/2r/dywg_h21685ddyb64v_84r300000gn/T/mcpfs-cache-dst-4VsONN/u-alice-skills.git
+ * [new branch]      main -> main
+
+ Test Files  58 passed (58)
+      Tests  541 passed (541)
+   Start at  21:12:15
+   Duration  24.83s (transform 2.60s, setup 524ms, import 12.56s, tests 70.38s, environment 3ms)
+
+PASS: Root tests
+
+RUN: Separate groceries typecheck
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/integrations/groceries
+  "/opt/homebrew/Cellar/node/26.13.0_2/bin/node" "/Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/integrations/groceries/node_modules/typescript/bin/tsc" "--noEmit"
+PASS: Separate groceries typecheck
+
+RUN: Separate groceries tests
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/integrations/groceries
+  "/opt/homebrew/Cellar/node/26.13.0_2/bin/node" "/Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/integrations/groceries/node_modules/vitest/vitest.mjs" "run"
+
+ RUN  v4.1.12 /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/integrations/groceries
+
+
+ Test Files  5 passed (5)
+      Tests  155 passed (155)
+   Start at  21:12:41
+   Duration  2.34s (transform 231ms, setup 0ms, import 872ms, tests 2.20s, environment 0ms)
+
+PASS: Separate groceries tests
+
+RUN: Maps offline readiness
+  cwd: /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration
+  "bun" "test" "docs/google-maps/readiness.test.ts"
+bun test v1.4.4 (38afee6c8)
+
+docs/google-maps/readiness.test.ts:
+(pass) inert Maps readiness contract > cannot be mistaken for an enabled runtime/spending policy [0.06ms]
+(pass) inert Maps readiness contract > default route is explicitly non-live; paid traffic option is disabled [0.01ms]
+(pass) inert Maps readiness contract > shell expands the documented placeholder into stdin, not argv [8.90ms]
+(pass) native MCP transport (in-memory fetch only) > json: forwards API-key header and retains both attribution channels [0.99ms]
+(pass) native MCP transport (in-memory fetch only) > sse: forwards API-key header and retains both attribution channels [0.30ms]
+(pass) native MCP transport (in-memory fetch only) > rejects a cross-origin redirect before forwarding headers [0.18ms]
+(pass) native MCP transport (in-memory fetch only) > same-origin redirects retain the header without escaping origin [0.14ms]
+(pass) native MCP transport (in-memory fetch only) > normalized raw result is not a byte-for-byte upstream envelope [0.15ms]
+(pass) generated raw helper retains companion content; convenience wrapper does not [9.48ms]
+(pass) documentation keeps connection and retention claims blocked [0.30ms]
+
+ 10 pass
+ 0 fail
+ 109 expect() calls
+Ran 10 tests across 1 file. [61.00ms]
+PASS: Maps offline readiness
+
+Final checkout:
+HEAD: 07a4a2cb94ce68e25fa64c0fdda9959d09c5a349
+Branch: test/webhook-spock-dst-integration
+Worktree: clean
+
+Acceptance summary:
+  PASS: Acceptance runner contracts
+  PASS: Root Worker typecheck
+  PASS: Root web typecheck
+  PASS: Root tests
+  PASS: Separate groceries typecheck
+  PASS: Separate groceries tests
+  PASS: Maps offline readiness
+PASS: all offline acceptance checks. This is not live-provider or release approval.

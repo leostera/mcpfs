@@ -1,0 +1,23 @@
+[
+  {
+    "spec": "specs-dst/inbound_webhooks.spock",
+    "name": "ingress_sqlite_dst",
+    "model": "ingress_dst",
+    "runtime": "bun",
+    "entry": "packages/mcpfs-server/test/inbound-webhook-dst.ts",
+    "mode": "dst",
+    "passed": true,
+    "expected": "ok",
+    "actual": "ok",
+    "seeds_run": 8,
+    "failed_seed": null,
+    "seconds": 0.385809792,
+    "seeds_per_sec": 20.73560642027458,
+    "actions_covered": 5,
+    "actions_total": 5,
+    "fields_covered": 11,
+    "fields_total": 11,
+    "missing_actions": [],
+    "missing_fields": []
+  }
+]

@@ -1,0 +1,101 @@
+
+ RUN  v4.1.12 /Users/leostera/Developer/github.com/leostera/mcpfs/test-webhook-spock-dst-integration/packages/mcpfs-server
+
+ ❯ test/webhook-reliability.test.ts (26 tests | 4 failed) 4395ms
+     × legacy/row-cap: pending payload survives bounded replay history, reopen and retry 1709ms
+     × sep/row-cap: pending payload survives bounded replay history, reopen and retry 1522ms
+     × legacy/age: pending payload survives bounded replay history, reopen and retry 17ms
+     × sep/age: pending payload survives bounded replay history, reopen and retry 16ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  test/webhook-reliability.test.ts > outbound delivery deterministic acknowledgement and retry schedules > legacy/row-cap: pending payload survives bounded replay history, reopen and retry
+AssertionError: expected [] to deeply equal [ Array(1) ]
+
+- Expected
++ Received
+
+- [
+-   "evt_fd3439b7-440c-4d0d-bd1d-352c618dc5ed",
+- ]
++ []
+
+ ❯ test/webhook-reliability.test.ts:343:18
+    341|     });
+    342|     await deliver(now);
+    343|     expect(seen).toEqual([first.eventId]);
+       |                  ^
+    344|     storage.reopen();
+    345|     // Make just the retried event due; later events must not hide its…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  test/webhook-reliability.test.ts > outbound delivery deterministic acknowledgement and retry schedules > sep/row-cap: pending payload survives bounded replay history, reopen and retry
+AssertionError: expected [] to deeply equal [ Array(1) ]
+
+- Expected
++ Received
+
+- [
+-   "evt_e025716e-0db6-4a8f-98c2-525d74ee53c0",
+- ]
++ []
+
+ ❯ test/webhook-reliability.test.ts:343:18
+    341|     });
+    342|     await deliver(now);
+    343|     expect(seen).toEqual([first.eventId]);
+       |                  ^
+    344|     storage.reopen();
+    345|     // Make just the retried event due; later events must not hide its…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  test/webhook-reliability.test.ts > outbound delivery deterministic acknowledgement and retry schedules > legacy/age: pending payload survives bounded replay history, reopen and retry
+AssertionError: expected [] to deeply equal [ Array(1) ]
+
+- Expected
++ Received
+
+- [
+-   "evt_eb8acc9d-703e-49a7-921d-269781957803",
+- ]
++ []
+
+ ❯ test/webhook-reliability.test.ts:343:18
+    341|     });
+    342|     await deliver(now);
+    343|     expect(seen).toEqual([first.eventId]);
+       |                  ^
+    344|     storage.reopen();
+    345|     // Make just the retried event due; later events must not hide its…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  test/webhook-reliability.test.ts > outbound delivery deterministic acknowledgement and retry schedules > sep/age: pending payload survives bounded replay history, reopen and retry
+AssertionError: expected [] to deeply equal [ Array(1) ]
+
+- Expected
++ Received
+
+- [
+-   "evt_660ee920-6b1d-4dd1-b2aa-a2dee388f8e0",
+- ]
++ []
+
+ ❯ test/webhook-reliability.test.ts:343:18
+    341|     });
+    342|     await deliver(now);
+    343|     expect(seen).toEqual([first.eventId]);
+       |                  ^
+    344|     storage.reopen();
+    345|     // Make just the retried event due; later events must not hide its…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  4 failed | 22 passed (26)
+   Start at  20:56:51
+   Duration  5.74s (transform 1.03s, setup 24ms, import 1.19s, tests 4.40s, environment 0ms)
+

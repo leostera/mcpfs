@@ -1,0 +1,42 @@
+{
+  "dateUtc": "2026-12-23",
+  "integrationBranch": "test/webhook-spock-dst-integration",
+  "originalBase": "3a63daf4b0b7399349a8913d0c54321a8a19b306",
+  "checkedCodeHead": "07a4a2cb94ce68e25fa64c0fdda9959d09c5a349",
+  "cleanBeforeAndAfter": true,
+  "checksExecutedSequentially": true,
+  "nodeVersion": "26.13.0",
+  "bunVersion": "1.4.4",
+  "pinnedSpockVersion": "0.15.0",
+  "dstSpock": { "path": "/Users/leostera/.cargo/bin/spock", "version": "0.18.0" },
+  "sourceGitBlobs": {
+    "specs/inbound_webhooks.spock": "22b0daac6446ab47dae8071fa768d209803a7511",
+    "specs-dst/inbound_webhooks.spock": "3a0059d41c24ab23ca9296eb7a8ed4cd0de9f5b8",
+    "packages/mcpfs-server/test/inbound-webhook-dst.ts": "e7f2e6b7dbce182c52c454c6bb5806dc5b32e529",
+    "packages/mcpfs-server/src/account/event-delivery-payloads.ts": "02c457de5bc95ae423943b9f997e107cdbc02319"
+  },
+  "pinnedFullModelCheck": { "models": 149, "matchedExpectations": 149, "unchecked": 0, "exit": 0 },
+  "pinnedExistingSafeProofs": { "models": 33, "proved": 33, "unchecked": 0, "exit": 0 },
+  "spock018WebhookModels": { "models": 16, "ok": 7, "expectedInvariantViolations": 9, "reachabilityWitnesses": 13, "unchecked": 0, "exit": 0 },
+  "spock018ImportedDstModel": { "models": 1, "ok": 1, "exit": 0 },
+  "actualSpockDst": {
+    "mode": "dst", "runtime": "bun", "test": "ingress_sqlite_dst", "seedStart": 0,
+    "seeds": 8, "stepsPerSeed": 32, "coverage": "strict",
+    "actionsCovered": 5, "actionsTotal": 5, "fieldsCovered": 11, "fieldsTotal": 11,
+    "missingActions": [], "missingFields": [], "exit": 0
+  },
+  "actualSpockDstReplay": { "seed": 0, "steps": 32, "exit": 0 },
+  "negativeCounterexampleReplays": { "count": 9, "eachExit": 12, "expectedOutcome": "named invariant violation" },
+  "lifecycleContracts": { "passed": 3, "exit": 0 },
+  "offlineAcceptance": { "runnerContracts": 61, "rootTests": 541, "groceriesTests": 155, "mapsTests": 10, "allTypechecksPassed": true, "exit": 0 },
+  "independentReview": {
+    "reviewer": "mac_studio:0dbf702d-177f-475b-9765-3bbe6006fc2a",
+    "productionOriginalRevision": "a1c8d98",
+    "causalModelOriginalRevision": "161eeb6",
+    "productionModelConfigAndDriverApproved": true
+  },
+  "historicalRegression": { "testRevision": "cddb0c7", "failed": 4, "passed": 22, "exit": 1 },
+  "laterChanges": "Evidence/docs only; not represented as another execution on a different HEAD.",
+  "localRawEvidence": "/tmp/mcpfs-webhook-dst-integration-20261223",
+  "limitations": "Native DST covers ingress only; other models are finite checks plus independent functional tests. No power-loss, unlimited capacity, fairness liveness, full Cloudflare-runtime, live-provider, security-probing, release or deployment claim. Pre-upgrade already-pruned payloads cannot be reconstructed; explicit terminal diagnostics preserve the remaining evidence."
+}
