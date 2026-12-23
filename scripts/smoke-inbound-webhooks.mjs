@@ -53,7 +53,26 @@ async function rpc(token, method, params = {}) {
   return result.result;
 }
 
-async function startWorker(state, registerCleanup) {
+export function createCleanupScope() {
+  const stops = [];
+  let cleaning;
+  let closing = false;
+  const assertActive = () => {
+    if (closing) throw new Error("Local acceptance is stopping");
+  };
+  return {
+    assertActive,
+    register(stop) { assertActive(); stops.push(stop); },
+    cleanup() {
+      closing = true;
+      return cleaning ??= Promise.all(stops.toReversed().map((stop) => stop()));
+    },
+  };
+}
+
+async function startWorker(state, scope) {
+  // No await between this guard, process creation and cleanup registration.
+  scope.assertActive();
   // A strict port prevents accidentally running against somebody else's dev Worker.
   const child = spawn(process.execPath, ["node_modules/cf/bin/cf", "dev", "--", "--port", String(port), "--host", "127.0.0.1", "--strictPort"], {
     cwd: join(root, "packages/mcpfs-server"),
@@ -68,16 +87,20 @@ async function startWorker(state, registerCleanup) {
   child.stderr.on("data", (chunk) => { logs += chunk; });
   let stopping;
   const stop = () => stopping ??= (async () => {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise((done) => child.once("exit", done));
+    if (!child.pid) return;
+    const groupExists = () => {
+      try { process.kill(-child.pid, 0); return true; } catch { return false; }
+    };
+    // An exited leader can still have live descendants in its owned process group.
     try { process.kill(-child.pid, "SIGTERM"); } catch { return; }
-    await Promise.race([exited, delay(5_000)]);
-    if (child.exitCode === null && child.signalCode === null) {
+    try { await eventually(() => !groupExists(), "owned Worker process group exit", 5_000); }
+    catch {
       try { process.kill(-child.pid, "SIGKILL"); } catch { /* already stopped */ }
+      await eventually(() => !groupExists(), "owned Worker process group reap", 2_000);
     }
   })();
   // Register before readiness: interruption during startup must also reap our children.
-  registerCleanup(stop);
+  scope.register(stop);
   try {
     await eventually(async () => {
       if (spawnError) throw spawnError;
@@ -93,7 +116,8 @@ async function startWorker(state, registerCleanup) {
   return stop;
 }
 
-async function startReceiver(registerCleanup) {
+async function startReceiver(scope) {
+  scope.assertActive();
   const deliveries = [];
   const server = createServer(async (req, res) => {
     try {
@@ -118,7 +142,7 @@ async function startReceiver(registerCleanup) {
   });
   let stopping;
   const stop = () => stopping ??= new Promise((done) => { server.close(done); server.closeAllConnections(); });
-  registerCleanup(stop);
+  scope.register(stop);
   await new Promise((done, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", done); });
   return { deliveries, url: `http://127.0.0.1:${server.address().port}` };
 }
@@ -243,29 +267,28 @@ async function main() {
   }
   const state = mkdtempSync(join(tmpdir(), "mcpfs-inbound-webhooks-"));
   console.log(`Disposable local state: ${state}`);
-  const cleanups = [];
-  const registerCleanup = (stop) => cleanups.push(stop);
-  let cleaning;
-  const cleanup = () => cleaning ??= Promise.allSettled(cleanups.toReversed().map((stop) => stop()));
+  const scope = createCleanupScope();
   const signals = new Map([["SIGINT", 130], ["SIGTERM", 143]]);
   const handlers = [...signals].map(([signal, code]) => {
-    const handler = () => { void cleanup().then(() => process.exit(code)); };
+    const handler = () => { void scope.cleanup().catch((error) => console.error(error.message)).finally(() => process.exit(code)); };
     process.on(signal, handler);
     return [signal, handler];
   });
   try {
-    let stopWorker = await startWorker(state, registerCleanup);
-    const receiver = await startReceiver(registerCleanup);
+    let stopWorker = await startWorker(state, scope);
+    const receiver = await startReceiver(scope);
     await acceptance(receiver, async () => {
       await stopWorker();
-      stopWorker = await startWorker(state, registerCleanup);
+      stopWorker = await startWorker(state, scope);
     });
     console.log("PASS: signed inbound webhook → existing MCP events subscription, replay and isolation.");
     return 0;
   } finally {
-    await cleanup();
+    await scope.cleanup();
     for (const [signal, handler] of handlers) process.off(signal, handler);
   }
 }
 
-process.exitCode = await main().catch((error) => { console.error(error.message); return 1; });
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main().catch((error) => { console.error(error.message); return 1; });
+}
