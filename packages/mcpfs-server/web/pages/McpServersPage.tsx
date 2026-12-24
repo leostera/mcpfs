@@ -30,6 +30,7 @@ interface McpServersPageProps {
   readonly search: string;
   readonly onRefresh: (toast?: string) => Promise<void>;
   readonly onOpenAddCustom: () => void;
+  readonly onNavigate?: (path: string) => void;
   readonly onClearQueryBanner: () => void;
 }
 
@@ -210,6 +211,7 @@ export function McpServersPage({
   search,
   onRefresh,
   onOpenAddCustom,
+  onNavigate,
   onClearQueryBanner,
 }: McpServersPageProps) {
   const initialCatalog = catalogPagesSwrCache.get(buildCatalogCacheKey("all", "", 0));
@@ -770,6 +772,7 @@ export function McpServersPage({
             callbackUrl={callbackUrl}
             onClose={() => setSelectedId(null)}
             onRefresh={onRefresh}
+            onNavigate={onNavigate}
           />
         </Suspense>
       ) : null}

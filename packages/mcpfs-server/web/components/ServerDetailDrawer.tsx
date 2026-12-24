@@ -36,6 +36,7 @@ import {
   type UpsertServerResponse,
 } from "../api";
 import { AppLogo } from "./AppLogo";
+import { OAuthAppsHint } from "./OAuthAppsHint";
 
 export interface AppCardModel {
   readonly id: string;
@@ -57,6 +58,7 @@ interface ServerDetailDrawerProps {
   readonly callbackUrl: string;
   readonly onClose: () => void;
   readonly onRefresh: (toast?: string) => Promise<void>;
+  readonly onNavigate?: (path: string) => void;
 }
 
 function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
@@ -170,6 +172,8 @@ function ConnectorTemplateConnectForm({
   onAliasChange,
   onSubmit,
   onCancel,
+  onNavigate,
+  onCloseDrawer,
 }: {
   readonly template: ConnectorTemplateInfo;
   readonly alias: string;
@@ -178,6 +182,8 @@ function ConnectorTemplateConnectForm({
   readonly onAliasChange: (val: string) => void;
   readonly onSubmit: (payload: Record<string, unknown>) => Promise<void>;
   readonly onCancel?: () => void;
+  readonly onNavigate?: (path: string) => void;
+  readonly onCloseDrawer?: () => void;
 }) {
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
@@ -252,6 +258,7 @@ function ConnectorTemplateConnectForm({
 
       {needsManualOAuthClient ? (
         <>
+          <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onCloseDrawer} />
           <label className="field-group">
             <div className="headers-section-head">
               <span className="field-label">OAuth Client ID</span>
@@ -315,6 +322,7 @@ export function ServerDetailDrawer({
   callbackUrl,
   onClose,
   onRefresh,
+  onNavigate,
 }: ServerDetailDrawerProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -497,6 +505,8 @@ export function ServerDetailDrawer({
                     callbackUrl={callbackUrl}
                     busy={busyAction !== null}
                     onAliasChange={setProfileAlias}
+                    onNavigate={onNavigate}
+                    onCloseDrawer={onClose}
                     onSubmit={(payload) =>
                       submitConnect(profileAlias.trim() || app.baseName, payload)
                     }
@@ -645,6 +655,7 @@ export function ServerDetailDrawer({
                               className="inline-client-form"
                               onSubmit={(e) => void handleSaveClient(e, srv.name)}
                             >
+                              <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onClose} />
                               <input
                                 className="field-input mono"
                                 type="text"
@@ -687,6 +698,7 @@ export function ServerDetailDrawer({
                   <p className="field-label">
                     OAuth client · <code className="mono">{clientCredServer}</code>
                   </p>
+                  <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onClose} />
                   <input
                     className="field-input mono"
                     type="text"
@@ -719,6 +731,8 @@ export function ServerDetailDrawer({
                         busy={busyAction !== null}
                         onAliasChange={setProfileAlias}
                         onCancel={() => setAddingProfile(false)}
+                        onNavigate={onNavigate}
+                        onCloseDrawer={onClose}
                         onSubmit={(payload) =>
                           submitConnect(profileAlias.trim() || app.baseName, payload)
                         }

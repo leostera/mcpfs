@@ -3,6 +3,8 @@ import type {
   AgentInfo,
   AuditEntry,
   ConnectorTemplatesResponse,
+  OAuthAppProvidersResponse,
+  OAuthAppView,
   ServerInfo,
   SessionInfo,
   WorkspaceSummary,
@@ -16,3 +18,5 @@ export const agentsSwrCache = createSwrSlot<readonly AgentInfo[]>();
 export const activitySwrCache = createSwrSlot<readonly AuditEntry[]>();
 export const connectorTemplatesSwrCache = createSwrSlot<ConnectorTemplatesResponse>();
 export const catalogPagesSwrCache = createSwrKeyedSlot<CatalogPageResponse>();
+export const oauthAppsSwrCache = createSwrSlot<readonly OAuthAppView[]>();
+export const oauthAppProvidersSwrCache = createSwrSlot<OAuthAppProvidersResponse>();

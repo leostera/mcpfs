@@ -7,6 +7,7 @@ import {
   ExternalLinkIcon,
   FileTextIcon,
   GitBranchIcon,
+  KeyRoundIcon,
   LogOutIcon,
   UnlinkIcon,
   PaletteIcon,
@@ -335,6 +336,39 @@ export function SettingsPage({
               )}
               <span>{copiedField === "mcp" ? "Copied" : "Copy"}</span>
             </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card" aria-labelledby="settings-oauth-heading">
+        <div className="settings-card-head">
+          <KeyRoundIcon size={15} aria-hidden="true" />
+          <h2 id="settings-oauth-heading" className="settings-card-title">
+            OAuth apps
+          </h2>
+        </div>
+
+        <div className="settings-rows">
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">Reusable provider OAuth credentials</span>
+              <span className="settings-desc">
+                Save one OAuth app per provider (such as Google or GitHub) and reuse it across MCP
+                servers and REST connectors.
+              </span>
+            </div>
+            <a
+              href="/oauth_apps"
+              className="btn btn-sm"
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
+                onNavigate("/oauth_apps");
+              }}
+            >
+              <span>Manage OAuth apps</span>
+              <ArrowRightIcon size={13} aria-hidden="true" />
+            </a>
           </div>
         </div>
       </section>

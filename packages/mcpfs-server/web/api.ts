@@ -97,6 +97,20 @@ export interface ConnectorTemplatesResponse {
   readonly callbackUrl: string;
 }
 
+export type {
+  CreateOAuthAppPayload,
+  OAuthAppDeleteResponse,
+  OAuthAppMutationResponse,
+  OAuthAppProviderKey,
+  OAuthAppProviderPreset,
+  OAuthAppProvidersResponse,
+  OAuthAppRedirectUris,
+  OAuthAppsListResponse,
+  OAuthAppUsage,
+  OAuthAppView,
+  UpdateOAuthAppPayload,
+} from "./oauth-apps-types";
+
 export interface ServersListResponse {
   readonly servers: readonly ServerInfo[];
   readonly lastSync?: { readonly syncedAt?: string } | null;
@@ -653,6 +667,8 @@ export function sanitizeNextPath(raw: string | null): string {
   if (
     trimmed === "/mcp_servers" ||
     trimmed.startsWith("/mcp_servers?") ||
+    trimmed === "/oauth_apps" ||
+    trimmed.startsWith("/oauth_apps?") ||
     trimmed === "/agents" ||
     trimmed.startsWith("/agents/") ||
     trimmed.startsWith("/agents?") ||

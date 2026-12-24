@@ -1,0 +1,889 @@
+import {
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+} from "@ui-sdk/react/collapsible";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  CopyIcon,
+  ExternalLinkIcon,
+  KeyRoundIcon,
+  Link2Icon,
+  LockIcon,
+  PencilIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  ApiError,
+  apiRequest,
+  formatRelativeTime,
+  type OAuthAppDeleteResponse,
+  type OAuthAppMutationResponse,
+  type OAuthAppProviderKey,
+  type OAuthAppProviderPreset,
+  type OAuthAppProvidersResponse,
+  type OAuthAppRedirectUris,
+  type OAuthAppsListResponse,
+  type OAuthAppView,
+} from "../api";
+import { oauthAppProvidersSwrCache, oauthAppsSwrCache } from "../cache-slots";
+import { AppLogo } from "../components/AppLogo";
+import {
+  applyProviderPresetSelection,
+  buildCreateOAuthAppPayload,
+  buildUpdateOAuthAppPayload,
+  createInitialOAuthAppForm,
+  findProviderPreset,
+  formatOAuthAppUsage,
+  getOAuthProviderBrand,
+  mergeProviderPresets,
+  removeOAuthAppFromList,
+  resolveOAuthRedirectUris,
+  upsertOAuthAppInList,
+  validateOAuthAppForm,
+  type OAuthAppFormState,
+} from "../oauth-apps-model";
+
+interface OAuthAppsPageProps {
+  readonly onSignedOut: () => void;
+  readonly onNotify: (message: string) => void;
+}
+
+function ProviderBadgeIcon({
+  provider,
+  size = "md",
+}: {
+  readonly provider: string;
+  readonly size?: "sm" | "md";
+}) {
+  const brand = getOAuthProviderBrand(provider);
+  if (brand.key === "custom") {
+    return (
+      <span
+        className={`app-icon-badge${size === "sm" ? " oauth-icon-sm" : ""}`}
+        style={{ backgroundColor: brand.color, color: "#ffffff" }}
+        aria-hidden="true"
+      >
+        <KeyRoundIcon size={size === "sm" ? 13 : 16} />
+      </span>
+    );
+  }
+  return (
+    <span className={size === "sm" ? "oauth-icon-wrap-sm" : undefined}>
+      <AppLogo
+        logoUrl={brand.logoUrl}
+        fallbackColor={brand.color}
+        title={brand.label}
+        size="md"
+      />
+    </span>
+  );
+}
+
+function CopyableCodeRow({
+  label,
+  value,
+  onCopyError,
+}: {
+  readonly label: string;
+  readonly value: string;
+  readonly onCopyError?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+    } catch {
+      onCopyError?.();
+    }
+  }
+
+  return (
+    <div className="oauth-uri-row">
+      <span className="oauth-uri-label">{label}</span>
+      <div className="callback-copy-row">
+        <code className="callback-uri mono" title={value}>
+          {value}
+        </code>
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          onClick={() => void handleCopy()}
+        >
+          {copied ? (
+            <CheckIcon size={12} aria-hidden="true" />
+          ) : (
+            <CopyIcon size={12} aria-hidden="true" />
+          )}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function EndpointsCollapsible({
+  authorizationEndpoint,
+  tokenEndpoint,
+  defaultOpen,
+  label = "Endpoints",
+}: {
+  readonly authorizationEndpoint: string;
+  readonly tokenEndpoint: string;
+  readonly defaultOpen: boolean;
+  readonly label?: string;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  if (!authorizationEndpoint && !tokenEndpoint) return null;
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={(next) => setOpen(next)}
+      className="oauth-endpoints-collapsible"
+    >
+      <CollapsibleTrigger className="oauth-endpoints-trigger">
+        <span className="tools-trigger-label">
+          <Link2Icon size={12} aria-hidden="true" />
+          <span>{label}</span>
+        </span>
+        <ChevronDownIcon size={13} aria-hidden="true" className="tools-chevron" />
+      </CollapsibleTrigger>
+      <CollapsiblePanel className="tools-panel">
+        <dl className="oauth-endpoints-list">
+          {authorizationEndpoint ? (
+            <div className="oauth-endpoint-item">
+              <dt>Authorize</dt>
+              <dd>
+                <code className="mono">{authorizationEndpoint}</code>
+              </dd>
+            </div>
+          ) : null}
+          {tokenEndpoint ? (
+            <div className="oauth-endpoint-item">
+              <dt>Token</dt>
+              <dd>
+                <code className="mono">{tokenEndpoint}</code>
+              </dd>
+            </div>
+          ) : null}
+        </dl>
+      </CollapsiblePanel>
+    </Collapsible>
+  );
+}
+
+interface OAuthAppDialogProps {
+  readonly open: boolean;
+  readonly editingApp: OAuthAppView | null;
+  readonly initialProvider: OAuthAppProviderKey;
+  readonly presets: readonly OAuthAppProviderPreset[];
+  readonly redirectUris: OAuthAppRedirectUris;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onSaved: (app: OAuthAppView, isEdit: boolean) => void;
+  readonly onSignedOut: () => void;
+  readonly onNotify: (message: string) => void;
+}
+
+function OAuthAppDialog({
+  open,
+  editingApp,
+  initialProvider,
+  presets,
+  redirectUris,
+  onOpenChange,
+  onSaved,
+  onSignedOut,
+  onNotify,
+}: OAuthAppDialogProps) {
+  const isEdit = editingApp !== null;
+  const [form, setForm] = useState<OAuthAppFormState>(() =>
+    createInitialOAuthAppForm(editingApp, presets, initialProvider),
+  );
+  const [nameTouched, setNameTouched] = useState(isEdit);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setForm(createInitialOAuthAppForm(editingApp, presets, initialProvider));
+    setNameTouched(editingApp !== null);
+    setFormError(null);
+    setSaving(false);
+  }, [open, editingApp, initialProvider, presets]);
+
+  const selectedPreset = useMemo(
+    () => findProviderPreset(presets, form.provider),
+    [presets, form.provider],
+  );
+  const selectedBrand = getOAuthProviderBrand(form.provider);
+  const isCustom = form.provider === "custom";
+  const hasDiscovery = form.discoveryUrl.trim().length > 0;
+
+  function handleSelectProvider(key: OAuthAppProviderKey) {
+    setForm((prev) => applyProviderPresetSelection(prev, key, presets, nameTouched));
+    setFormError(null);
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const validationError = validateOAuthAppForm(form);
+    if (validationError) {
+      setFormError(validationError);
+      return;
+    }
+
+    setSaving(true);
+    setFormError(null);
+    try {
+      if (editingApp) {
+        const payload = buildUpdateOAuthAppPayload(form);
+        const res = await apiRequest<OAuthAppMutationResponse>(
+          "PATCH",
+          `/api/oauth-apps/${encodeURIComponent(editingApp.id)}`,
+          payload,
+        );
+        onSaved(res.app, true);
+        onOpenChange(false);
+      } else {
+        const payload = buildCreateOAuthAppPayload(form);
+        const res = await apiRequest<OAuthAppMutationResponse>(
+          "POST",
+          "/api/oauth-apps",
+          payload,
+        );
+        onSaved(res.app, false);
+        onOpenChange(false);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onOpenChange(false);
+        onSignedOut();
+        return;
+      }
+      setFormError(err instanceof Error ? err.message : "Failed to save OAuth app");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
+      <DialogBackdrop className="dialog-backdrop" />
+      <DialogContent className="dialog-content dialog-form dialog-wide">
+        <div className="dialog-header">
+          <div>
+            <DialogTitle className="dialog-title">
+              {isEdit ? `Edit ${editingApp.name}` : "Add OAuth app"}
+            </DialogTitle>
+            <DialogDescription className="dialog-desc">
+              {isEdit
+                ? "Update OAuth credentials. Leave the secret blank to keep the stored value."
+                : "Register OAuth credentials once and reuse them across MCP servers and REST connectors."}
+            </DialogDescription>
+          </div>
+          <DialogClose className="icon-btn" aria-label="Close" disabled={saving}>
+            <XIcon size={16} aria-hidden="true" />
+          </DialogClose>
+        </div>
+
+        {formError ? (
+          <div className="alert-banner alert-error" role="alert">
+            <span>{formError}</span>
+          </div>
+        ) : null}
+
+        <form className="form-stack" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="field-group">
+            <div className="headers-section-head">
+              <span className="field-label">Provider</span>
+              {selectedBrand.consoleUrl ? (
+                <a
+                  href={selectedBrand.consoleUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-ghost-sm"
+                >
+                  <span>{selectedBrand.label} console</span>
+                  <ExternalLinkIcon size={11} aria-hidden="true" />
+                </a>
+              ) : null}
+            </div>
+            <div className="oauth-provider-grid" role="radiogroup" aria-label="OAuth provider">
+              {presets.map((preset) => {
+                const selected = form.provider === preset.key;
+                return (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    data-selected={selected ? "true" : undefined}
+                    className="provider-option oauth-provider-option"
+                    disabled={saving}
+                    onClick={() => handleSelectProvider(preset.key)}
+                  >
+                    <div className="oauth-provider-option-head">
+                      <ProviderBadgeIcon provider={preset.key} size="sm" />
+                      <span className="oauth-provider-option-label">{preset.label}</span>
+                    </div>
+                    {preset.envConfigured ? (
+                      <span className="oauth-env-tag">Server default active</span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="field-hint">{selectedBrand.hint}</p>
+          </div>
+
+          <div className="oauth-redirect-box">
+            <div className="oauth-redirect-head">
+              <span className="field-label">Redirect URIs</span>
+              <span className="muted-sm">
+                Add these callback URLs in your provider&apos;s OAuth app settings.
+              </span>
+            </div>
+            <CopyableCodeRow
+              label="REST connectors"
+              value={redirectUris.connector}
+              onCopyError={() => onNotify("Copy failed — select and copy manually")}
+            />
+            <CopyableCodeRow
+              label="MCP servers"
+              value={redirectUris.mcp}
+              onCopyError={() => onNotify("Copy failed — select and copy manually")}
+            />
+          </div>
+
+          <label className="field-group">
+            <span className="field-label">Display name</span>
+            <input
+              className="field-input"
+              type="text"
+              required
+              disabled={saving}
+              value={form.name}
+              onChange={(e) => {
+                setNameTouched(true);
+                setForm((prev) => ({ ...prev, name: e.target.value }));
+              }}
+              placeholder={isCustom ? "My OAuth App" : `${selectedBrand.label} Workspace`}
+              autoFocus={!isEdit}
+            />
+          </label>
+
+          <label className="field-group">
+            <span className="field-label">Client ID</span>
+            <input
+              className="field-input mono"
+              type="text"
+              required
+              disabled={saving}
+              value={form.clientId}
+              onChange={(e) => setForm((prev) => ({ ...prev, clientId: e.target.value }))}
+              placeholder="oauth-client-id"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+
+          <label className="field-group">
+            <span className="field-label">Client secret (optional)</span>
+            <input
+              className="field-input mono"
+              type="password"
+              disabled={saving}
+              value={form.clientSecret}
+              onChange={(e) => setForm((prev) => ({ ...prev, clientSecret: e.target.value }))}
+              placeholder={
+                isEdit ? "Leave blank to keep current" : "Leave blank for public PKCE clients"
+              }
+              autoComplete="new-password"
+            />
+            {isEdit ? (
+              <span className="field-hint">
+                {editingApp.hasClientSecret
+                  ? "A secret is currently stored. Leave blank to keep it unchanged."
+                  : "No secret is stored. Enter one to switch to a confidential client."}
+              </span>
+            ) : null}
+          </label>
+
+          {isCustom ? (
+            <>
+              <label className="field-group">
+                <span className="field-label">
+                  Authorization endpoint{hasDiscovery ? " (optional)" : ""}
+                </span>
+                <input
+                  className="field-input mono"
+                  type="url"
+                  required={!hasDiscovery}
+                  disabled={saving}
+                  value={form.authorizationEndpoint}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, authorizationEndpoint: e.target.value }))
+                  }
+                  placeholder="https://auth.example.com/oauth/authorize"
+                  spellCheck={false}
+                />
+              </label>
+
+              <label className="field-group">
+                <span className="field-label">
+                  Token endpoint{hasDiscovery ? " (optional)" : ""}
+                </span>
+                <input
+                  className="field-input mono"
+                  type="url"
+                  required={!hasDiscovery}
+                  disabled={saving}
+                  value={form.tokenEndpoint}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, tokenEndpoint: e.target.value }))
+                  }
+                  placeholder="https://auth.example.com/oauth/token"
+                  spellCheck={false}
+                />
+              </label>
+
+              <label className="field-group">
+                <span className="field-label">Discovery URL (optional)</span>
+                <input
+                  className="field-input mono"
+                  type="url"
+                  disabled={saving}
+                  value={form.discoveryUrl}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, discoveryUrl: e.target.value }))
+                  }
+                  placeholder="https://auth.example.com/.well-known/openid-configuration"
+                  spellCheck={false}
+                />
+                <span className="field-hint">
+                  OpenID Connect or OAuth 2.0 metadata URL to resolve endpoints automatically.
+                </span>
+              </label>
+            </>
+          ) : selectedPreset ? (
+            <EndpointsCollapsible
+              key={selectedPreset.key}
+              authorizationEndpoint={selectedPreset.authorizationEndpoint}
+              tokenEndpoint={selectedPreset.tokenEndpoint}
+              defaultOpen={false}
+              label={`Prefilled ${selectedPreset.label} endpoints`}
+            />
+          ) : null}
+
+          <div className="dialog-actions">
+            <DialogClose className="btn-secondary" disabled={saving}>
+              Cancel
+            </DialogClose>
+            <button type="submit" className="btn-primary" disabled={saving}>
+              {saving ? "Saving…" : isEdit ? "Save changes" : "Add OAuth app"}
+            </button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
+  const [apps, setApps] = useState<readonly OAuthAppView[]>(
+    () => oauthAppsSwrCache.get() ?? [],
+  );
+  const [providersResponse, setProvidersResponse] = useState<OAuthAppProvidersResponse | null>(
+    () => oauthAppProvidersSwrCache.get() ?? null,
+  );
+  const [loading, setLoading] = useState(() => oauthAppsSwrCache.get() === undefined);
+  const [error, setError] = useState<string | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingApp, setEditingApp] = useState<OAuthAppView | null>(null);
+  const [initialProvider, setInitialProvider] = useState<OAuthAppProviderKey>("google");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [copiedClientId, setCopiedClientId] = useState<string | null>(null);
+
+  const presets = useMemo(
+    () => mergeProviderPresets(providersResponse?.providers),
+    [providersResponse],
+  );
+
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const redirectUris = useMemo(
+    () => resolveOAuthRedirectUris(providersResponse?.redirectUris, origin),
+    [providersResponse, origin],
+  );
+
+  const loadData = useCallback(async () => {
+    if (oauthAppsSwrCache.get() === undefined) {
+      setLoading(true);
+    }
+    setError(null);
+    try {
+      const [appsResult, providersResult] = await Promise.allSettled([
+        apiRequest<OAuthAppsListResponse>("GET", "/api/oauth-apps"),
+        apiRequest<OAuthAppProvidersResponse>("GET", "/api/oauth-apps/providers"),
+      ]);
+
+      if (
+        (appsResult.status === "rejected" &&
+          appsResult.reason instanceof ApiError &&
+          appsResult.reason.status === 401) ||
+        (providersResult.status === "rejected" &&
+          providersResult.reason instanceof ApiError &&
+          providersResult.reason.status === 401)
+      ) {
+        onSignedOut();
+        return;
+      }
+
+      if (providersResult.status === "fulfilled" && providersResult.value) {
+        oauthAppProvidersSwrCache.set(providersResult.value);
+        setProvidersResponse(providersResult.value);
+      }
+
+      if (appsResult.status === "fulfilled") {
+        const nextApps = appsResult.value.apps ?? [];
+        oauthAppsSwrCache.set(nextApps);
+        setApps(nextApps);
+      } else {
+        const err = appsResult.reason;
+        setError(err instanceof Error ? err.message : "Failed to load OAuth apps");
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [onSignedOut]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  useEffect(() => {
+    if (!copiedClientId) return;
+    const timer = window.setTimeout(() => setCopiedClientId(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedClientId]);
+
+  function openAddDialog(provider: OAuthAppProviderKey = "google") {
+    setEditingApp(null);
+    setInitialProvider(provider);
+    setDialogOpen(true);
+  }
+
+  function openEditDialog(app: OAuthAppView) {
+    setEditingApp(app);
+    setDialogOpen(true);
+  }
+
+  function handleSaved(savedApp: OAuthAppView, isEdit: boolean) {
+    setApps((prev) => {
+      const next = upsertOAuthAppInList(prev, savedApp);
+      oauthAppsSwrCache.set(next);
+      return next;
+    });
+    onNotify(isEdit ? `Updated ${savedApp.name}` : `Saved ${savedApp.name}`);
+  }
+
+  async function handleDelete(app: OAuthAppView) {
+    setDeletingId(app.id);
+    setError(null);
+    try {
+      await apiRequest<OAuthAppDeleteResponse>(
+        "DELETE",
+        `/api/oauth-apps/${encodeURIComponent(app.id)}`,
+      );
+      setApps((prev) => {
+        const next = removeOAuthAppFromList(prev, app.id);
+        oauthAppsSwrCache.set(next);
+        return next;
+      });
+      setConfirmDeleteId(null);
+      onNotify(`Deleted ${app.name}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to delete OAuth app");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  async function handleCopyClientId(app: OAuthAppView) {
+    try {
+      await navigator.clipboard.writeText(app.clientId);
+      setCopiedClientId(app.id);
+    } catch {
+      onNotify("Copy failed — select and copy manually");
+    }
+  }
+
+  const quickStartProviders: readonly OAuthAppProviderKey[] = [
+    "google",
+    "github",
+    "slack",
+    "custom",
+  ];
+
+  return (
+    <section className="page-container" aria-label="OAuth Apps">
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">OAuth Apps</h1>
+          <p className="page-sub">
+            Connect OAuth apps once per provider and reuse them across MCP servers and REST
+            connectors.
+          </p>
+        </div>
+        <div className="page-head-actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={loading}
+            onClick={() => void loadData()}
+          >
+            <RefreshCwIcon
+              size={13}
+              aria-hidden="true"
+              className={loading ? "spin" : undefined}
+            />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => openAddDialog("google")}
+          >
+            <PlusIcon size={14} aria-hidden="true" />
+            <span>Add OAuth app</span>
+          </button>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="alert-banner alert-error" role="alert">
+          <span>{error}</span>
+          <div className="oauth-alert-actions">
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              disabled={loading}
+              onClick={() => void loadData()}
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss error"
+              onClick={() => setError(null)}
+            >
+              <XIcon size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {loading && apps.length === 0 ? (
+        <div className="list-surface" aria-busy="true">
+          {Array.from({ length: 3 }, (_, i) => (
+            <div key={i} className="list-row skeleton-row" />
+          ))}
+        </div>
+      ) : apps.length === 0 && !error ? (
+        <div className="list-surface">
+          <div className="empty-state oauth-empty-state">
+            <span className="oauth-empty-icon" aria-hidden="true">
+              <KeyRoundIcon size={20} />
+            </span>
+            <h2 className="empty-title">No OAuth apps yet</h2>
+            <p className="oauth-empty-desc">
+              Register one OAuth app per provider (for example, Google) once and reuse it across
+              all your MCP servers and REST connectors instead of entering a client ID and secret
+              for each service.
+            </p>
+            <div className="empty-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => openAddDialog("google")}
+              >
+                <PlusIcon size={14} aria-hidden="true" />
+                <span>Add OAuth app</span>
+              </button>
+            </div>
+            <div className="oauth-quickstart-row" aria-label="Quick start providers">
+              {quickStartProviders.map((providerKey) => {
+                const brand = getOAuthProviderBrand(providerKey);
+                return (
+                  <button
+                    key={providerKey}
+                    type="button"
+                    className="btn-secondary-sm oauth-quickstart-btn"
+                    onClick={() => openAddDialog(providerKey)}
+                  >
+                    <ProviderBadgeIcon provider={providerKey} size="sm" />
+                    <span>Add {brand.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      ) : apps.length > 0 ? (
+        <div className="list-surface">
+          {apps.map((app) => {
+            const brand = getOAuthProviderBrand(app.provider);
+            const usage = formatOAuthAppUsage(app.usage);
+            const isConfirmingDelete = confirmDeleteId === app.id;
+            const isDeleting = deletingId === app.id;
+
+            return (
+              <article key={app.id} className="oauth-app-row">
+                <div className="oauth-app-top">
+                  <div className="oauth-app-identity">
+                    <ProviderBadgeIcon provider={app.provider} />
+                    <div className="device-main">
+                      <div className="device-title-row">
+                        <span className="device-name">{app.name}</span>
+                        <span className="kind-badge">{brand.label}</span>
+                        {app.hasClientSecret ? (
+                          <span className="status-pill status-ok oauth-secret-pill">
+                            <LockIcon size={11} aria-hidden="true" />
+                            <span>Secret stored</span>
+                          </span>
+                        ) : (
+                          <span className="kind-badge">Public client</span>
+                        )}
+                      </div>
+
+                      <div className="device-meta oauth-app-meta">
+                        <span className="oauth-client-id-wrap">
+                          <span>Client ID:</span>
+                          <code className="mono oauth-client-id" title={app.clientId}>
+                            {app.clientId}
+                          </code>
+                          <button
+                            type="button"
+                            className="icon-btn oauth-copy-inline"
+                            aria-label={`Copy client ID for ${app.name}`}
+                            onClick={() => void handleCopyClientId(app)}
+                          >
+                            {copiedClientId === app.id ? (
+                              <CheckIcon size={12} aria-hidden="true" />
+                            ) : (
+                              <CopyIcon size={12} aria-hidden="true" />
+                            )}
+                          </button>
+                        </span>
+                        <span title={app.updatedAt}>
+                          Updated {formatRelativeTime(app.updatedAt)}
+                        </span>
+                      </div>
+
+                      {usage ? (
+                        <div className="oauth-usage-row">
+                          <span className="oauth-usage-label">Used by:</span>
+                          <span className="oauth-usage-list">{usage.summary}</span>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="oauth-app-actions">
+                    {isConfirmingDelete ? (
+                      <div className="repo-delete-confirm">
+                        <button
+                          type="button"
+                          className="btn-danger-sm"
+                          disabled={isDeleting}
+                          onClick={() => void handleDelete(app)}
+                        >
+                          {isDeleting ? "Deleting…" : "Confirm delete"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          disabled={isDeleting}
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          disabled={deletingId !== null}
+                          onClick={() => openEditDialog(app)}
+                        >
+                          <PencilIcon size={12} aria-hidden="true" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost-danger-sm"
+                          disabled={deletingId !== null}
+                          onClick={() => setConfirmDeleteId(app.id)}
+                        >
+                          <Trash2Icon size={12} aria-hidden="true" />
+                          <span>Delete</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <EndpointsCollapsible
+                  authorizationEndpoint={app.authorizationEndpoint}
+                  tokenEndpoint={app.tokenEndpoint}
+                  defaultOpen={app.provider === "custom"}
+                />
+              </article>
+            );
+          })}
+        </div>
+      ) : null}
+
+      <OAuthAppDialog
+        open={dialogOpen}
+        editingApp={editingApp}
+        initialProvider={initialProvider}
+        presets={presets}
+        redirectUris={redirectUris}
+        onOpenChange={setDialogOpen}
+        onSaved={handleSaved}
+        onSignedOut={onSignedOut}
+        onNotify={onNotify}
+      />
+    </section>
+  );
+}

@@ -14,6 +14,9 @@ import { clearSwrCache } from "./swr-cache";
 const McpServersPage = lazy(() =>
   import("./pages/McpServersPage").then((m) => ({ default: m.McpServersPage })),
 );
+const OAuthAppsPage = lazy(() =>
+  import("./pages/OAuthAppsPage").then((m) => ({ default: m.OAuthAppsPage })),
+);
 const SkillsPage = lazy(() =>
   import("./pages/SkillsPage").then((m) => ({ default: m.SkillsPage })),
 );
@@ -212,6 +215,11 @@ export function AuthenticatedShell({
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
             />
+          ) : pathname === "/oauth_apps" || pathname.startsWith("/oauth_apps/") ? (
+            <OAuthAppsPage
+              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNotify={showToast}
+            />
           ) : pathname === "/skills/import" ? (
             <GitImportPage
               mode="skill"
@@ -270,6 +278,7 @@ export function AuthenticatedShell({
               search={search}
               onRefresh={loadServers}
               onOpenAddCustom={() => setCustomOpen(true)}
+              onNavigate={(to) => onNavigate(to)}
               onClearQueryBanner={() => onNavigate("/mcp_servers", { replace: true })}
             />
           )}
@@ -287,6 +296,7 @@ export function AuthenticatedShell({
           <AddCustomMcpDialog
             open={customOpen}
             onOpenChange={setCustomOpen}
+            onNavigate={(to) => onNavigate(to)}
             onAdded={async (msg) => {
               await loadServers(msg);
             }}

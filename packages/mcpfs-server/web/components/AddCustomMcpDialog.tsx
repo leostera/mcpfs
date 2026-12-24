@@ -9,6 +9,7 @@ import {
 import { CheckIcon, CopyIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { apiRequest, type UpsertServerResponse } from "../api";
+import { OAuthAppsHint } from "./OAuthAppsHint";
 
 type AddMode = "mcp" | "oauth_api" | "apikey_api";
 
@@ -112,9 +113,15 @@ interface AddCustomMcpDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onAdded: (message: string) => Promise<void>;
+  readonly onNavigate?: (path: string) => void;
 }
 
-export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcpDialogProps) {
+export function AddCustomMcpDialog({
+  open,
+  onOpenChange,
+  onAdded,
+  onNavigate,
+}: AddCustomMcpDialogProps) {
   const [mode, setMode] = useState<AddMode>("mcp");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -317,6 +324,10 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
 
         {needsClientServer ? (
           <form className="form-stack" onSubmit={handleClientSubmit}>
+            <OAuthAppsHint
+              onNavigate={onNavigate}
+              onBeforeNavigate={() => onOpenChange(false)}
+            />
             <label className="field-group">
               <span className="field-label">Client ID</span>
               <input
@@ -447,6 +458,10 @@ export function AddCustomMcpDialog({ open, onOpenChange, onAdded }: AddCustomMcp
 
             {mode === "oauth_api" ? (
               <>
+                <OAuthAppsHint
+                  onNavigate={onNavigate}
+                  onBeforeNavigate={() => onOpenChange(false)}
+                />
                 <label className="field-group">
                   <span className="field-label">Authorize URL</span>
                   <input
