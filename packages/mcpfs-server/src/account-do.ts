@@ -241,6 +241,7 @@ import {
 } from "./artifacts-sync.js";
 import { resolvePublicDomain, timingSafeEqualHex } from "./email-auth.js";
 import {
+  isInsufficientScopeText,
   McpAuthRequiredError,
   McpCloudflareAccessError,
   McpRpcError,
@@ -253,7 +254,7 @@ import {
   computePkceChallenge,
   discoverOAuthMetadata,
   exchangeOAuthCode,
-  findMissingOAuthScopes,
+  findMissingOAuthScopesForDiscovery,
   formatMissingScopeError,
   generateFlowCookieNonce,
   generateOAuthFlowToken,
@@ -364,16 +365,14 @@ interface CountRow {
   count: number;
 }
 
-function isInsufficientScopeRpcMessage(message: string): boolean {
-  return /insufficient[_\s]+(?:authentication[_\s]+)?scope|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test(
-    message,
-  );
-}
-
 function buildInsufficientScopeReason(row: ServerRow): string {
   const discovery = parseStoredDiscovery(row.oauth_discovery_json);
-  if (discovery && discovery.scopes.length > 0) {
-    return formatMissingScopeError(row.url, discovery.scopes);
+  const scopes =
+    discovery?.requiredScopes && discovery.requiredScopes.length > 0
+      ? discovery.requiredScopes
+      : (discovery?.scopes ?? []);
+  if (scopes.length > 0) {
+    return formatMissingScopeError(row.url, scopes);
   }
   return "OAuth token lacks required scope(s); re-authorize this server";
 }
@@ -569,7 +568,10 @@ async function runUpstreamToolCall(params: {
             reason: "OAuth sign-in required to use tools on this server",
           });
         }
-      } else if (liveTargetRow.oauth_grant_enc && isInsufficientScopeRpcMessage(err.message)) {
+      } else if (
+        liveTargetRow.oauth_grant_enc &&
+        (err.insufficientScope || isInsufficientScopeText(err.message))
+      ) {
         return handleUpstreamRpcAuthRequired({
           storage,
           env,
@@ -2274,7 +2276,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         resolvedGrant = grant;
 
         if (!isConnector && discovery && discovery.scopes.length > 0) {
-          const missingScopes = findMissingOAuthScopes(discovery.scopes, grant.grantedScopes);
+          const missingScopes = findMissingOAuthScopesForDiscovery(discovery, grant.grantedScopes);
           if (missingScopes.length > 0) {
             const msg = formatMissingScopeError(oauthConfig.url, missingScopes);
             if (existingRow) {
@@ -2436,7 +2438,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
              SET status = 'error',
                  last_error = ?,
                  updated_at = ?
-             WHERE name = ? AND oauth_generation = ?`,
+             WHERE name = ? AND oauth_generation = ? AND status = 'ready'`,
             syncThrownError,
             new Date().toISOString(),
             flow.server_name,
@@ -2460,7 +2462,10 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           : "ready";
         let syncError: string | undefined;
         if (postSyncStatus !== "ready") {
-          const rawErr = syncThrownError ?? postSyncRow?.last_error ?? "";
+          const rawErr =
+            postSyncStatus === "error"
+              ? (syncThrownError ?? postSyncRow?.last_error ?? "")
+              : (postSyncRow?.last_error ?? syncThrownError ?? "");
           if (postSyncStatus === "error") {
             syncError = rawErr
               ? formatPostConnectSyncError(rawErr)

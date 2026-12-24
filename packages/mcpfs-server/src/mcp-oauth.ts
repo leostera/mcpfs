@@ -28,6 +28,13 @@ export interface OAuthDiscovery {
   readonly registrationEndpoint: string | null;
   readonly clientIdMetadataDocumentSupported?: boolean;
   readonly scopes: readonly string[];
+  /**
+   * Scopes explicitly demanded by the resource server via a `WWW-Authenticate`
+   * `scope="..."` challenge (RFC 6750 / MCP step-up authorization). Unlike RFC 9728
+   * `scopes_supported` (which may advertise optional/tiered scopes), every non-meta
+   * scope here is required on the returned token when the AS reports granted scopes.
+   */
+  readonly requiredScopes?: readonly string[];
 }
 
 export interface OAuthClientMetadataDocument {
@@ -256,6 +263,7 @@ export interface ProtectedResourceMetadata {
   readonly resource: string | null;
   readonly authorizationServer: string | null;
   readonly scopes: readonly string[];
+  readonly requiredScopes?: readonly string[];
 }
 
 /**
@@ -297,20 +305,63 @@ export async function probeProtectedResourceMetadata(
   };
 }
 
+function isNonResourceMetaScope(scope: string): boolean {
+  return scope === "offline_access";
+}
+
 /**
  * Return any required OAuth scopes missing from the token response's granted scopes.
- * If the authorization server omitted `scope` in the token response (`grantedScopes === undefined`),
- * RFC 6749 §5.1 treats the granted scope as identical to the requested scope, so `[]` is returned.
+ * If the authorization server omitted `scope` or returned an empty scope string
+ * (`grantedScopes === undefined || grantedScopes.length === 0`), RFC 6749 §5.1
+ * treats the granted scope as identical to the requested scope, so `[]` is returned.
+ * Non-resource meta scopes such as `offline_access` (commonly omitted from token
+ * responses even when a refresh token is issued) are not treated as missing.
  */
 export function findMissingOAuthScopes(
   requiredScopes: readonly string[],
   grantedScopes: readonly string[] | undefined,
 ): string[] {
-  if (requiredScopes.length === 0 || grantedScopes === undefined) {
+  if (requiredScopes.length === 0 || !grantedScopes || grantedScopes.length === 0) {
     return [];
   }
   const grantedSet = new Set(grantedScopes);
-  return requiredScopes.filter((scope) => !grantedSet.has(scope));
+  return requiredScopes.filter(
+    (scope) => !isNonResourceMetaScope(scope) && !grantedSet.has(scope),
+  );
+}
+
+/**
+ * Validate granted token scopes against discovered OAuth metadata:
+ * - If the token endpoint omitted `scope` or returned `""`, returns `[]`.
+ * - Every explicitly required scope (from `WWW-Authenticate` `scope="..."` challenges,
+ *   excluding meta scopes like `offline_access`) must be granted.
+ * - For informational RFC 9728 `scopes_supported` (which may advertise optional or
+ *   tiered scopes), sign-in succeeds as long as at least one advertised non-meta
+ *   scope was granted; if zero were granted (e.g. only `openid email` for Google Maps),
+ *   returns those advertised scopes as missing.
+ */
+export function findMissingOAuthScopesForDiscovery(
+  discovery: Pick<OAuthDiscovery, "scopes" | "requiredScopes">,
+  grantedScopes: readonly string[] | undefined,
+): string[] {
+  if (!grantedScopes || grantedScopes.length === 0) {
+    return [];
+  }
+  const explicitRequired = (discovery.requiredScopes ?? []).filter(
+    (scope) => !isNonResourceMetaScope(scope),
+  );
+  if (explicitRequired.length > 0) {
+    return findMissingOAuthScopes(explicitRequired, grantedScopes);
+  }
+  const advertised = discovery.scopes.filter((scope) => !isNonResourceMetaScope(scope));
+  if (advertised.length === 0) {
+    return [];
+  }
+  const grantedSet = new Set(grantedScopes);
+  if (advertised.some((scope) => grantedSet.has(scope))) {
+    return [];
+  }
+  return advertised;
 }
 
 const GOOGLE_MAPS_TOOLS_HOST = "mapstools.googleapis.com";
@@ -370,6 +421,7 @@ export async function discoverOAuthMetadata(
     throw new OAuthError("Authorization server does not support PKCE S256");
   }
 
+  const requiredScopes = resourceMeta.requiredScopes ?? [];
   return {
     resource,
     issuer: typeof asMeta.issuer === "string" ? asMeta.issuer : new URL(tokenEndpoint).origin,
@@ -378,6 +430,7 @@ export async function discoverOAuthMetadata(
     registrationEndpoint: regEndpoint,
     clientIdMetadataDocumentSupported,
     scopes: resourceMeta.scopes,
+    ...(requiredScopes.length > 0 ? { requiredScopes } : {}),
   };
 }
 
@@ -560,6 +613,9 @@ export function parseStoredDiscovery(rawJson: string | null): OAuthDiscovery | n
     const scopes = Array.isArray(parsed.scopes)
       ? parsed.scopes.filter((s): s is string => typeof s === "string")
       : [];
+    const requiredScopes = Array.isArray(parsed.requiredScopes)
+      ? parsed.requiredScopes.filter((s): s is string => typeof s === "string" && s.length > 0)
+      : [];
     return {
       resource: parsed.resource,
       issuer: parsed.issuer,
@@ -569,6 +625,7 @@ export function parseStoredDiscovery(rawJson: string | null): OAuthDiscovery | n
         typeof parsed.registrationEndpoint === "string" ? parsed.registrationEndpoint : null,
       clientIdMetadataDocumentSupported: parsed.clientIdMetadataDocumentSupported === true,
       scopes,
+      ...(requiredScopes.length > 0 ? { requiredScopes } : {}),
     };
   } catch {
     return null;
@@ -817,7 +874,12 @@ async function fetchProtectedResourceMetadata(
 
   const doc = await fetchFirstMatchingJson(candidates, 0, () => true, fetchImpl);
   if (!doc) {
-    return { resource: null, authorizationServer: null, scopes: challengeScopes };
+    return {
+      resource: null,
+      authorizationServer: null,
+      scopes: challengeScopes,
+      ...(challengeScopes.length > 0 ? { requiredScopes: challengeScopes } : {}),
+    };
   }
   const authServers = Array.isArray(doc.authorization_servers)
     ? doc.authorization_servers.filter((s): s is string => typeof s === "string")
@@ -829,6 +891,7 @@ async function fetchProtectedResourceMetadata(
     resource: typeof doc.resource === "string" ? doc.resource : null,
     authorizationServer: authServers[0] ?? null,
     scopes: mergeScopes(prmScopes, challengeScopes),
+    ...(challengeScopes.length > 0 ? { requiredScopes: challengeScopes } : {}),
   };
 }
 
@@ -948,13 +1011,14 @@ async function requestTokenEndpoint(params: {
     typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) && parsed.expires_in > 0
       ? nowMs + Math.floor(parsed.expires_in * 1000)
       : null;
-  const grantedScopes =
+  const parsedScopes =
     typeof parsed.scope === "string"
       ? parsed.scope
           .split(/\s+/)
           .map((s) => s.trim())
           .filter((s) => s.length > 0)
-      : undefined;
+      : [];
+  const grantedScopes = parsedScopes.length > 0 ? parsedScopes : undefined;
 
   return {
     accessToken: parsed.access_token,

@@ -484,6 +484,7 @@ export class McpHttpClient {
           undefined,
           403,
           wwwAuthenticate,
+          isInsufficientScopeText(htmlBody),
         );
       }
     }
@@ -566,6 +567,7 @@ export class McpHttpClient {
             undefined,
             403,
             response.headers.get("WWW-Authenticate"),
+            isInsufficientScopeText(body),
           );
         }
         throw new McpRpcError(
@@ -678,10 +680,17 @@ export class McpRpcError extends Error {
     public readonly data?: unknown,
     public readonly httpStatus?: number,
     public readonly wwwAuthenticate?: string | null,
+    public readonly insufficientScope = false,
   ) {
     super(message);
     this.name = "McpRpcError";
   }
+}
+
+export function isInsufficientScopeText(text: string): boolean {
+  return /\bACCESS_TOKEN_SCOPE_INSUFFICIENT\b|insufficient[_\s]+(?:authentication[_\s]+)?scope/i.test(
+    text,
+  );
 }
 
 function isInsufficientScopeChallenge(wwwAuthenticate: string | null): boolean {

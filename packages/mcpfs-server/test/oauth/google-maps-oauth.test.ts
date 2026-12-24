@@ -65,10 +65,12 @@ import {
   type SqlExecLike,
 } from "../../src/account/store";
 import { handleWorkerRequest, type AccountStub } from "../../src/index";
+import { McpHttpClient, McpRpcError } from "../../src/mcp-client";
 import {
   GOOGLE_MAPS_TOOLS_SCOPE,
   OAUTH_FLOW_COOKIE_NAME,
   findMissingOAuthScopes,
+  findMissingOAuthScopesForDiscovery,
   formatMissingScopeError,
   generateOAuthFlowToken,
   probeProtectedResourceMetadata,
@@ -1031,6 +1033,351 @@ describe("Google Maps & OAuth MCP connected-state and scope regressions", () => 
     expect(new URL(opened.value.authorizeUrl).searchParams.get("scope")).toBe(
       "tools:read tools:write",
     );
+  });
+
+  it("allows sign-in when PRM advertises extra optional scopes or token response returns empty scope, while still rejecting genuinely missing required challenge scopes", async () => {
+    const { storage, sql } = createSqliteStorage();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const { account } = createTestAccount(storage);
+
+    const serverUrl = "https://tiered.example/mcp";
+    const prmUrl = "https://tiered.example/.well-known/oauth-protected-resource/mcp";
+    const asUrl = "https://auth.tiered.example/.well-known/oauth-authorization-server";
+    const tokenUrl = "https://auth.tiered.example/token";
+    const regUrl = "https://auth.tiered.example/register";
+
+    let tokenResponseScope: string | undefined = "tools:read";
+    let challengeHeader = `Bearer resource_metadata="${prmUrl}"`;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === serverUrl) {
+        const auth = new Headers(init?.headers).get("Authorization");
+        if (!auth) {
+          return new Response("Unauthorized", {
+            status: 401,
+            headers: { "WWW-Authenticate": challengeHeader },
+          });
+        }
+        const rpc = parseRpcRequestBody(init);
+        if (rpc.method === "initialize") {
+          return jsonRpcOk(rpc.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+        }
+        if (rpc.method === "tools/list") {
+          return jsonRpcOk(rpc.id, {
+            tools: [{ name: "list_items", description: "List", inputSchema: { type: "object" } }],
+          });
+        }
+        return new Response(null, { status: 202 });
+      }
+      if (url === prmUrl) {
+        return Response.json({
+          resource: serverUrl,
+          authorization_servers: ["https://auth.tiered.example"],
+          scopes_supported: ["tools:read", "tools:write", "admin:all", "offline_access"],
+        });
+      }
+      if (url === asUrl) {
+        return Response.json({
+          issuer: "https://auth.tiered.example",
+          authorization_endpoint: "https://auth.tiered.example/authorize",
+          token_endpoint: tokenUrl,
+          registration_endpoint: regUrl,
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      if (url === regUrl) {
+        return Response.json({ client_id: "tiered-cid" }, { status: 201 });
+      }
+      if (url === tokenUrl) {
+        return Response.json({
+          access_token: "tiered-access-tok",
+          refresh_token: "tiered-refresh-tok",
+          expires_in: 3600,
+          ...(tokenResponseScope !== undefined ? { scope: tokenResponseScope } : {}),
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    // 1. PRM advertises optional/tiered scopes + offline_access, AS grants only "tools:read" -> succeeds
+    const staged1 = await account.upsertServer(
+      "alice",
+      { name: "tiered-optional", url: serverUrl, sync: true },
+      SELF_ORIGIN,
+    );
+    if (!staged1.ok || !("signInUrl" in staged1.value)) throw new Error("Expected pending_auth");
+    const token1 = requireDefined(
+      new URL(requireDefined(staged1.value.signInUrl, "signInUrl")).searchParams.get("flow"),
+      "flowToken",
+    );
+    const opened1 = await account.openOAuthFlow("alice", token1, SELF_ORIGIN);
+    if (!opened1.ok) throw new Error(opened1.error);
+    const done1 = await account.completeOAuthFlow("alice", {
+      flowHash: await sha256Hex(token1),
+      cookieNonceHash: await sha256Hex(opened1.value.cookieNonce),
+      code: "code-tiered-1",
+      selfOrigin: SELF_ORIGIN,
+    });
+    expect(done1.ok).toBe(true);
+    expect(readServerRow(sql, "tiered-optional")?.status).toBe("ready");
+
+    // 2. Token response returns empty scope "" -> succeeds (never false 400 oauth_missing_scope)
+    tokenResponseScope = "";
+    const staged2 = await account.upsertServer(
+      "alice",
+      { name: "tiered-empty-scope", url: serverUrl, sync: true },
+      SELF_ORIGIN,
+    );
+    if (!staged2.ok || !("signInUrl" in staged2.value)) throw new Error("Expected pending_auth");
+    const token2 = requireDefined(
+      new URL(requireDefined(staged2.value.signInUrl, "signInUrl")).searchParams.get("flow"),
+      "flowToken",
+    );
+    const opened2 = await account.openOAuthFlow("alice", token2, SELF_ORIGIN);
+    if (!opened2.ok) throw new Error(opened2.error);
+    const done2 = await account.completeOAuthFlow("alice", {
+      flowHash: await sha256Hex(token2),
+      cookieNonceHash: await sha256Hex(opened2.value.cookieNonce),
+      code: "code-tiered-2",
+      selfOrigin: SELF_ORIGIN,
+    });
+    expect(done2.ok).toBe(true);
+    expect(readServerRow(sql, "tiered-empty-scope")?.status).toBe("ready");
+
+    // 3. Explicit WWW-Authenticate challenge demands scope="tools:write" but AS only grants "tools:read" -> 400 oauth_missing_scope
+    challengeHeader = `Bearer resource_metadata="${prmUrl}", scope="tools:write"`;
+    tokenResponseScope = "tools:read";
+    const staged3 = await account.upsertServer(
+      "alice",
+      { name: "tiered-missing-challenge", url: serverUrl, sync: true },
+      SELF_ORIGIN,
+    );
+    if (!staged3.ok || !("signInUrl" in staged3.value)) throw new Error("Expected pending_auth");
+    const token3 = requireDefined(
+      new URL(requireDefined(staged3.value.signInUrl, "signInUrl")).searchParams.get("flow"),
+      "flowToken",
+    );
+    const opened3 = await account.openOAuthFlow("alice", token3, SELF_ORIGIN);
+    if (!opened3.ok) throw new Error(opened3.error);
+    const done3 = await account.completeOAuthFlow("alice", {
+      flowHash: await sha256Hex(token3),
+      cookieNonceHash: await sha256Hex(opened3.value.cookieNonce),
+      code: "code-tiered-3",
+      selfOrigin: SELF_ORIGIN,
+    });
+    expect(done3.ok).toBe(false);
+    if (done3.ok) throw new Error("Expected 400 oauth_missing_scope");
+    expect(done3.status).toBe(400);
+    expect(done3.errorCode).toBe("oauth_missing_scope");
+    expect(done3.error).toContain("tools:write");
+
+    expect(
+      findMissingOAuthScopesForDiscovery(
+        { scopes: ["tools:read", "offline_access"], requiredScopes: ["tools:read", "offline_access"] },
+        ["tools:read"],
+      ),
+    ).toEqual([]);
+    expect(findMissingOAuthScopes(["tools:read"], [])).toEqual([]);
+  });
+
+  it("preserves needs_sign_in in completeOAuthFlow catch(syncErr) when discovery downgraded before Artifacts push threw", async () => {
+    const { storage, sql } = createSqliteStorage();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const { account, env } = createTestAccount(storage);
+
+    await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: SELF_ORIGIN,
+      action: {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "Google",
+          clientId: "google-cid",
+          clientSecret: "google-sec",
+        },
+      },
+    });
+
+    let rejectToolsListWith401 = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === MAPS_URL) {
+        const rpc = parseRpcRequestBody(init);
+        if (rpc.method === "initialize") {
+          return jsonRpcOk(rpc.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+        }
+        if (rpc.method === "tools/list") {
+          if (rejectToolsListWith401) {
+            return new Response("Unauthorized", { status: 401 });
+          }
+          return jsonRpcOk(rpc.id, { tools: [] });
+        }
+        return new Response(null, { status: 202 });
+      }
+      if (url === MAPS_PRM_URL) return googleMapsPrmResponse();
+      if (url === GOOGLE_OIDC_URL) return googleOidcResponse();
+      if (url === GOOGLE_TOKEN_URL) {
+        return Response.json({
+          access_token: "revoked-immediately-token",
+          refresh_token: "revoked-refresh-token",
+          expires_in: 3600,
+          scope: GOOGLE_MAPS_TOOLS_SCOPE,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const staged = await account.upsertServer(
+      "alice",
+      { name: "google-maps", url: MAPS_URL, sync: true, returnTo: "/mcp_servers" },
+      SELF_ORIGIN,
+    );
+    if (!staged.ok || !("signInUrl" in staged.value)) throw new Error("Expected pending_auth");
+    const flowToken = requireDefined(
+      new URL(requireDefined(staged.value.signInUrl, "signInUrl")).searchParams.get("flow"),
+      "flowToken",
+    );
+    const opened = await account.openOAuthFlow("alice", flowToken, SELF_ORIGIN);
+    if (!opened.ok) throw new Error(opened.error);
+
+    // Discovery returns 401 (marking row needs_sign_in), then Artifacts push throws inside sync
+    rejectToolsListWith401 = true;
+    pushProjectionMock.mockRejectedValueOnce(new Error("Artifacts push failed"));
+
+    const completed = await account.completeOAuthFlow("alice", {
+      flowHash: await sha256Hex(flowToken),
+      cookieNonceHash: await sha256Hex(opened.value.cookieNonce),
+      code: "google-code-401-then-push-err",
+      selfOrigin: SELF_ORIGIN,
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) throw new Error(completed.error);
+    expect(completed.value.serverStatus).toBe("needs_sign_in");
+    expect(completed.value.syncError).toContain("HTTP 401");
+
+    const row = requireDefined(readServerRow(sql, "google-maps"), "google-maps row");
+    expect(row.status).toBe("needs_sign_in");
+  });
+
+  it("detects ACCESS_TOKEN_SCOPE_INSUFFICIENT past char 140 in verbose HTTP 403 JSON while keeping user-facing error truncated", async () => {
+    const verbosePadding = "x".repeat(220);
+    const verbose403Body = JSON.stringify({
+      error: {
+        code: 403,
+        message: `Permission denied for project resource ${verbosePadding}`,
+        status: "PERMISSION_DENIED",
+        details: [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+            domain: "googleapis.com",
+          },
+        ],
+      },
+    });
+
+    // 1. McpHttpClient sets insufficientScope=true from full body while keeping message truncated
+    const client = new McpHttpClient(MAPS_URL, {}, async (_input, init) => {
+      const rpc = parseRpcRequestBody(init);
+      if (rpc.method === "initialize") {
+        return jsonRpcOk(rpc.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+      }
+      if (rpc.method === "tools/call") {
+        return new Response(verbose403Body, {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 202 });
+    });
+
+    let caught: unknown;
+    try {
+      await client.callTool("search_places", { text_query: "coffee" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(McpRpcError);
+    if (caught instanceof McpRpcError) {
+      expect(caught.httpStatus).toBe(403);
+      expect(caught.insufficientScope).toBe(true);
+      expect(caught.message).not.toContain("ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+      expect(caught.message.length).toBeLessThan(240);
+    }
+
+    // 2. End-to-end invokeTool downgrades to needs_sign_in even when marker is past char 140
+    const { storage, sql } = createSqliteStorage();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const { account } = createTestAccount(storage);
+
+    const clientEnc = await encryptJsonEnvelope({
+      payload: { clientId: "google-cid", clientSecret: "google-sec" },
+      purpose: "oauth-client",
+      accountId: "alice",
+      serverName: "google-maps",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    const grantEnc = await encryptJsonEnvelope({
+      payload: {
+        accessToken: "verbose-403-token",
+        refreshToken: "verbose-403-refresh",
+        expiresAtMs: Date.now() + 3_600_000,
+      },
+      purpose: "oauth-grant",
+      accountId: "alice",
+      serverName: "google-maps",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(
+      `INSERT INTO servers (
+         name, url, kind, has_headers, updated_at, status,
+         oauth_discovery_json, oauth_client_enc, oauth_grant_enc, oauth_generation
+       ) VALUES ('google-maps', ?, 'mcp', 0, '2026-12-24T14:28:36.559Z', 'ready', ?, ?, ?, 1)`,
+      MAPS_URL,
+      JSON.stringify({
+        resource: MAPS_URL,
+        issuer: "https://accounts.google.com",
+        authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint: GOOGLE_TOKEN_URL,
+        registrationEndpoint: null,
+        scopes: [GOOGLE_MAPS_TOOLS_SCOPE],
+      }),
+      clientEnc,
+      grantEnc,
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === MAPS_URL) {
+        const rpc = parseRpcRequestBody(init);
+        if (rpc.method === "initialize") {
+          return jsonRpcOk(rpc.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+        }
+        if (rpc.method === "tools/call") {
+          return new Response(verbose403Body, {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(null, { status: 202 });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const rpcRes = await account.invokeTool(
+      "alice",
+      { server: "google-maps", tool: "search_places", arguments: { text_query: "coffee" } },
+      SELF_ORIGIN,
+    );
+    expect(rpcRes.ok).toBe(false);
+    if (rpcRes.ok) throw new Error("Expected 401 needs_sign_in");
+    expect(rpcRes.status).toBe(401);
+    expect(rpcRes.errorCode).toBe("needs_sign_in");
+    expect(rpcRes.error).toContain(GOOGLE_MAPS_TOOLS_SCOPE);
+    expect(readServerRow(sql, "google-maps")?.status).toBe("needs_sign_in");
   });
 
   it("flags curated OAuth MCP servers saved without OAuth or headers as needing sign-in in the web UI helper", () => {
