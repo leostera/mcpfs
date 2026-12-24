@@ -11,7 +11,7 @@ import {
   parseWorkspaceName,
   type RepoFileAction,
 } from "../../types.js";
-import type { McpSelfAuthContext, McpDoResult } from "../mcp-self.js";
+import type { McpSelfAuthContext, McpDoResult } from "./self-types.js";
 import { McpRpcError } from "../../mcp-client.js";
 
 const string = { type: "string" };
