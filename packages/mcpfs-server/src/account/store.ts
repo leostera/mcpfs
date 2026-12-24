@@ -365,6 +365,20 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     );
     CREATE INDEX IF NOT EXISTS idx_provider_oauth_flows_expires
       ON provider_oauth_flows (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS oauth_apps (
+      id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      name TEXT NOT NULL,
+      client_id TEXT NOT NULL,
+      client_secret_enc TEXT,
+      authorization_endpoint TEXT,
+      token_endpoint TEXT,
+      discovery_url TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_oauth_apps_provider
+      ON oauth_apps (provider);
     CREATE INDEX IF NOT EXISTS idx_agents_created ON agents(created_at);
     CREATE TABLE IF NOT EXISTS sync_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),

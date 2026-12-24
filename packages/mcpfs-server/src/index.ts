@@ -60,6 +60,7 @@ import { createAuthRoutes } from "./routes/auth.js";
 import { createEventsRoutes } from "./routes/events.js";
 import { createIncomingWebhookRoutes } from "./routes/incoming-webhooks.js";
 import { createFilesRoutes } from "./routes/files.js";
+import { createOAuthAppsRoutes } from "./routes/oauth-apps.js";
 import { createProvidersRoutes } from "./routes/providers.js";
 import {
   buildLoginRedirectUrl,
@@ -203,6 +204,8 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/api/events/sources": ["GET", "POST"],
   "/api/agents": ["GET", "POST"],
   "/api/providers": ["GET"],
+  "/api/oauth-apps": ["GET", "POST"],
+  "/api/oauth-apps/providers": ["GET"],
   "/api/providers/openai/pair/start": ["POST"],
   "/api/providers/openai/pair/poll": ["POST"],
   "/api/providers/claude/pair/start": ["POST"],
@@ -242,6 +245,7 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/agents\/[^/]+\/run$/, ["POST"]],
   [/^\/api\/agents\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/providers\/[^/]+$/, ["PUT", "DELETE"]],
+  [/^\/api\/oauth-apps\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],
   [/^\/api\/servers\/[^/]+\/sign-in$/, ["POST"]],
@@ -344,7 +348,6 @@ async function serveSpaIndex(
 
 const PUBLIC_API_CACHEABLE_PATHS = new Set([
   "/api/catalog",
-  "/api/connectors/templates",
   "/oauth/client.json",
 ]);
 
@@ -680,6 +683,7 @@ function buildHonoApp(
   app.route("/", createFilesRoutes());
   app.route("/", createAgentsRoutes());
   app.route("/", createProvidersRoutes());
+  app.route("/", createOAuthAppsRoutes());
 
   app.notFound((c) => {
     const url = c.get("reqUrl") ?? new URL(c.req.raw.url);

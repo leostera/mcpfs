@@ -100,6 +100,14 @@ import {
   type StoredConnectorConfig,
 } from "./connectors/types.js";
 import {
+  ensureOAuthAppsSchema,
+  executeAccountOAuthAppsAction,
+  resolveAccountOAuthAppForConnector,
+  resolveAccountOAuthAppForDiscovery,
+  type OAuthAppAction,
+  type OAuthAppActionResult,
+} from "./account/oauth-apps.js";
+import {
   armPendingOAuthPruneAlarm,
   backfillMissingToolCatalog,
   createOAuthFlowLinkRow,
@@ -716,6 +724,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     ctx.blockConcurrencyWhile(async () => {
       ensureAccountSchema(this.ctx.storage.sql);
       ensureAccountOwnerSchema(this.ctx.storage.sql);
+      ensureOAuthAppsSchema(this.ctx.storage.sql);
       ensureEventSubscriptionsSchema(this.ctx.storage.sql);
       ensureSep3415EventsSchema(this.ctx.storage.sql);
       await reconcileAccountDurability(this.ctx.storage, this.runtime.alarms, this.runtime.ops);
@@ -1278,14 +1287,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       }
 
       if (requestedKind === "oauth_api" && connectorConfig) {
-        const tpl = findConnectorTemplate(connectorConfig.templateId);
         const userClient = input.connector?.clientId
           ? {
               clientId: input.connector.clientId,
               clientSecret: input.connector.clientSecret ?? null,
             }
           : null;
-        const envClient = tpl?.oauth ? resolveEnvOAuthClient(this.env, tpl.oauth) : null;
         return stagePendingConnectorOAuthServer({
           storage: this.ctx.storage,
           env: this.env,
@@ -1293,7 +1300,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           userId,
           serverName: name,
           connectorConfig,
-          client: userClient ?? envClient,
+          client: userClient,
+          ...(input.oauthAppId ? { oauthAppId: input.oauthAppId } : {}),
           headersEnc,
           hasHeaders,
           selfOrigin,
@@ -1330,11 +1338,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                 armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
                 userId, serverName: name, url: effectiveUrl, headersEnc, hasHeaders,
                 selfOrigin, wwwAuthenticate: err.wwwAuthenticate, returnTo: input.returnTo ?? null,
+                ...(input.oauthAppId ? { oauthAppId: input.oauthAppId } : {}),
               });
             }
             const prep = await prepareOAuthForServerRow(
               this.ctx.storage, this.env, (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
               userId, name, selfOrigin, err.wwwAuthenticate, undefined, input.returnTo ?? null,
+              input.oauthAppId ?? null,
             );
             return { status: prep.signInUrl ? "pending_auth" : "needs_client", server: name, signInUrl: prep.signInUrl, flowId: prep.flowId };
           }
@@ -1571,6 +1581,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     rawName: string,
     selfOrigin: string,
     returnTo?: string | null,
+    oauthAppId?: string | null,
   ): Promise<DoResult<{ status: ServerConnectionStatus; signInUrl: string | null; flowId: string }>> {
     return captureDoResult(async () => {
       const name = parseValidName(rawName, "server name");
@@ -1588,6 +1599,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         null,
         undefined,
         returnTo ?? null,
+        oauthAppId ?? null,
       );
     });
   }
@@ -2127,6 +2139,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     }));
   }
 
+  async oauthApps(userId: string, action: OAuthAppAction, selfOrigin: string): Promise<DoResult<OAuthAppActionResult>> {
+    return captureDoResult(() => executeAccountOAuthAppsAction({
+      storage: this.ctx.storage, env: this.env, userId, action, selfOrigin,
+    }));
+  }
+
   async invokeTool(
     userId: string,
     input: RpcCallInput,
@@ -2329,6 +2347,21 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     let client = row.oauth_client_enc
       ? await decryptStoredOAuthClient(userId, row.name, row.oauth_client_enc, masterKey)
       : null;
+    if (!client && isConnector && connectorConfig) {
+      client = await resolveAccountOAuthAppForConnector({
+        sql: this.ctx.storage.sql,
+        userId,
+        connectorConfig,
+        masterKey,
+      });
+    } else if (!client && !isConnector && discovery) {
+      client = await resolveAccountOAuthAppForDiscovery({
+        sql: this.ctx.storage.sql,
+        userId,
+        discovery,
+        masterKey,
+      });
+    }
     if (!client && tpl?.oauth) {
       client = resolveEnvOAuthClient(this.env, tpl.oauth);
     }

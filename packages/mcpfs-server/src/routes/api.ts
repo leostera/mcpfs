@@ -526,12 +526,32 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
 
   app.get("/api/connectors/templates", async (c) => {
     const url = c.get("reqUrl");
-    const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    await authenticateContextDeviceOrControlPlane(c);
+    const auth = await authenticateContextDeviceOrControlPlane(c);
     const runtimeOptions = c.get("runtimeOptions");
+    const accountOAuthProviders = new Set<string>();
+    if (auth.stub.oauthApps && !isSessionScoped(auth)) {
+      try {
+        const res = await auth.stub.oauthApps(auth.userId, { op: "list" }, url.origin);
+        if (res.ok && "apps" in res.value) {
+          const counts = new Map<string, number>();
+          for (const app of res.value.apps) {
+            if (app.provider !== "custom") {
+              counts.set(app.provider, (counts.get(app.provider) ?? 0) + 1);
+            }
+          }
+          for (const [provider, count] of counts.entries()) {
+            if (count === 1) accountOAuthProviders.add(provider);
+          }
+        }
+      } catch {
+        // Best-effort enrichment.
+      }
+    }
     return Response.json({
-      templates: serializeConnectorTemplatesForClient(runtimeOptions?.connectorEnv),
+      templates: serializeConnectorTemplatesForClient(
+        runtimeOptions?.connectorEnv,
+        accountOAuthProviders,
+      ),
       callbackUrl: buildConnectorOAuthCallbackUrl(url.origin),
     });
   });
@@ -615,9 +635,19 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     assertUnscopedDeviceSession(auth);
     const rawBody = await readOptionalJsonBody(c.req.raw);
     const returnTo = isRecord(rawBody) ? normalizeAppReturnTo(rawBody.returnTo) : null;
+    const oauthAppId =
+      isRecord(rawBody) && typeof rawBody.oauthAppId === "string" && rawBody.oauthAppId.trim()
+        ? rawBody.oauthAppId.trim()
+        : null;
     return Response.json(
       unwrapDoResult(
-        await auth.stub.prepareServerSignIn(auth.userId, serverName, url.origin, returnTo),
+        await auth.stub.prepareServerSignIn(
+          auth.userId,
+          serverName,
+          url.origin,
+          returnTo,
+          oauthAppId,
+        ),
       ),
     );
   });

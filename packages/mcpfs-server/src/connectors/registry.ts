@@ -21,9 +21,25 @@ import {
   type StoredConnectorConfig,
 } from "./types.js";
 
-export function serializeConnectorTemplatesForClient(env?: unknown): PublicConnectorTemplate[] {
+const ENV_CLIENT_ID_KEY_TO_PROVIDER: Readonly<Record<string, string>> = {
+  OAUTH_GOOGLE_CLIENT_ID: "google",
+  OAUTH_GITHUB_CLIENT_ID: "github",
+  OAUTH_GITLAB_CLIENT_ID: "gitlab",
+  OAUTH_SLACK_CLIENT_ID: "slack",
+  OAUTH_DISCORD_CLIENT_ID: "discord",
+  OAUTH_SPOTIFY_CLIENT_ID: "spotify",
+  OAUTH_STRAVA_CLIENT_ID: "strava",
+};
+
+export function serializeConnectorTemplatesForClient(
+  env?: unknown,
+  accountOAuthProviders?: ReadonlySet<string>,
+): PublicConnectorTemplate[] {
   return CONNECTOR_TEMPLATES.map((tpl) => {
     const toolNames = [...tpl.tools.map((t) => t.name), "request"];
+    const providerKey = tpl.oauth ? ENV_CLIENT_ID_KEY_TO_PROVIDER[tpl.oauth.envClientIdKey] : undefined;
+    const hasAccountApp = Boolean(providerKey && accountOAuthProviders?.has(providerKey));
+    const hasEnvClient = tpl.oauth ? resolveEnvOAuthClient(env, tpl.oauth) !== null : false;
     return {
       id: tpl.id,
       name: tpl.name,
@@ -46,7 +62,7 @@ export function serializeConnectorTemplatesForClient(env?: unknown): PublicConne
               tokenUrl: tpl.oauth.tokenUrl,
               consoleUrl: tpl.oauth.consoleUrl,
               scopes: tpl.oauth.scopes,
-              hasBuiltInClient: resolveEnvOAuthClient(env, tpl.oauth) !== null,
+              hasBuiltInClient: hasEnvClient || hasAccountApp,
             },
           }
         : {}),

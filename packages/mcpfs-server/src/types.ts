@@ -87,6 +87,7 @@ export interface ServerUpsertInput {
   readonly localConfig?: unknown;
   readonly localTools?: unknown;
   readonly headers?: Record<string, string>;
+  readonly oauthAppId?: string;
   readonly sync: boolean;
   readonly returnTo?: string;
 }
@@ -502,6 +503,7 @@ export const ServerUpsertBodySchema = z.object({
   defaultHeaders: z.record(z.string(), z.string()).optional(),
   customTools: z.array(ConnectorCustomToolInputSchema).max(32).optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  oauthAppId: z.string().max(128).optional(),
   sync: z.boolean().optional(),
   returnTo: z.string().optional(),
 });
@@ -646,15 +648,27 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
   }
 
   const headers = validateHeaderMap(checked.data.headers);
+  const oauthAppId = parseOptionalOAuthAppId(checked.data.oauthAppId);
 
   return {
     name,
     kind: "mcp",
     url: parsedUrl.toString(),
     ...(headers ? { headers } : {}),
+    ...(oauthAppId ? { oauthAppId } : {}),
     sync,
     ...(returnTo ? { returnTo } : {}),
   };
+}
+
+function parseOptionalOAuthAppId(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new HttpError(400, "Field 'oauthAppId' contains invalid control characters");
+  }
+  return trimmed;
 }
 
 function validateHeaderMap(
@@ -709,6 +723,7 @@ function parseConnectorServerUpsertInput(
 
   const defaultHeaders = validateHeaderMap(data.defaultHeaders);
   const headers = validateHeaderMap(data.headers);
+  const oauthAppId = parseOptionalOAuthAppId(data.oauthAppId);
 
   const connector: ConnectorUpsertPayload = {
     kind,
@@ -737,6 +752,7 @@ function parseConnectorServerUpsertInput(
     url: apiOrigin,
     connector,
     ...(headers ? { headers } : {}),
+    ...(oauthAppId ? { oauthAppId } : {}),
     sync,
     ...(returnTo ? { returnTo } : {}),
   };

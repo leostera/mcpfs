@@ -81,6 +81,7 @@ export type AccountStub = Pick<
 > & {
   readonly fetch?: Account["fetch"];
   readonly ownership?: Account["ownership"];
+  readonly oauthApps?: Account["oauthApps"];
   readonly invokeResource?: Account["invokeResource"];
   readonly invokeUpload?: Account["invokeUpload"];
 };

@@ -70,6 +70,19 @@ export interface ExportedProvider {
   readonly updatedAt: string;
 }
 
+export interface ExportedOAuthApp {
+  readonly id: string;
+  readonly provider: string;
+  readonly name: string;
+  readonly clientId: string;
+  readonly hasClientSecret: boolean;
+  readonly authorizationEndpoint: string | null;
+  readonly tokenEndpoint: string | null;
+  readonly discoveryUrl: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface ExportedAgent {
   readonly id: string;
   readonly name: string;
@@ -91,6 +104,7 @@ export interface AccountDataExport {
   readonly account: ExportedAccountProfile;
   readonly servers: readonly ExportedServer[];
   readonly providers: readonly ExportedProvider[];
+  readonly oauthApps: readonly ExportedOAuthApp[];
   readonly sessions: readonly ExportedSession[];
   readonly workspaces: readonly ExportedWorkspace[];
   readonly agents: readonly ExportedAgent[];
@@ -143,6 +157,20 @@ interface ProviderExportRow {
   label: string;
   connected_at: number;
   updated_at: number;
+}
+
+interface OAuthAppExportRow {
+  [key: string]: SqlStorageValue;
+  id: string;
+  provider: string;
+  name: string;
+  client_id: string;
+  has_client_secret: number;
+  authorization_endpoint: string | null;
+  token_endpoint: string | null;
+  discovery_url: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 interface AgentExportRow {
@@ -206,6 +234,21 @@ export function exportAccountDataFromSql(
     )
     .toArray();
 
+  let oauthAppRows: OAuthAppExportRow[] = [];
+  try {
+    oauthAppRows = sql
+      .exec<OAuthAppExportRow>(
+        `SELECT id, provider, name, client_id,
+                CASE WHEN client_secret_enc IS NOT NULL AND client_secret_enc != '' THEN 1 ELSE 0 END AS has_client_secret,
+                authorization_endpoint, token_endpoint, discovery_url, created_at, updated_at
+         FROM oauth_apps
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .toArray();
+  } catch {
+    oauthAppRows = [];
+  }
+
   const agentRows = sql
     .exec<AgentExportRow>(
       `SELECT id, name, provider, model, system_prompt, workspace,
@@ -240,6 +283,18 @@ export function exportAccountDataFromSql(
       label: row.label,
       connectedAt: new Date(row.connected_at).toISOString(),
       updatedAt: new Date(row.updated_at).toISOString(),
+    })),
+    oauthApps: oauthAppRows.map((row) => ({
+      id: row.id,
+      provider: row.provider,
+      name: row.name,
+      clientId: row.client_id,
+      hasClientSecret: row.has_client_secret === 1,
+      authorizationEndpoint: row.authorization_endpoint,
+      tokenEndpoint: row.token_endpoint,
+      discoveryUrl: row.discovery_url,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     })),
     sessions: sessionRows.map((row) => ({
       deviceId: row.device_id,
