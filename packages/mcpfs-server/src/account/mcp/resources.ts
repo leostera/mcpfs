@@ -5,6 +5,7 @@
  */
 
 import {
+  filterVisibleSkills,
   isSkillPathAllowed,
   isWorkspaceAllowed,
 } from "../../auth.js";
@@ -874,24 +875,6 @@ export async function handleSkillsGet(
     ttlMs: MCP_SKILLS_TTL_MS,
     cacheScope: "private",
   };
-}
-
-function filterVisibleSkills(
-  skills: readonly SkillSummary[],
-  allowedSkills: readonly string[] | undefined,
-): SkillSummary[] {
-  if (allowedSkills === undefined) return [...skills];
-  // Frontmatter names are author-controlled labels, not authorization identities.
-  return skills
-    .filter(
-      (skill) =>
-        isSkillPathAllowed(allowedSkills, skill.entryPath) &&
-        isSkillPathAllowed(allowedSkills, `${skill.dir}/SKILL.md`),
-    )
-    .map((skill) => ({
-      ...skill,
-      files: skill.files.filter((file) => isSkillPathAllowed(allowedSkills, file.path)),
-    }));
 }
 
 function buildSpecSkillEntries(skills: readonly SkillSummary[]): McpSkillEntry[] {

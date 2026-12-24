@@ -1,13 +1,14 @@
 import { Hono } from "hono";
 import {
+  filterVisibleSkills,
   isSessionScoped,
-  isSkillAllowed,
   isSkillPathAllowed,
   isWorkspaceAllowed,
 } from "../auth.js";
 import { isValidCommitOid, normalizeCommitHint } from "../projection/artifacts-cache.js";
 import {
   HttpError,
+  normalizeRepoRelativePath,
   parseRepoFileWriteInput,
   parseSkillImportInput,
   parseWorkspaceBranchName,
@@ -76,8 +77,10 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
     if (auth.allowedSkills !== undefined && "skills" in data && "files" in data) {
       return Response.json({
         ...data,
-        skills: data.skills.filter((skill) => isSkillAllowed(auth.allowedSkills, skill.name)),
+        skills: filterVisibleSkills(data.skills, auth.allowedSkills),
         files: data.files.filter((file) => isSkillPathAllowed(auth.allowedSkills, file.path)),
+        // Commit messages are repository-wide author text, not path-scoped metadata.
+        commits: [],
       });
     }
     return Response.json(data);
@@ -86,7 +89,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
   app.get("/api/skills/history", async (c) => {
     const url = c.get("reqUrl");
     const auth = await authenticateContextDeviceOrWebCookie(c);
-    const relPath = requireQueryPath(url);
+    const relPath = normalizeRepoRelativePath(requireQueryPath(url));
     const commitHint = normalizeCommitHint(url.searchParams.get("commit"));
     if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {
       throw new HttpError(
@@ -115,7 +118,7 @@ export function createFilesRoutes(): Hono<McpfsAppEnv> {
   app.get("/api/skills/file", async (c) => {
     const url = c.get("reqUrl");
     const auth = await authenticateContextDeviceOrWebCookie(c);
-    const relPath = requireQueryPath(url);
+    const relPath = normalizeRepoRelativePath(requireQueryPath(url));
     const at = parseOptionalAtCommit(url);
     const commitHint = at ? undefined : normalizeCommitHint(url.searchParams.get("commit"));
     if (!isSkillPathAllowed(auth.allowedSkills, relPath)) {

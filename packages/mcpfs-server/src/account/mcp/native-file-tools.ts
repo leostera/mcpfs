@@ -1,4 +1,4 @@
-import { isSessionScoped, isSkillPathAllowed, isWorkspaceAllowed } from "../../auth.js";
+import { filterVisibleSkills, isSessionScoped, isSkillPathAllowed, isWorkspaceAllowed } from "../../auth.js";
 import { isValidCommitOid, normalizeCommitHint } from "../../projection/artifacts-cache.js";
 import {
   HttpError,
@@ -226,14 +226,10 @@ export async function executeNativeFileTool(
   }
   const result = unwrap(await auth.stub.repoFiles(auth.userId, action, url.origin));
   if (toolName === "mcpfs_skills_list" && "skills" in result && "files" in result) {
-    // Frontmatter names are author-controlled labels, not authorization identities.
-    const visiblePath = (path: string) => isSkillPathAllowed(auth.allowedSkills, path);
     return {
       ...result,
-      skills: result.skills
-        .filter((skill) => visiblePath(skill.entryPath) && visiblePath(`${skill.dir}/SKILL.md`))
-        .map((skill) => ({ ...skill, files: skill.files.filter((file) => visiblePath(file.path)) })),
-      files: result.files.filter((file) => visiblePath(file.path)),
+      skills: filterVisibleSkills(result.skills, auth.allowedSkills),
+      files: result.files.filter((file) => isSkillPathAllowed(auth.allowedSkills, file.path)),
       // Commit messages are repository-wide author text, not path-scoped metadata.
       ...(auth.allowedSkills !== undefined ? { commits: [] } : {}),
     };

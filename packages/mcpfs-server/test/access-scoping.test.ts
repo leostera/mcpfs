@@ -622,4 +622,198 @@ describe("dynamic /access scoping (servers, skills, workspaces)", () => {
     ).toBe(1);
     expect(sent).toHaveLength(1);
   });
+
+  it("enforces path-based allowedSkills scoping on REST /api/skills routes against crafted frontmatter names", async () => {
+    const scopedToken = generateDeviceToken("alice");
+    const triageEntry = { path: "triage/SKILL.md", size: 42, isBinary: false, sha256: "a".repeat(64) };
+    const nestedEntry = { path: "triage/sub-helper/SKILL.md", size: 51, isBinary: false, sha256: "b".repeat(64) };
+    const spoofedEntry = { path: "hidden/triage/SKILL.md", size: 60, isBinary: false, sha256: "c".repeat(64) };
+    const hiddenNestedFile = { path: "hidden/secret.txt", size: 12, isBinary: false, sha256: "d".repeat(64) };
+    const deployEntry = { path: "deploy/SKILL.md", size: 30, isBinary: false, sha256: "e".repeat(64) };
+
+    const repoFiles = vi.fn(
+      async (
+        _userId: string,
+        action: RepoFileAction,
+      ): Promise<{ readonly ok: true; readonly value: RepoFileActionResult }> => {
+        if (action.scope === "skills" && action.op === "list") {
+          return {
+            ok: true,
+            value: {
+              repo: "u-alice-skills",
+              commit: "1".repeat(40),
+              files: [triageEntry, nestedEntry, spoofedEntry, hiddenNestedFile, deployEntry],
+              commits: [
+                {
+                  oid: "1".repeat(40),
+                  shortOid: "1111111",
+                  message: "Update hidden/triage/SKILL.md",
+                  author: "alice",
+                  timestamp: Date.UTC(2026, 4, 10, 12, 0, 0),
+                },
+              ],
+              skills: [
+                {
+                  id: "triage",
+                  name: "triage",
+                  description: "Allowed top-level skill",
+                  entryPath: triageEntry.path,
+                  dir: "triage",
+                  tags: [],
+                  files: [triageEntry, hiddenNestedFile],
+                  frontmatter: { name: "triage", description: "Allowed top-level skill" },
+                },
+                {
+                  id: "triage/sub-helper",
+                  name: "sub-helper",
+                  description: "Allowed nested skill under triage/",
+                  entryPath: nestedEntry.path,
+                  dir: "triage/sub-helper",
+                  tags: [],
+                  files: [nestedEntry],
+                  frontmatter: { name: "sub-helper", description: "Allowed nested skill under triage/" },
+                },
+                {
+                  id: "hidden/triage",
+                  name: "triage",
+                  description: "Disallowed path claiming allowed frontmatter name",
+                  entryPath: spoofedEntry.path,
+                  dir: "hidden/triage",
+                  tags: [],
+                  files: [spoofedEntry],
+                  frontmatter: { name: "triage", description: "Disallowed path claiming allowed frontmatter name" },
+                },
+                {
+                  id: "deploy",
+                  name: "deploy",
+                  description: "Unrelated disallowed skill",
+                  entryPath: deployEntry.path,
+                  dir: "deploy",
+                  tags: [],
+                  files: [deployEntry],
+                  frontmatter: { name: "deploy", description: "Unrelated disallowed skill" },
+                },
+              ],
+            },
+          };
+        }
+        if (action.scope === "skills" && action.op === "read") {
+          return {
+            ok: true,
+            value: {
+              path: action.path,
+              size: 10,
+              isBinary: false,
+              content: "# Sub Helper\n",
+              sha256: "b".repeat(64),
+              commit: "1".repeat(40),
+            },
+          };
+        }
+        if (action.scope === "skills" && action.op === "history") {
+          return {
+            ok: true,
+            value: {
+              path: action.path,
+              commit: "1".repeat(40),
+              commits: [],
+            },
+          };
+        }
+        throw new Error(`Unexpected repoFiles action: ${JSON.stringify(action)}`);
+      },
+    );
+
+    const { stub: baseStub } = makeScopedHarness();
+    const stub: AccountStub = {
+      ...baseStub,
+      verifyDeviceToken: vi.fn(async (tok: string) =>
+        tok === scopedToken
+          ? {
+              deviceId: "dev-scoped",
+              deviceName: "Scoped Agent",
+              userId: "alice",
+              allowedSkills: ["triage"],
+            }
+          : null,
+      ),
+      repoFiles,
+    };
+
+    // 1. GET /api/skills authorizes by repository path, filters nested files, and suppresses repo-wide commits
+    const listRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(listRes.status).toBe(200);
+    const listBody = await readJson<{
+      skills: Array<{ entryPath: string; name: string; files: Array<{ path: string }> }>;
+      files: Array<{ path: string }>;
+      commits: unknown[];
+    }>(listRes);
+    expect(listBody.skills.map((s) => s.entryPath)).toEqual([
+      "triage/SKILL.md",
+      "triage/sub-helper/SKILL.md",
+    ]);
+    expect(listBody.skills[0]?.files.map((f) => f.path)).toEqual(["triage/SKILL.md"]);
+    expect(listBody.files.map((f) => f.path)).toEqual([
+      "triage/SKILL.md",
+      "triage/sub-helper/SKILL.md",
+    ]);
+    expect(listBody.commits).toEqual([]);
+    expect(JSON.stringify(listBody)).not.toContain("hidden/");
+    expect(JSON.stringify(listBody)).not.toContain("deploy/");
+
+    // 2. Scoped session cannot read file or history of disallowed spoofed path, nor traverse out of allowed dir
+    repoFiles.mockClear();
+    const deniedFile = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/file?path=hidden/triage/SKILL.md", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(deniedFile.status).toBe(403);
+
+    const deniedHistory = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/history?path=hidden/triage/SKILL.md", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(deniedHistory.status).toBe(403);
+
+    const traversalFile = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/file?path=triage/../hidden/triage/SKILL.md", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(traversalFile.status).toBe(400);
+    expect(repoFiles).not.toHaveBeenCalled();
+
+    // 3. Allowed nested skill path succeeds on both /api/skills/file and /api/skills/history
+    const allowedNestedFile = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/file?path=triage/sub-helper/SKILL.md", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(allowedNestedFile.status).toBe(200);
+
+    const allowedNestedHistory = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/api/skills/history?path=triage/sub-helper/SKILL.md", {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      }),
+      {},
+      () => stub,
+    );
+    expect(allowedNestedHistory.status).toBe(200);
+  });
 });

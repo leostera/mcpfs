@@ -6,6 +6,7 @@ import {
   parseWorkspaceName,
   type PublicSessionInfo,
   type SessionKind,
+  type SkillSummary,
   type UpdateSessionScopeInput,
 } from "./types.js";
 
@@ -444,6 +445,24 @@ export function isSkillPathAllowed(
   const skillName = extractSkillNameFromPath(relPath);
   if (!skillName) return false;
   return allowedSkills.includes(skillName);
+}
+
+export function filterVisibleSkills(
+  skills: readonly SkillSummary[],
+  allowedSkills: readonly string[] | undefined,
+): SkillSummary[] {
+  if (allowedSkills === undefined) return [...skills];
+  // Frontmatter names are author-controlled labels, not authorization identities.
+  return skills
+    .filter(
+      (skill) =>
+        isSkillPathAllowed(allowedSkills, skill.entryPath) &&
+        isSkillPathAllowed(allowedSkills, `${skill.dir}/SKILL.md`),
+    )
+    .map((skill) => ({
+      ...skill,
+      files: skill.files.filter((file) => isSkillPathAllowed(allowedSkills, file.path)),
+    }));
 }
 
 export function isWorkspaceAllowed(
