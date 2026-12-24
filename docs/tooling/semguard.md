@@ -31,22 +31,14 @@ Verified 2026-12-23 against first-party sources:
 
 ## Existing findings, not waived
 
-On the pre-upgrade source tree `c4fffe416907a501d69235117158c55d78ad3ca4`, SemGuard 0.11.0 with `check --no-server --no-cache --format json` reports **7 errors and 491 warnings**, exit **1**. The tooling candidate produces exactly the same normalized violations, including bindings and status; none are new. All **293 rules**, including **54 project rules**, load successfully. The 10 configured language packs, rule sources, deny/warn/off settings and existing file exclusions remain unchanged. No baseline or suppression is added.
+With pinned SemGuard **0.11.0**, `check --no-server` (and cold `--no-cache --format json`) reports **0 errors and 491 warnings**, exit **0**. All **293 rules**, including **54 project rules**, load and run across the 10 configured language packs. Rule sources, deny/warn/off settings, and existing file exclusions remain unchanged; no baseline or suppression is added.
 
-All seven errors are `structure/no-module-cycles`, in one existing dependency component:
+The previous **7** `structure/no-module-cycles` errors in `packages/mcpfs-server/src/account/` were resolved at `4384e43` (`4384e43bbf0b3da4eb2fd103c8d39942d6ab57bc`) by extracting shared types into the type-only leaf module `packages/mcpfs-server/src/account/mcp/self-types.ts`.
 
-| File under `packages/mcpfs-server/src/` | Line |
-| --- | ---: |
-| `account/discover.ts` | 5 |
-| `account/event-subscriptions.ts` | 11 |
-| `account/mcp-self.ts` | 2 |
-| `account/mcp/native-file-tools.ts` | 14 |
-| `account/oauth-flow.ts` | 44 |
-| `account/sep3415-events.ts` | 20 |
-| `account/upstream-webhooks.ts` | 6 |
+The **491 warnings** remain visible and unwaived; warning cleanup is separate future work.
 
-These existing findings remain visible and failing; this tooling upgrade does not refactor application dependency cycles or claim the repository-wide gate is green. Warning cleanup is likewise separate work.
+## Offline acceptance and CI status
 
-## CI status
+`node scripts/offline-acceptance.mjs` (and `pnpm acceptance:offline`) runs the strict project-local `SemGuard check` scope (`node_modules/semguard/bin/semguard check --no-server`, passing only on exit **0**) as a regression guard so deny-level errors cannot silently return. A check failure must not be ignored or converted to success.
 
-The existing `.github/workflows/release.yml` has no SemGuard invocation. This upgrade leaves release/CD behavior unchanged and does not introduce a new always-red required gate. The pinned install and strict check above can be used in CI when the existing findings have been addressed; a check failure must not be ignored or converted to success. The bounded offline acceptance bundle still excludes this separate quality gate.
+The existing `.github/workflows/release.yml` is release-only and has no SemGuard invocation; release/CD behavior remains unchanged.

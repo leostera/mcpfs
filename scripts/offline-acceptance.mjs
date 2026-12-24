@@ -12,6 +12,7 @@ export function acceptanceSteps(root, node = process.execPath) {
   const groceries = join(root, "integrations/groceries");
   const tsc = (cwd) => join(cwd, "node_modules/typescript/bin/tsc");
   const vitest = (cwd) => join(cwd, "node_modules/vitest/vitest.mjs");
+  const semguard = join(root, "node_modules/semguard/bin/semguard");
   return [
     { name: "Acceptance runner contracts", cwd: root, command: node, args: ["--test", "scripts/offline-acceptance.test.mjs", "scripts/offline-acceptance.qa.test.mjs"] },
     { name: "Root Worker typecheck", cwd: worker, command: node, args: [tsc(worker), "--noEmit"] },
@@ -20,6 +21,7 @@ export function acceptanceSteps(root, node = process.execPath) {
     { name: "Separate groceries typecheck", cwd: groceries, command: node, args: [tsc(groceries), "--noEmit"] },
     { name: "Separate groceries tests", cwd: groceries, command: node, args: [vitest(groceries), "run"] },
     { name: "Maps offline readiness", cwd: root, command: "bun", args: ["test", "docs/google-maps/readiness.test.ts"] },
+    { name: "SemGuard check", cwd: root, command: node, args: [semguard, "check", "--no-server"] },
   ];
 }
 
@@ -34,6 +36,9 @@ export function prerequisiteProblems(root, { exists = existsSync, nodeVersion = 
         problems.push(`Missing ${subtree}/node_modules/${file}; provision this dependency tree explicitly first.`);
       }
     }
+  }
+  if (!exists(join(root, "node_modules/semguard/bin/semguard"))) {
+    problems.push("Missing node_modules/semguard/bin/semguard; provision root workspace dependencies explicitly first.");
   }
   if (!exists(join(root, "packages/mcpfs-server/.cloudflare/types/index.d.ts"))) {
     problems.push("Missing generated Worker declarations; run pnpm types explicitly first.");
@@ -116,7 +121,7 @@ export function runAcceptance({ root = repositoryRoot, run = spawnSync, exists =
 
 export function main(args = process.argv.slice(2)) {
   if (args.length === 1 && args[0] === "--help") {
-    console.log("Usage: node scripts/offline-acceptance.mjs\nRun root, separate groceries and Maps offline checks with existing local dependencies.\nSee docs/tooling/offline-acceptance.md for prerequisites and scope.");
+    console.log("Usage: node scripts/offline-acceptance.mjs\nRun root, separate groceries, Maps, and SemGuard offline checks with existing local dependencies.\nSee docs/tooling/offline-acceptance.md for prerequisites and scope.");
     return 0;
   }
   if (args.length) {

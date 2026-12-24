@@ -65,6 +65,7 @@ function fixture(t, { omit } = {}) {
   save("integrations/groceries/node_modules/typescript/bin/tsc", commonJs(JSON.stringify("Separate groceries typecheck")));
   save("integrations/groceries/node_modules/vitest/vitest.mjs", esm("Separate groceries tests"));
   save("packages/mcpfs-server/.cloudflare/types/index.d.ts", "// synthetic declaration\n");
+  save("node_modules/semguard/bin/semguard", commonJs(JSON.stringify("SemGuard check")));
   save("docs/google-maps/readiness.test.ts", `${esm("Maps offline readiness")}\nimport { test } from "bun:test"; test("synthetic Maps scope", () => {});`);
 
   const git = (args) => {
@@ -118,7 +119,7 @@ for (const nodeVersion of ["22.18.0", "23.6.0", "24.0.0", "26.13.0"]) {
   });
 }
 
-test("real subprocess orchestration runs all seven exact scopes from paths containing spaces", (t) => {
+test("real subprocess orchestration runs all eight exact scopes from paths containing spaces", (t) => {
   const { root, execute } = fixture(t);
   const result = execute();
   assert.equal(result.code, 0, result.logs);
@@ -147,9 +148,10 @@ for (const omit of [
   "packages/mcpfs-server/node_modules/vitest/vitest.mjs",
   "integrations/groceries/node_modules/typescript/bin/tsc",
   "integrations/groceries/node_modules/vitest/vitest.mjs",
+  "node_modules/semguard/bin/semguard",
   "packages/mcpfs-server/.cloudflare/types/index.d.ts",
 ]) {
-  test(`actual missing prerequisite ${omit} blocks all seven scopes`, (t) => {
+  test(`actual missing prerequisite ${omit} blocks all eight scopes`, (t) => {
     const { execute } = fixture(t, { omit });
     const result = execute();
     assert.equal(result.code, 2, result.logs);
@@ -173,7 +175,7 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGKILL", 1]]
     const result = execute({ QA_SIGNAL: "Root tests", QA_SIGNAL_KIND: signal });
     assert.equal(result.code, code, result.logs);
     assert.deepEqual(result.executed, names.slice(0, 4));
-    assert.equal(result.logs.match(/NOT RUN \(interrupted\)/g)?.length, 3);
+    assert.equal(result.logs.match(/NOT RUN \(interrupted\)/g)?.length, 4);
     assert.doesNotMatch(result.logs, /PASS: all offline acceptance checks/);
   });
 }
