@@ -36,6 +36,7 @@ import {
   type UpsertServerResponse,
 } from "../api";
 import { createOAuthNavigationGuard } from "../oauth-navigation";
+import { effectiveServerStatus, formatServerStatusBadge } from "../server-status";
 import { AppLogo } from "./AppLogo";
 import { OAuthAppsHint } from "./OAuthAppsHint";
 
@@ -156,13 +157,6 @@ function ConnectorCallbackRow({ callbackUrl }: { readonly callbackUrl: string })
       </div>
     </div>
   );
-}
-
-function statusLabel(status: ServerInfo["status"]): { text: string; tone: string } {
-  if (status === "needs_sign_in") return { text: "Sign in needed", tone: "warn" };
-  if (status === "needs_client") return { text: "Needs OAuth client", tone: "warn" };
-  if (status === "error") return { text: "Error", tone: "err" };
-  return { text: "Connected", tone: "ok" };
 }
 
 function ConnectorTemplateConnectForm({
@@ -389,7 +383,13 @@ export function ServerDetailDrawer({
       }
       setAddingProfile(false);
       setBearerToken("");
-      await onRefresh(`Connected ${alias}`);
+      const nextToast =
+        typeof res.server === "object" &&
+        res.server !== null &&
+        effectiveServerStatus(res.server, app?.curated) !== "ready"
+          ? `Added ${alias} — sign in to finish connecting`
+          : `Connected ${alias}`;
+      await onRefresh(nextToast);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {
@@ -616,16 +616,19 @@ export function ServerDetailDrawer({
                 <div className="profiles-section">
                   <div className="section-head-row">
                     <h3 className="section-label">
-                      Connected ({app.connections.length})
+                      {app.connections.every((srv) => effectiveServerStatus(srv, app.curated) === "ready")
+                        ? `Connected (${app.connections.length})`
+                        : `Connections (${app.connections.length})`}
                     </h3>
                   </div>
 
                   <div className="profiles-list">
                     {app.connections.map((srv) => {
-                      const badge = statusLabel(srv.status);
+                      const status = effectiveServerStatus(srv, app.curated);
+                      const badge = formatServerStatusBadge(status);
                       const isConfirming = confirmDelete === srv.name;
                       const showClientForm =
-                        clientCredServer === srv.name || srv.status === "needs_client";
+                        clientCredServer === srv.name || status === "needs_client";
                       return (
                         <div key={srv.name} className="profile-card">
                           <div className="profile-head">
@@ -636,7 +639,7 @@ export function ServerDetailDrawer({
                               </span>
                             </div>
                             <div className="profile-actions">
-                              {srv.status === "needs_sign_in" ? (
+                              {status === "needs_sign_in" ? (
                                 <button
                                   type="button"
                                   className="btn-primary-sm"

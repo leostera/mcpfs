@@ -6,9 +6,11 @@ import {
 import {
   parseDecryptedOAuthClient,
   parseDecryptedOAuthGrant,
+  parseStoredDiscovery,
   type OAuthClient,
   type OAuthGrant,
 } from "../mcp-oauth.js";
+import { findCuratedAppByUrl } from "./catalog/apps-catalog.js";
 import { computeUserSlug, decryptJsonEnvelope } from "../secrets.js";
 import { formatPublicSessionRow } from "../auth.js";
 import { constantTimeEqualStrings } from "./mcp-oauth-as.js";
@@ -569,7 +571,7 @@ export function upsertServerRowAtomic(
            oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
            oauth_generation, oauth_expires_at_ms
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, NULL, NULL, NULL, ?, NULL)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL)
          ON CONFLICT(name) DO UPDATE SET
            url = excluded.url,
            kind = excluded.kind,
@@ -577,7 +579,7 @@ export function upsertServerRowAtomic(
            headers_enc = excluded.headers_enc,
            has_headers = excluded.has_headers,
            updated_at = excluded.updated_at,
-           status = 'ready',
+           status = excluded.status,
            last_error = NULL,
            oauth_discovery_json = NULL,
            oauth_client_enc = NULL,
@@ -591,6 +593,7 @@ export function upsertServerRowAtomic(
         params.headersEnc,
         params.hasHeaders ? 1 : 0,
         params.updatedAt,
+        params.nextStatus,
         nextGen,
       );
       sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.name);
@@ -2356,6 +2359,67 @@ export function parseServerStatus(raw: string): ServerConnectionStatus {
   return "ready";
 }
 
+/**
+ * Return true when a server requires an OAuth grant before it can be considered ready:
+ * - `oauth_api` connectors always require an OAuth grant.
+ * - Remote `mcp` servers with stored OAuth discovery metadata (RFC 9728/8414) require OAuth.
+ * - Remote `mcp` servers whose curated catalog entry declares `auth === "oauth"` require OAuth
+ *   unless explicitly configured with static custom headers.
+ */
+export function mcpServerRequiresOAuth(params: {
+  readonly kind?: string | null;
+  readonly url: string;
+  readonly hasHeaders: boolean;
+  readonly oauthDiscoveryJson?: string | null;
+}): boolean {
+  const kind = parseServerKind(params.kind);
+  if (kind === "oauth_api") {
+    return true;
+  }
+  if (kind !== "mcp") {
+    return false;
+  }
+  if (parseStoredDiscovery(params.oauthDiscoveryJson ?? null) !== null) {
+    return true;
+  }
+  if (!params.hasHeaders && findCuratedAppByUrl(params.url)?.auth === "oauth") {
+    return true;
+  }
+  return false;
+}
+
+export function serverRowLacksRequiredOAuthGrant(
+  row: Pick<ServerRow, "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc">,
+): boolean {
+  return (
+    !row.oauth_grant_enc &&
+    mcpServerRequiresOAuth({
+      kind: row.kind,
+      url: row.url,
+      hasHeaders: row.has_headers === 1,
+      oauthDiscoveryJson: row.oauth_discovery_json,
+    })
+  );
+}
+
+/**
+ * Derive the effective connection status for a persisted server row without
+ * mutating storage. Never reports `ready` for an OAuth-required server that
+ * has no stored OAuth grant.
+ */
+export function resolveEffectiveServerStatus(
+  row: Pick<
+    ServerRow,
+    "status" | "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc"
+  >,
+): ServerConnectionStatus {
+  const stored = parseServerStatus(row.status);
+  if (stored === "ready" && serverRowLacksRequiredOAuthGrant(row)) {
+    return "needs_sign_in";
+  }
+  return stored;
+}
+
 export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicServerInfo {
   const kind = parseServerKind(row.kind);
   const connectorCfg =
@@ -2373,7 +2437,7 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
     ...(localCfg ? { localConfig: localCfg } : {}),
     hasHeaders: row.has_headers === 1,
     updatedAt: row.updated_at,
-    status: parseServerStatus(row.status),
+    status: resolveEffectiveServerStatus(row),
     oauthGeneration: row.oauth_generation,
     hasOAuth: Boolean(row.oauth_grant_enc),
     ...(toolsCount !== undefined ? { toolsCount } : {}),

@@ -10,6 +10,7 @@ import { CheckIcon, CopyIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiRequest, type UpsertServerResponse } from "../api";
 import { createOAuthNavigationGuard } from "../oauth-navigation";
+import { effectiveServerStatus } from "../server-status";
 import { OAuthAppsHint } from "./OAuthAppsHint";
 
 type AddMode = "mcp" | "oauth_api" | "apikey_api";
@@ -271,7 +272,13 @@ export function AddCustomMcpDialog({
       }
       resetFields();
       onOpenChange(false);
-      await onAdded(`Connected ${cleanName}`);
+      const nextToast =
+        typeof res.server === "object" &&
+        res.server !== null &&
+        effectiveServerStatus(res.server) !== "ready"
+          ? `Added ${cleanName} — sign in to finish connecting`
+          : `Connected ${cleanName}`;
+      await onAdded(nextToast);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {

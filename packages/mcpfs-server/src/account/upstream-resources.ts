@@ -21,9 +21,9 @@ import {
 } from "./oauth-flow.js";
 import {
   markServerNeedsSignInRow,
-  parseServerStatus,
   readServerRow,
   readServerRows,
+  resolveEffectiveServerStatus,
   type ServerRow,
 } from "./store.js";
 
@@ -154,7 +154,7 @@ export async function executeUpstreamResourceRequest(
     throw new HttpError(404, `Unknown MCP server "${input.server}"`);
   }
 
-  const status = parseServerStatus(targetRow.status);
+  const status = resolveEffectiveServerStatus(targetRow);
   const serverKind = parseServerKind(targetRow.kind);
   if (serverKind === "local") {
     throw new HttpError(

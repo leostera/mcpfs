@@ -17,6 +17,7 @@ import {
 import { catalogPagesSwrCache, connectorTemplatesSwrCache } from "../cache-slots";
 import { AppLogo } from "../components/AppLogo";
 import type { AppCardModel } from "../components/ServerDetailDrawer";
+import { formatCardConnectionsBadge } from "../server-status";
 
 const ServerDetailDrawer = lazy(() =>
   import("../components/ServerDetailDrawer").then((m) => ({ default: m.ServerDetailDrawer })),
@@ -681,13 +682,9 @@ export function McpServersPage({
                   (sum, c) => sum + (typeof c.toolsCount === "number" ? c.toolsCount : 0),
                   0,
                 );
-                const needsAction = model.connections.some(
-                  (c) =>
-                    c.status === "needs_sign_in" ||
-                    c.status === "needs_client" ||
-                    c.status === "error",
-                );
                 const connCount = model.connections.length;
+                const cardStatus =
+                  connCount > 0 ? formatCardConnectionsBadge(model.connections, model.curated) : null;
                 const iconColor = model.curated?.color ?? model.connectorTemplate?.color;
                 const logoUrl = model.curated?.logoUrl ?? model.connectorTemplate?.logoUrl;
 
@@ -696,7 +693,7 @@ export function McpServersPage({
                     key={model.id}
                     type="button"
                     className="app-card"
-                    data-connected={connCount > 0 ? "true" : undefined}
+                    data-connected={cardStatus?.allReady ? "true" : undefined}
                     onClick={() => setSelectedId(model.id)}
                   >
                     <div className="app-card-head">
@@ -707,15 +704,9 @@ export function McpServersPage({
                         title={model.title}
                       />
 
-                      {connCount > 0 ? (
-                        <span
-                          className={`status-pill ${needsAction ? "status-warn" : "status-ok"}`}
-                        >
-                          {needsAction
-                            ? "Action needed"
-                            : connCount === 1
-                              ? "Connected"
-                              : `${connCount} profiles`}
+                      {cardStatus ? (
+                        <span className={`status-pill status-${cardStatus.badge.tone}`}>
+                          {cardStatus.badge.text}
                         </span>
                       ) : null}
                     </div>

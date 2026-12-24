@@ -161,6 +161,7 @@ import {
   insertOAuthAuthCodeRow,
   insertWebHandoffRow,
   markServerNeedsSignInRow,
+  mcpServerRequiresOAuth,
   normalizeAllowedServers,
   parseCatalogRowToTool,
   parseCompletedOAuthFlowError,
@@ -194,11 +195,14 @@ import {
   renewWebSessionIfExpiringSoon,
   replaceToolCatalogAtomic,
   requirePublicServerInfo,
+  resolveEffectiveServerStatus,
   revokeAllSessionsAndPauseAgentsAtomic,
   revokeSessionAndPauseAgentAtomic,
   searchToolCatalogFts,
+  serverRowLacksRequiredOAuthGrant,
   touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
+  updateServerSyncStatusRow,
   upsertServerRowAtomic,
   upsertServerToolCatalogAtomic,
   writeSyncStateRow,
@@ -318,6 +322,7 @@ import {
   type SessionRequestMeta,
   type SetOAuthClientResult,
   type SyncRecord,
+  type SyncServerFailure,
   type SyncServerOutcome,
   type SyncStreamEvent,
   type ToolCatalogQuery,
@@ -382,7 +387,7 @@ async function runUpstreamToolCall(params: {
     throw new HttpError(404, `Unknown MCP server "${input.server}"`);
   }
 
-  const status = parseServerStatus(targetRow.status);
+  const status = resolveEffectiveServerStatus(targetRow);
   const serverKind = parseServerKind(targetRow.kind);
   if (serverKind === "local") {
     throw new HttpError(
@@ -1411,6 +1416,54 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const urlChanged =
         existing !== null && (existing.url !== effectiveUrl || parseServerKind(existing.kind) !== requestedKind);
       const updatedAt = new Date().toISOString();
+      const existingDiscoveryJson = !urlChanged ? (existing?.oauth_discovery_json ?? null) : null;
+      const targetRequiresOAuth = mcpServerRequiresOAuth({
+        kind: requestedKind,
+        url: effectiveUrl,
+        hasHeaders,
+        oauthDiscoveryJson: existingDiscoveryJson,
+      });
+      const lacksRequiredOAuthGrant =
+        targetRequiresOAuth &&
+        (existing === null || urlChanged || existing.oauth_grant_enc === null);
+
+      const armPrunePendingOAuth = (atMs: number) => this.runtime.alarms.prunePendingOAuth(atMs);
+      const initiateMcpOAuth = async (wwwAuthenticate: string | null): Promise<ServerUpsertResult> => {
+        if (existing === null || urlChanged) {
+          return stagePendingOAuthServer({
+            storage: this.ctx.storage,
+            env: this.env,
+            armPruneAlarm: armPrunePendingOAuth,
+            userId,
+            serverName: name,
+            url: effectiveUrl,
+            headersEnc,
+            hasHeaders,
+            selfOrigin,
+            wwwAuthenticate,
+            returnTo: input.returnTo ?? null,
+            ...(input.oauthAppId ? { oauthAppId: input.oauthAppId } : {}),
+          });
+        }
+        const prep = await prepareOAuthForServerRow(
+          this.ctx.storage,
+          this.env,
+          armPrunePendingOAuth,
+          userId,
+          name,
+          selfOrigin,
+          wwwAuthenticate,
+          undefined,
+          input.returnTo ?? null,
+          input.oauthAppId ?? null,
+        );
+        return {
+          status: prep.signInUrl ? "pending_auth" : "needs_client",
+          server: name,
+          signInUrl: prep.signInUrl,
+          flowId: prep.flowId,
+        };
+      };
 
       // Probe the target MCP server BEFORE committing so an unauthorized OAuth or
       // Cloudflare Access server never pollutes GET /api/servers, and errors are
@@ -1430,28 +1483,23 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         } catch (err) {
           if (err instanceof McpCloudflareAccessError) throw err;
           if (err instanceof McpAuthRequiredError) {
-            if (existing === null || urlChanged) {
-              return stagePendingOAuthServer({
-                storage: this.ctx.storage, env: this.env,
-                armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-                userId, serverName: name, url: effectiveUrl, headersEnc, hasHeaders,
-                selfOrigin, wwwAuthenticate: err.wwwAuthenticate, returnTo: input.returnTo ?? null,
-                ...(input.oauthAppId ? { oauthAppId: input.oauthAppId } : {}),
-              });
-            }
-            const prep = await prepareOAuthForServerRow(
-              this.ctx.storage, this.env, (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-              userId, name, selfOrigin, err.wwwAuthenticate, undefined, input.returnTo ?? null,
-              input.oauthAppId ?? null,
-            );
-            return { status: prep.signInUrl ? "pending_auth" : "needs_client", server: name, signInUrl: prep.signInUrl, flowId: prep.flowId };
+            return initiateMcpOAuth(err.wwwAuthenticate);
           }
           throw redactError(err, probePatterns);
         }
+        // Some OAuth-required MCP servers (e.g. Google Maps) allow unauthenticated
+        // tools/list and only reject unauthenticated tools/call. Never mark them ready
+        // without an OAuth grant — initiate OAuth using the same contract as the 401 path.
+        if (lacksRequiredOAuthGrant) {
+          return initiateMcpOAuth(null);
+        }
       }
 
-      const nextStatus: ServerConnectionStatus =
-        existing !== null && !urlChanged && !input.sync && !hasHeaders
+      const nextStatus: ServerConnectionStatus = lacksRequiredOAuthGrant
+        ? existing !== null && !urlChanged && parseServerStatus(existing.status) === "needs_client"
+          ? "needs_client"
+          : "needs_sign_in"
+        : existing !== null && !urlChanged && !input.sync && !hasHeaders
           ? parseServerStatus(existing.status)
           : "ready";
 
@@ -2584,7 +2632,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           throw new HttpError(404, `Unknown MCP server "${query.server}"`);
         }
         let row = readSingleToolCatalogRow(this.ctx.storage.sql, query.server, query.tool);
-        if (!row && parseServerStatus(serverRow.status) === "ready") {
+        if (!row && resolveEffectiveServerStatus(serverRow) === "ready") {
           await backfillMissingToolCatalog({
             storage: this.ctx.storage,
             env: this.env,
@@ -2610,7 +2658,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       }
 
       const readyRows = readServerRows(this.ctx.storage.sql).filter((r) => {
-        if (parseServerStatus(r.status) !== "ready") return false;
+        if (resolveEffectiveServerStatus(r) !== "ready") return false;
         return allowedServers === undefined || allowedServers.includes(r.name);
       });
       const cataloged = queryCatalogedServerNames(this.ctx.storage.sql);
@@ -2730,10 +2778,29 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     const metaBefore = readAccountMetaRow(this.ctx.storage.sql);
     const version = metaBefore?.config_version ?? 0;
 
-    const syncableRows = readServerRows(this.ctx.storage.sql).filter((row) => {
+    const allRows = readServerRows(this.ctx.storage.sql);
+    const staleOAuthFailures: SyncServerFailure[] = [];
+    const syncableRows: ServerRow[] = [];
+    for (const row of allRows) {
       const status = parseServerStatus(row.status);
-      return status === "ready" || status === "error";
-    });
+      if (serverRowLacksRequiredOAuthGrant(row)) {
+        if (status === "ready") {
+          const reason = row.last_error ?? "Sign-in required (OAuth grant missing)";
+          updateServerSyncStatusRow(this.ctx.storage.sql, row.name, "needs_sign_in", reason);
+          staleOAuthFailures.push({
+            server: row.name,
+            url: row.url,
+            error: reason,
+            errorCode: "needs_sign_in",
+            status: "needs_sign_in",
+          });
+        }
+        continue;
+      }
+      if (status === "ready" || status === "error") {
+        syncableRows.push(row);
+      }
+    }
     const rowsByName = new Map(syncableRows.map((row) => [row.name, row]));
     const { servers: decryptedServersRaw, extraSecrets } = await decryptServerRowsWithOAuth({
       sql: this.ctx.storage.sql,
@@ -2853,6 +2920,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       .map((s) => outcomeByName.get(s.name))
       .filter((o): o is SyncServerOutcome => o !== undefined);
 
+    const allFailedServers = [...staleOAuthFailures, ...failedServers];
     const record: SyncRecord = {
       repo: pushResult.repo,
       remote: pushResult.remote,
@@ -2862,7 +2930,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       syncedAt: new Date().toISOString(),
       summary: projection.summary,
       servers: serverOutcomes,
-      ...(failedServers.length > 0 ? { failedServers } : {}),
+      ...(allFailedServers.length > 0 ? { failedServers: allFailedServers } : {}),
     };
 
     const existingSync = readSyncStateRow(this.ctx.storage.sql);

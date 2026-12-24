@@ -373,7 +373,7 @@ describe("McpHttpClient", () => {
       );
     };
     seedServer("openaideveloperdocs", "https://developers.openai.com/mcp", "ready", null);
-    seedServer("cf", "https://mcp.cloudflare.com/mcp", "error", "temporary 503");
+    seedServer("cf", "https://mcp.cloudflare.com/mcp", "error", "temporary 503", true);
     seedServer("gitbench", "https://gitbench.artifacts-dev.workers.dev/mcp", "ready", null);
     seedServer("linear", "https://mcp.linear.app/mcp", "ready", null, true);
 

@@ -16,9 +16,9 @@ import {
 } from "./oauth-flow.js";
 import {
   markServerNeedsSignInRow,
-  parseServerStatus,
   readServerRow,
   readServerRows,
+  resolveEffectiveServerStatus,
   type ServerRow,
 } from "./store.js";
 
@@ -257,7 +257,7 @@ export async function executeUpstreamUploadRequest(
 
   const uploadUrl = validateSameOriginUploadUrl(input.uploadUrl, targetRow.url);
 
-  const status = parseServerStatus(targetRow.status);
+  const status = resolveEffectiveServerStatus(targetRow);
   if (status === "needs_sign_in" || status === "needs_client") {
     const canBuildLink =
       status === "needs_sign_in" && targetRow.oauth_client_enc && targetRow.oauth_discovery_json;
