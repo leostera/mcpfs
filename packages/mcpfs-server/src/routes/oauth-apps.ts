@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { parseOAuthAppConnectInput } from "../account/oauth-app-connect.js";
 import {
   parseOAuthAppCreateInput,
   parseOAuthAppId,
@@ -11,6 +12,7 @@ import {
   authenticateContextDeviceOrControlPlane,
   decodePathParam,
   readJsonBody,
+  readOptionalJsonBody,
   unwrapDoResult,
   type McpfsAppEnv,
 } from "./context.js";
@@ -51,6 +53,46 @@ export function createOAuthAppsRoutes(): Hono<McpfsAppEnv> {
       await auth.stub.oauthApps(auth.userId, { op: "create", input }, url.origin),
     );
     return Response.json(result, { status: 201 });
+  });
+
+  app.get("/api/oauth-apps/:id/connections", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrControlPlane(c);
+    assertUnscopedDeviceSession(auth);
+    const id = parseOAuthAppId(decodePathParam(c.req.param("id"), "oauth app id"));
+    if (!auth.stub.oauthApps) {
+      throw new HttpError(501, "OAuth apps registry is unavailable");
+    }
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.oauthApps(auth.userId, { op: "connections", id }, url.origin),
+      ),
+    );
+  });
+
+  app.post("/api/oauth-apps/:id/connect", async (c) => {
+    const url = c.get("reqUrl");
+    const auth = await authenticateContextDeviceOrControlPlane(c);
+    assertUnscopedDeviceSession(auth);
+    const id = parseOAuthAppId(decodePathParam(c.req.param("id"), "oauth app id"));
+    if (!auth.stub.oauthApps) {
+      throw new HttpError(501, "OAuth apps registry is unavailable");
+    }
+    const input = parseOAuthAppConnectInput(await readOptionalJsonBody(c.req.raw));
+    return Response.json(
+      unwrapDoResult(
+        await auth.stub.oauthApps(
+          auth.userId,
+          {
+            op: "start_connect",
+            id,
+            ...(input.targets ? { targets: input.targets } : {}),
+            returnTo: input.returnTo,
+          },
+          url.origin,
+        ),
+      ),
+    );
   });
 
   app.patch("/api/oauth-apps/:id", async (c) => {

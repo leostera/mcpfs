@@ -99,6 +99,12 @@ export interface ConnectorTemplatesResponse {
 
 export type {
   CreateOAuthAppPayload,
+  OAuthAppConnectPayload,
+  OAuthAppConnectStartResponse,
+  OAuthAppConnectionKind,
+  OAuthAppConnectionsResponse,
+  OAuthAppConnectionStatus,
+  OAuthAppConnectionTarget,
   OAuthAppDeleteResponse,
   OAuthAppMutationResponse,
   OAuthAppProviderKey,

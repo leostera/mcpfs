@@ -48,6 +48,7 @@ import {
   type EmailSender,
 } from "../email-auth.js";
 import { findCuratedAppByUrl } from "../account/catalog/apps-catalog.js";
+import { tryResolveOAuthAppBatchCallbackRedirect } from "../account/oauth-app-connect.js";
 import { findConnectorTemplate } from "../connectors/templates.js";
 import {
   buildConnectorOAuthFlowCookie,
@@ -1078,7 +1079,38 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
           expectedNonceHash: state.nonceHash,
         });
         if (replayed.ok && replayed.value !== null) {
-          return renderOAuthCallbackOutcome(replayed.value, { request, clearCookie, oauthError });
+          const replayOutcome = replayed.value;
+          const batchRedirect = await tryResolveOAuthAppBatchCallbackRedirect({
+            stub,
+            accountId: state.accountId,
+            flowHash: state.flowHash,
+            returnTo: replayOutcome.ok
+              ? (replayOutcome.value.returnTo ?? null)
+              : replayOutcome.extra && typeof replayOutcome.extra.returnTo === "string"
+                ? replayOutcome.extra.returnTo
+                : null,
+            selfOrigin: url.origin,
+            outcome: replayOutcome.ok
+              ? { ok: true, serverName: replayOutcome.value.serverName }
+              : {
+                  ok: false,
+                  error: replayOutcome.error,
+                  declined: Boolean(oauthError || replayOutcome.errorCode === "oauth_declined"),
+                },
+            readOnly: true,
+          });
+          if (batchRedirect) {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                Location: batchRedirect,
+                "Set-Cookie": clearCookie,
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            });
+          }
+          return renderOAuthCallbackOutcome(replayOutcome, { request, clearCookie, oauthError });
         }
       }
       return oauthHtmlResponse(
@@ -1101,6 +1133,35 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       selfOrigin: url.origin,
       ...(oauthError ? { oauthError } : {}),
     });
+    const batchRedirect = await tryResolveOAuthAppBatchCallbackRedirect({
+      stub,
+      accountId: state.accountId,
+      flowHash: state.flowHash,
+      returnTo: result.ok
+        ? (result.value.returnTo ?? null)
+        : result.extra && typeof result.extra.returnTo === "string"
+          ? result.extra.returnTo
+          : null,
+      selfOrigin: url.origin,
+      outcome: result.ok
+        ? { ok: true, serverName: result.value.serverName }
+        : {
+            ok: false,
+            error: result.error,
+            declined: Boolean(oauthError || result.errorCode === "oauth_declined"),
+          },
+    });
+    if (batchRedirect) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: batchRedirect,
+          "Set-Cookie": clearCookie,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
     return renderOAuthCallbackOutcome(result, { request, clearCookie, oauthError });
   }
 

@@ -6,12 +6,15 @@ import {
   buildUpdateOAuthAppPayload,
   createInitialOAuthAppForm,
   DEFAULT_OAUTH_APP_PROVIDERS,
+  formatOAuthAppConnectSummary,
   formatOAuthAppUsage,
   getOAuthAppDialogSessionKey,
   getOAuthProviderBrand,
   mergeProviderPresets,
+  parseOAuthAppConnectSummary,
   removeOAuthAppFromList,
   resolveOAuthRedirectUris,
+  summarizeOAuthAppConnections,
   upsertOAuthAppInList,
   validateOAuthAppForm,
 } from "../../web/oauth-apps-model";
@@ -341,5 +344,154 @@ describe("oauth-apps web model", () => {
     expect(removeOAuthAppFromList(updated, SAMPLE_GOOGLE_APP.id).map((a) => a.id)).toEqual([
       "app_google_2",
     ]);
+  });
+
+  it("summarizes app connection targets and picks single vs multi Connect action labels", () => {
+    expect(summarizeOAuthAppConnections({ connections: [] }).primaryActionLabel).toBeNull();
+
+    const singleSummary = summarizeOAuthAppConnections({
+      connections: [
+        {
+          id: "gmail",
+          serverName: "gmail",
+          label: "Gmail",
+          kind: "connector",
+          templateId: "gmail",
+          status: "connected",
+          connected: true,
+          pending: false,
+          connectable: false,
+          matchSource: "provider",
+        },
+        {
+          id: "google-calendar",
+          serverName: "google-calendar",
+          label: "Google Calendar",
+          kind: "connector",
+          templateId: "google-calendar",
+          status: "not_connected",
+          connected: false,
+          pending: false,
+          connectable: true,
+          matchSource: "provider",
+        },
+      ],
+    });
+    expect(singleSummary.connected.map((c) => c.serverName)).toEqual(["gmail"]);
+    expect(singleSummary.connectable.map((c) => c.serverName)).toEqual(["google-calendar"]);
+    expect(singleSummary.primaryActionLabel).toBe("Connect Google Calendar");
+
+    const multiSummary = summarizeOAuthAppConnections({
+      connections: [
+        {
+          id: "gmail",
+          serverName: "gmail",
+          label: "Gmail",
+          kind: "connector",
+          templateId: "gmail",
+          status: "not_connected",
+          connected: false,
+          pending: false,
+          connectable: true,
+          matchSource: "provider",
+        },
+        {
+          id: "google-calendar",
+          serverName: "google-calendar",
+          label: "Google Calendar",
+          kind: "connector",
+          templateId: "google-calendar",
+          status: "pending",
+          connected: false,
+          pending: true,
+          connectable: true,
+          matchSource: "provider",
+        },
+      ],
+    });
+    expect(multiSummary.pending.map((c) => c.serverName)).toEqual(["google-calendar"]);
+    expect(multiSummary.primaryActionLabel).toBe("Connect all");
+  });
+
+  it("parses and formats batch connect summary banners for success and partial failure with retry", () => {
+    const appWithConnections: OAuthAppView = {
+      ...SAMPLE_GOOGLE_APP,
+      connections: [
+        {
+          id: "gmail",
+          serverName: "gmail",
+          label: "Gmail",
+          kind: "connector",
+          templateId: "gmail",
+          status: "connected",
+          connected: true,
+          pending: false,
+          connectable: false,
+          matchSource: "explicit",
+        },
+        {
+          id: "google-calendar",
+          serverName: "google-calendar",
+          label: "Google Calendar",
+          kind: "connector",
+          templateId: "google-calendar",
+          status: "not_connected",
+          connected: false,
+          pending: false,
+          connectable: true,
+          matchSource: "provider",
+        },
+        {
+          id: "google-drive",
+          serverName: "google-drive",
+          label: "Google Drive",
+          kind: "connector",
+          templateId: "google-drive",
+          status: "not_connected",
+          connected: false,
+          pending: false,
+          connectable: true,
+          matchSource: "provider",
+        },
+      ],
+    };
+
+    expect(parseOAuthAppConnectSummary("")).toBeNull();
+    expect(parseOAuthAppConnectSummary("?foo=bar")).toBeNull();
+
+    const singleOk = parseOAuthAppConnectSummary(
+      `?connect_app=${SAMPLE_GOOGLE_APP.id}&connect_total=1&connect_done=google-calendar`,
+    );
+    if (!singleOk) throw new Error("Expected singleOk summary");
+    expect(formatOAuthAppConnectSummary(singleOk, [appWithConnections])).toEqual({
+      tone: "ok",
+      headline: "Connected Google Calendar.",
+      detail: null,
+      retryLabel: null,
+    });
+
+    const multiOk = parseOAuthAppConnectSummary(
+      `?connect_app=${SAMPLE_GOOGLE_APP.id}&connect_total=3&connect_done=gmail,google-calendar,google-drive`,
+    );
+    if (!multiOk) throw new Error("Expected multiOk summary");
+    expect(formatOAuthAppConnectSummary(multiOk, [appWithConnections])).toEqual({
+      tone: "ok",
+      headline: "Connected 3 of 3 for Google Workspace: Gmail, Google Calendar, Google Drive.",
+      detail: null,
+      retryLabel: null,
+    });
+
+    const partialCancel = parseOAuthAppConnectSummary(
+      `?connect_app=${SAMPLE_GOOGLE_APP.id}&connect_total=3&connect_done=gmail&connect_failed=google-calendar&connect_remaining=google-drive&connect_error=User+declined&connect_cancelled=1`,
+    );
+    if (!partialCancel) throw new Error("Expected partialCancel summary");
+    expect(partialCancel.retryTargets).toEqual(["google-calendar", "google-drive"]);
+    expect(formatOAuthAppConnectSummary(partialCancel, [appWithConnections])).toEqual({
+      tone: "error",
+      headline:
+        "Connected 1 of 3 for Google Workspace (Gmail). Google Calendar was cancelled. 1 more not started yet.",
+      detail: "User declined",
+      retryLabel: "Retry remaining (2)",
+    });
   });
 });

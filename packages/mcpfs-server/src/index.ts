@@ -248,6 +248,8 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/agents\/[^/]+\/run$/, ["POST"]],
   [/^\/api\/agents\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/providers\/[^/]+$/, ["PUT", "DELETE"]],
+  [/^\/api\/oauth-apps\/[^/]+\/connections$/, ["GET"]],
+  [/^\/api\/oauth-apps\/[^/]+\/connect$/, ["POST"]],
   [/^\/api\/oauth-apps\/[^/]+$/, ["PATCH", "DELETE"]],
   [/^\/api\/servers\/[^/]+\/tools$/, ["GET"]],
   [/^\/api\/servers\/[^/]+\/oauth-client$/, ["POST"]],

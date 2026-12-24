@@ -44,8 +44,8 @@ import {
 import { createOAuthFetch, discoverAllServers } from "./discover.js";
 import {
   collectStoredOAuthAppSecretPatterns,
-  resolveAccountOAuthAppForConnector,
-  resolveAccountOAuthAppForDiscovery,
+  resolveAccountOAuthAppForConnectorWithId,
+  resolveAccountOAuthAppForDiscoveryWithId,
 } from "./oauth-apps.js";
 import {
   decryptStoredOAuthGrant,
@@ -320,14 +320,19 @@ export async function stagePendingConnectorOAuthServer(params: {
 }> {
   const masterKey = resolveMasterKeyForEnv(params.env, params.selfOrigin);
   let effectiveClient: OAuthClient | null = params.client;
+  let resolvedOAuthAppId: string | null = null;
   if (!effectiveClient) {
-    effectiveClient = await resolveAccountOAuthAppForConnector({
+    const resolvedApp = await resolveAccountOAuthAppForConnectorWithId({
       sql: params.storage.sql,
       userId: params.userId,
       connectorConfig: params.connectorConfig,
       masterKey,
       ...(params.oauthAppId ? { oauthAppId: params.oauthAppId } : {}),
     });
+    if (resolvedApp) {
+      effectiveClient = resolvedApp.client;
+      resolvedOAuthAppId = resolvedApp.oauthAppId;
+    }
   }
   if (!effectiveClient) {
     const tpl = findConnectorTemplate(params.connectorConfig.templateId);
@@ -380,6 +385,7 @@ export async function stagePendingConnectorOAuthServer(params: {
       hasHeaders: params.hasHeaders,
       discoveryJson: null,
       clientEnc,
+      oauthAppId: resolvedOAuthAppId,
       createdAtMs: now,
       expiresAtMs,
       returnTo: params.returnTo ?? null,
@@ -432,15 +438,17 @@ export async function stagePendingOAuthServer(params: {
   const masterKey = resolveMasterKeyForEnv(params.env, params.selfOrigin);
 
   let clientEnc: string | null = null;
-  const accountAppClient = await resolveAccountOAuthAppForDiscovery({
+  const accountAppMatch = await resolveAccountOAuthAppForDiscoveryWithId({
     sql: params.storage.sql,
     userId: params.userId,
     discovery,
     masterKey,
     ...(params.oauthAppId ? { oauthAppId: params.oauthAppId } : {}),
   });
+  const resolvedOAuthAppId = accountAppMatch?.oauthAppId ?? null;
   const resolvedClient =
-    accountAppClient ?? (await resolveOAuthClientForDiscovery(discovery, params.selfOrigin, oauthFetch));
+    accountAppMatch?.client ??
+    (await resolveOAuthClientForDiscovery(discovery, params.selfOrigin, oauthFetch));
   if (resolvedClient) {
     clientEnc = await encryptJsonEnvelope({
       payload: resolvedClient,
@@ -485,6 +493,7 @@ export async function stagePendingOAuthServer(params: {
       hasHeaders: params.hasHeaders,
       discoveryJson: JSON.stringify(discovery),
       clientEnc,
+      oauthAppId: resolvedOAuthAppId,
       createdAtMs: now,
       expiresAtMs,
       returnTo: params.returnTo ?? null,
@@ -536,9 +545,10 @@ export async function prepareOAuthForServerRow(
 
   const oauthFetch = fetchImpl ?? createOAuthFetch(selfOrigin, extractAuthEnv(env));
   let discovery = isConnector ? null : parseStoredDiscovery(row.oauth_discovery_json);
-  let preMatchedAccountAppClient: OAuthClient | null = null;
+  let preMatchedAccountApp: { readonly client: OAuthClient; readonly oauthAppId: string } | null =
+    null;
   if (!isConnector && !row.oauth_client_enc && discovery) {
-    preMatchedAccountAppClient = await resolveAccountOAuthAppForDiscovery({
+    preMatchedAccountApp = await resolveAccountOAuthAppForDiscoveryWithId({
       sql,
       userId,
       discovery,
@@ -550,7 +560,7 @@ export async function prepareOAuthForServerRow(
     !isConnector &&
     (!discovery ||
       (!row.oauth_client_enc &&
-        !preMatchedAccountAppClient &&
+        !preMatchedAccountApp &&
         !discovery.clientIdMetadataDocumentSupported &&
         !discovery.registrationEndpoint));
   if (needsDiscoveryRefresh) {
@@ -571,10 +581,11 @@ export async function prepareOAuthForServerRow(
   }
 
   let clientEnc = row.oauth_client_enc;
+  let resolvedOAuthAppId: string | null = null;
   if (isConnector && !clientEnc) {
     const connectorCfg = parseConnectorConfigJson(row.connector_config_json);
-    const accountAppClient = connectorCfg
-      ? await resolveAccountOAuthAppForConnector({
+    const accountAppMatch = connectorCfg
+      ? await resolveAccountOAuthAppForConnectorWithId({
           sql,
           userId,
           connectorConfig: connectorCfg,
@@ -584,7 +595,8 @@ export async function prepareOAuthForServerRow(
       : null;
     const tpl = findConnectorTemplate(connectorCfg?.templateId);
     const resolvedClient =
-      accountAppClient ?? (tpl?.oauth ? resolveEnvOAuthClient(env, tpl.oauth) : null);
+      accountAppMatch?.client ?? (tpl?.oauth ? resolveEnvOAuthClient(env, tpl.oauth) : null);
+    resolvedOAuthAppId = accountAppMatch?.oauthAppId ?? null;
     if (resolvedClient) {
       clientEnc = await encryptJsonEnvelope({
         payload: resolvedClient,
@@ -594,17 +606,18 @@ export async function prepareOAuthForServerRow(
         masterKeyMaterial: masterKey,
       });
       sql.exec(
-        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        "UPDATE servers SET oauth_client_enc = ?, oauth_app_id = COALESCE(?, oauth_app_id), updated_at = ? WHERE name = ? AND oauth_generation = ?",
         clientEnc,
+        resolvedOAuthAppId,
         new Date().toISOString(),
         serverName,
         guardGen,
       );
     }
   } else if (!isConnector && !clientEnc && discovery) {
-    const accountAppClient =
-      preMatchedAccountAppClient ??
-      (await resolveAccountOAuthAppForDiscovery({
+    const accountAppMatch =
+      preMatchedAccountApp ??
+      (await resolveAccountOAuthAppForDiscoveryWithId({
         sql,
         userId,
         discovery,
@@ -612,7 +625,9 @@ export async function prepareOAuthForServerRow(
         ...(oauthAppId ? { oauthAppId } : {}),
       }));
     const resolvedClient =
-      accountAppClient ?? (await resolveOAuthClientForDiscovery(discovery, selfOrigin, oauthFetch));
+      accountAppMatch?.client ??
+      (await resolveOAuthClientForDiscovery(discovery, selfOrigin, oauthFetch));
+    resolvedOAuthAppId = accountAppMatch?.oauthAppId ?? null;
     if (resolvedClient) {
       clientEnc = await encryptJsonEnvelope({
         payload: resolvedClient,
@@ -622,8 +637,9 @@ export async function prepareOAuthForServerRow(
         masterKeyMaterial: masterKey,
       });
       sql.exec(
-        "UPDATE servers SET oauth_client_enc = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        "UPDATE servers SET oauth_client_enc = ?, oauth_app_id = COALESCE(?, oauth_app_id), updated_at = ? WHERE name = ? AND oauth_generation = ?",
         clientEnc,
+        resolvedOAuthAppId,
         new Date().toISOString(),
         serverName,
         guardGen,
@@ -674,6 +690,7 @@ export async function prepareOAuthForServerRow(
       hasHeaders: row.has_headers === 1,
       discoveryJson: discovery ? JSON.stringify(discovery) : null,
       clientEnc,
+      oauthAppId: resolvedOAuthAppId,
       createdAtMs: now,
       expiresAtMs,
       returnTo: returnTo ?? null,

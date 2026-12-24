@@ -101,12 +101,12 @@ import {
 } from "./connectors/types.js";
 import {
   ensureOAuthAppsSchema,
-  executeAccountOAuthAppsAction,
   resolveAccountOAuthAppForConnector,
   resolveAccountOAuthAppForDiscovery,
   type OAuthAppAction,
   type OAuthAppActionResult,
 } from "./account/oauth-apps.js";
+import { executeAccountOAuthAppsOrConnectAction } from "./account/oauth-app-connect.js";
 import {
   armPendingOAuthPruneAlarm,
   assertServerAuthReady,
@@ -2251,6 +2251,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                SET connector_config_json = COALESCE(?, connector_config_json),
                    oauth_discovery_json = COALESCE(?, oauth_discovery_json),
                    oauth_client_enc = COALESCE(?, oauth_client_enc),
+                   oauth_app_id = COALESCE(?, oauth_app_id),
                    oauth_grant_enc = ?,
                    oauth_expires_at_ms = ?,
                    oauth_generation = ?,
@@ -2261,6 +2262,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
               oauthConfig.connector_config_json,
               oauthConfig.oauth_discovery_json,
               oauthConfig.oauth_client_enc,
+              activePending?.oauth_app_id ?? null,
               grantEnc,
               grant.expiresAtMs,
               nextGen,
@@ -2527,8 +2529,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   }
 
   async oauthApps(userId: string, action: OAuthAppAction, selfOrigin: string): Promise<DoResult<OAuthAppActionResult>> {
-    return captureDoResult(() => executeAccountOAuthAppsAction({
-      storage: this.ctx.storage, env: this.env, userId, action, selfOrigin,
+    return captureDoResult(() => executeAccountOAuthAppsOrConnectAction({
+      storage: this.ctx.storage,
+      env: this.env,
+      armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+      userId,
+      action,
+      selfOrigin,
     }));
   }
 

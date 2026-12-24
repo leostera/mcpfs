@@ -1,3 +1,4 @@
+import { findCuratedAppByUrl } from "./catalog/apps-catalog.js";
 import { validatePublicHttpsUrl } from "../connectors/http.js";
 import { CONNECTOR_TEMPLATES, findConnectorTemplate } from "../connectors/templates.js";
 import {
@@ -202,9 +203,48 @@ export interface OAuthAppRow {
 interface ServerUsageRow {
   [key: string]: SqlStorageValue;
   name: string;
+  url: string;
+  kind: string;
+  status: string;
+  connector_config_json: string | null;
+  oauth_discovery_json: string | null;
+  oauth_grant_enc: string | null;
+  oauth_app_id: string | null;
+}
+
+interface PendingUsageRow {
+  [key: string]: SqlStorageValue;
+  server_name: string;
+  url: string;
   kind: string;
   connector_config_json: string | null;
   oauth_discovery_json: string | null;
+  oauth_app_id: string | null;
+  status: string;
+  expires_at_ms: number;
+}
+
+export type OAuthAppConnectionKind = "connector" | "mcp";
+
+export type OAuthAppConnectionStatus =
+  | "connected"
+  | "pending"
+  | "needs_sign_in"
+  | "not_connected";
+
+export interface OAuthAppConnectionTarget {
+  readonly id: string;
+  readonly serverName: string;
+  readonly label: string;
+  readonly kind: OAuthAppConnectionKind;
+  readonly templateId: string | null;
+  readonly status: OAuthAppConnectionStatus;
+  readonly connected: boolean;
+  readonly pending: boolean;
+  readonly connectable: boolean;
+  readonly matchSource: "explicit" | "provider" | "endpoint";
+  readonly logoUrl?: string;
+  readonly color?: string;
 }
 
 export interface OAuthAppUsage {
@@ -224,7 +264,35 @@ export interface OAuthAppView {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly usage: OAuthAppUsage;
+  readonly connections: readonly OAuthAppConnectionTarget[];
 }
+
+export interface OAuthAppConnectionsResponse {
+  readonly appId: string;
+  readonly appName: string;
+  readonly provider: OAuthAppProviderKey;
+  readonly connections: readonly OAuthAppConnectionTarget[];
+}
+
+export interface OAuthAppConnectStartResponse {
+  readonly status: "pending_auth" | "already_connected";
+  readonly appId: string;
+  readonly appName: string;
+  readonly batchId: string | null;
+  readonly total: number;
+  readonly targets: readonly string[];
+  readonly skipped: readonly string[];
+  readonly signInUrl: string | null;
+}
+
+export interface OAuthAppConnectAdvanceResponse {
+  readonly matched: boolean;
+  readonly redirectUrl: string | null;
+}
+
+export type OAuthAppConnectOutcome =
+  | { readonly ok: true; readonly serverName: string }
+  | { readonly ok: false; readonly error: string; readonly declined?: boolean };
 
 export interface OAuthAppProviderView {
   readonly key: OAuthAppProviderKey;
@@ -268,16 +336,36 @@ export interface OAuthAppPatchInput {
   readonly discoveryUrl?: string | null;
 }
 
-export type OAuthAppAction =
+export type OAuthAppCrudAction =
   | { readonly op: "list" }
+  | { readonly op: "connections"; readonly id: string }
   | { readonly op: "create"; readonly input: OAuthAppCreateInput }
   | { readonly op: "update"; readonly id: string; readonly input: OAuthAppPatchInput }
   | { readonly op: "delete"; readonly id: string };
 
+export type OAuthAppAction =
+  | OAuthAppCrudAction
+  | {
+      readonly op: "start_connect";
+      readonly id: string;
+      readonly targets?: readonly string[];
+      readonly returnTo?: string;
+    }
+  | {
+      readonly op: "advance_connect";
+      readonly batchId?: string | null;
+      readonly flowHash: string;
+      readonly outcome: OAuthAppConnectOutcome;
+      readonly readOnly?: boolean;
+    };
+
 export type OAuthAppActionResult =
   | { readonly apps: OAuthAppView[] }
   | { readonly app: OAuthAppView }
-  | { readonly deleted: true };
+  | { readonly deleted: true }
+  | OAuthAppConnectionsResponse
+  | OAuthAppConnectStartResponse
+  | OAuthAppConnectAdvanceResponse;
 
 export function ensureOAuthAppsSchema(sql: OAuthAppsSqlLike): void {
   sql.exec(OAUTH_APPS_SCHEMA_SQL);
@@ -808,6 +896,34 @@ export async function resolveOAuthAppClientById(params: {
   });
 }
 
+export async function resolveAccountOAuthAppForConnectorWithId(params: {
+  readonly sql: OAuthAppsSqlLike;
+  readonly userId: string;
+  readonly connectorConfig: Pick<StoredConnectorConfig, "templateId" | "authorizeUrl" | "tokenUrl">;
+  readonly masterKey: string;
+  readonly oauthAppId?: string | null;
+}): Promise<{ readonly client: OAuthClient; readonly oauthAppId: string } | null> {
+  if (params.oauthAppId) {
+    const client = await resolveOAuthAppClientById({
+      sql: params.sql,
+      userId: params.userId,
+      appId: params.oauthAppId,
+      masterKey: params.masterKey,
+    });
+    return { client, oauthAppId: params.oauthAppId };
+  }
+  const rows = listOAuthAppRows(params.sql);
+  if (rows.length === 0) return null;
+  const matched = matchOAuthAppRowForConnector(rows, params.connectorConfig);
+  if (!matched) return null;
+  const client = await rowToOAuthClient({
+    row: matched,
+    userId: params.userId,
+    masterKey: params.masterKey,
+  });
+  return { client, oauthAppId: matched.id };
+}
+
 export async function resolveAccountOAuthAppForConnector(params: {
   readonly sql: OAuthAppsSqlLike;
   readonly userId: string;
@@ -815,23 +931,36 @@ export async function resolveAccountOAuthAppForConnector(params: {
   readonly masterKey: string;
   readonly oauthAppId?: string | null;
 }): Promise<OAuthClient | null> {
+  const resolved = await resolveAccountOAuthAppForConnectorWithId(params);
+  return resolved ? resolved.client : null;
+}
+
+export async function resolveAccountOAuthAppForDiscoveryWithId(params: {
+  readonly sql: OAuthAppsSqlLike;
+  readonly userId: string;
+  readonly discovery: Pick<OAuthDiscovery, "authorizationEndpoint" | "tokenEndpoint" | "issuer">;
+  readonly masterKey: string;
+  readonly oauthAppId?: string | null;
+}): Promise<{ readonly client: OAuthClient; readonly oauthAppId: string } | null> {
   if (params.oauthAppId) {
-    return resolveOAuthAppClientById({
+    const client = await resolveOAuthAppClientById({
       sql: params.sql,
       userId: params.userId,
       appId: params.oauthAppId,
       masterKey: params.masterKey,
     });
+    return { client, oauthAppId: params.oauthAppId };
   }
   const rows = listOAuthAppRows(params.sql);
   if (rows.length === 0) return null;
-  const matched = matchOAuthAppRowForConnector(rows, params.connectorConfig);
+  const matched = matchOAuthAppRowForDiscovery(rows, params.discovery);
   if (!matched) return null;
-  return rowToOAuthClient({
+  const client = await rowToOAuthClient({
     row: matched,
     userId: params.userId,
     masterKey: params.masterKey,
   });
+  return { client, oauthAppId: matched.id };
 }
 
 export async function resolveAccountOAuthAppForDiscovery(params: {
@@ -841,49 +970,152 @@ export async function resolveAccountOAuthAppForDiscovery(params: {
   readonly masterKey: string;
   readonly oauthAppId?: string | null;
 }): Promise<OAuthClient | null> {
-  if (params.oauthAppId) {
-    return resolveOAuthAppClientById({
-      sql: params.sql,
-      userId: params.userId,
-      appId: params.oauthAppId,
-      masterKey: params.masterKey,
-    });
-  }
-  const rows = listOAuthAppRows(params.sql);
-  if (rows.length === 0) return null;
-  const matched = matchOAuthAppRowForDiscovery(rows, params.discovery);
-  if (!matched) return null;
-  return rowToOAuthClient({
-    row: matched,
-    userId: params.userId,
-    masterKey: params.masterKey,
-  });
+  const resolved = await resolveAccountOAuthAppForDiscoveryWithId(params);
+  return resolved ? resolved.client : null;
+}
+
+interface ServerUsageRowLegacy {
+  [key: string]: SqlStorageValue;
+  name: string;
+  url: string;
+  kind: string;
+  status: string;
+  connector_config_json: string | null;
+  oauth_discovery_json: string | null;
+  oauth_grant_enc: string | null;
+}
+
+interface PendingUsageRowLegacy {
+  [key: string]: SqlStorageValue;
+  server_name: string;
+  url: string;
+  kind: string;
+  connector_config_json: string | null;
+  oauth_discovery_json: string | null;
+  status: string;
+  expires_at_ms: number;
 }
 
 function readServerUsageRows(sql: OAuthAppsSqlLike): ServerUsageRow[] {
   try {
     return sql
       .exec<ServerUsageRow>(
-        "SELECT name, kind, connector_config_json, oauth_discovery_json FROM servers ORDER BY name ASC",
+        `SELECT name, url, kind, status, connector_config_json, oauth_discovery_json, oauth_grant_enc, oauth_app_id
+         FROM servers
+         ORDER BY name ASC`,
       )
       .toArray();
   } catch {
-    return [];
+    try {
+      return sql
+        .exec<ServerUsageRowLegacy>(
+          `SELECT name, url, kind, status, connector_config_json, oauth_discovery_json, oauth_grant_enc
+           FROM servers
+           ORDER BY name ASC`,
+        )
+        .toArray()
+        .map((row) => ({ ...row, oauth_app_id: null }));
+    } catch {
+      return [];
+    }
   }
 }
 
-function computeUsageByAppId(
+function readActivePendingUsageRows(sql: OAuthAppsSqlLike, nowMs: number): PendingUsageRow[] {
+  try {
+    return sql
+      .exec<PendingUsageRow>(
+        `SELECT server_name, url, kind, connector_config_json, oauth_discovery_json, oauth_app_id, status, expires_at_ms
+         FROM pending_oauth_servers
+         WHERE status = 'pending' AND expires_at_ms > ?
+         ORDER BY created_at_ms DESC`,
+        nowMs,
+      )
+      .toArray();
+  } catch {
+    try {
+      return sql
+        .exec<PendingUsageRowLegacy>(
+          `SELECT server_name, url, kind, connector_config_json, oauth_discovery_json, status, expires_at_ms
+           FROM pending_oauth_servers
+           WHERE status = 'pending' AND expires_at_ms > ?
+           ORDER BY created_at_ms DESC`,
+          nowMs,
+        )
+        .toArray()
+        .map((row) => ({ ...row, oauth_app_id: null }));
+    } catch {
+      return [];
+    }
+  }
+}
+
+function formatConnectorDisplayLabel(
+  serverName: string,
+  cfg: StoredConnectorConfig | null,
+): { readonly label: string; readonly logoUrl?: string; readonly color?: string } {
+  const tpl = findConnectorTemplate(cfg?.templateId);
+  const baseTitle = cfg?.title?.trim() || tpl?.title || serverName;
+  const label =
+    tpl && serverName !== tpl.name && baseTitle === tpl.title
+      ? `${baseTitle} (${serverName})`
+      : baseTitle;
+  return {
+    label,
+    ...(tpl?.logoUrl ? { logoUrl: tpl.logoUrl } : {}),
+    ...(tpl?.color ? { color: tpl.color } : {}),
+  };
+}
+
+function formatMcpDisplayLabel(
+  serverName: string,
+  url: string,
+): { readonly label: string; readonly logoUrl?: string; readonly color?: string } {
+  const curated = findCuratedAppByUrl(url);
+  if (!curated) {
+    return { label: serverName };
+  }
+  const label =
+    serverName === curated.name ? curated.title : `${curated.title} (${serverName})`;
+  return {
+    label,
+    ...(curated.logoUrl ? { logoUrl: curated.logoUrl } : {}),
+    ...(curated.color ? { color: curated.color } : {}),
+  };
+}
+
+function computeUsageAndConnectionsByAppId(
   rows: readonly OAuthAppRow[],
   serverRows: readonly ServerUsageRow[],
-): Map<string, OAuthAppUsage> {
+  pendingRows: readonly PendingUsageRow[],
+): {
+  readonly usageByApp: Map<string, OAuthAppUsage>;
+  readonly connectionsByApp: Map<string, OAuthAppConnectionTarget[]>;
+} {
+  const appById = new Map<string, OAuthAppRow>(rows.map((row) => [row.id, row]));
   const connectorsByApp = new Map<string, Set<string>>();
   const serversByApp = new Map<string, Set<string>>();
+  const targetsByApp = new Map<string, Map<string, OAuthAppConnectionTarget>>();
+  const templatesSeenByApp = new Map<string, Set<string>>();
+
   for (const row of rows) {
     connectorsByApp.set(row.id, new Set<string>());
     serversByApp.set(row.id, new Set<string>());
+    targetsByApp.set(row.id, new Map<string, OAuthAppConnectionTarget>());
+    templatesSeenByApp.set(row.id, new Set<string>());
   }
 
-  // Built-in OAuth connector templates that would use each account app
+  // Deduplicate active pending rows by server_name (newest first from query)
+  const activePendingByServer = new Map<string, PendingUsageRow>();
+  for (const pending of pendingRows) {
+    if (!activePendingByServer.has(pending.server_name)) {
+      activePendingByServer.set(pending.server_name, pending);
+    }
+  }
+
+  const existingServerNames = new Set<string>(serverRows.map((s) => s.name));
+
+  // Built-in OAuth connector templates for legacy `usage.connectors` (unique provider auto-match)
   for (const tpl of CONNECTOR_TEMPLATES) {
     if (tpl.kind !== "oauth_api" || !tpl.oauth) continue;
     const providerKey = connectorTemplateProviderKey(tpl);
@@ -894,37 +1126,196 @@ function computeUsageByAppId(
     }
   }
 
-  // Configured servers & connectors in the account
+  // 1. Configured servers & connectors in `servers`
   for (const srv of serverRows) {
     const kind = parseServerKind(srv.kind);
-    if (kind === "oauth_api") {
-      const cfg = parseConnectorConfigJson(srv.connector_config_json);
-      if (!cfg) continue;
+    if (kind !== "oauth_api" && kind !== "mcp") continue;
+
+    const cfg = kind === "oauth_api" ? parseConnectorConfigJson(srv.connector_config_json) : null;
+    const discovery = kind === "mcp" ? parseStoredDiscovery(srv.oauth_discovery_json) : null;
+
+    let matchedAppId: string | null = null;
+    let matchSource: "explicit" | "provider" | "endpoint" = "endpoint";
+
+    if (srv.oauth_app_id && appById.has(srv.oauth_app_id)) {
+      matchedAppId = srv.oauth_app_id;
+      matchSource = "explicit";
+    } else if (kind === "oauth_api" && cfg) {
       const matched = matchOAuthAppRowForConnector(rows, cfg);
       if (matched) {
-        connectorsByApp.get(matched.id)?.add(srv.name);
+        matchedAppId = matched.id;
+        matchSource = connectorTemplateProviderKey(findConnectorTemplate(cfg.templateId))
+          ? "provider"
+          : "endpoint";
       }
-    } else if (kind === "mcp") {
-      const discovery = parseStoredDiscovery(srv.oauth_discovery_json);
-      if (!discovery) continue;
+    } else if (kind === "mcp" && discovery) {
       const matched = matchOAuthAppRowForDiscovery(rows, discovery);
       if (matched) {
-        serversByApp.get(matched.id)?.add(srv.name);
+        matchedAppId = matched.id;
+        matchSource = "endpoint";
       }
+    }
+
+    if (!matchedAppId) continue;
+
+    if (kind === "oauth_api") {
+      connectorsByApp.get(matchedAppId)?.add(srv.name);
+    } else {
+      serversByApp.get(matchedAppId)?.add(srv.name);
+    }
+
+    const connected =
+      srv.status === "ready" &&
+      typeof srv.oauth_grant_enc === "string" &&
+      srv.oauth_grant_enc.length > 0;
+    const pending = !connected && activePendingByServer.has(srv.name);
+    const status: OAuthAppConnectionStatus = connected
+      ? "connected"
+      : pending
+        ? "pending"
+        : "needs_sign_in";
+    const connectable = connected
+      ? false
+      : kind === "oauth_api"
+        ? Boolean(cfg?.authorizeUrl && cfg?.tokenUrl)
+        : Boolean(discovery);
+
+    const display =
+      kind === "oauth_api"
+        ? formatConnectorDisplayLabel(srv.name, cfg)
+        : formatMcpDisplayLabel(srv.name, srv.url);
+
+    const templateId = kind === "oauth_api" ? (cfg?.templateId ?? null) : null;
+    if (templateId) {
+      templatesSeenByApp.get(matchedAppId)?.add(templateId);
+    }
+
+    targetsByApp.get(matchedAppId)?.set(srv.name, {
+      id: srv.name,
+      serverName: srv.name,
+      label: display.label,
+      kind: kind === "oauth_api" ? "connector" : "mcp",
+      templateId,
+      status,
+      connected,
+      pending,
+      connectable,
+      matchSource,
+      ...(display.logoUrl ? { logoUrl: display.logoUrl } : {}),
+      ...(display.color ? { color: display.color } : {}),
+    });
+  }
+
+  // 2. Active pending OAuth flows that do not yet have a `servers` row
+  for (const pending of activePendingByServer.values()) {
+    if (existingServerNames.has(pending.server_name)) continue;
+    const kind = parseServerKind(pending.kind);
+    if (kind !== "oauth_api" && kind !== "mcp") continue;
+
+    const cfg =
+      kind === "oauth_api" ? parseConnectorConfigJson(pending.connector_config_json) : null;
+    const discovery = kind === "mcp" ? parseStoredDiscovery(pending.oauth_discovery_json) : null;
+
+    let matchedAppId: string | null = null;
+    let matchSource: "explicit" | "provider" | "endpoint" = "endpoint";
+
+    if (pending.oauth_app_id && appById.has(pending.oauth_app_id)) {
+      matchedAppId = pending.oauth_app_id;
+      matchSource = "explicit";
+    } else if (kind === "oauth_api" && cfg) {
+      const matched = matchOAuthAppRowForConnector(rows, cfg);
+      if (matched) {
+        matchedAppId = matched.id;
+        matchSource = connectorTemplateProviderKey(findConnectorTemplate(cfg.templateId))
+          ? "provider"
+          : "endpoint";
+      }
+    } else if (kind === "mcp" && discovery) {
+      const matched = matchOAuthAppRowForDiscovery(rows, discovery);
+      if (matched) {
+        matchedAppId = matched.id;
+        matchSource = "endpoint";
+      }
+    }
+
+    if (!matchedAppId) continue;
+
+    const display =
+      kind === "oauth_api"
+        ? formatConnectorDisplayLabel(pending.server_name, cfg)
+        : formatMcpDisplayLabel(pending.server_name, pending.url);
+
+    const templateId = kind === "oauth_api" ? (cfg?.templateId ?? null) : null;
+    if (templateId) {
+      templatesSeenByApp.get(matchedAppId)?.add(templateId);
+    }
+
+    targetsByApp.get(matchedAppId)?.set(pending.server_name, {
+      id: pending.server_name,
+      serverName: pending.server_name,
+      label: display.label,
+      kind: kind === "oauth_api" ? "connector" : "mcp",
+      templateId,
+      status: "pending",
+      connected: false,
+      pending: true,
+      connectable:
+        kind === "oauth_api"
+          ? Boolean(cfg?.authorizeUrl && cfg?.tokenUrl)
+          : Boolean(discovery),
+      matchSource,
+      ...(display.logoUrl ? { logoUrl: display.logoUrl } : {}),
+      ...(display.color ? { color: display.color } : {}),
+    });
+  }
+
+  // 3. Built-in OAuth connector templates not yet configured in `servers` or active pending flows
+  for (const tpl of CONNECTOR_TEMPLATES) {
+    if (tpl.kind !== "oauth_api" || !tpl.oauth) continue;
+    const providerKey = connectorTemplateProviderKey(tpl);
+    if (!providerKey) continue;
+    if (existingServerNames.has(tpl.name) || activePendingByServer.has(tpl.name)) continue;
+
+    const matchingApps = rows.filter((row) => row.provider === providerKey);
+    for (const app of matchingApps) {
+      if (templatesSeenByApp.get(app.id)?.has(tpl.id)) continue;
+      targetsByApp.get(app.id)?.set(tpl.name, {
+        id: tpl.name,
+        serverName: tpl.name,
+        label: tpl.title,
+        kind: "connector",
+        templateId: tpl.id,
+        status: "not_connected",
+        connected: false,
+        pending: false,
+        connectable: true,
+        matchSource: "provider",
+        logoUrl: tpl.logoUrl,
+        color: tpl.color,
+      });
     }
   }
 
-  const out = new Map<string, OAuthAppUsage>();
+  const usageByApp = new Map<string, OAuthAppUsage>();
+  const connectionsByApp = new Map<string, OAuthAppConnectionTarget[]>();
   for (const row of rows) {
-    out.set(row.id, {
+    usageByApp.set(row.id, {
       connectors: [...(connectorsByApp.get(row.id) ?? [])].sort((a, b) => a.localeCompare(b)),
       servers: [...(serversByApp.get(row.id) ?? [])].sort((a, b) => a.localeCompare(b)),
     });
+    const targets = [...(targetsByApp.get(row.id)?.values() ?? [])].sort((a, b) =>
+      a.serverName.localeCompare(b.serverName),
+    );
+    connectionsByApp.set(row.id, targets);
   }
-  return out;
+  return { usageByApp, connectionsByApp };
 }
 
-function formatOAuthAppView(row: OAuthAppRow, usage: OAuthAppUsage): OAuthAppView {
+function formatOAuthAppView(
+  row: OAuthAppRow,
+  usage: OAuthAppUsage,
+  connections: readonly OAuthAppConnectionTarget[],
+): OAuthAppView {
   const provider: OAuthAppProviderKey = isOAuthAppProviderKey(row.provider)
     ? row.provider
     : "custom";
@@ -940,17 +1331,46 @@ function formatOAuthAppView(row: OAuthAppRow, usage: OAuthAppUsage): OAuthAppVie
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     usage,
+    connections,
   };
 }
 
-export function listOAuthAppsWithUsage(sql: OAuthAppsSqlLike): OAuthAppView[] {
+export function listOAuthAppsWithUsage(sql: OAuthAppsSqlLike, nowMs = Date.now()): OAuthAppView[] {
   ensureOAuthAppsSchema(sql);
   const rows = listOAuthAppRows(sql);
   const serverRows = readServerUsageRows(sql);
-  const usageMap = computeUsageByAppId(rows, serverRows);
-  return rows.map((row) =>
-    formatOAuthAppView(row, usageMap.get(row.id) ?? { connectors: [], servers: [] }),
+  const pendingRows = readActivePendingUsageRows(sql, nowMs);
+  const { usageByApp, connectionsByApp } = computeUsageAndConnectionsByAppId(
+    rows,
+    serverRows,
+    pendingRows,
   );
+  return rows.map((row) =>
+    formatOAuthAppView(
+      row,
+      usageByApp.get(row.id) ?? { connectors: [], servers: [] },
+      connectionsByApp.get(row.id) ?? [],
+    ),
+  );
+}
+
+export function getOAuthAppConnections(
+  sql: OAuthAppsSqlLike,
+  appId: string,
+  nowMs = Date.now(),
+): OAuthAppConnectionsResponse {
+  ensureOAuthAppsSchema(sql);
+  const allViews = listOAuthAppsWithUsage(sql, nowMs);
+  const app = allViews.find((item) => item.id === appId);
+  if (!app) {
+    throw new HttpError(404, `Unknown OAuth app "${appId}"`);
+  }
+  return {
+    appId: app.id,
+    appName: app.name,
+    provider: app.provider,
+    connections: app.connections,
+  };
 }
 
 export function serializeOAuthAppProviders(
@@ -992,6 +1412,14 @@ export async function executeAccountOAuthAppsAction(params: {
 
   if (action.op === "list") {
     return { apps: listOAuthAppsWithUsage(sql) };
+  }
+
+  if (action.op === "connections") {
+    return getOAuthAppConnections(sql, action.id);
+  }
+
+  if (action.op === "start_connect" || action.op === "advance_connect") {
+    throw new HttpError(501, "OAuth app batch connect requires Durable Object storage");
   }
 
   if (action.op === "create") {
@@ -1156,6 +1584,16 @@ export async function executeAccountOAuthAppsAction(params: {
     .toArray();
   if (deletedRows.length === 0) {
     throw new HttpError(404, `Unknown OAuth app "${action.id}"`);
+  }
+  try {
+    sql.exec("UPDATE servers SET oauth_app_id = NULL WHERE oauth_app_id = ?", action.id);
+  } catch {
+    // Minimal test databases may not have a servers table or oauth_app_id column.
+  }
+  try {
+    sql.exec("UPDATE pending_oauth_servers SET oauth_app_id = NULL WHERE oauth_app_id = ?", action.id);
+  } catch {
+    // Minimal test databases may not have a pending_oauth_servers table or oauth_app_id column.
   }
   return { deleted: true as const };
 }

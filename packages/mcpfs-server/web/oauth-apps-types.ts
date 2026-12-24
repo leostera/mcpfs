@@ -8,6 +8,29 @@ export type OAuthAppProviderKey =
   | "strava"
   | "custom";
 
+export type OAuthAppConnectionKind = "connector" | "mcp";
+
+export type OAuthAppConnectionStatus =
+  | "connected"
+  | "pending"
+  | "needs_sign_in"
+  | "not_connected";
+
+export interface OAuthAppConnectionTarget {
+  readonly id: string;
+  readonly serverName: string;
+  readonly label: string;
+  readonly kind: OAuthAppConnectionKind;
+  readonly templateId: string | null;
+  readonly status: OAuthAppConnectionStatus;
+  readonly connected: boolean;
+  readonly pending: boolean;
+  readonly connectable: boolean;
+  readonly matchSource: "explicit" | "provider" | "endpoint";
+  readonly logoUrl?: string;
+  readonly color?: string;
+}
+
 export interface OAuthAppUsage {
   readonly connectors: readonly string[];
   readonly servers: readonly string[];
@@ -25,6 +48,30 @@ export interface OAuthAppView {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly usage?: OAuthAppUsage;
+  readonly connections?: readonly OAuthAppConnectionTarget[];
+}
+
+export interface OAuthAppConnectionsResponse {
+  readonly appId: string;
+  readonly appName: string;
+  readonly provider: OAuthAppProviderKey | (string & {});
+  readonly connections: readonly OAuthAppConnectionTarget[];
+}
+
+export interface OAuthAppConnectPayload {
+  readonly targets?: readonly string[];
+  readonly returnTo?: string;
+}
+
+export interface OAuthAppConnectStartResponse {
+  readonly status: "pending_auth" | "already_connected";
+  readonly appId: string;
+  readonly appName: string;
+  readonly batchId: string | null;
+  readonly total: number;
+  readonly targets: readonly string[];
+  readonly skipped: readonly string[];
+  readonly signInUrl: string | null;
 }
 
 export interface OAuthAppsListResponse {

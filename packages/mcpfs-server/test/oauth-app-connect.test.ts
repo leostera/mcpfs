@@ -1,0 +1,1082 @@
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class DurableObject {
+    ctx: unknown;
+    env: unknown;
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx;
+      this.env = env;
+    }
+  },
+  RpcTarget: class RpcTarget {},
+  WorkerEntrypoint: class WorkerEntrypoint {},
+}));
+
+import { Account } from "../src/account-do";
+import {
+  advanceOAuthAppConnectBatch,
+  buildBatchSummaryRedirectUrl,
+  parseBatchIdFromReturnTo,
+  parseOAuthAppConnectInput,
+  sanitizeBatchReturnTo,
+  startOAuthAppConnectBatch,
+} from "../src/account/oauth-app-connect";
+import {
+  type OAuthAppConnectStartResponse,
+  type OAuthAppConnectionsResponse,
+  type OAuthAppView,
+} from "../src/account/oauth-apps";
+import {
+  ensureAccountMetaRow,
+  ensureAccountSchema,
+  readServerRow,
+  type SqlExecLike,
+} from "../src/account/store";
+import { buildValidatedConnectorConfig } from "../src/connectors/registry";
+import { handleWorkerRequest, type AccountStub } from "../src/index";
+import { sealFlowState } from "../src/mcp-oauth";
+import {
+  encryptJsonEnvelope,
+  generateDeviceToken,
+  sha256Hex,
+} from "../src/secrets";
+import { AsyncMutex } from "../src/sync-lock";
+
+import { HttpError, isRecord } from "../src/types";
+
+const MASTER_KEY = "test-master-key-for-oauth-app-connect-suite-0123456789";
+
+async function readJson<T>(res: Response): Promise<T> {
+  return res.json();
+}
+
+function createSqliteStorage(): {
+  readonly storage: DurableObjectStorage;
+  readonly sql: SqlExecLike;
+} {
+  const db = new DatabaseSync(":memory:");
+  const sql: SqlExecLike = {
+    exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+      query: string,
+      ...bindings: unknown[]
+    ): { toArray(): T[] } {
+      const trimmed = query.trim();
+      const isMulti = trimmed.includes(";") && bindings.length === 0;
+      if (isMulti && !trimmed.toUpperCase().startsWith("SELECT")) {
+        db.exec(trimmed);
+        return { toArray: () => [] };
+      }
+      const stmt = db.prepare(trimmed);
+      const params = bindings.map((b) => {
+        if (b === null || b === undefined) return null;
+        if (typeof b === "string" || typeof b === "number") return b;
+        if (b instanceof ArrayBuffer) return new Uint8Array(b);
+        return String(b);
+      });
+      const upper = trimmed.toUpperCase();
+      const returnsRows =
+        upper.startsWith("SELECT") || upper.startsWith("PRAGMA") || upper.includes("RETURNING ");
+      if (returnsRows) {
+        const rows = stmt.all(...params);
+        return {
+          toArray: () => rows.map((row) => Object.assign(Object.create(null), row)),
+        };
+      }
+      stmt.run(...params);
+      return { toArray: () => [] };
+    },
+  };
+
+  ensureAccountSchema(sql);
+
+  const storageObj = {
+    sql,
+    transactionSync<T>(fn: () => T): T {
+      db.exec("BEGIN");
+      try {
+        const res = fn();
+        db.exec("COMMIT");
+        return res;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    deleteAlarm: async () => undefined,
+  };
+  return {
+    storage: Object.assign(Object.create(null), storageObj),
+    sql,
+  };
+}
+
+function createRealAccountHarness(params: {
+  readonly userId: string;
+  readonly selfOrigin: string;
+  readonly validToken: string;
+  readonly scopedToken?: string;
+}) {
+  const { storage, sql } = createSqliteStorage();
+  const env = { MCPFS_MASTER_KEY: MASTER_KEY };
+  const noopAlarm = Object.assign(async () => undefined, { cancel: async () => undefined });
+  const noopOp = async () => undefined;
+
+  const account: Account = Object.assign(Object.create(Account.prototype), {
+    ctx: {
+      storage,
+      getWebSockets: () => [],
+      waitUntil: () => undefined,
+    },
+    env,
+    runtime: {
+      alarms: {
+        pruneExpiredSessions: noopAlarm,
+        refreshOAuthGrants: noopAlarm,
+        pruneCallLog: noopAlarm,
+        prunePendingOAuth: noopAlarm,
+        deliverEventWebhooks: noopAlarm,
+      },
+      ops: {
+        syncServers: noopOp,
+      },
+      locks: {
+        sync: new AsyncMutex(),
+        audit: new AsyncMutex(),
+        repoWrites: new Map(),
+      },
+      refreshing: new Map(),
+      completingOAuthFlows: new Map(),
+    },
+    // Avoid remote Artifacts git push during OAuth completion tests
+    executeSyncSerialized: async () => ({
+      repo: `${params.userId}-servers`,
+      remote: "https://artifacts.example/repo.git",
+      commit: "0000000",
+      configVersion: 1,
+      changed: false,
+      syncedAt: new Date().toISOString(),
+      summary: { servers: 0, tools: 0 },
+      servers: [],
+    }),
+  });
+
+  const unimplemented = () => {
+    throw new Error("Unexpected DO method call in test");
+  };
+
+  const stub: AccountStub = {
+    login: unimplemented,
+    verifyDeviceToken: async (token: string) => {
+      if (token === params.validToken) {
+        return { userId: params.userId, deviceId: "dev_owner", deviceName: "Owner" };
+      }
+      if (params.scopedToken && token === params.scopedToken) {
+        return {
+          userId: params.userId,
+          deviceId: "dev_scoped",
+          deviceName: "Scoped",
+          allowedServers: ["gmail"],
+        };
+      }
+      return null;
+    },
+    listSessions: unimplemented,
+    mcpOAuthCode: unimplemented,
+    webHandoff: unimplemented,
+    revokeSession: unimplemented,
+    revokeAllSessions: unimplemented,
+    bootstrap: unimplemented,
+    listServers: unimplemented,
+    upsertServer: unimplemented,
+    deleteServer: unimplemented,
+    setServerOAuthClient: unimplemented,
+    prepareServerSignIn: unimplemented,
+    getOAuthFlowStatus: unimplemented,
+    openOAuthFlow: (u, token, origin) => account.openOAuthFlow(u, token, origin),
+    completeOAuthFlow: (u, p) => account.completeOAuthFlow(u, p),
+    getCompletedOAuthFlowOutcome: (p) => account.getCompletedOAuthFlowOutcome(p),
+    oauthApps: (u, action, origin) => account.oauthApps(u, action, origin),
+    syncNow: unimplemented,
+    enqueueSync: unimplemented,
+    getSyncOperation: unimplemented,
+    listWorkspaces: unimplemented,
+    ensureWorkspace: unimplemented,
+    deleteWorkspace: unimplemented,
+    repoFiles: unimplemented,
+    agents: unimplemented,
+    providers: unimplemented,
+    invokeTool: unimplemented,
+    listAuditCalls: unimplemented,
+    getAuditCall: unimplemented,
+    queryToolCatalog: unimplemented,
+  };
+
+  return { storage, sql, env, account, stub };
+}
+
+function extractCookiePair(setCookieHeader: string | null): string {
+  if (!setCookieHeader) throw new Error("Expected Set-Cookie header");
+  const first = setCookieHeader.split(";")[0]?.trim();
+  if (!first) throw new Error(`Malformed Set-Cookie: ${setCookieHeader}`);
+  return first;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("OAuth app usage/connections listing & batch connect", () => {
+  it("lists provider-matched templates, explicit app bindings, MCP servers, connected/pending states, and 404/empty cases", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const scopedToken = generateDeviceToken("alice");
+    const { sql, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+      scopedToken,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    const apiReq = (method: string, path: string, body?: unknown, authToken = token) =>
+      handleWorkerRequest(
+        new Request(`${origin}${path}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+
+    // Create a Google app, a GitLab app (no built-in OAuth templates), and a Custom app
+    const googleSecret = "google-super-secret-value-never-leak-1234";
+    const createGoogle = await apiReq("POST", "/api/oauth-apps", {
+      provider: "google",
+      name: "Work Google",
+      clientId: "work-google-cid",
+      clientSecret: googleSecret,
+    });
+    expect(createGoogle.status).toBe(201);
+    const createdGoogleJson = await readJson<{ app: OAuthAppView }>(createGoogle);
+    const googleApp = createdGoogleJson.app;
+    expect(googleApp.connections.map((c) => c.serverName)).toEqual([
+      "gmail",
+      "google-calendar",
+      "google-drive",
+    ]);
+    expect(googleApp.connections.map((c) => c.label)).toEqual([
+      "Gmail",
+      "Google Calendar",
+      "Google Drive",
+    ]);
+    expect(googleApp.connections.every((c) => c.kind === "connector" && !c.connected && c.connectable)).toBe(true);
+    expect(JSON.stringify(createdGoogleJson)).not.toContain(googleSecret);
+
+    // Seed: gmail connected with grant, google-calendar pending, gws-mcp discovered MCP server needs_sign_in
+    const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
+    const gmailGrantEnc = await encryptJsonEnvelope({
+      payload: { accessToken: "ya29.secret-gmail-access-token-12345", refreshToken: "1//secret-refresh-12345", expiresAtMs: Date.now() + 3600_000 },
+      purpose: "oauth-grant",
+      accountId: "alice",
+      serverName: "gmail",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_grant_enc, oauth_app_id)
+       VALUES ('gmail', 'https://gmail.googleapis.com', 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'ready', ?, ?)`,
+      JSON.stringify(gmailCfg),
+      gmailGrantEnc,
+      googleApp.id,
+    );
+
+    const calCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "google-calendar" });
+    sql.exec(
+      `INSERT INTO pending_oauth_servers (flow_id, flow_hash, server_name, url, kind, connector_config_json, has_headers, oauth_app_id, status, created_at_ms, expires_at_ms)
+       VALUES ('flow-cal', 'hash-cal', 'google-calendar', 'https://www.googleapis.com', 'oauth_api', ?, 0, ?, 'pending', ?, ?)`,
+      JSON.stringify(calCfg),
+      googleApp.id,
+      Date.now(),
+      Date.now() + 60_000,
+    );
+
+    const gwsDiscovery = {
+      resource: "https://mcp.google.example/mcp",
+      issuer: "https://accounts.google.com",
+      authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+      registrationEndpoint: null,
+      scopes: ["openid"],
+    };
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, oauth_discovery_json)
+       VALUES ('gws-mcp', 'https://mcp.google.example/mcp', 'mcp', 0, '2026-12-24T00:00:00Z', 'needs_sign_in', ?)`,
+      JSON.stringify(gwsDiscovery),
+    );
+
+    // Add a second Google app to verify explicit oauth_app_id binding stays exclusively on app 1
+    const createGoogle2 = await apiReq("POST", "/api/oauth-apps", {
+      provider: "google",
+      name: "Personal Google",
+      clientId: "personal-google-cid",
+    });
+    expect(createGoogle2.status).toBe(201);
+    const googleApp2 = (await readJson<{ app: OAuthAppView }>(createGoogle2)).app;
+
+    // GET /api/oauth-apps/:id/connections for app 1
+    const connRes1 = await apiReq("GET", `/api/oauth-apps/${googleApp.id}/connections`);
+    expect(connRes1.status).toBe(200);
+    const connJson1 = await readJson<OAuthAppConnectionsResponse>(connRes1);
+    expect(connJson1.appId).toBe(googleApp.id);
+    const byName1 = new Map(connJson1.connections.map((c) => [c.serverName, c]));
+    expect(byName1.get("gmail")).toMatchObject({
+      serverName: "gmail",
+      label: "Gmail",
+      kind: "connector",
+      status: "connected",
+      connected: true,
+      pending: false,
+      connectable: false,
+      matchSource: "explicit",
+    });
+    expect(byName1.get("google-calendar")).toMatchObject({
+      serverName: "google-calendar",
+      label: "Google Calendar",
+      kind: "connector",
+      status: "pending",
+      connected: false,
+      pending: true,
+      connectable: true,
+      matchSource: "explicit",
+    });
+    expect(byName1.get("google-drive")).toMatchObject({
+      serverName: "google-drive",
+      label: "Google Drive",
+      kind: "connector",
+      status: "not_connected",
+      connected: false,
+      pending: false,
+      connectable: true,
+      matchSource: "provider",
+    });
+    // Never expose tokens or secrets
+    const rawConnText = JSON.stringify(connJson1);
+    expect(rawConnText).not.toContain(googleSecret);
+    expect(rawConnText).not.toContain("ya29.secret-gmail-access-token-12345");
+    expect(rawConnText).not.toContain("1//secret-refresh-12345");
+
+    // App 2 must NOT claim gmail or google-calendar (explicitly bound to App 1), only unconfigured google-drive
+    const connRes2 = await apiReq("GET", `/api/oauth-apps/${googleApp2.id}/connections`);
+    expect(connRes2.status).toBe(200);
+    const connJson2 = await readJson<OAuthAppConnectionsResponse>(connRes2);
+    expect(connJson2.connections.map((c) => c.serverName)).toEqual(["google-drive"]);
+
+    // Delete App 2 -> App 1 now uniquely auto-matches gws-mcp as well!
+    expect((await apiReq("DELETE", `/api/oauth-apps/${googleApp2.id}`)).status).toBe(200);
+    const connResAfter = await apiReq("GET", `/api/oauth-apps/${googleApp.id}/connections`);
+    const connJsonAfter = await readJson<OAuthAppConnectionsResponse>(connResAfter);
+    const gwsTarget = connJsonAfter.connections.find((c) => c.serverName === "gws-mcp");
+    expect(gwsTarget).toMatchObject({
+      serverName: "gws-mcp",
+      kind: "mcp",
+      status: "needs_sign_in",
+      connected: false,
+      connectable: true,
+    });
+
+    // App with no targets (GitLab / Custom)
+    const createGitlab = await apiReq("POST", "/api/oauth-apps", {
+      provider: "gitlab",
+      name: "GitLab App",
+      clientId: "gl-cid",
+    });
+    const gitlabApp = (await readJson<{ app: OAuthAppView }>(createGitlab)).app;
+    expect(gitlabApp.connections).toEqual([]);
+    const gitlabConn = await apiReq("GET", `/api/oauth-apps/${gitlabApp.id}/connections`);
+    expect(gitlabConn.status).toBe(200);
+    expect((await readJson<OAuthAppConnectionsResponse>(gitlabConn)).connections).toEqual([]);
+
+    const gitlabConnect = await apiReq("POST", `/api/oauth-apps/${gitlabApp.id}/connect`, {});
+    expect(gitlabConnect.status).toBe(400);
+
+    // Unknown app ID -> 404
+    const missingId = "oa_nonexistent0000000000";
+    expect((await apiReq("GET", `/api/oauth-apps/${missingId}/connections`)).status).toBe(404);
+    expect((await apiReq("POST", `/api/oauth-apps/${missingId}/connect`, {})).status).toBe(404);
+
+    // Scoped device session blocked with 403
+    expect(
+      (await apiReq("GET", `/api/oauth-apps/${googleApp.id}/connections`, undefined, scopedToken)).status,
+    ).toBe(403);
+    expect(
+      (await apiReq("POST", `/api/oauth-apps/${googleApp.id}/connect`, {}, scopedToken)).status,
+    ).toBe(403);
+  });
+
+  it("chains multi-target batch connect (connectors + MCP server) end to end and returns to /oauth_apps with summary", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { sql, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    const googleSecret = "google-batch-secret-9876543210";
+    const createRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "google",
+          name: "Google Workspace",
+          clientId: "google-batch-cid",
+          clientSecret: googleSecret,
+        }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(createRes.status).toBe(201);
+    const app = (await readJson<{ app: OAuthAppView }>(createRes)).app;
+
+    // Also add an MCP server matching Google endpoints (needs_sign_in) to test mixed connector + MCP chaining
+    const gwsDiscovery = {
+      resource: "https://mcp.google.example/mcp",
+      issuer: "https://accounts.google.com",
+      authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+      registrationEndpoint: null,
+      scopes: ["openid", "email"],
+    };
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, oauth_discovery_json)
+       VALUES ('gws-mcp', 'https://mcp.google.example/mcp', 'mcp', 0, '2026-12-24T00:00:00Z', 'needs_sign_in', ?)`,
+      JSON.stringify(gwsDiscovery),
+    );
+
+    const tokenRequests: Array<{ readonly url: string; readonly body: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const reqUrl = String(input);
+      tokenRequests.push({ url: reqUrl, body: String(init?.body ?? "") });
+      return Response.json({
+        access_token: `access-token-step-${tokenRequests.length}`,
+        refresh_token: `refresh-token-step-${tokenRequests.length}`,
+        expires_in: 3600,
+        token_type: "Bearer",
+      });
+    });
+
+    // Start batch connect
+    const startRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${app.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ returnTo: "/oauth_apps" }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(startRes.status).toBe(200);
+    const startJson = await readJson<OAuthAppConnectStartResponse>(startRes);
+    expect(startJson.status).toBe("pending_auth");
+    expect(startJson.total).toBe(4);
+    expect(startJson.targets).toEqual(["gmail", "google-calendar", "google-drive", "gws-mcp"]);
+    expect(startJson.skipped).toEqual([]);
+    expect(startJson.signInUrl).toContain("/api/auth/connector/start?flow=");
+
+    // Walk through all 4 steps via real HTTP start -> authorize -> callback redirects!
+    let nextStartUrl: string = startJson.signInUrl ?? "";
+    const seenAuthorizeScopes: string[] = [];
+    const seenNonces = new Set<string>();
+
+    for (let step = 0; step < 4; step += 1) {
+      const startHttp = await handleWorkerRequest(
+        new Request(nextStartUrl, { method: "GET" }),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+      expect(startHttp.status).toBe(302);
+      const authzLocation = startHttp.headers.get("Location") ?? "";
+      const authzUrl = new URL(authzLocation);
+      expect(authzUrl.origin).toBe("https://accounts.google.com");
+      expect(authzUrl.searchParams.get("client_id")).toBe("google-batch-cid");
+      expect(authzUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      seenAuthorizeScopes.push(authzUrl.searchParams.get("scope") ?? "");
+
+      const cookiePair = extractCookiePair(startHttp.headers.get("Set-Cookie"));
+      seenNonces.add(cookiePair);
+
+      const callbackUrl = new URL(authzUrl.searchParams.get("redirect_uri") ?? "");
+      callbackUrl.searchParams.set("code", `auth-code-step-${step + 1}`);
+      callbackUrl.searchParams.set("state", authzUrl.searchParams.get("state") ?? "");
+
+      const cbHttp = await handleWorkerRequest(
+        new Request(callbackUrl.toString(), {
+          method: "GET",
+          headers: { Cookie: cookiePair },
+        }),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+      expect(cbHttp.status).toBe(302);
+      // Flow cookie must be cleared on every callback
+      expect(cbHttp.headers.get("Set-Cookie")).toContain("Max-Age=0");
+      const nextLoc = cbHttp.headers.get("Location") ?? "";
+
+      // Cookieless reload / duplicate delivery of the completed batch callback must
+      // replay the exact same redirect URL without advancing twice or mutating state
+      if (step === 0 || step === 3) {
+        const cookielessReplay = await handleWorkerRequest(
+          new Request(callbackUrl.toString(), { method: "GET" }),
+          { MCPFS_MASTER_KEY: MASTER_KEY },
+          () => stub,
+        );
+        expect(cookielessReplay.status).toBe(302);
+        expect(cookielessReplay.headers.get("Location")).toBe(nextLoc);
+      }
+
+      if (step < 2) {
+        expect(nextLoc).toContain("/api/auth/connector/start?flow=");
+        nextStartUrl = nextLoc;
+      } else if (step === 2) {
+        // The fourth target is an MCP server, so this callback chains directly to /auth/mcp/start
+        expect(nextLoc).toContain("/auth/mcp/start?flow=");
+        nextStartUrl = nextLoc;
+      } else {
+        // Final callback redirects to /oauth_apps with summary
+        const finalUrl = new URL(nextLoc, origin);
+        expect(finalUrl.pathname).toBe("/oauth_apps");
+        expect(finalUrl.searchParams.get("connect_app")).toBe(app.id);
+        expect(finalUrl.searchParams.get("connect_total")).toBe("4");
+        expect(finalUrl.searchParams.get("connect_done")).toBe(
+          "gmail,google-calendar,google-drive,gws-mcp",
+        );
+        expect(finalUrl.searchParams.get("connect_failed")).toBeNull();
+        expect(finalUrl.searchParams.get("connect_remaining")).toBeNull();
+      }
+    }
+
+    // Distinct CSRF cookie nonce per step & distinct scopes per provider consent
+    expect(seenNonces.size).toBe(4);
+    expect(seenAuthorizeScopes[0]).toContain("gmail");
+    expect(seenAuthorizeScopes[1]).toContain("calendar");
+    expect(seenAuthorizeScopes[2]).toContain("drive");
+    expect(tokenRequests).toHaveLength(4);
+    for (const req of tokenRequests) {
+      expect(req.body).toContain("client_id=google-batch-cid");
+      expect(req.body).toContain(`client_secret=${encodeURIComponent(googleSecret)}`);
+    }
+
+    // All 4 targets are now ready & bound in SQLite
+    for (const name of ["gmail", "google-calendar", "google-drive", "gws-mcp"]) {
+      const row = readServerRow(sql, name);
+      expect(row?.status).toBe("ready");
+      expect(row?.oauth_grant_enc).toBeTruthy();
+    }
+
+    // Re-triggering Connect returns already_connected without starting any flow
+    const againRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${app.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(againRes.status).toBe(200);
+    const againJson = await readJson<OAuthAppConnectStartResponse>(againRes);
+    expect(againJson).toMatchObject({
+      status: "already_connected",
+      total: 0,
+      targets: [],
+      skipped: ["gmail", "google-calendar", "google-drive", "gws-mcp"],
+      signInUrl: null,
+    });
+  });
+
+  it("skips already-connected targets and supports single-target connect", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { sql, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    const createGoogle = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "google",
+          name: "Google",
+          clientId: "g-cid",
+        }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const googleApp = (await readJson<{ app: OAuthAppView }>(createGoogle)).app;
+
+    // Pre-connect Gmail
+    const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
+    const grantEnc = await encryptJsonEnvelope({
+      payload: { accessToken: "existing-gmail-token", refreshToken: null, expiresAtMs: null },
+      purpose: "oauth-grant",
+      accountId: "alice",
+      serverName: "gmail",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_grant_enc, oauth_app_id)
+       VALUES ('gmail', 'https://gmail.googleapis.com', 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'ready', ?, ?)`,
+      JSON.stringify(gmailCfg),
+      grantEnc,
+      googleApp.id,
+    );
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ access_token: "fresh-cal-tok", expires_in: 3600, token_type: "Bearer" }),
+    );
+
+    // Single-target connect for google-calendar only
+    const singleRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${googleApp.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ targets: ["google-calendar"] }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(singleRes.status).toBe(200);
+    const singleJson = await readJson<OAuthAppConnectStartResponse>(singleRes);
+    expect(singleJson.total).toBe(1);
+    expect(singleJson.targets).toEqual(["google-calendar"]);
+    expect(singleJson.skipped).toEqual([]);
+
+    const startHttp = await handleWorkerRequest(
+      new Request(singleJson.signInUrl ?? "", { method: "GET" }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const authzUrl = new URL(startHttp.headers.get("Location") ?? "");
+    const cookiePair = extractCookiePair(startHttp.headers.get("Set-Cookie"));
+    const cbUrl = new URL(authzUrl.searchParams.get("redirect_uri") ?? "");
+    cbUrl.searchParams.set("code", "cal-code");
+    cbUrl.searchParams.set("state", authzUrl.searchParams.get("state") ?? "");
+
+    const cbHttp = await handleWorkerRequest(
+      new Request(cbUrl.toString(), { method: "GET", headers: { Cookie: cookiePair } }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(cbHttp.status).toBe(302);
+    const finalUrl = new URL(cbHttp.headers.get("Location") ?? "", origin);
+    expect(finalUrl.pathname).toBe("/oauth_apps");
+    expect(finalUrl.searchParams.get("connect_total")).toBe("1");
+    expect(finalUrl.searchParams.get("connect_done")).toBe("google-calendar");
+
+    // Now calling Connect All skips both gmail and google-calendar and queues ONLY google-drive!
+    const remainingRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${googleApp.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const remainingJson = await readJson<OAuthAppConnectStartResponse>(remainingRes);
+    expect(remainingJson.status).toBe("pending_auth");
+    expect(remainingJson.targets).toEqual(["google-drive"]);
+    expect(remainingJson.skipped).toEqual(["gmail", "google-calendar"]);
+  });
+
+  it("stops cleanly on mid-batch cancel/failure, returns partial progress + retryable remaining, redacts secrets, and never loops", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { sql, storage, env, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    const secretVal = "super-sensitive-oauth-secret-do-not-expose";
+    const createRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "google",
+          name: "Google",
+          clientId: "g-fail-cid",
+          clientSecret: secretVal,
+        }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const app = (await readJson<{ app: OAuthAppView }>(createRes)).app;
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ access_token: "gmail-ok-token", expires_in: 3600, token_type: "Bearer" }),
+    );
+
+    // Start 3-target batch
+    const startRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${app.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const startJson = await readJson<OAuthAppConnectStartResponse>(startRes);
+    expect(startJson.targets).toEqual(["gmail", "google-calendar", "google-drive"]);
+
+    // First target (gmail) succeeds and redirects to google-calendar start
+    const start1 = await handleWorkerRequest(
+      new Request(startJson.signInUrl ?? ""),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const authz1 = new URL(start1.headers.get("Location") ?? "");
+    const cookie1 = extractCookiePair(start1.headers.get("Set-Cookie"));
+    const cb1Url = new URL(authz1.searchParams.get("redirect_uri") ?? "");
+    cb1Url.searchParams.set("code", "gmail-code");
+    cb1Url.searchParams.set("state", authz1.searchParams.get("state") ?? "");
+    const cb1 = await handleWorkerRequest(
+      new Request(cb1Url.toString(), { headers: { Cookie: cookie1 } }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(cb1.status).toBe(302);
+    const step2StartUrl = cb1.headers.get("Location") ?? "";
+    expect(step2StartUrl).toContain("/api/auth/connector/start?flow=");
+
+    // Second target (google-calendar): user declines consent (?error=access_denied)
+    const start2 = await handleWorkerRequest(
+      new Request(step2StartUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const authz2 = new URL(start2.headers.get("Location") ?? "");
+    const cookie2 = extractCookiePair(start2.headers.get("Set-Cookie"));
+    const cb2Url = new URL(authz2.searchParams.get("redirect_uri") ?? "");
+    cb2Url.searchParams.set("error", "access_denied");
+    cb2Url.searchParams.set("state", authz2.searchParams.get("state") ?? "");
+    const cb2 = await handleWorkerRequest(
+      new Request(cb2Url.toString(), { headers: { Cookie: cookie2 } }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(cb2.status).toBe(302);
+    const stoppedUrl = new URL(cb2.headers.get("Location") ?? "", origin);
+    expect(stoppedUrl.pathname).toBe("/oauth_apps");
+    expect(stoppedUrl.searchParams.get("connect_app")).toBe(app.id);
+    expect(stoppedUrl.searchParams.get("connect_total")).toBe("3");
+    expect(stoppedUrl.searchParams.get("connect_done")).toBe("gmail");
+    expect(stoppedUrl.searchParams.get("connect_failed")).toBe("google-calendar");
+    expect(stoppedUrl.searchParams.get("connect_remaining")).toBe("google-drive");
+    expect(stoppedUrl.searchParams.get("connect_cancelled")).toBe("1");
+
+    // Gmail stayed connected; calendar and drive did not
+    expect(readServerRow(sql, "gmail")?.status).toBe("ready");
+    expect(readServerRow(sql, "google-calendar")).toBeNull();
+    expect(readServerRow(sql, "google-drive")).toBeNull();
+
+    // Retry remaining targets; simulate upstream token exchange error that echoes the client secret!
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: "invalid_client",
+          error_description: `Rejected secret ${secretVal}`,
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const retryRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${app.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ targets: ["google-calendar", "google-drive"] }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(retryRes.status).toBe(200);
+    const retryJson = await readJson<OAuthAppConnectStartResponse>(retryRes);
+    expect(retryJson.targets).toEqual(["google-calendar", "google-drive"]);
+
+    const retryStart = await handleWorkerRequest(
+      new Request(retryJson.signInUrl ?? ""),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const retryAuthz = new URL(retryStart.headers.get("Location") ?? "");
+    const retryCookie = extractCookiePair(retryStart.headers.get("Set-Cookie"));
+    const retryCbUrl = new URL(retryAuthz.searchParams.get("redirect_uri") ?? "");
+    retryCbUrl.searchParams.set("code", "bad-code");
+    retryCbUrl.searchParams.set("state", retryAuthz.searchParams.get("state") ?? "");
+    const retryCb = await handleWorkerRequest(
+      new Request(retryCbUrl.toString(), { headers: { Cookie: retryCookie } }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(retryCb.status).toBe(302);
+    const retryLoc = retryCb.headers.get("Location") ?? "";
+    expect(retryLoc).not.toContain(secretVal);
+    const retryStopped = new URL(retryLoc, origin);
+    expect(retryStopped.pathname).toBe("/oauth_apps");
+    expect(retryStopped.searchParams.get("connect_failed")).toBe("google-calendar");
+    expect(retryStopped.searchParams.get("connect_remaining")).toBe("google-drive");
+    expect(retryStopped.searchParams.get("connect_error")).toContain("HTTP 400");
+
+    // Defense-in-depth: even if an upstream error message directly echoes a client secret,
+    // advanceOAuthAppConnectBatch redacts it before putting connect_error in the redirect URL.
+    const redactBatch = await startOAuthAppConnectBatch({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      appId: app.id,
+      targets: ["google-calendar"],
+      selfOrigin: origin,
+    });
+    const redactFlowToken = new URL(redactBatch.signInUrl ?? "").searchParams.get("flow") ?? "";
+    const redactFlowHash = await sha256Hex(redactFlowToken);
+    const redactedAdvance = await advanceOAuthAppConnectBatch({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      batchId: redactBatch.batchId,
+      flowHash: redactFlowHash,
+      outcome: { ok: false, error: `Upstream rejected secret ${secretVal}` },
+      selfOrigin: origin,
+    });
+    expect(redactedAdvance.matched).toBe(true);
+    expect(redactedAdvance.redirectUrl).not.toContain(secretVal);
+    expect(redactedAdvance.redirectUrl).toContain("REDACTED");
+
+    // Idempotent replay of advanceOAuthAppConnectBatch returns the exact same redirect and never loops
+    const flowToken = new URL(retryJson.signInUrl ?? "").searchParams.get("flow") ?? "";
+    const flowHash = await sha256Hex(flowToken);
+    const replay = await advanceOAuthAppConnectBatch({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      batchId: retryJson.batchId,
+      flowHash,
+      outcome: { ok: false, error: "duplicate delivery" },
+      selfOrigin: origin,
+    });
+    expect(replay).toEqual({ matched: true, redirectUrl: retryLoc });
+  });
+
+  it("enforces security invariants: bad/foreign state, missing CSRF cookie, cross-account isolation, and returnTo sanitization", async () => {
+    const aliceOrigin = "https://alice.mcpfs.xyz";
+    const bobOrigin = "https://bob.mcpfs.xyz";
+    const aliceToken = generateDeviceToken("alice");
+    const bobToken = generateDeviceToken("bob");
+
+    const alice = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: aliceOrigin,
+      validToken: aliceToken,
+    });
+    const bob = createRealAccountHarness({
+      userId: "bob",
+      selfOrigin: bobOrigin,
+      validToken: bobToken,
+    });
+    await ensureAccountMetaRow(alice.sql, "alice", aliceOrigin);
+    await ensureAccountMetaRow(bob.sql, "bob", bobOrigin);
+
+    const resolveStub = (userId: string) => (userId === "alice" ? alice.stub : bob.stub);
+
+    const createAliceApp = await handleWorkerRequest(
+      new Request(`${aliceOrigin}/api/oauth-apps`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "spotify", name: "Alice Spotify", clientId: "sp-cid" }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    const aliceApp = (await readJson<{ app: OAuthAppView }>(createAliceApp)).app;
+
+    // 1. Open redirect attempts in returnTo are sanitized back to /oauth_apps
+    for (const badReturnTo of [
+      "https://evil.example/phish",
+      "//evil.example/phish",
+      "javascript:alert(1)",
+      "/oauth/authorize?client_id=abc",
+      "/oauth_apps\r\nSet-Cookie: evil=1",
+    ]) {
+      expect(sanitizeBatchReturnTo(badReturnTo)).toBe("/oauth_apps");
+    }
+    expect(sanitizeBatchReturnTo("/mcp_servers?foo=bar")).toBe("/mcp_servers");
+    expect(parseOAuthAppConnectInput({ returnTo: "https://evil.example" }).returnTo).toBe(
+      "/oauth_apps",
+    );
+    const summaryUrl = buildBatchSummaryRedirectUrl({
+      returnTo: "https://evil.example/steal",
+      appId: aliceApp.id,
+      total: 1,
+      connected: ["spotify"],
+      skipped: [],
+      failed: [],
+      remaining: [],
+    });
+    expect(summaryUrl.startsWith("/oauth_apps?")).toBe(true);
+    expect(summaryUrl).not.toContain("evil.example");
+
+    // 2. Start batch for Alice with an attempted evil returnTo -> sanitized to /oauth_apps
+    const startRes = await handleWorkerRequest(
+      new Request(`${aliceOrigin}/api/oauth-apps/${aliceApp.id}/connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ returnTo: "https://evil.example/redirect" }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(startRes.status).toBe(200);
+    const startJson = await readJson<OAuthAppConnectStartResponse>(startRes);
+
+    // 3. Cross-account start attempt on Bob's subdomain with Alice's flow token -> 403
+    const crossSubdomainStart = await handleWorkerRequest(
+      new Request((startJson.signInUrl ?? "").replace(aliceOrigin, bobOrigin)),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(crossSubdomainStart.status).toBe(403);
+
+    // Legitimately open on Alice's origin
+    const opened = await handleWorkerRequest(
+      new Request(startJson.signInUrl ?? ""),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(opened.status).toBe(302);
+    const authzUrl = new URL(opened.headers.get("Location") ?? "");
+    const validState = authzUrl.searchParams.get("state") ?? "";
+    const cookiePair = extractCookiePair(opened.headers.get("Set-Cookie"));
+
+    // 4. Tampered state -> 400 HTML, does not advance batch
+    const badStateCb = await handleWorkerRequest(
+      new Request(
+        `${aliceOrigin}/api/auth/connector/callback?code=abc&state=${encodeURIComponent(`${validState}tampered`)}`,
+        { headers: { Cookie: cookiePair } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(badStateCb.status).toBe(400);
+
+    // 5. Missing CSRF cookie -> 403 HTML, does not advance batch
+    const noCookieCb = await handleWorkerRequest(
+      new Request(
+        `${aliceOrigin}/api/auth/connector/callback?code=abc&state=${encodeURIComponent(validState)}`,
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(noCookieCb.status).toBe(403);
+
+    // 6. Cross-account callback: Alice's sealed state replayed on Bob's subdomain -> 403
+    const crossSubdomainCb = await handleWorkerRequest(
+      new Request(
+        `${bobOrigin}/api/auth/connector/callback?code=abc&state=${encodeURIComponent(validState)}`,
+        { headers: { Cookie: cookiePair } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(crossSubdomainCb.status).toBe(403);
+
+    // 7. Cross-account batch advance: Bob cannot advance Alice's batchId
+    const flowToken = new URL(startJson.signInUrl ?? "").searchParams.get("flow") ?? "";
+    const aliceFlowHash = await sha256Hex(flowToken);
+    const bobAdvance = await advanceOAuthAppConnectBatch({
+      storage: bob.storage,
+      env: bob.env,
+      armPruneAlarm: async () => undefined,
+      userId: "bob",
+      batchId: startJson.batchId,
+      flowHash: aliceFlowHash,
+      outcome: { ok: true, serverName: "spotify" },
+      selfOrigin: bobOrigin,
+    });
+    expect(bobAdvance).toEqual({ matched: false, redirectUrl: null });
+
+    // 8. Forged foreign state sealed with wrong flowHash cannot advance Alice's batch
+    const wrongFlowHash = await sha256Hex("unrelated-flow");
+    const wrongAdvance = await advanceOAuthAppConnectBatch({
+      storage: alice.storage,
+      env: alice.env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      batchId: startJson.batchId,
+      flowHash: wrongFlowHash,
+      outcome: { ok: true, serverName: "spotify" },
+      selfOrigin: aliceOrigin,
+    });
+    expect(wrongAdvance).toEqual({ matched: false, redirectUrl: null });
+
+    // 9. Foreign state sealed with a different key is rejected with 400
+    const foreignState = await sealFlowState(
+      {
+        v: 1,
+        accountId: "alice",
+        serverName: "spotify",
+        flowHash: aliceFlowHash,
+        nonceHash: await sha256Hex("nonce"),
+        exp: Date.now() + 60_000,
+      },
+      "wrong-master-key-0123456789abcdef",
+    );
+    const foreignCb = await handleWorkerRequest(
+      new Request(
+        `${aliceOrigin}/api/auth/connector/callback?code=abc&state=${encodeURIComponent(foreignState)}`,
+        { headers: { Cookie: cookiePair } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      resolveStub,
+    );
+    expect(foreignCb.status).toBe(400);
+
+    // 10. Marker parser rejects malformed batch IDs
+    expect(parseBatchIdFromReturnTo("/oauth_apps?batch=evil")).toBeNull();
+    expect(parseBatchIdFromReturnTo("https://evil.com/oauth_apps?batch=oab_0123456789abcdef0123")).toBeNull();
+
+    // 11. Unknown targets in POST /api/oauth-apps/:id/connect are rejected with 400
+    const badTarget = await startOAuthAppConnectBatch({
+      storage: alice.storage,
+      env: alice.env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      appId: aliceApp.id,
+      targets: ["gmail"],
+      selfOrigin: aliceOrigin,
+    }).catch((err: unknown) => err);
+    expect(badTarget).toBeInstanceOf(HttpError);
+    expect(isRecord(badTarget) ? badTarget.status : undefined).toBe(400);
+  });
+});

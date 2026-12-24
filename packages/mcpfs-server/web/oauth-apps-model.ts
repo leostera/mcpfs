@@ -1,6 +1,7 @@
 import { buildCatalogLogoUrl } from "../src/account/catalog/types";
 import type {
   CreateOAuthAppPayload,
+  OAuthAppConnectionTarget,
   OAuthAppProviderKey,
   OAuthAppProviderPreset,
   OAuthAppRedirectUris,
@@ -420,4 +421,174 @@ export function removeOAuthAppFromList(
   id: string,
 ): readonly OAuthAppView[] {
   return list.filter((item) => item.id !== id);
+}
+
+export interface OAuthAppConnectionsSummary {
+  readonly all: readonly OAuthAppConnectionTarget[];
+  readonly connectable: readonly OAuthAppConnectionTarget[];
+  readonly connected: readonly OAuthAppConnectionTarget[];
+  readonly pending: readonly OAuthAppConnectionTarget[];
+  readonly primaryActionLabel: string | null;
+}
+
+export function summarizeOAuthAppConnections(
+  app: Pick<OAuthAppView, "connections">,
+): OAuthAppConnectionsSummary {
+  const all = app.connections ?? [];
+  const connectable = all.filter((item) => item.connectable && !item.connected);
+  const connected = all.filter((item) => item.connected);
+  const pending = all.filter((item) => item.pending && !item.connected);
+  let primaryActionLabel: string | null = null;
+  if (connectable.length === 1 && connectable[0]) {
+    primaryActionLabel = `Connect ${connectable[0].label}`;
+  } else if (connectable.length > 1) {
+    primaryActionLabel = "Connect all";
+  }
+  return {
+    all,
+    connectable,
+    connected,
+    pending,
+    primaryActionLabel,
+  };
+}
+
+export interface OAuthAppConnectSummary {
+  readonly appId: string;
+  readonly total: number;
+  readonly done: readonly string[];
+  readonly skipped: readonly string[];
+  readonly failed: readonly string[];
+  readonly remaining: readonly string[];
+  readonly retryTargets: readonly string[];
+  readonly error: string | null;
+  readonly cancelled: boolean;
+}
+
+function splitCsvParam(raw: string | null): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function parseOAuthAppConnectSummary(search: string): OAuthAppConnectSummary | null {
+  const cleanSearch = search.startsWith("?") ? search.slice(1) : search;
+  if (!cleanSearch) return null;
+  const qs = new URLSearchParams(cleanSearch);
+  const appId = qs.get("connect_app")?.trim() ?? "";
+  if (!appId) return null;
+
+  const done = splitCsvParam(qs.get("connect_done"));
+  const skipped = splitCsvParam(qs.get("connect_skipped"));
+  const failed = splitCsvParam(qs.get("connect_failed"));
+  const remaining = splitCsvParam(qs.get("connect_remaining"));
+  const rawTotal = Number.parseInt(qs.get("connect_total") ?? "", 10);
+  const computedTotal = done.length + failed.length + remaining.length;
+  const total =
+    Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : computedTotal;
+
+  if (total === 0 && done.length === 0 && failed.length === 0 && remaining.length === 0) {
+    return null;
+  }
+
+  const retrySeen = new Set<string>();
+  const retryTargets: string[] = [];
+  for (const name of [...failed, ...remaining]) {
+    if (!retrySeen.has(name)) {
+      retrySeen.add(name);
+      retryTargets.push(name);
+    }
+  }
+
+  const error = qs.get("connect_error")?.trim() || null;
+  const cancelled = qs.get("connect_cancelled") === "1";
+
+  return {
+    appId,
+    total,
+    done,
+    skipped,
+    failed,
+    remaining,
+    retryTargets,
+    error,
+    cancelled,
+  };
+}
+
+export interface FormattedConnectSummaryBanner {
+  readonly tone: "ok" | "error";
+  readonly headline: string;
+  readonly detail: string | null;
+  readonly retryLabel: string | null;
+}
+
+export function formatOAuthAppConnectSummary(
+  summary: OAuthAppConnectSummary,
+  apps: readonly OAuthAppView[],
+): FormattedConnectSummaryBanner {
+  const app = apps.find((item) => item.id === summary.appId);
+  const labelByName = new Map<string, string>();
+  for (const target of app?.connections ?? []) {
+    labelByName.set(target.serverName, target.label);
+  }
+  const labelOf = (serverName: string): string => labelByName.get(serverName) ?? serverName;
+  const appName = app?.name ?? null;
+
+  if (summary.failed.length === 0) {
+    if (summary.done.length === 1 && summary.done[0]) {
+      const targetLabel = labelOf(summary.done[0]);
+      return {
+        tone: "ok",
+        headline: `Connected ${targetLabel}.`,
+        detail: null,
+        retryLabel: null,
+      };
+    }
+    const doneLabels = summary.done.map(labelOf).join(", ");
+    const prefix = appName
+      ? `Connected ${summary.done.length} of ${summary.total} for ${appName}`
+      : `Connected ${summary.done.length} of ${summary.total}`;
+    return {
+      tone: "ok",
+      headline: doneLabels ? `${prefix}: ${doneLabels}.` : `${prefix}.`,
+      detail: null,
+      retryLabel: null,
+    };
+  }
+
+  const failedLabels = summary.failed.map(labelOf).join(", ");
+  const donePart =
+    summary.done.length > 0
+      ? `Connected ${summary.done.length} of ${summary.total}${appName ? ` for ${appName}` : ""} (${summary.done.map(labelOf).join(", ")}). `
+      : appName
+        ? `Could not finish connecting ${appName}. `
+        : "";
+  const failVerb = summary.cancelled ? "was cancelled" : "failed";
+  const remainingNote =
+    summary.remaining.length > 0
+      ? ` ${summary.remaining.length} more not started yet.`
+      : "";
+  const headline = `${donePart}${failedLabels} ${failVerb}.${remainingNote}`;
+
+  let retryLabel: string | null = null;
+  if (summary.retryTargets.length === 1 && summary.retryTargets[0]) {
+    retryLabel = `Retry ${labelOf(summary.retryTargets[0])}`;
+  } else if (summary.retryTargets.length > 1) {
+    retryLabel = `Retry remaining (${summary.retryTargets.length})`;
+  }
+
+  return {
+    tone: "error",
+    headline,
+    detail: summary.error,
+    retryLabel,
+  };
 }

@@ -217,6 +217,9 @@ export function AuthenticatedShell({
             />
           ) : pathname === "/oauth_apps" || pathname.startsWith("/oauth_apps/") ? (
             <OAuthAppsPage
+              search={search}
+              onNavigate={(to, opts) => onNavigate(to, opts)}
+              onServersChanged={() => void loadServers()}
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
             />

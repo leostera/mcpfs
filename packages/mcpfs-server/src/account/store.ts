@@ -121,6 +121,7 @@ export interface PendingOAuthServerRow {
   has_headers: number;
   oauth_discovery_json: string | null;
   oauth_client_enc: string | null;
+  oauth_app_id: string | null;
   status: string;
   tools_count: number | null;
   error: string | null;
@@ -246,7 +247,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       oauth_client_enc TEXT,
       oauth_grant_enc TEXT,
       oauth_generation INTEGER NOT NULL DEFAULT 0,
-      oauth_expires_at_ms INTEGER
+      oauth_expires_at_ms INTEGER,
+      oauth_app_id TEXT
     );
     CREATE TABLE IF NOT EXISTS device_sessions (
       device_id TEXT PRIMARY KEY,
@@ -312,6 +314,7 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       has_headers INTEGER NOT NULL DEFAULT 0,
       oauth_discovery_json TEXT,
       oauth_client_enc TEXT,
+      oauth_app_id TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
       tools_count INTEGER,
       error TEXT,
@@ -485,6 +488,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     "ALTER TABLE servers ADD COLUMN connector_config_json TEXT",
     "ALTER TABLE pending_oauth_servers ADD COLUMN kind TEXT NOT NULL DEFAULT 'mcp'",
     "ALTER TABLE pending_oauth_servers ADD COLUMN connector_config_json TEXT",
+    "ALTER TABLE servers ADD COLUMN oauth_app_id TEXT",
+    "ALTER TABLE pending_oauth_servers ADD COLUMN oauth_app_id TEXT",
   ];
   for (const stmt of migrations) {
     try {
@@ -570,9 +575,9 @@ export function upsertServerRowAtomic(
         `INSERT INTO servers (
            name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
            oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-           oauth_generation, oauth_expires_at_ms
+           oauth_generation, oauth_expires_at_ms, oauth_app_id
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL)
          ON CONFLICT(name) DO UPDATE SET
            url = excluded.url,
            kind = excluded.kind,
@@ -586,7 +591,8 @@ export function upsertServerRowAtomic(
            oauth_client_enc = NULL,
            oauth_grant_enc = NULL,
            oauth_generation = excluded.oauth_generation,
-           oauth_expires_at_ms = NULL`,
+           oauth_expires_at_ms = NULL,
+           oauth_app_id = NULL`,
         params.name,
         params.url,
         kind,
@@ -1271,6 +1277,7 @@ export function insertPendingOAuthServerRow(
     readonly hasHeaders: boolean;
     readonly discoveryJson: string | null;
     readonly clientEnc: string | null;
+    readonly oauthAppId?: string | null;
     readonly createdAtMs: number;
     readonly expiresAtMs: number;
     readonly returnTo?: string | null;
@@ -1279,10 +1286,10 @@ export function insertPendingOAuthServerRow(
   sql.exec(
     `INSERT INTO pending_oauth_servers (
        flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
-       oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+       oauth_discovery_json, oauth_client_enc, oauth_app_id, status, tools_count, error,
        created_at_ms, expires_at_ms, return_to
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)`,
     row.flowId,
     row.flowHash,
     row.serverName,
@@ -1293,6 +1300,7 @@ export function insertPendingOAuthServerRow(
     row.hasHeaders ? 1 : 0,
     row.discoveryJson,
     row.clientEnc,
+    row.oauthAppId ?? null,
     row.createdAtMs,
     row.expiresAtMs,
     row.returnTo ?? null,
@@ -1306,7 +1314,7 @@ export function readPendingOAuthServerByFlowId(
   const rows = sql
     .exec<PendingOAuthServerRow>(
       `SELECT flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
-              oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+              oauth_discovery_json, oauth_client_enc, oauth_app_id, status, tools_count, error,
               created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers WHERE flow_id = ?`,
       flowId,
@@ -1322,7 +1330,7 @@ export function readPendingOAuthServerByFlowHash(
   const rows = sql
     .exec<PendingOAuthServerRow>(
       `SELECT flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
-              oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+              oauth_discovery_json, oauth_client_enc, oauth_app_id, status, tools_count, error,
               created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers WHERE flow_hash = ?`,
       flowHash,
@@ -1339,7 +1347,7 @@ export function readLatestPendingOAuthServerByName(
   const rows = sql
     .exec<PendingOAuthServerRow>(
       `SELECT flow_id, flow_hash, server_name, url, kind, connector_config_json, headers_enc, has_headers,
-              oauth_discovery_json, oauth_client_enc, status, tools_count, error,
+              oauth_discovery_json, oauth_client_enc, oauth_app_id, status, tools_count, error,
               created_at_ms, expires_at_ms, return_to
        FROM pending_oauth_servers
        WHERE server_name = ? AND status = 'pending' AND expires_at_ms > ?
@@ -1411,9 +1419,9 @@ export function promotePendingOAuthServerAtomic(
       `INSERT INTO servers (
          name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
          oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-         oauth_generation, oauth_expires_at_ms
+         oauth_generation, oauth_expires_at_ms, oauth_app_id
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(name) DO UPDATE SET
          url = excluded.url,
          kind = excluded.kind,
@@ -1427,7 +1435,8 @@ export function promotePendingOAuthServerAtomic(
          oauth_client_enc = excluded.oauth_client_enc,
          oauth_grant_enc = excluded.oauth_grant_enc,
          oauth_generation = excluded.oauth_generation,
-         oauth_expires_at_ms = excluded.oauth_expires_at_ms`,
+         oauth_expires_at_ms = excluded.oauth_expires_at_ms,
+         oauth_app_id = COALESCE(excluded.oauth_app_id, servers.oauth_app_id)`,
       params.pending.server_name,
       params.pending.url,
       params.pending.kind ?? "mcp",
@@ -1440,6 +1449,7 @@ export function promotePendingOAuthServerAtomic(
       params.grantEnc,
       nextGen,
       params.expiresAtMs,
+      params.pending.oauth_app_id ?? null,
     );
     bumpAccountConfigVersion(sql);
     params.onCommitted?.(nextGen);

@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import {
+  CheckCircle2Icon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
@@ -20,6 +21,7 @@ import {
   Link2Icon,
   LockIcon,
   PencilIcon,
+  PlugZapIcon,
   PlusIcon,
   RefreshCwIcon,
   Trash2Icon,
@@ -38,6 +40,9 @@ import {
   ApiError,
   apiRequest,
   formatRelativeTime,
+  type OAuthAppConnectionTarget,
+  type OAuthAppConnectPayload,
+  type OAuthAppConnectStartResponse,
   type OAuthAppDeleteResponse,
   type OAuthAppMutationResponse,
   type OAuthAppProviderKey,
@@ -53,24 +58,31 @@ import {
   oauthAppsSwrCache,
 } from "../cache-slots";
 import { AppLogo } from "../components/AppLogo";
+import { createOAuthNavigationGuard } from "../oauth-navigation";
 import {
   applyProviderPresetSelection,
   buildCreateOAuthAppPayload,
   buildUpdateOAuthAppPayload,
   createInitialOAuthAppForm,
   findProviderPreset,
+  formatOAuthAppConnectSummary,
   formatOAuthAppUsage,
   getOAuthAppDialogSessionKey,
   getOAuthProviderBrand,
   mergeProviderPresets,
+  parseOAuthAppConnectSummary,
   removeOAuthAppFromList,
   resolveOAuthRedirectUris,
+  summarizeOAuthAppConnections,
   upsertOAuthAppInList,
   validateOAuthAppForm,
   type OAuthAppFormState,
 } from "../oauth-apps-model";
 
 interface OAuthAppsPageProps {
+  readonly search?: string;
+  readonly onNavigate?: (path: string, opts?: { readonly replace?: boolean }) => void;
+  readonly onServersChanged?: () => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
 }
@@ -215,6 +227,67 @@ function EndpointsCollapsible({
         </dl>
       </CollapsiblePanel>
     </Collapsible>
+  );
+}
+
+function OAuthAppTargetsList({
+  appId,
+  targets,
+  connectingKey,
+  disabled,
+  onConnectTarget,
+}: {
+  readonly appId: string;
+  readonly targets: readonly OAuthAppConnectionTarget[];
+  readonly connectingKey: string | null;
+  readonly disabled: boolean;
+  readonly onConnectTarget: (appId: string, serverName: string, targetKey: string) => void;
+}) {
+  return (
+    <div className="oauth-targets-section">
+      <span className="oauth-usage-label">Used by:</span>
+      <div className="oauth-targets-list">
+        {targets.map((target) => {
+          const targetKey = `${appId}:${target.serverName}`;
+          const isConnectingTarget = connectingKey === targetKey;
+          return (
+            <div key={target.id} className="oauth-target-chip" data-status={target.status}>
+              <span
+                className={`oauth-target-dot oauth-target-dot-${target.status}`}
+                aria-hidden="true"
+              />
+              <span className="oauth-target-label">{target.label}</span>
+              {target.kind === "mcp" ? <span className="oauth-target-kind">MCP</span> : null}
+              {target.connected ? (
+                <span className="oauth-target-state oauth-target-state-connected">
+                  <CheckIcon size={11} aria-hidden="true" />
+                  <span>Connected</span>
+                </span>
+              ) : target.connectable ? (
+                <button
+                  type="button"
+                  className="oauth-target-connect-btn"
+                  disabled={disabled}
+                  onClick={() => onConnectTarget(appId, target.serverName, targetKey)}
+                >
+                  {isConnectingTarget
+                    ? "Connecting…"
+                    : target.pending
+                      ? "Continue"
+                      : target.status === "needs_sign_in"
+                        ? "Reconnect"
+                        : "Connect"}
+                </button>
+              ) : (
+                <span className="oauth-target-state">
+                  {target.pending ? "Pending" : "Not connected"}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -620,7 +693,13 @@ function OAuthAppDialog({
   );
 }
 
-export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
+export function OAuthAppsPage({
+  search = "",
+  onNavigate,
+  onServersChanged,
+  onSignedOut,
+  onNotify,
+}: OAuthAppsPageProps) {
   const [apps, setApps] = useState<readonly OAuthAppView[]>(
     () => oauthAppsSwrCache.get() ?? [],
   );
@@ -635,6 +714,26 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedClientId, setCopiedClientId] = useState<string | null>(null);
+  const [recentlyAddedAppId, setRecentlyAddedAppId] = useState<string | null>(null);
+  const [connectingKey, setConnectingKey] = useState<string | null>(null);
+  const navGuardRef = useRef(createOAuthNavigationGuard());
+
+  const connectSummary = useMemo(
+    () => parseOAuthAppConnectSummary(search),
+    [search],
+  );
+  const connectBanner = useMemo(
+    () => (connectSummary ? formatOAuthAppConnectSummary(connectSummary, apps) : null),
+    [connectSummary, apps],
+  );
+  const recentlyAddedApp = useMemo(
+    () => (recentlyAddedAppId ? apps.find((item) => item.id === recentlyAddedAppId) ?? null : null),
+    [apps, recentlyAddedAppId],
+  );
+  const recentlyAddedSummary = useMemo(
+    () => (recentlyAddedApp ? summarizeOAuthAppConnections(recentlyAddedApp) : null),
+    [recentlyAddedApp],
+  );
 
   const presets = useMemo(
     () => mergeProviderPresets(providersResponse?.providers),
@@ -693,6 +792,24 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
   }, [loadData]);
 
   useEffect(() => {
+    if (!connectSummary) return;
+    connectorTemplatesSwrCache.clear();
+    void loadData();
+    onServersChanged?.();
+  }, [connectSummary, loadData, onServersChanged]);
+
+  useEffect(() => {
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) {
+        navGuardRef.current.reset();
+        setConnectingKey(null);
+      }
+    }
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
+
+  useEffect(() => {
     if (!copiedClientId) return;
     const timer = window.setTimeout(() => setCopiedClientId(null), 1800);
     return () => window.clearTimeout(timer);
@@ -716,8 +833,56 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
       return next;
     });
     connectorTemplatesSwrCache.clear();
+    if (!isEdit) {
+      setRecentlyAddedAppId(savedApp.id);
+    }
     onNotify(isEdit ? `Updated ${savedApp.name}` : `Saved ${savedApp.name}`);
     void loadData();
+  }
+
+  async function startConnect(
+    appId: string,
+    targets?: readonly string[],
+    keyOverride?: string,
+  ) {
+    if (!navGuardRef.current.tryBegin()) return;
+    const activeKey = keyOverride ?? (targets && targets.length === 1 ? `${appId}:${targets[0]}` : appId);
+    setConnectingKey(activeKey);
+    setError(null);
+    try {
+      const payload: OAuthAppConnectPayload = {
+        ...(targets && targets.length > 0 ? { targets } : {}),
+        returnTo: "/oauth_apps",
+      };
+      const res = await apiRequest<OAuthAppConnectStartResponse>(
+        "POST",
+        `/api/oauth-apps/${encodeURIComponent(appId)}/connect`,
+        payload,
+      );
+      if (res.status === "already_connected") {
+        onNotify(`All services for ${res.appName} are already connected`);
+        void loadData();
+        onServersChanged?.();
+        return;
+      }
+      if (res.signInUrl) {
+        navGuardRef.current.markNavigating();
+        window.location.assign(res.signInUrl);
+        return;
+      }
+      setError("Could not start OAuth sign-in flow for this app.");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSignedOut();
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to start OAuth connection flow");
+    } finally {
+      navGuardRef.current.finish();
+      if (!navGuardRef.current.isLocked()) {
+        setConnectingKey(null);
+      }
+    }
   }
 
   async function handleDelete(app: OAuthAppView) {
@@ -733,6 +898,9 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
         oauthAppsSwrCache.set(next);
         return next;
       });
+      if (recentlyAddedAppId === app.id) {
+        setRecentlyAddedAppId(null);
+      }
       connectorTemplatesSwrCache.clear();
       setConfirmDeleteId(null);
       onNotify(`Deleted ${app.name}`);
@@ -763,6 +931,7 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
     "slack",
     "custom",
   ];
+  const isAnyConnecting = connectingKey !== null;
 
   return (
     <section className="page-container" aria-label="OAuth Apps">
@@ -778,7 +947,7 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
           <button
             type="button"
             className="btn-secondary"
-            disabled={loading}
+            disabled={loading || isAnyConnecting}
             onClick={() => void loadData()}
           >
             <RefreshCwIcon
@@ -791,6 +960,7 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
           <button
             type="button"
             className="btn-primary"
+            disabled={isAnyConnecting}
             onClick={() => openAddDialog("google")}
           >
             <PlusIcon size={14} aria-hidden="true" />
@@ -798,6 +968,94 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
           </button>
         </div>
       </div>
+
+      {connectBanner && connectSummary ? (
+        <div
+          className={`alert-banner ${connectBanner.tone === "ok" ? "alert-ok" : "alert-error"} oauth-connect-banner`}
+          role={connectBanner.tone === "error" ? "alert" : "status"}
+        >
+          <div className="oauth-connect-banner-copy">
+            <span>{connectBanner.headline}</span>
+            {connectBanner.detail ? (
+              <span className="oauth-connect-banner-detail">{connectBanner.detail}</span>
+            ) : null}
+          </div>
+          <div className="oauth-alert-actions">
+            {connectBanner.retryLabel && connectSummary.retryTargets.length > 0 ? (
+              <button
+                type="button"
+                className="btn-primary-sm"
+                disabled={isAnyConnecting}
+                onClick={() =>
+                  void startConnect(
+                    connectSummary.appId,
+                    connectSummary.retryTargets,
+                    `retry:${connectSummary.appId}`,
+                  )
+                }
+              >
+                <PlugZapIcon size={12} aria-hidden="true" />
+                <span>
+                  {connectingKey === `retry:${connectSummary.appId}`
+                    ? "Connecting…"
+                    : connectBanner.retryLabel}
+                </span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss connect summary"
+              onClick={() => onNavigate?.("/oauth_apps", { replace: true })}
+            >
+              <XIcon size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {recentlyAddedApp &&
+      recentlyAddedSummary &&
+      recentlyAddedSummary.connectable.length > 0 &&
+      recentlyAddedSummary.primaryActionLabel ? (
+        <div className="alert-banner alert-ok oauth-just-added-banner" role="status">
+          <div className="oauth-connect-banner-copy">
+            <span>
+              Saved <strong>{recentlyAddedApp.name}</strong> — ready to connect{" "}
+              {recentlyAddedSummary.connectable.map((t) => t.label).join(", ")}.
+            </span>
+          </div>
+          <div className="oauth-alert-actions">
+            <button
+              type="button"
+              className="btn-primary-sm"
+              disabled={isAnyConnecting}
+              onClick={() =>
+                void startConnect(
+                  recentlyAddedApp.id,
+                  undefined,
+                  `just-added:${recentlyAddedApp.id}`,
+                )
+              }
+            >
+              <PlugZapIcon size={12} aria-hidden="true" />
+              <span>
+                {connectingKey === `just-added:${recentlyAddedApp.id}`
+                  ? "Connecting…"
+                  : recentlyAddedSummary.primaryActionLabel}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss"
+              onClick={() => setRecentlyAddedAppId(null)}
+            >
+              <XIcon size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {error ? (
         <div className="alert-banner alert-error" role="alert">
@@ -873,12 +1131,19 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
         <div className="list-surface">
           {apps.map((app) => {
             const brand = getOAuthProviderBrand(app.provider);
-            const usage = formatOAuthAppUsage(app.usage);
+            const connSummary = summarizeOAuthAppConnections(app);
+            const legacyUsage = connSummary.all.length === 0 ? formatOAuthAppUsage(app.usage) : null;
             const isConfirmingDelete = confirmDeleteId === app.id;
             const isDeleting = deletingId === app.id;
+            const isConnectingApp = connectingKey === app.id;
+            const isJustAdded = recentlyAddedAppId === app.id;
 
             return (
-              <article key={app.id} className="oauth-app-row">
+              <article
+                key={app.id}
+                className="oauth-app-row"
+                data-just-added={isJustAdded ? "true" : undefined}
+              >
                 <div className="oauth-app-top">
                   <div className="oauth-app-identity">
                     <ProviderBadgeIcon provider={app.provider} />
@@ -920,12 +1185,28 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
                         </span>
                       </div>
 
-                      {usage ? (
+                      {connSummary.all.length > 0 ? (
+                        <OAuthAppTargetsList
+                          appId={app.id}
+                          targets={connSummary.all}
+                          connectingKey={connectingKey}
+                          disabled={isAnyConnecting || deletingId !== null}
+                          onConnectTarget={(id, serverName, targetKey) =>
+                            void startConnect(id, [serverName], targetKey)
+                          }
+                        />
+                      ) : legacyUsage ? (
                         <div className="oauth-usage-row">
                           <span className="oauth-usage-label">Used by:</span>
-                          <span className="oauth-usage-list">{usage.summary}</span>
+                          <span className="oauth-usage-list">{legacyUsage.summary}</span>
                         </div>
-                      ) : null}
+                      ) : (
+                        <div className="oauth-usage-row">
+                          <span className="oauth-usage-label">
+                            No connectors or MCP servers using this app yet.
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -951,10 +1232,28 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
                       </div>
                     ) : (
                       <>
+                        {connSummary.primaryActionLabel ? (
+                          <button
+                            type="button"
+                            className="btn-primary-sm"
+                            disabled={deletingId !== null || isAnyConnecting}
+                            onClick={() => void startConnect(app.id, undefined, app.id)}
+                          >
+                            <PlugZapIcon size={12} aria-hidden="true" />
+                            <span>
+                              {isConnectingApp ? "Connecting…" : connSummary.primaryActionLabel}
+                            </span>
+                          </button>
+                        ) : connSummary.all.length > 0 ? (
+                          <span className="status-pill status-ok oauth-all-connected-pill">
+                            <CheckCircle2Icon size={12} aria-hidden="true" />
+                            <span>All connected</span>
+                          </span>
+                        ) : null}
                         <button
                           type="button"
                           className="btn-secondary-sm"
-                          disabled={deletingId !== null}
+                          disabled={deletingId !== null || isAnyConnecting}
                           onClick={() => openEditDialog(app)}
                         >
                           <PencilIcon size={12} aria-hidden="true" />
@@ -963,7 +1262,7 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
                         <button
                           type="button"
                           className="btn-ghost-danger-sm"
-                          disabled={deletingId !== null}
+                          disabled={deletingId !== null || isAnyConnecting}
                           onClick={() => setConfirmDeleteId(app.id)}
                         >
                           <Trash2Icon size={12} aria-hidden="true" />
