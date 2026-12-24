@@ -218,8 +218,8 @@ export interface OAuthAppView {
   readonly name: string;
   readonly clientId: string;
   readonly hasClientSecret: boolean;
-  readonly authorizationEndpoint: string | null;
-  readonly tokenEndpoint: string | null;
+  readonly authorizationEndpoint: string;
+  readonly tokenEndpoint: string;
   readonly discoveryUrl: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -229,8 +229,8 @@ export interface OAuthAppView {
 export interface OAuthAppProviderView {
   readonly key: OAuthAppProviderKey;
   readonly label: string;
-  readonly authorizationEndpoint: string | null;
-  readonly tokenEndpoint: string | null;
+  readonly authorizationEndpoint: string;
+  readonly tokenEndpoint: string;
   readonly tokenAuth: ConnectorOAuthTokenAuth;
   readonly envConfigured: boolean;
 }
@@ -254,6 +254,7 @@ export interface OAuthAppCreateInput {
 }
 
 export interface OAuthAppPatchInput {
+  readonly provider?: OAuthAppProviderKey;
   readonly name?: string;
   readonly clientId?: string;
   /**
@@ -427,11 +428,9 @@ export function parseOAuthAppPatchInput(rawBody: unknown): OAuthAppPatchInput {
   if (!isRecord(rawBody)) {
     throw new HttpError(400, "Body must be a JSON object");
   }
-  if (rawBody.provider !== undefined) {
-    throw new HttpError(400, "Field 'provider' cannot be changed after creation");
-  }
 
   const out: {
+    provider?: OAuthAppProviderKey;
     name?: string;
     clientId?: string;
     clientSecret?: string | null;
@@ -439,6 +438,16 @@ export function parseOAuthAppPatchInput(rawBody: unknown): OAuthAppPatchInput {
     tokenEndpoint?: string | null;
     discoveryUrl?: string | null;
   } = {};
+
+  if (rawBody.provider !== undefined) {
+    if (!isOAuthAppProviderKey(rawBody.provider)) {
+      throw new HttpError(
+        400,
+        `Field 'provider' must be one of: ${OAUTH_APP_PROVIDER_KEYS.join(", ")}`,
+      );
+    }
+    out.provider = rawBody.provider;
+  }
 
   if (rawBody.name !== undefined) {
     out.name = parsePrintableString(rawBody.name, "name", 120);
@@ -921,8 +930,8 @@ function formatOAuthAppView(row: OAuthAppRow, usage: OAuthAppUsage): OAuthAppVie
     name: row.name,
     clientId: row.client_id,
     hasClientSecret: typeof row.client_secret_enc === "string" && row.client_secret_enc.length > 0,
-    authorizationEndpoint: row.authorization_endpoint,
-    tokenEndpoint: row.token_endpoint,
+    authorizationEndpoint: row.authorization_endpoint ?? "",
+    tokenEndpoint: row.token_endpoint ?? "",
     discoveryUrl: row.discovery_url,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -951,8 +960,8 @@ export function serializeOAuthAppProviders(
     return {
       key: preset.key,
       label: preset.label,
-      authorizationEndpoint: preset.authorizationEndpoint,
-      tokenEndpoint: preset.tokenEndpoint,
+      authorizationEndpoint: preset.authorizationEndpoint ?? "",
+      tokenEndpoint: preset.tokenEndpoint ?? "",
       tokenAuth: preset.tokenAuth,
       envConfigured,
     };
@@ -1044,6 +1053,9 @@ export async function executeAccountOAuthAppsAction(params: {
     }
 
     const input = action.input;
+    if (input.provider !== undefined && input.provider !== existing.provider) {
+      throw new HttpError(400, "Field 'provider' cannot be changed after creation");
+    }
     const isCustom = existing.provider === "custom";
     if (
       !isCustom &&

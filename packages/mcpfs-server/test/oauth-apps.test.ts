@@ -48,6 +48,7 @@ import {
   refreshConnectorOAuthToken,
 } from "../src/connectors/oauth";
 import { buildValidatedConnectorConfig } from "../src/connectors/registry";
+import { sanitizeWebReturnTo } from "../src/account/web-auth";
 import { handleWorkerRequest, type AccountStub } from "../src/index";
 import {
   encryptJsonEnvelope,
@@ -464,8 +465,8 @@ describe("OAuth Apps HTTP API routes, auth, validation & CRUD", () => {
     expect(custom).toEqual({
       key: "custom",
       label: "Custom",
-      authorizationEndpoint: null,
-      tokenEndpoint: null,
+      authorizationEndpoint: "",
+      tokenEndpoint: "",
       tokenAuth: "body",
       envConfigured: false,
     });
@@ -564,8 +565,9 @@ describe("OAuth Apps HTTP API routes, auth, validation & CRUD", () => {
     }
     expect(listBody.apps).toHaveLength(1);
 
-    // PATCH omitting clientSecret preserves stored secret
+    // PATCH with unchanged provider (as sent by the UI edit form) succeeds while omitting clientSecret preserves stored secret
     const patchNameRes = await callApi("PATCH", `/api/oauth-apps/${appId}`, {
+      provider: "google",
       name: "Renamed Google App",
     });
     expect(patchNameRes.status).toBe(200);
@@ -575,6 +577,41 @@ describe("OAuth Apps HTTP API routes, auth, validation & CRUD", () => {
     }
     expect(patchedNameBody.app.name).toBe("Renamed Google App");
     expect(patchedNameBody.app.hasClientSecret).toBe(true);
+
+    // PATCH attempting to change provider to a different value -> 400
+    expect((await callApi("PATCH", `/api/oauth-apps/${appId}`, {
+      provider: "github",
+      name: "Cross Provider",
+    })).status).toBe(400);
+
+    // Discovery-only custom app serializes authorizationEndpoint/tokenEndpoint as "" (string, never null)
+    const customDiscRes = await callApi("POST", "/api/oauth-apps", {
+      provider: "custom",
+      name: "Discovery Only Custom",
+      clientId: "disc-only-cid",
+      discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
+    });
+    expect(customDiscRes.status).toBe(201);
+    const customDiscBody: unknown = await customDiscRes.json();
+    if (!isRecord(customDiscBody) || !isRecord(customDiscBody.app)) {
+      throw new Error("Expected custom app");
+    }
+    expect(customDiscBody.app.authorizationEndpoint).toBe("");
+    expect(customDiscBody.app.tokenEndpoint).toBe("");
+    expect(customDiscBody.app.discoveryUrl).toBe(
+      "https://idp.example.com/.well-known/openid-configuration",
+    );
+
+    // SPA route /oauth_apps serves HTML (200) and returnTo sanitization allows /oauth_apps
+    const spaRes = await handleWorkerRequest(
+      new Request("https://alice.mcpfs.xyz/oauth_apps"),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get("Content-Type")).toContain("text/html");
+    expect(sanitizeWebReturnTo("/oauth_apps")).toBe("/oauth_apps");
+    expect(sanitizeWebReturnTo("/oauth_apps?tab=1")).toBe("/oauth_apps?tab=1");
 
     const rowAfterRename = requireDefined(readOAuthAppRow(sql, appId), "row after rename");
     expect(

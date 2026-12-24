@@ -87,11 +87,13 @@ Body: `{ provider, name, clientId, clientSecret?, authorizationEndpoint?, tokenE
 
 Partially updates an OAuth app (`200 OK`, `{ app }`; `404` for unknown ID).
 
-Body: `{ name?, clientId?, clientSecret?, authorizationEndpoint?, tokenEndpoint?, discoveryUrl? }`.
+Body: `{ provider?, name?, clientId?, clientSecret?, authorizationEndpoint?, tokenEndpoint?, discoveryUrl? }`.
 
+- Passing the existing `provider` is accepted as a no-op; changing `provider` to a different value returns `400`.
 - Omitting `clientSecret` preserves the stored secret.
 - Sending a non-empty `clientSecret` replaces it.
 - Sending `clientSecret: null` clears it (`hasClientSecret: false`).
+- For `custom` apps created with only `discoveryUrl`, `authorizationEndpoint` and `tokenEndpoint` are serialized as `""` (empty strings).
 
 ### `DELETE /api/oauth-apps/:id`
 
