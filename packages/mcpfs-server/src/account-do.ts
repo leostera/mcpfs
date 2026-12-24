@@ -251,13 +251,17 @@ import {
   buildOAuthCallbackUrl,
   buildOAuthStartUrl,
   computePkceChallenge,
+  discoverOAuthMetadata,
   exchangeOAuthCode,
+  findMissingOAuthScopes,
+  formatMissingScopeError,
   generateFlowCookieNonce,
   generateOAuthFlowToken,
   generatePkceVerifier,
   OAUTH_FLOW_TTL_MS,
   OAuthError,
   parseStoredDiscovery,
+  probeProtectedResourceMetadata,
   sealFlowState,
   type OAuthClient,
   type OAuthDiscovery,
@@ -358,6 +362,28 @@ export interface OpenedOAuthFlow {
 interface CountRow {
   [key: string]: SqlStorageValue;
   count: number;
+}
+
+function isInsufficientScopeRpcMessage(message: string): boolean {
+  return /insufficient[_\s]+(?:authentication[_\s]+)?scope|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test(
+    message,
+  );
+}
+
+function buildInsufficientScopeReason(row: ServerRow): string {
+  const discovery = parseStoredDiscovery(row.oauth_discovery_json);
+  if (discovery && discovery.scopes.length > 0) {
+    return formatMissingScopeError(row.url, discovery.scopes);
+  }
+  return "OAuth token lacks required scope(s); re-authorize this server";
+}
+
+function formatPostConnectSyncError(rawMessage: string): string {
+  const collapsed = rawMessage.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  const detail = collapsed.length > 0 ? collapsed : "Failed to load tools from upstream MCP server";
+  const prefix = "Connected, but tools could not be loaded: ";
+  const full = detail.startsWith(prefix) ? detail : `${prefix}${detail}`;
+  return full.length > 280 ? `${full.slice(0, 279)}…` : full;
 }
 
 /** SQLite-backed per-user Durable Object (`Account.getByName(username)`). */
@@ -504,6 +530,10 @@ async function runUpstreamToolCall(params: {
       throw err;
     }
     if (err instanceof McpAuthRequiredError) {
+      const reason =
+        err.reason === "insufficient_scope"
+          ? buildInsufficientScopeReason(liveTargetRow)
+          : undefined;
       return handleUpstreamRpcAuthRequired({
         storage,
         env,
@@ -516,7 +546,45 @@ async function runUpstreamToolCall(params: {
         redactionPatterns,
         userId,
         onElicitationRequest,
+        ...(reason ? { reason } : {}),
       });
+    }
+    if (err instanceof McpRpcError && err.httpStatus === 403) {
+      if (!liveTargetRow.headers_enc && !liveTargetRow.oauth_grant_enc) {
+        const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(env));
+        const prm = await probeProtectedResourceMetadata(liveTargetRow.url, oauthFetch);
+        if (prm !== null) {
+          return handleUpstreamRpcAuthRequired({
+            storage,
+            env,
+            armPrunePendingOAuth,
+            renewGrant,
+            targetRow: liveTargetRow,
+            input,
+            selfOrigin,
+            authErr: new McpAuthRequiredError(err.wwwAuthenticate ?? null, "oauth_required"),
+            redactionPatterns,
+            userId,
+            onElicitationRequest,
+            reason: "OAuth sign-in required to use tools on this server",
+          });
+        }
+      } else if (liveTargetRow.oauth_grant_enc && isInsufficientScopeRpcMessage(err.message)) {
+        return handleUpstreamRpcAuthRequired({
+          storage,
+          env,
+          armPrunePendingOAuth,
+          renewGrant,
+          targetRow: liveTargetRow,
+          input,
+          selfOrigin,
+          authErr: new McpAuthRequiredError(err.wwwAuthenticate ?? null, "insufficient_scope"),
+          redactionPatterns,
+          userId,
+          onElicitationRequest,
+          reason: buildInsufficientScopeReason(liveTargetRow),
+        });
+      }
     }
     throw redactError(err, redactionPatterns);
   } finally {
@@ -1503,6 +1571,15 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         if (lacksRequiredOAuthGrant) {
           return initiateMcpOAuth(null);
         }
+        // Also check RFC 9728 Protected Resource Metadata for non-curated OAuth MCP
+        // servers whose initialize/tools/list return HTTP 200 unauthenticated.
+        if (!hasHeaders && (existing === null || urlChanged || existing.oauth_grant_enc === null)) {
+          const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(this.env));
+          const prm = await probeProtectedResourceMetadata(effectiveUrl, oauthFetch);
+          if (prm !== null) {
+            return initiateMcpOAuth(null);
+          }
+        }
       }
 
       const nextStatus: ServerConnectionStatus = lacksRequiredOAuthGrant
@@ -2196,6 +2273,35 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         }
         resolvedGrant = grant;
 
+        if (!isConnector && discovery && discovery.scopes.length > 0) {
+          const missingScopes = findMissingOAuthScopes(discovery.scopes, grant.grantedScopes);
+          if (missingScopes.length > 0) {
+            const msg = formatMissingScopeError(oauthConfig.url, missingScopes);
+            if (existingRow) {
+              markServerNeedsSignInRow(
+                this.ctx.storage.sql,
+                flow.server_name,
+                existingRow.oauth_generation,
+                msg,
+              );
+            }
+            if (flowId) {
+              await recordTerminalPendingStatus(
+                this.ctx.storage.sql,
+                (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+                { flowId, status: "failed", error: msg, nowMs: now },
+              );
+            }
+            throw new HttpError(
+              400,
+              msg,
+              undefined,
+              "oauth_missing_scope",
+              returnTo ? { returnTo } : undefined,
+            );
+          }
+        }
+
         const grantEnc = await encryptJsonEnvelope({
           payload: grant,
           purpose: "oauth-grant",
@@ -2232,12 +2338,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         const buildCompletedResult = (
           gen: number,
           discoveredToolsCount?: number,
+          postSyncStatus?: ServerConnectionStatus,
+          postSyncError?: string,
         ): CompletedOAuthFlowResult => ({
           serverName: flow.server_name,
           serverUrl: oauthConfig.url,
           ...(connectorConfig?.templateId ? { templateId: connectorConfig.templateId } : {}),
           generation: gen,
           ...(discoveredToolsCount !== undefined ? { toolsCount: discoveredToolsCount } : {}),
+          ...(postSyncStatus && postSyncStatus !== "ready" ? { serverStatus: postSyncStatus } : {}),
+          ...(postSyncError !== undefined ? { syncError: postSyncError } : {}),
           ...(returnTo ? { returnTo } : {}),
         });
 
@@ -2299,6 +2409,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         grantCommitted = true;
 
         let toolsCount: number | undefined;
+        let syncThrownError: string | undefined;
         const captureToolCount = (discovered: readonly DiscoveredServer[]): void => {
           toolsCount = findServerToolCount(discovered, flow.server_name);
         };
@@ -2306,9 +2417,28 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           await this.runtime.locks.sync.runExclusive(() =>
             this.executeSyncSerialized(userId, params.selfOrigin, 0, captureToolCount),
           );
-        } catch {
-          // Server & OAuth grant are already durably committed; enqueue follow-up sync so
-          // Artifacts + tool_catalog converge automatically even if the immediate sync failed.
+        } catch (syncErr) {
+          // Server & OAuth grant stay durably committed; record truthful error status
+          // and enqueue follow-up sync so Artifacts + tool_catalog converge on retry.
+          const redacted = redactError(
+            syncErr,
+            buildOAuthFlowErrorRedactionPatterns(
+              getExplicitFlowSecrets(),
+              getContextFlowSecrets(),
+            ),
+          );
+          syncThrownError = formatPostConnectSyncError(redacted.message);
+          this.ctx.storage.sql.exec(
+            `UPDATE servers
+             SET status = 'error',
+                 last_error = ?,
+                 updated_at = ?
+             WHERE name = ? AND oauth_generation = ?`,
+            syncThrownError,
+            new Date().toISOString(),
+            flow.server_name,
+            generation,
+          );
           const postCommitMeta = readAccountMetaRow(this.ctx.storage.sql);
           if (postCommitMeta) {
             await scheduleFollowupSyncOp(
@@ -2321,21 +2451,68 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           }
         }
 
-        const finalResult = buildCompletedResult(generation, toolsCount);
-        if (toolsCount !== undefined) {
-          recordOAuthFlowTerminalResult(this.ctx.storage.sql, params.flowHash, finalResult, Date.now());
+        const postSyncRow = readServerRow(this.ctx.storage.sql, flow.server_name);
+        const postSyncStatus: ServerConnectionStatus = postSyncRow
+          ? resolveEffectiveServerStatus(postSyncRow)
+          : "ready";
+        let syncError: string | undefined;
+        if (postSyncStatus !== "ready") {
+          const rawErr = syncThrownError ?? postSyncRow?.last_error ?? "";
+          if (postSyncStatus === "error") {
+            syncError = rawErr
+              ? formatPostConnectSyncError(rawErr)
+              : "Connected, but tools could not be loaded. Click Sync to retry.";
+            if (
+              postSyncRow &&
+              postSyncRow.last_error !== syncError &&
+              postSyncRow.oauth_generation === generation
+            ) {
+              this.ctx.storage.sql.exec(
+                `UPDATE servers SET last_error = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?`,
+                syncError,
+                new Date().toISOString(),
+                flow.server_name,
+                generation,
+              );
+            }
+          } else {
+            syncError =
+              rawErr || "Sign-in completed, but this server still requires authentication.";
+          }
+        }
+
+        const finalResult = buildCompletedResult(
+          generation,
+          toolsCount,
+          postSyncStatus,
+          syncError,
+        );
+        if (toolsCount !== undefined || syncError !== undefined) {
+          recordOAuthFlowTerminalResult(
+            this.ctx.storage.sql,
+            params.flowHash,
+            finalResult,
+            Date.now(),
+          );
         }
 
         if (flowId) {
           await recordTerminalPendingStatus(
             this.ctx.storage.sql,
             (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-            {
-              flowId,
-              status: "ready",
-              ...(toolsCount !== undefined ? { toolsCount } : {}),
-              nowMs: Date.now(),
-            },
+            syncError !== undefined
+              ? {
+                  flowId,
+                  status: "failed",
+                  error: syncError,
+                  nowMs: Date.now(),
+                }
+              : {
+                  flowId,
+                  status: "ready",
+                  ...(toolsCount !== undefined ? { toolsCount } : {}),
+                  nowMs: Date.now(),
+                },
           );
         }
 
@@ -2832,6 +3009,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
     const allRows = readServerRows(this.ctx.storage.sql);
     const staleOAuthFailures: SyncServerFailure[] = [];
+    const rowsNeedingDiscoveryBackfill: ServerRow[] = [];
     const syncableRows: ServerRow[] = [];
     for (const row of allRows) {
       const status = parseServerStatus(row.status);
@@ -2846,12 +3024,38 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             errorCode: "needs_sign_in",
             status: "needs_sign_in",
           });
+          if (
+            parseServerKind(row.kind) === "mcp" &&
+            row.has_headers === 0 &&
+            row.oauth_discovery_json === null
+          ) {
+            rowsNeedingDiscoveryBackfill.push(row);
+          }
         }
         continue;
       }
       if (status === "ready" || status === "error") {
         syncableRows.push(row);
       }
+    }
+    if (rowsNeedingDiscoveryBackfill.length > 0) {
+      const oauthFetch = createOAuthFetch(selfOrigin, extractAuthEnv(this.env));
+      await Promise.all(
+        rowsNeedingDiscoveryBackfill.map(async (row) => {
+          try {
+            const discovery = await discoverOAuthMetadata(row.url, null, oauthFetch);
+            this.ctx.storage.sql.exec(
+              "UPDATE servers SET oauth_discovery_json = ?, updated_at = ? WHERE name = ? AND oauth_generation = ? AND oauth_discovery_json IS NULL",
+              JSON.stringify(discovery),
+              new Date().toISOString(),
+              row.name,
+              row.oauth_generation,
+            );
+          } catch {
+            // Discovery metadata backfill is best-effort; server is already marked needs_sign_in.
+          }
+        }),
+      );
     }
     const preRenewalGenByName = new Map(syncableRows.map((row) => [row.name, row.oauth_generation]));
     const {

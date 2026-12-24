@@ -988,10 +988,13 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     }
 
     if (normalizeAppReturnTo(result.value.returnTo) === DEFAULT_APP_PATH) {
+      const targetQuery = result.value.syncError
+        ? `error=${encodeURIComponent(result.value.syncError)}`
+        : `connected=${encodeURIComponent(result.value.serverName)}`;
       return new Response(null, {
         status: 302,
         headers: {
-          Location: `${DEFAULT_APP_PATH}?connected=${encodeURIComponent(result.value.serverName)}`,
+          Location: `${DEFAULT_APP_PATH}?${targetQuery}`,
           "Set-Cookie": clearCookie,
           "Cache-Control": "no-store",
         },
@@ -999,6 +1002,19 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     }
 
     const { displayName, serverLogo } = resolveConnectedServerBranding(result.value);
+    if (result.value.syncError) {
+      return oauthHtmlResponse(
+        200,
+        clearCookie,
+        {
+          ok: false,
+          title: `${displayName} needs attention`,
+          message: result.value.syncError,
+          serverLogo,
+        },
+        request,
+      );
+    }
     const toolsSummary =
       result.value.toolsCount !== undefined
         ? `${result.value.toolsCount} ${result.value.toolsCount === 1 ? "tool" : "tools"} ready across your devices and agents.`
@@ -1091,7 +1107,9 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
                 : null,
             selfOrigin: url.origin,
             outcome: replayOutcome.ok
-              ? { ok: true, serverName: replayOutcome.value.serverName }
+              ? replayOutcome.value.syncError
+                ? { ok: false, error: replayOutcome.value.syncError, declined: false }
+                : { ok: true, serverName: replayOutcome.value.serverName }
               : {
                   ok: false,
                   error: replayOutcome.error,
@@ -1144,7 +1162,9 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
           : null,
       selfOrigin: url.origin,
       outcome: result.ok
-        ? { ok: true, serverName: result.value.serverName }
+        ? result.value.syncError
+          ? { ok: false, error: result.value.syncError, declined: false }
+          : { ok: true, serverName: result.value.serverName }
         : {
             ok: false,
             error: result.error,

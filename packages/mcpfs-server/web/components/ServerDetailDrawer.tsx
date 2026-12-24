@@ -405,7 +405,10 @@ export function ServerDetailDrawer({
     setError(null);
     setBusyAction(`signin:${serverName}`);
     try {
-      const res = await apiRequest<{ readonly signInUrl?: string | null }>(
+      const res = await apiRequest<{
+        readonly status?: ServerInfo["status"];
+        readonly signInUrl?: string | null;
+      }>(
         "POST",
         `/api/servers/${encodeURIComponent(serverName)}/sign-in`,
         { returnTo: "/mcp_servers" },
@@ -413,6 +416,11 @@ export function ServerDetailDrawer({
       if (res.signInUrl) {
         navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
+        return;
+      }
+      if (res.status === "needs_client") {
+        setClientCredServer(serverName);
+        await onRefresh();
         return;
       }
       await onRefresh(`Prepared sign-in for ${serverName}`);
@@ -629,6 +637,17 @@ export function ServerDetailDrawer({
                       const isConfirming = confirmDelete === srv.name;
                       const showClientForm =
                         clientCredServer === srv.name || status === "needs_client";
+                      const canReauthOnError =
+                        status === "error" &&
+                        (Boolean(srv.hasOAuth) ||
+                          srv.curated?.auth === "oauth" ||
+                          app.curated?.auth === "oauth" ||
+                          srv.kind === "oauth_api");
+                      const visibleError =
+                        srv.lastError ??
+                        (status === "needs_sign_in" && (srv.status === undefined || srv.status === "ready")
+                          ? "OAuth sign-in is required before tools on this server can be used."
+                          : null);
                       return (
                         <div key={srv.name} className="profile-card">
                           <div className="profile-head">
@@ -639,7 +658,7 @@ export function ServerDetailDrawer({
                               </span>
                             </div>
                             <div className="profile-actions">
-                              {status === "needs_sign_in" ? (
+                              {status === "needs_sign_in" || canReauthOnError ? (
                                 <button
                                   type="button"
                                   className="btn-primary-sm"
@@ -647,7 +666,9 @@ export function ServerDetailDrawer({
                                   onClick={() => void handleSignIn(srv.name)}
                                 >
                                   <ExternalLinkIcon size={12} aria-hidden="true" />
-                                  <span>Sign in</span>
+                                  <span>
+                                    {status === "needs_sign_in" ? "Sign in" : "Re-authenticate"}
+                                  </span>
                                 </button>
                               ) : null}
                               <button
@@ -686,7 +707,7 @@ export function ServerDetailDrawer({
                             </div>
                           </div>
 
-                          {srv.lastError ? <p className="error-sm">{srv.lastError}</p> : null}
+                          {visibleError ? <p className="error-sm">{visibleError}</p> : null}
 
                           {showClientForm ? (
                             <form

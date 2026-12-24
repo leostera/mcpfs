@@ -533,6 +533,7 @@ export async function prepareOAuthForServerRow(
   returnTo?: string | null,
   oauthAppId?: string | null,
   fetchImpl?: typeof fetch,
+  reason?: string | null,
 ): Promise<{ status: ServerConnectionStatus; signInUrl: string | null; flowId: string }> {
   const sql = storage.sql;
   const row = readServerRow(sql, serverName);
@@ -556,9 +557,11 @@ export async function prepareOAuthForServerRow(
       ...(oauthAppId ? { oauthAppId } : {}),
     });
   }
+  const hasChallengeScope = Boolean(wwwAuthenticate && /\bscope="[^"]+"/i.test(wwwAuthenticate));
   const needsDiscoveryRefresh =
     !isConnector &&
     (!discovery ||
+      hasChallengeScope ||
       (!row.oauth_client_enc &&
         !preMatchedAccountApp &&
         !discovery.clientIdMetadataDocumentSupported &&
@@ -665,9 +668,11 @@ export async function prepareOAuthForServerRow(
     return { status: "needs_client", signInUrl: null, flowId };
   }
 
+  const nextLastError = typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : null;
   sql.exec(
-    `UPDATE servers SET status = 'needs_sign_in', last_error = NULL, updated_at = ?
+    `UPDATE servers SET status = 'needs_sign_in', last_error = ?, updated_at = ?
      WHERE name = ? AND oauth_generation = ?`,
+    nextLastError,
     new Date().toISOString(),
     serverName,
     guardGen,

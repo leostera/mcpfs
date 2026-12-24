@@ -190,6 +190,16 @@ export interface ClassifiedServerSyncError {
   readonly errorCode?: string;
 }
 
+function describeAuthRequiredReason(err: McpAuthRequiredError): string {
+  if (err.reason === "oauth_required") {
+    return "OAuth sign-in required to use tools on this server";
+  }
+  if (err.reason === "insufficient_scope") {
+    return "OAuth token lacks required scope(s); re-authorize this server";
+  }
+  return "Sign-in required (upstream returned HTTP 401)";
+}
+
 export function classifyServerDiscoveryError(
   err: unknown,
   redactionPatterns: readonly string[],
@@ -204,7 +214,7 @@ export function classifyServerDiscoveryError(
   if (err instanceof McpAuthRequiredError) {
     return {
       status: "needs_sign_in",
-      error: "Sign-in required (upstream returned HTTP 401)",
+      error: describeAuthRequiredReason(err),
       errorCode: "needs_sign_in",
     };
   }
@@ -292,7 +302,7 @@ export function reconcileSyncDiscoveryOutcomes(params: {
     }
 
     if (err instanceof McpAuthRequiredError) {
-      const reason = "Sign-in required (upstream returned HTTP 401)";
+      const reason = describeAuthRequiredReason(err);
       if (row) {
         if (row.oauth_grant_enc || row.oauth_discovery_json) {
           markServerNeedsSignInRow(params.sql, row.name, row.oauth_generation, reason);

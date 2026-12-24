@@ -464,16 +464,27 @@ export class McpHttpClient {
     }
 
     if (response.status === 403) {
+      const wwwAuthenticate = response.headers.get("WWW-Authenticate");
       if (hasCloudflareAccessHeader(response)) {
         await response.body?.cancel().catch(() => {});
         throw new McpCloudflareAccessError(this.url, 403);
+      }
+      if (isInsufficientScopeChallenge(wwwAuthenticate)) {
+        await response.body?.cancel().catch(() => {});
+        throw new McpAuthRequiredError(wwwAuthenticate, "insufficient_scope");
       }
       if (isHtmlResponse(response)) {
         const htmlBody = await response.text().catch(() => "");
         if (isCloudflareAccessBody(htmlBody)) {
           throw new McpCloudflareAccessError(this.url, 403);
         }
-        throw new McpRpcError(-32000, formatForbiddenError(response, htmlBody));
+        throw new McpRpcError(
+          -32000,
+          formatForbiddenError(response, htmlBody),
+          undefined,
+          403,
+          wwwAuthenticate,
+        );
       }
     }
 
@@ -549,7 +560,13 @@ export class McpHttpClient {
           throw new McpCloudflareAccessError(this.url, 403);
         }
         if (response.status === 403) {
-          throw new McpRpcError(-32000, formatForbiddenError(response, body));
+          throw new McpRpcError(
+            -32000,
+            formatForbiddenError(response, body),
+            undefined,
+            403,
+            response.headers.get("WWW-Authenticate"),
+          );
         }
         throw new McpRpcError(
           -32000,
@@ -613,11 +630,22 @@ export class McpHttpClient {
   }
 }
 
+export type McpAuthRequiredReason = "unauthorized" | "insufficient_scope" | "oauth_required";
+
 export class McpAuthRequiredError extends Error {
   public readonly status = 401;
 
-  constructor(public readonly wwwAuthenticate: string | null) {
-    super("Upstream MCP server requires authentication (HTTP 401)");
+  constructor(
+    public readonly wwwAuthenticate: string | null,
+    public readonly reason: McpAuthRequiredReason = "unauthorized",
+  ) {
+    super(
+      reason === "insufficient_scope"
+        ? "Upstream MCP server requires additional OAuth scopes (HTTP 403 insufficient_scope)"
+        : reason === "oauth_required"
+          ? "OAuth sign-in required to use tools on this server"
+          : "Upstream MCP server requires authentication (HTTP 401)",
+    );
     this.name = "McpAuthRequiredError";
   }
 }
@@ -648,10 +676,17 @@ export class McpRpcError extends Error {
     public readonly code: number,
     message: string,
     public readonly data?: unknown,
+    public readonly httpStatus?: number,
+    public readonly wwwAuthenticate?: string | null,
   ) {
     super(message);
     this.name = "McpRpcError";
   }
+}
+
+function isInsufficientScopeChallenge(wwwAuthenticate: string | null): boolean {
+  if (!wwwAuthenticate) return false;
+  return /\berror\s*=\s*"?insufficient_scope"?/i.test(wwwAuthenticate);
 }
 
 function isHtmlResponse(response: Response): boolean {

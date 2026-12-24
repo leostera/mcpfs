@@ -160,6 +160,7 @@ export async function handleUpstreamRpcAuthRequired(params: {
   readonly authErr: McpAuthRequiredError;
   readonly redactionPatterns: readonly string[];
   readonly onElicitationRequest?: (event: McpElicitationRequestEvent) => void | Promise<void>;
+  readonly reason?: string;
 }): Promise<McpToolCallResult> {
   const {
     storage,
@@ -173,6 +174,7 @@ export async function handleUpstreamRpcAuthRequired(params: {
     authErr,
     redactionPatterns,
     onElicitationRequest,
+    reason,
   } = params;
   const latestRow = readServerRow(storage.sql, targetRow.name);
   if (!latestRow) throw new HttpError(404, `Unknown MCP server "${targetRow.name}"`);
@@ -185,7 +187,8 @@ export async function handleUpstreamRpcAuthRequired(params: {
       { server: targetRow.name },
     );
   }
-  if (latestRow.oauth_grant_enc) {
+  const isInsufficientScope = authErr.reason === "insufficient_scope";
+  if (!isInsufficientScope && latestRow.oauth_grant_enc) {
     const renewed = await renewGrant(latestRow, true);
     if (renewed) {
       const retryServer: UpstreamServerConfig = {
@@ -216,11 +219,16 @@ export async function handleUpstreamRpcAuthRequired(params: {
       }
     }
   }
+  const failureReason =
+    reason ??
+    (isInsufficientScope
+      ? "OAuth token lacks required scope(s); re-authorize this server"
+      : "Upstream MCP server returned HTTP 401 Unauthorized");
   markServerNeedsSignInRow(
     storage.sql,
     latestRow.name,
     latestRow.oauth_generation,
-    "Upstream MCP server returned HTTP 401 Unauthorized",
+    failureReason,
   );
   let prep: { status: ServerConnectionStatus; signInUrl: string | null } = {
     status: "needs_sign_in",
@@ -236,12 +244,20 @@ export async function handleUpstreamRpcAuthRequired(params: {
       selfOrigin,
       authErr.wwwAuthenticate,
       latestRow.oauth_generation,
+      null,
+      null,
+      undefined,
+      failureReason,
     );
   } catch (err) {
     if (!(err instanceof OAuthError)) prep = { status: "needs_sign_in", signInUrl: null };
   }
   const code = prep.status === "needs_client" ? "needs_client" : "needs_sign_in";
-  throw new HttpError(401, `MCP server "${latestRow.name}" requires sign-in`, undefined, code, {
+  const errorMessage =
+    reason || isInsufficientScope
+      ? `MCP server "${latestRow.name}" requires sign-in: ${failureReason}`
+      : `MCP server "${latestRow.name}" requires sign-in`;
+  throw new HttpError(401, errorMessage, undefined, code, {
     server: latestRow.name,
     ...(prep.signInUrl ? { signInUrl: prep.signInUrl } : {}),
   });

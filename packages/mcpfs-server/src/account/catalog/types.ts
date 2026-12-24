@@ -107,3 +107,24 @@ export function suggestNextConnectionAlias(
   }
   return `${clean}-${Date.now().toString(36).slice(-4)}`;
 }
+
+/**
+ * True when a curated OAuth MCP server was saved as `ready` without any OAuth grant
+ * or custom auth headers (e.g. an upstream whose `initialize`/`tools/list` answered
+ * HTTP 200 unauthenticated while `tools/call` requires OAuth).
+ */
+export function serverNeedsOAuthSignIn(srv: {
+  readonly kind?: string;
+  readonly status?: string;
+  readonly hasOAuth?: boolean;
+  readonly hasHeaders: boolean;
+  readonly curated?: Pick<CuratedAppEntry, "auth">;
+}): boolean {
+  return (
+    (srv.kind ?? "mcp") === "mcp" &&
+    srv.curated?.auth === "oauth" &&
+    !srv.hasOAuth &&
+    !srv.hasHeaders &&
+    (srv.status === undefined || srv.status === "ready")
+  );
+}

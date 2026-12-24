@@ -49,6 +49,7 @@ export interface OAuthGrant {
   readonly accessToken: string;
   readonly refreshToken: string | null;
   readonly expiresAtMs: number | null;
+  readonly grantedScopes?: readonly string[];
 }
 
 export interface SealedOAuthStatePayload {
@@ -251,6 +252,92 @@ export function buildOAuthClientMetadataDocument(origin: string): OAuthClientMet
   };
 }
 
+export interface ProtectedResourceMetadata {
+  readonly resource: string | null;
+  readonly authorizationServer: string | null;
+  readonly scopes: readonly string[];
+}
+
+/**
+ * Probe RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
+ * without throwing. Returns non-null only when the server publishes a valid PRM document
+ * advertising at least one HTTP(S) authorization server.
+ *
+ * Used for OAuth-protected MCP servers whose `initialize`/`tools/list` return HTTP 200
+ * unauthenticated (e.g. Google Maps `https://mapstools.googleapis.com/mcp`) while tool
+ * invocations require OAuth credentials.
+ */
+export async function probeProtectedResourceMetadata(
+  serverUrl: string,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<ProtectedResourceMetadata | null> {
+  let target: URL;
+  try {
+    target = new URL(serverUrl);
+  } catch {
+    return null;
+  }
+  const candidates = buildProtectedResourceCandidates(target, null);
+  const doc = await fetchFirstMatchingJson(
+    candidates,
+    0,
+    isValidProtectedResourceDocument,
+    fetchImpl,
+  );
+  if (!doc) return null;
+  const authServers = extractValidAuthServers(doc);
+  if (authServers.length === 0) return null;
+  const scopes = Array.isArray(doc.scopes_supported)
+    ? doc.scopes_supported.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    : [];
+  return {
+    resource: typeof doc.resource === "string" ? doc.resource : null,
+    authorizationServer: authServers[0] ?? null,
+    scopes,
+  };
+}
+
+/**
+ * Return any required OAuth scopes missing from the token response's granted scopes.
+ * If the authorization server omitted `scope` in the token response (`grantedScopes === undefined`),
+ * RFC 6749 §5.1 treats the granted scope as identical to the requested scope, so `[]` is returned.
+ */
+export function findMissingOAuthScopes(
+  requiredScopes: readonly string[],
+  grantedScopes: readonly string[] | undefined,
+): string[] {
+  if (requiredScopes.length === 0 || grantedScopes === undefined) {
+    return [];
+  }
+  const grantedSet = new Set(grantedScopes);
+  return requiredScopes.filter((scope) => !grantedSet.has(scope));
+}
+
+const GOOGLE_MAPS_TOOLS_HOST = "mapstools.googleapis.com";
+const GOOGLE_MAPS_TOOLS_SCOPE_SUFFIX = "/auth/maps-platform.mapstools";
+
+export const GOOGLE_MAPS_TOOLS_SCOPE = `https://www.googleapis.com${GOOGLE_MAPS_TOOLS_SCOPE_SUFFIX}`;
+
+export function formatMissingScopeError(
+  serverUrl: string,
+  missingScopes: readonly string[],
+): string {
+  const scopeList = missingScopes.join(", ");
+  let isGoogleMaps = missingScopes.some((s) => s.endsWith(GOOGLE_MAPS_TOOLS_SCOPE_SUFFIX));
+  if (!isGoogleMaps) {
+    try {
+      isGoogleMaps = new URL(serverUrl).hostname.toLowerCase() === GOOGLE_MAPS_TOOLS_HOST;
+    } catch {
+      isGoogleMaps = false;
+    }
+  }
+  const base = `Missing required OAuth scope(s): ${scopeList}. Re-authorize and approve all permissions.`;
+  if (isGoogleMaps) {
+    return `${base} Enable mapstools.googleapis.com + billing and allow this scope on your Google OAuth consent screen.`;
+  }
+  return base;
+}
+
 /**
  * Discover OAuth 2.1 metadata for a remote MCP server:
  * 1. RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
@@ -392,6 +479,16 @@ export function buildOAuthAuthorizationUrl(params: {
   if (params.discovery.scopes.length > 0) {
     url.searchParams.set("scope", params.discovery.scopes.join(" "));
   }
+  // Google OAuth 2.0 only issues a refresh_token when access_type=offline is requested,
+  // and prompt=consent ensures a refresh_token is returned even on re-authorization.
+  if (url.hostname.toLowerCase() === "accounts.google.com") {
+    if (!url.searchParams.has("access_type")) {
+      url.searchParams.set("access_type", "offline");
+    }
+    if (!url.searchParams.has("prompt")) {
+      url.searchParams.set("prompt", "consent");
+    }
+  }
   return url.toString();
 }
 
@@ -492,10 +589,14 @@ export function parseDecryptedOAuthGrant(raw: unknown): OAuthGrant | null {
   if (!isRecord(raw) || typeof raw.accessToken !== "string" || raw.accessToken.length === 0) {
     return null;
   }
+  const grantedScopes = Array.isArray(raw.grantedScopes)
+    ? raw.grantedScopes.filter((s): s is string => typeof s === "string" && s.length > 0)
+    : undefined;
   return {
     accessToken: raw.accessToken,
     refreshToken: typeof raw.refreshToken === "string" ? raw.refreshToken : null,
     expiresAtMs: typeof raw.expiresAtMs === "number" ? raw.expiresAtMs : null,
+    ...(grantedScopes !== undefined ? { grantedScopes } : {}),
   };
 }
 
@@ -632,15 +733,35 @@ export function renderOAuthResultHtml(params: {
 </html>`;
 }
 
-async function fetchProtectedResourceMetadata(
+function parseWwwAuthenticateScopes(wwwAuthenticate: string | null): string[] {
+  if (!wwwAuthenticate) return [];
+  const raw = /\bscope="([^"]+)"/i.exec(wwwAuthenticate)?.[1];
+  if (!raw) return [];
+  return raw
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function mergeScopes(
+  primary: readonly string[],
+  secondary: readonly string[],
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const s of [...primary, ...secondary]) {
+    if (s.length > 0 && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+function buildProtectedResourceCandidates(
   target: URL,
   wwwAuthenticate: string | null,
-  fetchImpl: FetchLike,
-): Promise<{
-  readonly resource: string | null;
-  readonly authorizationServer: string | null;
-  readonly scopes: readonly string[];
-}> {
+): string[] {
   const candidates: string[] = [];
   const hinted = /resource_metadata="([^"]+)"/.exec(wwwAuthenticate ?? "")?.[1];
   if (hinted) {
@@ -658,21 +779,56 @@ async function fetchProtectedResourceMetadata(
     candidates.push(`${target.origin}/.well-known/oauth-protected-resource${cleanPath}`);
   }
   candidates.push(`${target.origin}/.well-known/oauth-protected-resource`);
+  return candidates;
+}
+
+function extractValidAuthServers(doc: Record<string, unknown>): string[] {
+  if (!Array.isArray(doc.authorization_servers)) return [];
+  const valid: string[] = [];
+  for (const item of doc.authorization_servers) {
+    if (typeof item !== "string") continue;
+    try {
+      const parsed = new URL(item);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.username === "" &&
+        parsed.password === ""
+      ) {
+        valid.push(item);
+      }
+    } catch {
+      // Ignore malformed authorization_servers entries.
+    }
+  }
+  return valid;
+}
+
+function isValidProtectedResourceDocument(doc: Record<string, unknown>): boolean {
+  return extractValidAuthServers(doc).length > 0;
+}
+
+async function fetchProtectedResourceMetadata(
+  target: URL,
+  wwwAuthenticate: string | null,
+  fetchImpl: FetchLike,
+): Promise<ProtectedResourceMetadata> {
+  const candidates = buildProtectedResourceCandidates(target, wwwAuthenticate);
+  const challengeScopes = parseWwwAuthenticateScopes(wwwAuthenticate);
 
   const doc = await fetchFirstMatchingJson(candidates, 0, () => true, fetchImpl);
   if (!doc) {
-    return { resource: null, authorizationServer: null, scopes: [] };
+    return { resource: null, authorizationServer: null, scopes: challengeScopes };
   }
   const authServers = Array.isArray(doc.authorization_servers)
     ? doc.authorization_servers.filter((s): s is string => typeof s === "string")
     : [];
-  const scopes = Array.isArray(doc.scopes_supported)
+  const prmScopes = Array.isArray(doc.scopes_supported)
     ? doc.scopes_supported.filter((s): s is string => typeof s === "string")
     : [];
   return {
     resource: typeof doc.resource === "string" ? doc.resource : null,
     authorizationServer: authServers[0] ?? null,
-    scopes,
+    scopes: mergeScopes(prmScopes, challengeScopes),
   };
 }
 
@@ -792,11 +948,19 @@ async function requestTokenEndpoint(params: {
     typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) && parsed.expires_in > 0
       ? nowMs + Math.floor(parsed.expires_in * 1000)
       : null;
+  const grantedScopes =
+    typeof parsed.scope === "string"
+      ? parsed.scope
+          .split(/\s+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0)
+      : undefined;
 
   return {
     accessToken: parsed.access_token,
     refreshToken,
     expiresAtMs,
+    ...(grantedScopes !== undefined ? { grantedScopes } : {}),
   };
 }
 

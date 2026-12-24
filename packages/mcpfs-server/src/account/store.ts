@@ -82,6 +82,8 @@ export interface CompletedOAuthFlowResult {
   readonly templateId?: string;
   readonly generation: number;
   readonly toolsCount?: number;
+  readonly serverStatus?: ServerConnectionStatus;
+  readonly syncError?: string;
   readonly returnTo?: string;
 }
 
@@ -693,12 +695,18 @@ export function parseCompletedOAuthFlowResult(
     ) {
       return null;
     }
+    const serverStatus =
+      typeof parsed.serverStatus === "string"
+        ? parseServerStatus(parsed.serverStatus)
+        : undefined;
     return {
       serverName: parsed.serverName,
       ...(typeof parsed.serverUrl === "string" ? { serverUrl: parsed.serverUrl } : {}),
       ...(typeof parsed.templateId === "string" ? { templateId: parsed.templateId } : {}),
       generation: parsed.generation,
       ...(typeof parsed.toolsCount === "number" ? { toolsCount: parsed.toolsCount } : {}),
+      ...(serverStatus !== undefined ? { serverStatus } : {}),
+      ...(typeof parsed.syncError === "string" ? { syncError: parsed.syncError } : {}),
       ...(typeof parsed.returnTo === "string" ? { returnTo: parsed.returnTo } : {}),
     };
   } catch {
