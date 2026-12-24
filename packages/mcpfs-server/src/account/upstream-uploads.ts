@@ -10,7 +10,7 @@ import {
   type UpstreamUploadResult,
 } from "../types.js";
 import {
-  createOAuthFlowLinkRow,
+  assertServerAuthReady,
   decryptServerRowsWithOAuth,
   prepareOAuthForServerRow,
 } from "./oauth-flow.js";
@@ -18,7 +18,6 @@ import {
   markServerNeedsSignInRow,
   readServerRow,
   readServerRows,
-  resolveEffectiveServerStatus,
   type ServerRow,
 } from "./store.js";
 
@@ -257,30 +256,13 @@ export async function executeUpstreamUploadRequest(
 
   const uploadUrl = validateSameOriginUploadUrl(input.uploadUrl, targetRow.url);
 
-  const status = resolveEffectiveServerStatus(targetRow);
-  if (status === "needs_sign_in" || status === "needs_client") {
-    const canBuildLink =
-      status === "needs_sign_in" && targetRow.oauth_client_enc && targetRow.oauth_discovery_json;
-    const signInUrl = canBuildLink
-      ? await createOAuthFlowLinkRow(
-          storage.sql,
-          armPrunePendingOAuth,
-          userId,
-          targetRow.name,
-          selfOrigin,
-          serverKind,
-        )
-      : null;
-    throw new HttpError(
-      401,
-      status === "needs_client"
-        ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
-        : `Server "${targetRow.name}" requires sign-in`,
-      undefined,
-      status,
-      { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
-    );
-  }
+  await assertServerAuthReady({
+    sql: storage.sql,
+    armPrunePendingOAuth,
+    userId,
+    targetRow,
+    selfOrigin,
+  });
 
   const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
     sql: storage.sql,
@@ -290,6 +272,17 @@ export async function executeUpstreamUploadRequest(
     selfOrigin,
     targetServerName: targetRow.name,
     renewGrant,
+  });
+  const liveTargetRow = readServerRow(storage.sql, input.server);
+  if (!liveTargetRow) {
+    throw new HttpError(404, `Unknown MCP server "${input.server}"`);
+  }
+  await assertServerAuthReady({
+    sql: storage.sql,
+    armPrunePendingOAuth,
+    userId,
+    targetRow: liveTargetRow,
+    selfOrigin,
   });
   const targetServer = decryptedServers.find((s) => s.name === input.server);
   if (!targetServer) {
@@ -326,7 +319,7 @@ export async function executeUpstreamUploadRequest(
         armPrunePendingOAuth,
         renewGrant,
         userId,
-        targetRow,
+        targetRow: liveTargetRow,
         uploadUrl,
         input,
         selfOrigin,

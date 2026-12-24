@@ -17,6 +17,7 @@ import {
   parseCatalogRowToTool,
   parseServerStatus,
   queryToolCatalogRows,
+  readServerRow,
   serverRowLacksRequiredOAuthGrant,
   updateServerSyncStatusRow,
   type ServerRow,
@@ -237,10 +238,18 @@ export function reconcileSyncDiscoveryOutcomes(params: {
   let oauthAlarmDirty = false;
 
   for (const outcome of params.outcomes) {
-    const row = params.rowsByName.get(outcome.server.name);
+    // Re-read live SQLite row so post-renewal downgrades (e.g. expired/refused
+    // grant cleared during decryptServerRowsWithOAuth) are never masked by a
+    // stale pre-renewal snapshot.
+    const row = readServerRow(params.sql, outcome.server.name) ?? params.rowsByName.get(outcome.server.name);
     if (outcome.ok) {
-      if (row && serverRowLacksRequiredOAuthGrant(row)) {
-        const storedStatus = parseServerStatus(row.status);
+      const storedStatus = row ? parseServerStatus(row.status) : "ready";
+      const missingGrantAuthState =
+        row !== undefined &&
+        (serverRowLacksRequiredOAuthGrant(row) ||
+          ((storedStatus === "needs_sign_in" || storedStatus === "needs_client") &&
+            !row.oauth_grant_enc));
+      if (row && missingGrantAuthState) {
         const nextStatus = storedStatus === "needs_client" ? "needs_client" : "needs_sign_in";
         const reason = row.last_error ?? "Sign-in required (OAuth grant missing)";
         if (storedStatus !== nextStatus || row.last_error !== reason) {
@@ -250,13 +259,13 @@ export function reconcileSyncDiscoveryOutcomes(params: {
           server: outcome.server.name,
           url: outcome.server.url,
           error: reason,
-          errorCode: "needs_sign_in",
-          status: "needs_sign_in",
+          errorCode: nextStatus,
+          status: nextStatus,
         });
         continue;
       }
       discovered.push(outcome.discovered);
-      if (row && (parseServerStatus(row.status) !== "ready" || row.last_error !== null)) {
+      if (row && (storedStatus !== "ready" || row.last_error !== null)) {
         updateServerSyncStatusRow(params.sql, row.name, "ready", null);
       }
       continue;

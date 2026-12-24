@@ -56,6 +56,7 @@ import {
   queryEarliestPendingOAuthExpiry,
   readServerRow,
   readServerRows,
+  resolveEffectiveServerStatus,
   upsertServerToolCatalogAtomic,
   type ServerRow,
   type SqlExecLike,
@@ -831,6 +832,44 @@ export async function executeSingleOAuthRefresh(params: {
   return landed.length > 0 ? renewed : null;
 }
 
+export async function assertServerAuthReady(params: {
+  readonly sql: SqlStorage;
+  readonly armPrunePendingOAuth: (atMs: number) => Promise<unknown>;
+  readonly userId: string;
+  readonly targetRow: ServerRow;
+  readonly selfOrigin: string;
+}): Promise<void> {
+  const { sql, armPrunePendingOAuth, userId, targetRow, selfOrigin } = params;
+  const status = resolveEffectiveServerStatus(targetRow);
+  if (status !== "needs_sign_in" && status !== "needs_client") {
+    return;
+  }
+  const serverKind = parseServerKind(targetRow.kind);
+  const canBuildLink =
+    status === "needs_sign_in" &&
+    targetRow.oauth_client_enc &&
+    (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
+  const signInUrl = canBuildLink
+    ? await createOAuthFlowLinkRow(
+        sql,
+        armPrunePendingOAuth,
+        userId,
+        targetRow.name,
+        selfOrigin,
+        serverKind,
+      )
+    : null;
+  throw new HttpError(
+    401,
+    status === "needs_client"
+      ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
+      : `Server "${targetRow.name}" requires sign-in`,
+    undefined,
+    status,
+    { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
+  );
+}
+
 export async function backfillMissingToolCatalog(params: {
   readonly storage: DurableObjectStorage;
   readonly env: unknown;
@@ -847,7 +886,12 @@ export async function backfillMissingToolCatalog(params: {
     selfOrigin: params.selfOrigin,
     renewGrant: params.renewGrant,
   });
-  const remoteServers = servers.filter((srv) => srv.kind !== "local");
+  const remoteServers = servers.filter((srv) => {
+    if (srv.kind === "local") return false;
+    const liveRow = readServerRow(params.storage.sql, srv.name);
+    if (!liveRow) return false;
+    return resolveEffectiveServerStatus(liveRow) === "ready";
+  });
   if (remoteServers.length === 0) return;
   const results = await Promise.allSettled(
     remoteServers.map((srv) => discoverAllServers([srv], params.selfOrigin, extractAuthEnv(params.env))),
@@ -855,8 +899,14 @@ export async function backfillMissingToolCatalog(params: {
   const discovered: DiscoveredServer[] = [];
   for (const res of results) {
     if (res.status === "fulfilled") {
-      discovered.push(...res.value);
+      for (const srv of res.value) {
+        const liveRow = readServerRow(params.storage.sql, srv.name);
+        if (liveRow && resolveEffectiveServerStatus(liveRow) === "ready") {
+          discovered.push(srv);
+        }
+      }
     }
   }
+  if (discovered.length === 0) return;
   upsertServerToolCatalogAtomic(params.storage, discovered, new Date().toISOString());
 }

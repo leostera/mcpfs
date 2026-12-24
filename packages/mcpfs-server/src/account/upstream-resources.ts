@@ -14,7 +14,7 @@ import {
 } from "../types.js";
 import { createUpstreamClient } from "./discover.js";
 import {
-  createOAuthFlowLinkRow,
+  assertServerAuthReady,
   decryptServerRowsWithOAuth,
   extractAuthEnv,
   prepareOAuthForServerRow,
@@ -23,7 +23,6 @@ import {
   markServerNeedsSignInRow,
   readServerRow,
   readServerRows,
-  resolveEffectiveServerStatus,
   type ServerRow,
 } from "./store.js";
 
@@ -154,7 +153,6 @@ export async function executeUpstreamResourceRequest(
     throw new HttpError(404, `Unknown MCP server "${input.server}"`);
   }
 
-  const status = resolveEffectiveServerStatus(targetRow);
   const serverKind = parseServerKind(targetRow.kind);
   if (serverKind === "local") {
     throw new HttpError(
@@ -168,31 +166,13 @@ export async function executeUpstreamResourceRequest(
       `Connector "${targetRow.name}" does not expose MCP resources`,
     );
   }
-  if (status === "needs_sign_in" || status === "needs_client") {
-    const canBuildLink =
-      status === "needs_sign_in" &&
-      targetRow.oauth_client_enc &&
-      targetRow.oauth_discovery_json;
-    const signInUrl = canBuildLink
-      ? await createOAuthFlowLinkRow(
-          storage.sql,
-          armPrunePendingOAuth,
-          userId,
-          targetRow.name,
-          selfOrigin,
-          serverKind,
-        )
-      : null;
-    throw new HttpError(
-      401,
-      status === "needs_client"
-        ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
-        : `Server "${targetRow.name}" requires sign-in`,
-      undefined,
-      status,
-      { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
-    );
-  }
+  await assertServerAuthReady({
+    sql: storage.sql,
+    armPrunePendingOAuth,
+    userId,
+    targetRow,
+    selfOrigin,
+  });
 
   const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
     sql: storage.sql,
@@ -202,6 +182,17 @@ export async function executeUpstreamResourceRequest(
     selfOrigin,
     targetServerName: targetRow.name,
     renewGrant: params.renewGrant,
+  });
+  const liveTargetRow = readServerRow(storage.sql, input.server);
+  if (!liveTargetRow) {
+    throw new HttpError(404, `Unknown MCP server "${input.server}"`);
+  }
+  await assertServerAuthReady({
+    sql: storage.sql,
+    armPrunePendingOAuth,
+    userId,
+    targetRow: liveTargetRow,
+    selfOrigin,
   });
   const targetServer = decryptedServers.find((s) => s.name === input.server);
   if (!targetServer) {
@@ -222,7 +213,7 @@ export async function executeUpstreamResourceRequest(
       throw err;
     }
     if (err instanceof McpAuthRequiredError) {
-      return handleResourceAuthRequired(params, targetRow, err, redactionPatterns);
+      return handleResourceAuthRequired(params, liveTargetRow, err, redactionPatterns);
     }
     throw redactError(err, redactionPatterns);
   }

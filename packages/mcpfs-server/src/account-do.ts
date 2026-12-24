@@ -109,8 +109,8 @@ import {
 } from "./account/oauth-apps.js";
 import {
   armPendingOAuthPruneAlarm,
+  assertServerAuthReady,
   backfillMissingToolCatalog,
-  createOAuthFlowLinkRow,
   decryptServerRowsWithOAuth,
   extractAuthEnv,
   findServerToolCount,
@@ -387,7 +387,6 @@ async function runUpstreamToolCall(params: {
     throw new HttpError(404, `Unknown MCP server "${input.server}"`);
   }
 
-  const status = resolveEffectiveServerStatus(targetRow);
   const serverKind = parseServerKind(targetRow.kind);
   if (serverKind === "local") {
     throw new HttpError(
@@ -395,31 +394,13 @@ async function runUpstreamToolCall(params: {
       `Server "${targetRow.name}" is a local MCP server and must be called directly on your machine`,
     );
   }
-  if (status === "needs_sign_in" || status === "needs_client") {
-    const canBuildLink =
-      status === "needs_sign_in" &&
-      targetRow.oauth_client_enc &&
-      (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
-    const signInUrl = canBuildLink
-      ? await createOAuthFlowLinkRow(
-          storage.sql,
-          armPrunePendingOAuth,
-          userId,
-          targetRow.name,
-          selfOrigin,
-          serverKind,
-        )
-      : null;
-    throw new HttpError(
-      401,
-      status === "needs_client"
-        ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
-        : `Server "${targetRow.name}" requires sign-in`,
-      undefined,
-      status,
-      { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
-    );
-  }
+  await assertServerAuthReady({
+    sql: storage.sql,
+    armPrunePendingOAuth,
+    userId,
+    targetRow,
+    selfOrigin,
+  });
 
   const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
     sql: storage.sql,
@@ -429,6 +410,17 @@ async function runUpstreamToolCall(params: {
     selfOrigin,
     targetServerName: targetRow.name,
     renewGrant,
+  });
+  const liveTargetRow = readServerRow(storage.sql, input.server);
+  if (!liveTargetRow) {
+    throw new HttpError(404, `Unknown MCP server "${input.server}"`);
+  }
+  await assertServerAuthReady({
+    sql: storage.sql,
+    armPrunePendingOAuth,
+    userId,
+    targetRow: liveTargetRow,
+    selfOrigin,
   });
   const targetServer = decryptedServers.find((s) => s.name === input.server);
   if (!targetServer) {
@@ -446,7 +438,7 @@ async function runUpstreamToolCall(params: {
       env,
       armPrunePendingOAuth,
       userId,
-      targetRow,
+      targetRow: liveTargetRow,
       targetServer,
       input,
       selfOrigin,
@@ -515,7 +507,7 @@ async function runUpstreamToolCall(params: {
         env,
         armPrunePendingOAuth,
         renewGrant,
-        targetRow,
+        targetRow: liveTargetRow,
         input,
         selfOrigin,
         authErr: err,
@@ -1503,8 +1495,17 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           ? parseServerStatus(existing.status)
           : "ready";
 
+      const switchingToStaticHeaders =
+        requestedKind === "mcp" &&
+        hasHeaders &&
+        existing !== null &&
+        !urlChanged &&
+        existing.oauth_grant_enc === null &&
+        (existing.oauth_discovery_json !== null || existing.oauth_client_enc !== null);
+
       // Atomically persist server config (wiping OAuth credentials & advancing
-      // oauth_generation when URL changes) and bump config_version.
+      // oauth_generation when URL changes or when switching an unauthenticated OAuth
+      // server to static-header mode) and bump config_version.
       upsertServerRowAtomic(this.ctx.storage, {
         name,
         url: effectiveUrl,
@@ -1515,6 +1516,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         updatedAt,
         nextStatus,
         urlChanged,
+        clearOAuthConfig: switchingToStaticHeaders,
       });
       if (requestedKind === "local" && localTools !== null) {
         upsertServerToolCatalogAtomic(
@@ -1523,7 +1525,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           updatedAt,
         );
       }
-      if (urlChanged) {
+      if (urlChanged || switchingToStaticHeaders) {
         try {
           await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
         } catch {
@@ -2801,7 +2803,6 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         syncableRows.push(row);
       }
     }
-    const rowsByName = new Map(syncableRows.map((row) => [row.name, row]));
     const { servers: decryptedServersRaw, extraSecrets } = await decryptServerRowsWithOAuth({
       sql: this.ctx.storage.sql,
       env: this.env,
@@ -2810,7 +2811,39 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       selfOrigin,
       renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
     });
-    const decryptedServers = [...decryptedServersRaw].sort((a, b) => a.name.localeCompare(b.name));
+    // Re-read live SQLite rows after OAuth grant renewal: if renewal cleared an
+    // expired/refused grant (markServerNeedsSignInRow), drop the server BEFORE
+    // discovery so unauthenticated tools/list or static connector tools are never
+    // published and status can never flip back to ready.
+    const liveRowsByName = new Map(readServerRows(this.ctx.storage.sql).map((row) => [row.name, row]));
+    const readyToProbeServers: UpstreamServerConfig[] = [];
+    for (const srv of decryptedServersRaw) {
+      const liveRow = liveRowsByName.get(srv.name);
+      if (!liveRow) continue;
+      const liveStatus = resolveEffectiveServerStatus(liveRow);
+      if (
+        serverRowLacksRequiredOAuthGrant(liveRow) ||
+        liveStatus === "needs_sign_in" ||
+        liveStatus === "needs_client"
+      ) {
+        const failureStatus = liveStatus === "needs_client" ? "needs_client" : "needs_sign_in";
+        const reason = liveRow.last_error ?? "Sign-in required (OAuth grant missing)";
+        if (parseServerStatus(liveRow.status) === "ready") {
+          updateServerSyncStatusRow(this.ctx.storage.sql, liveRow.name, failureStatus, reason);
+        }
+        staleOAuthFailures.push({
+          server: liveRow.name,
+          url: liveRow.url,
+          error: reason,
+          errorCode: failureStatus,
+          status: failureStatus,
+        });
+        continue;
+      }
+      readyToProbeServers.push(srv);
+    }
+    const rowsByName = liveRowsByName;
+    const decryptedServers = readyToProbeServers.sort((a, b) => a.name.localeCompare(b.name));
     const redactionPatterns = collectRedactionPatterns(
       decryptedServers.map((s) => s.headers),
       extraSecrets,

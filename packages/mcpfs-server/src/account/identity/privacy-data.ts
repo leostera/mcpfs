@@ -20,6 +20,7 @@ import { captureDoResult, type DoResult } from "../repos.js";
 import {
   queryAuditCalls,
   readAccountMetaRow,
+  resolveEffectiveServerStatus,
   type SqlExecLike,
 } from "../store.js";
 import {
@@ -131,6 +132,8 @@ interface ServerExportRow {
   status: string;
   has_headers: number;
   updated_at: string;
+  oauth_discovery_json: string | null;
+  oauth_grant_enc: string | null;
 }
 
 interface SessionExportRow {
@@ -210,7 +213,9 @@ export function exportAccountDataFromSql(
 
   const serverRows = sql
     .exec<ServerExportRow>(
-      "SELECT name, url, kind, status, has_headers, updated_at FROM servers ORDER BY name ASC",
+      `SELECT name, url, kind, status, has_headers, updated_at, oauth_discovery_json,
+              CASE WHEN oauth_grant_enc IS NOT NULL THEN '1' ELSE NULL END AS oauth_grant_enc
+       FROM servers ORDER BY name ASC`,
     )
     .toArray();
 
@@ -274,7 +279,7 @@ export function exportAccountDataFromSql(
       name: row.name,
       url: row.url,
       kind: row.kind,
-      status: row.status,
+      status: resolveEffectiveServerStatus(row),
       hasHeaders: row.has_headers === 1,
       updatedAt: row.updated_at,
     })),

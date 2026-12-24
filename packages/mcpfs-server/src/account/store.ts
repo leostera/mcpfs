@@ -557,13 +557,14 @@ export function upsertServerRowAtomic(
     readonly updatedAt: string;
     readonly nextStatus: ServerConnectionStatus;
     readonly urlChanged: boolean;
+    readonly clearOAuthConfig?: boolean;
   },
 ): void {
   const sql = storage.sql;
   const kind = params.kind ?? "mcp";
   const connectorConfigJson = params.connectorConfigJson ?? null;
   storage.transactionSync(() => {
-    if (params.urlChanged) {
+    if (params.urlChanged || params.clearOAuthConfig) {
       const nextGen = allocateNextOAuthGeneration(sql);
       sql.exec(
         `INSERT INTO servers (
@@ -2362,9 +2363,9 @@ export function parseServerStatus(raw: string): ServerConnectionStatus {
 /**
  * Return true when a server requires an OAuth grant before it can be considered ready:
  * - `oauth_api` connectors always require an OAuth grant.
- * - Remote `mcp` servers with stored OAuth discovery metadata (RFC 9728/8414) require OAuth.
- * - Remote `mcp` servers whose curated catalog entry declares `auth === "oauth"` require OAuth
- *   unless explicitly configured with static custom headers.
+ * - Remote `mcp` servers without explicit static headers require OAuth when they have
+ *   stored OAuth discovery metadata (RFC 9728/8414) or a curated catalog entry with
+ *   `auth === "oauth"`.
  */
 export function mcpServerRequiresOAuth(params: {
   readonly kind?: string | null;
@@ -2379,13 +2380,13 @@ export function mcpServerRequiresOAuth(params: {
   if (kind !== "mcp") {
     return false;
   }
+  if (params.hasHeaders) {
+    return false;
+  }
   if (parseStoredDiscovery(params.oauthDiscoveryJson ?? null) !== null) {
     return true;
   }
-  if (!params.hasHeaders && findCuratedAppByUrl(params.url)?.auth === "oauth") {
-    return true;
-  }
-  return false;
+  return findCuratedAppByUrl(params.url)?.auth === "oauth";
 }
 
 export function serverRowLacksRequiredOAuthGrant(
