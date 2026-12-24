@@ -191,6 +191,14 @@ export function AuthenticatedShell({
     onSignedOut();
   }, [onSignedOut]);
 
+  const handleServersChanged = useCallback(() => {
+    void loadServers();
+  }, [loadServers]);
+
+  const handleSignedOutCurrentPath = useCallback(() => {
+    onSignedOut(`${pathname}${search}`);
+  }, [onSignedOut, pathname, search]);
+
   const workspaceIdeName = extractWorkspaceIdeName(pathname);
 
   return (
@@ -212,15 +220,15 @@ export function AuthenticatedShell({
             <WorkspaceIdePage
               workspaceName={workspaceIdeName}
               onNavigate={(to) => onNavigate(to)}
-              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
             />
           ) : pathname === "/oauth_apps" || pathname.startsWith("/oauth_apps/") ? (
             <OAuthAppsPage
               search={search}
-              onNavigate={(to, opts) => onNavigate(to, opts)}
-              onServersChanged={() => void loadServers()}
-              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNavigate={onNavigate}
+              onServersChanged={handleServersChanged}
+              onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
             />
           ) : pathname === "/skills/import" ? (

@@ -19,6 +19,7 @@ import {
   redactString,
   sha256Hex,
 } from "../secrets.js";
+import { AsyncMutex } from "../sync-lock.js";
 import { HttpError, isRecord, parseValidName } from "../types.js";
 import {
   collectStoredOAuthAppSecretPatterns,
@@ -603,6 +604,61 @@ export async function startOAuthAppConnectBatch(params: {
   };
 }
 
+interface RefCountedBatchLock {
+  readonly mutex: AsyncMutex;
+  active: number;
+}
+
+interface OAuthAppBatchCoordinator {
+  readonly inFlightByFlow: Map<string, Promise<OAuthAppConnectAdvanceResponse>>;
+  readonly batchLocks: Map<string, RefCountedBatchLock>;
+}
+
+const batchCoordinators = new WeakMap<DurableObjectStorage, OAuthAppBatchCoordinator>();
+
+function getBatchCoordinator(storage: DurableObjectStorage): OAuthAppBatchCoordinator {
+  let coord = batchCoordinators.get(storage);
+  if (!coord) {
+    coord = {
+      inFlightByFlow: new Map(),
+      batchLocks: new Map(),
+    };
+    batchCoordinators.set(storage, coord);
+  }
+  return coord;
+}
+
+function withBatchLock<T>(
+  coord: OAuthAppBatchCoordinator,
+  batchId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let entry = coord.batchLocks.get(batchId);
+  if (!entry) {
+    entry = { mutex: new AsyncMutex(), active: 0 };
+    coord.batchLocks.set(batchId, entry);
+  }
+  entry.active += 1;
+  return entry.mutex.runExclusive(fn).finally(() => {
+    entry.active -= 1;
+    if (entry.active <= 0 && coord.batchLocks.get(batchId) === entry) {
+      coord.batchLocks.delete(batchId);
+    }
+  });
+}
+
+function resolveCasMissReplay(
+  sql: OAuthAppsSqlLike,
+  batchId: string,
+  flowHash: string,
+): OAuthAppConnectAdvanceResponse {
+  const latest = readBatchRowById(sql, batchId);
+  if (latest && latest.last_completed_flow_hash === flowHash && latest.last_redirect_url) {
+    return { matched: true, redirectUrl: latest.last_redirect_url };
+  }
+  return { matched: false, redirectUrl: null };
+}
+
 export async function advanceOAuthAppConnectBatch(params: {
   readonly storage: DurableObjectStorage;
   readonly env: unknown;
@@ -614,31 +670,86 @@ export async function advanceOAuthAppConnectBatch(params: {
   readonly readOnly?: boolean;
   readonly selfOrigin: string;
 }): Promise<OAuthAppConnectAdvanceResponse> {
-  const { storage, env, armPruneAlarm, userId, batchId, flowHash, outcome, readOnly, selfOrigin } =
+  const { storage, batchId, flowHash, readOnly } = params;
+  const coord = getBatchCoordinator(storage);
+
+  // Coalesce concurrent duplicate callbacks (and concurrent cookieless replays) for
+  // the same flowHash so only one advance stages the next target and updates the batch.
+  const inFlight = coord.inFlightByFlow.get(flowHash);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const sql = storage.sql;
+  const now = Date.now();
+  ensureOAuthAppsSchema(sql);
+  ensureOAuthAppConnectBatchesSchema(sql);
+
+  if (readOnly) {
+    const batch = batchId
+      ? readBatchRowById(sql, batchId)
+      : readBatchRowByFlowHash(sql, flowHash);
+    if (!batch || batch.expires_at_ms <= now) {
+      return { matched: false, redirectUrl: null };
+    }
+    if (batch.last_completed_flow_hash === flowHash && batch.last_redirect_url) {
+      return { matched: true, redirectUrl: batch.last_redirect_url };
+    }
+    return { matched: false, redirectUrl: null };
+  }
+
+  const initialBatch = batchId
+    ? readBatchRowById(sql, batchId)
+    : readBatchRowByFlowHash(sql, flowHash);
+  if (!initialBatch || initialBatch.expires_at_ms <= now) {
+    return { matched: false, redirectUrl: null };
+  }
+  if (initialBatch.last_completed_flow_hash === flowHash && initialBatch.last_redirect_url) {
+    return { matched: true, redirectUrl: initialBatch.last_redirect_url };
+  }
+  if (initialBatch.status !== "running" || initialBatch.current_flow_hash !== flowHash) {
+    return { matched: false, redirectUrl: null };
+  }
+
+  const resolvedBatchId = initialBatch.batch_id;
+  const promise = withBatchLock(coord, resolvedBatchId, () =>
+    advanceOAuthAppConnectBatchLocked({ ...params, resolvedBatchId }),
+  ).finally(() => {
+    if (coord.inFlightByFlow.get(flowHash) === promise) {
+      coord.inFlightByFlow.delete(flowHash);
+    }
+  });
+  coord.inFlightByFlow.set(flowHash, promise);
+  return promise;
+}
+
+async function advanceOAuthAppConnectBatchLocked(params: {
+  readonly storage: DurableObjectStorage;
+  readonly env: unknown;
+  readonly armPruneAlarm: (atMs: number) => Promise<unknown>;
+  readonly userId: string;
+  readonly resolvedBatchId: string;
+  readonly flowHash: string;
+  readonly outcome: OAuthAppConnectOutcome;
+  readonly selfOrigin: string;
+}): Promise<OAuthAppConnectAdvanceResponse> {
+  const { storage, env, armPruneAlarm, userId, resolvedBatchId, flowHash, outcome, selfOrigin } =
     params;
   const sql = storage.sql;
   const now = Date.now();
   ensureOAuthAppsSchema(sql);
   ensureOAuthAppConnectBatchesSchema(sql);
-  if (!readOnly) {
-    sql.exec("DELETE FROM oauth_app_connect_batches WHERE expires_at_ms <= ?", now);
-  }
+  sql.exec("DELETE FROM oauth_app_connect_batches WHERE expires_at_ms <= ?", now);
 
-  const batch = batchId
-    ? readBatchRowById(sql, batchId)
-    : readBatchRowByFlowHash(sql, flowHash);
+  const batch = readBatchRowById(sql, resolvedBatchId);
   if (!batch || batch.expires_at_ms <= now) {
     return { matched: false, redirectUrl: null };
   }
 
-  // Idempotent replay: duplicate callback delivery (including cookieless reload) for an
-  // already-processed step returns the exact same redirect URL without advancing twice or looping.
+  // Idempotent replay: duplicate callback delivery for an already-processed step
+  // returns the exact same redirect URL without advancing twice or looping.
   if (batch.last_completed_flow_hash === flowHash && batch.last_redirect_url) {
     return { matched: true, redirectUrl: batch.last_redirect_url };
-  }
-
-  if (readOnly) {
-    return { matched: false, redirectUrl: null };
   }
 
   if (batch.status !== "running" || batch.current_flow_hash !== flowHash) {
@@ -661,17 +772,24 @@ export async function advanceOAuthAppConnectBatch(params: {
       failed,
       remaining: [],
     });
-    sql.exec(
-      `UPDATE oauth_app_connect_batches
-       SET status = 'completed',
-           current_flow_hash = NULL,
-           last_completed_flow_hash = ?,
-           last_redirect_url = ?
-       WHERE batch_id = ?`,
-      flowHash,
-      finalUrl,
-      batch.batch_id,
-    );
+    const updated = sql
+      .exec<{ batch_id: string }>(
+        `UPDATE oauth_app_connect_batches
+         SET status = 'completed',
+             current_flow_hash = NULL,
+             last_completed_flow_hash = ?,
+             last_redirect_url = ?
+         WHERE batch_id = ? AND status = 'running' AND current_flow_hash = ?
+         RETURNING batch_id`,
+        flowHash,
+        finalUrl,
+        batch.batch_id,
+        flowHash,
+      )
+      .toArray();
+    if (updated.length === 0) {
+      return resolveCasMissReplay(sql, batch.batch_id, flowHash);
+    }
     return { matched: true, redirectUrl: finalUrl };
   }
 
@@ -693,19 +811,26 @@ export async function advanceOAuthAppConnectBatch(params: {
       error: safeError,
       ...(outcome.declined ? { declined: true } : {}),
     });
-    sql.exec(
-      `UPDATE oauth_app_connect_batches
-       SET status = 'stopped',
-           current_flow_hash = NULL,
-           failed_json = ?,
-           last_completed_flow_hash = ?,
-           last_redirect_url = ?
-       WHERE batch_id = ?`,
-      JSON.stringify(failed),
-      flowHash,
-      finalUrl,
-      batch.batch_id,
-    );
+    const updated = sql
+      .exec<{ batch_id: string }>(
+        `UPDATE oauth_app_connect_batches
+         SET status = 'stopped',
+             current_flow_hash = NULL,
+             failed_json = ?,
+             last_completed_flow_hash = ?,
+             last_redirect_url = ?
+         WHERE batch_id = ? AND status = 'running' AND current_flow_hash = ?
+         RETURNING batch_id`,
+        JSON.stringify(failed),
+        flowHash,
+        finalUrl,
+        batch.batch_id,
+        flowHash,
+      )
+      .toArray();
+    if (updated.length === 0) {
+      return resolveCasMissReplay(sql, batch.batch_id, flowHash);
+    }
     return { matched: true, redirectUrl: finalUrl };
   }
 
@@ -760,25 +885,32 @@ export async function advanceOAuthAppConnectBatch(params: {
         remaining,
         error: safeError,
       });
-      sql.exec(
-        `UPDATE oauth_app_connect_batches
-         SET status = 'stopped',
-             current_index = ?,
-             current_flow_hash = NULL,
-             connected_json = ?,
-             skipped_json = ?,
-             failed_json = ?,
-             last_completed_flow_hash = ?,
-             last_redirect_url = ?
-         WHERE batch_id = ?`,
-        nextIndex,
-        JSON.stringify(connected),
-        JSON.stringify(skipped),
-        JSON.stringify(failed),
-        flowHash,
-        finalUrl,
-        batch.batch_id,
-      );
+      const updated = sql
+        .exec<{ batch_id: string }>(
+          `UPDATE oauth_app_connect_batches
+           SET status = 'stopped',
+               current_index = ?,
+               current_flow_hash = NULL,
+               connected_json = ?,
+               skipped_json = ?,
+               failed_json = ?,
+               last_completed_flow_hash = ?,
+               last_redirect_url = ?
+           WHERE batch_id = ? AND status = 'running' AND current_flow_hash = ?
+           RETURNING batch_id`,
+          nextIndex,
+          JSON.stringify(connected),
+          JSON.stringify(skipped),
+          JSON.stringify(failed),
+          flowHash,
+          finalUrl,
+          batch.batch_id,
+          flowHash,
+        )
+        .toArray();
+      if (updated.length === 0) {
+        return resolveCasMissReplay(sql, batch.batch_id, flowHash);
+      }
       return { matched: true, redirectUrl: finalUrl };
     }
 
@@ -794,25 +926,32 @@ export async function advanceOAuthAppConnectBatch(params: {
         selfOrigin,
         batchReturnTo,
       });
-      sql.exec(
-        `UPDATE oauth_app_connect_batches
-         SET current_index = ?,
-             current_flow_hash = ?,
-             connected_json = ?,
-             skipped_json = ?,
-             failed_json = ?,
-             last_completed_flow_hash = ?,
-             last_redirect_url = ?
-         WHERE batch_id = ?`,
-        nextIndex,
-        staged.flowHash,
-        JSON.stringify(connected),
-        JSON.stringify(skipped),
-        JSON.stringify(failed),
-        flowHash,
-        staged.signInUrl,
-        batch.batch_id,
-      );
+      const updated = sql
+        .exec<{ batch_id: string }>(
+          `UPDATE oauth_app_connect_batches
+           SET current_index = ?,
+               current_flow_hash = ?,
+               connected_json = ?,
+               skipped_json = ?,
+               failed_json = ?,
+               last_completed_flow_hash = ?,
+               last_redirect_url = ?
+           WHERE batch_id = ? AND status = 'running' AND current_flow_hash = ?
+           RETURNING batch_id`,
+          nextIndex,
+          staged.flowHash,
+          JSON.stringify(connected),
+          JSON.stringify(skipped),
+          JSON.stringify(failed),
+          flowHash,
+          staged.signInUrl,
+          batch.batch_id,
+          flowHash,
+        )
+        .toArray();
+      if (updated.length === 0) {
+        return resolveCasMissReplay(sql, batch.batch_id, flowHash);
+      }
       return { matched: true, redirectUrl: staged.signInUrl };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
@@ -829,25 +968,32 @@ export async function advanceOAuthAppConnectBatch(params: {
         remaining,
         error: safeError,
       });
-      sql.exec(
-        `UPDATE oauth_app_connect_batches
-         SET status = 'stopped',
-             current_index = ?,
-             current_flow_hash = NULL,
-             connected_json = ?,
-             skipped_json = ?,
-             failed_json = ?,
-             last_completed_flow_hash = ?,
-             last_redirect_url = ?
-         WHERE batch_id = ?`,
-        nextIndex,
-        JSON.stringify(connected),
-        JSON.stringify(skipped),
-        JSON.stringify(failed),
-        flowHash,
-        finalUrl,
-        batch.batch_id,
-      );
+      const updated = sql
+        .exec<{ batch_id: string }>(
+          `UPDATE oauth_app_connect_batches
+           SET status = 'stopped',
+               current_index = ?,
+               current_flow_hash = NULL,
+               connected_json = ?,
+               skipped_json = ?,
+               failed_json = ?,
+               last_completed_flow_hash = ?,
+               last_redirect_url = ?
+           WHERE batch_id = ? AND status = 'running' AND current_flow_hash = ?
+           RETURNING batch_id`,
+          nextIndex,
+          JSON.stringify(connected),
+          JSON.stringify(skipped),
+          JSON.stringify(failed),
+          flowHash,
+          finalUrl,
+          batch.batch_id,
+          flowHash,
+        )
+        .toArray();
+      if (updated.length === 0) {
+        return resolveCasMissReplay(sql, batch.batch_id, flowHash);
+      }
       return { matched: true, redirectUrl: finalUrl };
     }
   }
@@ -862,25 +1008,32 @@ export async function advanceOAuthAppConnectBatch(params: {
     failed,
     remaining: [],
   });
-  sql.exec(
-    `UPDATE oauth_app_connect_batches
-     SET status = 'completed',
-         current_index = ?,
-         current_flow_hash = NULL,
-         connected_json = ?,
-         skipped_json = ?,
-         failed_json = ?,
-         last_completed_flow_hash = ?,
-         last_redirect_url = ?
-     WHERE batch_id = ?`,
-    targets.length,
-    JSON.stringify(connected),
-    JSON.stringify(skipped),
-    JSON.stringify(failed),
-    flowHash,
-    finalUrl,
-    batch.batch_id,
-  );
+  const updated = sql
+    .exec<{ batch_id: string }>(
+      `UPDATE oauth_app_connect_batches
+       SET status = 'completed',
+           current_index = ?,
+           current_flow_hash = NULL,
+           connected_json = ?,
+           skipped_json = ?,
+           failed_json = ?,
+           last_completed_flow_hash = ?,
+           last_redirect_url = ?
+       WHERE batch_id = ? AND status = 'running' AND current_flow_hash = ?
+       RETURNING batch_id`,
+      targets.length,
+      JSON.stringify(connected),
+      JSON.stringify(skipped),
+      JSON.stringify(failed),
+      flowHash,
+      finalUrl,
+      batch.batch_id,
+      flowHash,
+    )
+    .toArray();
+  if (updated.length === 0) {
+    return resolveCasMissReplay(sql, batch.batch_id, flowHash);
+  }
   return { matched: true, redirectUrl: finalUrl };
 }
 

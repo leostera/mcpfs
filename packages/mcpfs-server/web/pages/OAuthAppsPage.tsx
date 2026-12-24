@@ -28,7 +28,6 @@ import {
   XIcon,
 } from "lucide-react";
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -47,9 +46,7 @@ import {
   type OAuthAppMutationResponse,
   type OAuthAppProviderKey,
   type OAuthAppProviderPreset,
-  type OAuthAppProvidersResponse,
   type OAuthAppRedirectUris,
-  type OAuthAppsListResponse,
   type OAuthAppView,
 } from "../api";
 import {
@@ -70,7 +67,6 @@ import {
   getOAuthAppDialogSessionKey,
   getOAuthProviderBrand,
   mergeProviderPresets,
-  parseOAuthAppConnectSummary,
   removeOAuthAppFromList,
   resolveOAuthRedirectUris,
   summarizeOAuthAppConnections,
@@ -78,6 +74,7 @@ import {
   validateOAuthAppForm,
   type OAuthAppFormState,
 } from "../oauth-apps-model";
+import { useOAuthAppsPageSync } from "../use-oauth-apps-sync";
 
 interface OAuthAppsPageProps {
   readonly search?: string;
@@ -700,14 +697,25 @@ export function OAuthAppsPage({
   onSignedOut,
   onNotify,
 }: OAuthAppsPageProps) {
-  const [apps, setApps] = useState<readonly OAuthAppView[]>(
-    () => oauthAppsSwrCache.get() ?? [],
-  );
-  const [providersResponse, setProvidersResponse] = useState<OAuthAppProvidersResponse | null>(
-    () => oauthAppProvidersSwrCache.get() ?? null,
-  );
-  const [loading, setLoading] = useState(() => oauthAppsSwrCache.get() === undefined);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    apps,
+    setApps,
+    providersResponse,
+    loading,
+    error,
+    setError,
+    connectSummary,
+    loadData,
+  } = useOAuthAppsPageSync({
+    search,
+    onSignedOut,
+    ...(onServersChanged ? { onServersChanged } : {}),
+    request: apiRequest,
+    isUnauthorizedError: (err) => err instanceof ApiError && err.status === 401,
+    appsCache: oauthAppsSwrCache,
+    providersCache: oauthAppProvidersSwrCache,
+    onClearConnectorCache: () => connectorTemplatesSwrCache.clear(),
+  });
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingApp, setEditingApp] = useState<OAuthAppView | null>(null);
   const [initialProvider, setInitialProvider] = useState<OAuthAppProviderKey>("google");
@@ -718,10 +726,6 @@ export function OAuthAppsPage({
   const [connectingKey, setConnectingKey] = useState<string | null>(null);
   const navGuardRef = useRef(createOAuthNavigationGuard());
 
-  const connectSummary = useMemo(
-    () => parseOAuthAppConnectSummary(search),
-    [search],
-  );
   const connectBanner = useMemo(
     () => (connectSummary ? formatOAuthAppConnectSummary(connectSummary, apps) : null),
     [connectSummary, apps],
@@ -745,58 +749,6 @@ export function OAuthAppsPage({
     () => resolveOAuthRedirectUris(providersResponse?.redirectUris, origin),
     [providersResponse, origin],
   );
-
-  const loadData = useCallback(async () => {
-    if (oauthAppsSwrCache.get() === undefined) {
-      setLoading(true);
-    }
-    setError(null);
-    try {
-      const [appsResult, providersResult] = await Promise.allSettled([
-        apiRequest<OAuthAppsListResponse>("GET", "/api/oauth-apps"),
-        apiRequest<OAuthAppProvidersResponse>("GET", "/api/oauth-apps/providers"),
-      ]);
-
-      if (
-        (appsResult.status === "rejected" &&
-          appsResult.reason instanceof ApiError &&
-          appsResult.reason.status === 401) ||
-        (providersResult.status === "rejected" &&
-          providersResult.reason instanceof ApiError &&
-          providersResult.reason.status === 401)
-      ) {
-        onSignedOut();
-        return;
-      }
-
-      if (providersResult.status === "fulfilled" && providersResult.value) {
-        oauthAppProvidersSwrCache.set(providersResult.value);
-        setProvidersResponse(providersResult.value);
-      }
-
-      if (appsResult.status === "fulfilled") {
-        const nextApps = appsResult.value.apps ?? [];
-        oauthAppsSwrCache.set(nextApps);
-        setApps(nextApps);
-      } else {
-        const err = appsResult.reason;
-        setError(err instanceof Error ? err.message : "Failed to load OAuth apps");
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [onSignedOut]);
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  useEffect(() => {
-    if (!connectSummary) return;
-    connectorTemplatesSwrCache.clear();
-    void loadData();
-    onServersChanged?.();
-  }, [connectSummary, loadData, onServersChanged]);
 
   useEffect(() => {
     function onPageShow(event: PageTransitionEvent) {

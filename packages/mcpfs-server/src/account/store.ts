@@ -1379,7 +1379,7 @@ export function updatePendingOAuthServerClient(
 ): void {
   sql.exec(
     `UPDATE pending_oauth_servers
-     SET oauth_client_enc = ?, flow_hash = ?, status = 'pending', error = NULL, expires_at_ms = ?
+     SET oauth_client_enc = ?, oauth_app_id = NULL, flow_hash = ?, status = 'pending', error = NULL, expires_at_ms = ?
      WHERE flow_id = ?`,
     params.clientEnc,
     params.flowHash,
@@ -1444,7 +1444,7 @@ export function promotePendingOAuthServerAtomic(
          oauth_grant_enc = excluded.oauth_grant_enc,
          oauth_generation = excluded.oauth_generation,
          oauth_expires_at_ms = excluded.oauth_expires_at_ms,
-         oauth_app_id = COALESCE(excluded.oauth_app_id, servers.oauth_app_id)`,
+         oauth_app_id = excluded.oauth_app_id`,
       params.pending.server_name,
       params.pending.url,
       params.pending.kind ?? "mcp",

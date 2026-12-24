@@ -1096,27 +1096,31 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
         });
         if (replayed.ok && replayed.value !== null) {
           const replayOutcome = replayed.value;
-          const batchRedirect = await tryResolveOAuthAppBatchCallbackRedirect({
-            stub,
-            accountId: state.accountId,
-            flowHash: state.flowHash,
-            returnTo: replayOutcome.ok
-              ? (replayOutcome.value.returnTo ?? null)
-              : replayOutcome.extra && typeof replayOutcome.extra.returnTo === "string"
-                ? replayOutcome.extra.returnTo
-                : null,
-            selfOrigin: url.origin,
-            outcome: replayOutcome.ok
-              ? replayOutcome.value.syncError
-                ? { ok: false, error: replayOutcome.value.syncError, declined: false }
-                : { ok: true, serverName: replayOutcome.value.serverName }
-              : {
-                  ok: false,
-                  error: replayOutcome.error,
-                  declined: Boolean(oauthError || replayOutcome.errorCode === "oauth_declined"),
-                },
-            readOnly: true,
-          });
+          const replayInProgress =
+            !replayOutcome.ok && replayOutcome.errorCode === "oauth_in_progress";
+          const batchRedirect = replayInProgress
+            ? null
+            : await tryResolveOAuthAppBatchCallbackRedirect({
+                stub,
+                accountId: state.accountId,
+                flowHash: state.flowHash,
+                returnTo: replayOutcome.ok
+                  ? (replayOutcome.value.returnTo ?? null)
+                  : replayOutcome.extra && typeof replayOutcome.extra.returnTo === "string"
+                    ? replayOutcome.extra.returnTo
+                    : null,
+                selfOrigin: url.origin,
+                outcome: replayOutcome.ok
+                  ? replayOutcome.value.syncError
+                    ? { ok: false, error: replayOutcome.value.syncError, declined: false }
+                    : { ok: true, serverName: replayOutcome.value.serverName }
+                  : {
+                      ok: false,
+                      error: replayOutcome.error,
+                      declined: Boolean(oauthError || replayOutcome.errorCode === "oauth_declined"),
+                    },
+                readOnly: true,
+              });
           if (batchRedirect) {
             return new Response(null, {
               status: 302,
@@ -1151,26 +1155,29 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       selfOrigin: url.origin,
       ...(oauthError ? { oauthError } : {}),
     });
-    const batchRedirect = await tryResolveOAuthAppBatchCallbackRedirect({
-      stub,
-      accountId: state.accountId,
-      flowHash: state.flowHash,
-      returnTo: result.ok
-        ? (result.value.returnTo ?? null)
-        : result.extra && typeof result.extra.returnTo === "string"
-          ? result.extra.returnTo
-          : null,
-      selfOrigin: url.origin,
-      outcome: result.ok
-        ? result.value.syncError
-          ? { ok: false, error: result.value.syncError, declined: false }
-          : { ok: true, serverName: result.value.serverName }
-        : {
-            ok: false,
-            error: result.error,
-            declined: Boolean(oauthError || result.errorCode === "oauth_declined"),
-          },
-    });
+    const isRetryableInProgress = !result.ok && result.errorCode === "oauth_in_progress";
+    const batchRedirect = isRetryableInProgress
+      ? null
+      : await tryResolveOAuthAppBatchCallbackRedirect({
+          stub,
+          accountId: state.accountId,
+          flowHash: state.flowHash,
+          returnTo: result.ok
+            ? (result.value.returnTo ?? null)
+            : result.extra && typeof result.extra.returnTo === "string"
+              ? result.extra.returnTo
+              : null,
+          selfOrigin: url.origin,
+          outcome: result.ok
+            ? result.value.syncError
+              ? { ok: false, error: result.value.syncError, declined: false }
+              : { ok: true, serverName: result.value.serverName }
+            : {
+                ok: false,
+                error: result.error,
+                declined: Boolean(oauthError || result.errorCode === "oauth_declined"),
+              },
+        });
     if (batchRedirect) {
       return new Response(null, {
         status: 302,

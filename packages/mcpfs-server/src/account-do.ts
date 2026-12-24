@@ -1745,7 +1745,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         const nextStatus: ServerConnectionStatus = row.oauth_grant_enc ? "ready" : "needs_sign_in";
         this.ctx.storage.sql.exec(
           `UPDATE servers
-           SET oauth_client_enc = ?, status = ?, last_error = NULL, updated_at = ?
+           SET oauth_client_enc = ?, oauth_app_id = NULL, status = ?, last_error = NULL, updated_at = ?
            WHERE name = ?`,
           clientEnc,
           nextStatus,
@@ -2354,6 +2354,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         const updatedAt = new Date(now).toISOString();
         let generation: number;
         if (existingRow) {
+          const nextOAuthAppId = activePending
+            ? (activePending.oauth_app_id ?? null)
+            : (existingRow.oauth_app_id ?? null);
           generation = this.ctx.storage.transactionSync(() => {
             const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
             this.ctx.storage.sql.exec(
@@ -2361,7 +2364,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                SET connector_config_json = COALESCE(?, connector_config_json),
                    oauth_discovery_json = COALESCE(?, oauth_discovery_json),
                    oauth_client_enc = COALESCE(?, oauth_client_enc),
-                   oauth_app_id = COALESCE(?, oauth_app_id),
+                   oauth_app_id = ?,
                    oauth_grant_enc = ?,
                    oauth_expires_at_ms = ?,
                    oauth_generation = ?,
@@ -2372,7 +2375,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
               oauthConfig.connector_config_json,
               oauthConfig.oauth_discovery_json,
               oauthConfig.oauth_client_enc,
-              activePending?.oauth_app_id ?? null,
+              nextOAuthAppId,
               grantEnc,
               grant.expiresAtMs,
               nextGen,

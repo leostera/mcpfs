@@ -191,7 +191,8 @@ function createRealAccountHarness(params: {
     listServers: unimplemented,
     upsertServer: unimplemented,
     deleteServer: unimplemented,
-    setServerOAuthClient: unimplemented,
+    setServerOAuthClient: (u, n, input, origin, returnTo) =>
+      account.setServerOAuthClient(u, n, input, origin, returnTo),
     prepareServerSignIn: unimplemented,
     getOAuthFlowStatus: unimplemented,
     openOAuthFlow: (u, token, origin) => account.openOAuthFlow(u, token, origin),
@@ -1078,5 +1079,509 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     }).catch((err: unknown) => err);
     expect(badTarget).toBeInstanceOf(HttpError);
     expect(isRecord(badTarget) ? badTarget.status : undefined).toBe(400);
+  });
+
+  it("does not abort a running connect-all batch when a duplicate callback returns retryable oauth_in_progress (503)", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { sql, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    const createRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: "google",
+          name: "Google Cloud",
+          clientId: "google-client-503.apps.googleusercontent.com",
+          clientSecret: "google-secret-503",
+        }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(createRes.status).toBe(201);
+    const { app } = (await createRes.json()) as { app: { id: string } };
+
+    // Start a 2-target batch: gmail -> google-calendar
+    const startRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app.id)}/connect`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ targets: ["gmail", "google-calendar"] }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(startRes.status).toBe(200);
+    const startJson = (await startRes.json()) as { batchId: string; signInUrl: string };
+
+    // Open step 1 (gmail) to obtain flow cookie + sealed state
+    const step1Open = await handleWorkerRequest(
+      new Request(startJson.signInUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(step1Open.status).toBe(302);
+    const step1Cookie = extractCookiePair(step1Open.headers.get("Set-Cookie"));
+    const step1State = new URL(step1Open.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    expect(step1State).toBeTruthy();
+
+    // Simulate a duplicate callback hitting retryable 503 oauth_in_progress while primary exchange is in flight
+    const inProgressStub: AccountStub = {
+      ...stub,
+      completeOAuthFlow: async () => ({
+        ok: false,
+        status: 503,
+        error: "Sign-in is still completing. Please retry in a moment.",
+        errorCode: "oauth_in_progress",
+      }),
+    };
+    const dup503Res = await handleWorkerRequest(
+      new Request(
+        `${origin}/api/auth/connector/callback?code=google-code-1&state=${encodeURIComponent(step1State)}`,
+        { headers: { Cookie: step1Cookie } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => inProgressStub,
+    );
+    expect(dup503Res.status).toBe(503);
+    expect(dup503Res.headers.get("Retry-After")).toBe("2");
+    // Must preserve the flow cookie so retry works
+    expect(dup503Res.headers.get("Set-Cookie")).toBeNull();
+
+    // Batch must STILL be running (NOT stopped or poisoned with last_completed_flow_hash)
+    const batchAfter503 = sql
+      .exec<{
+        status: string;
+        current_flow_hash: string | null;
+        last_completed_flow_hash: string | null;
+        last_redirect_url: string | null;
+      }>(
+        "SELECT status, current_flow_hash, last_completed_flow_hash, last_redirect_url FROM oauth_app_connect_batches WHERE batch_id = ?",
+        startJson.batchId,
+      )
+      .toArray()[0];
+    expect(batchAfter503?.status).toBe("running");
+    expect(batchAfter503?.current_flow_hash).toBeTruthy();
+    expect(batchAfter503?.last_completed_flow_hash).toBeNull();
+    expect(batchAfter503?.last_redirect_url).toBeNull();
+
+    // Now the primary callback finishes token exchange and advances the batch normally!
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://oauth2.googleapis.com/token") {
+          return Response.json({
+            access_token: "google-tok-ok",
+            refresh_token: "google-ref-ok",
+            token_type: "Bearer",
+            expires_in: 3600,
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const step1Cb = await handleWorkerRequest(
+      new Request(
+        `${origin}/api/auth/connector/callback?code=google-code-1&state=${encodeURIComponent(step1State)}`,
+        { headers: { Cookie: step1Cookie } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(step1Cb.status).toBe(302);
+    const step2StartUrl = step1Cb.headers.get("Location") ?? "";
+    expect(step2StartUrl).toContain("/api/auth/connector/start?flow=");
+
+    // Finish step 2 (google-calendar) and verify the entire batch completes cleanly
+    const step2Open = await handleWorkerRequest(
+      new Request(step2StartUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(step2Open.status).toBe(302);
+    const step2Cookie = extractCookiePair(step2Open.headers.get("Set-Cookie"));
+    const step2State = new URL(step2Open.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+
+    const step2Cb = await handleWorkerRequest(
+      new Request(
+        `${origin}/api/auth/connector/callback?code=google-code-2&state=${encodeURIComponent(step2State)}`,
+        { headers: { Cookie: step2Cookie } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(step2Cb.status).toBe(302);
+    const doneUrl = new URL(step2Cb.headers.get("Location") ?? "", origin);
+    expect(doneUrl.pathname).toBe("/oauth_apps");
+    expect(doneUrl.searchParams.get("connect_done")).toBe("gmail,google-calendar");
+    expect(doneUrl.searchParams.get("connect_failed")).toBeNull();
+  });
+
+  it("coalesces concurrent duplicate callbacks for the same batch step so next-step flow token is never overwritten", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { storage, sql, env, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    const createRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: "google",
+          name: "Google Concurrency",
+          clientId: "google-client-race.apps.googleusercontent.com",
+          clientSecret: "google-secret-race",
+        }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const { app } = (await createRes.json()) as { app: { id: string } };
+
+    // Start 2-target batch: gmail -> google-calendar
+    const startRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app.id)}/connect`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ targets: ["gmail", "google-calendar"] }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const startJson = (await startRes.json()) as { batchId: string; signInUrl: string };
+
+    // Open step 1 (gmail)
+    const step1Open = await handleWorkerRequest(
+      new Request(startJson.signInUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(step1Open.status).toBe(302);
+    const step1Cookie = extractCookiePair(step1Open.headers.get("Set-Cookie"));
+    const step1State = new URL(step1Open.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+
+    // Hold Google token exchange open until BOTH duplicate callback requests are in flight
+    let releaseTokenExchange!: () => void;
+    const tokenGate = new Promise<void>((resolve) => {
+      releaseTokenExchange = resolve;
+    });
+    let tokenFetchCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://oauth2.googleapis.com/token") {
+          tokenFetchCount += 1;
+          await tokenGate;
+          return Response.json({
+            access_token: "google-tok-race",
+            refresh_token: "google-ref-race",
+            token_type: "Bearer",
+            expires_in: 3600,
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const makeStep1Cb = () =>
+      handleWorkerRequest(
+        new Request(
+          `${origin}/api/auth/connector/callback?code=race-code-1&state=${encodeURIComponent(step1State)}`,
+          { headers: { Cookie: step1Cookie } },
+        ),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+
+    // Fire BOTH duplicate callbacks concurrently — both coalesce in completeOAuthFlow and
+    // simultaneously invoke advanceOAuthAppConnectBatch for the exact same step 1 flowHash.
+    const cb1Promise = makeStep1Cb();
+    const cb2Promise = makeStep1Cb();
+    // Let both reach completeOAuthFlow before releasing token exchange
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    releaseTokenExchange();
+
+    const [cb1, cb2] = await Promise.all([cb1Promise, cb2Promise]);
+    expect(tokenFetchCount).toBe(1);
+    expect(cb1.status).toBe(302);
+    expect(cb2.status).toBe(302);
+    const loc1 = cb1.headers.get("Location");
+    const loc2 = cb2.headers.get("Location");
+    expect(loc1).toBeTruthy();
+    // Both callbacks MUST receive the exact same step-2 sign-in URL
+    expect(loc2).toBe(loc1);
+    expect(loc1).toContain("/api/auth/connector/start?flow=");
+
+    // Step 2's staged flow token must NOT have been deleted by a racing second staging call!
+    const step2Open = await handleWorkerRequest(
+      new Request(loc1 ?? ""),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(step2Open.status).toBe(302);
+    expect(step2Open.headers.get("Location")).toContain("https://accounts.google.com/o/oauth2/v2/auth");
+
+    // Batch advanced exactly once: current_index = 1, connected = ["gmail"]
+    const batchMid = sql
+      .exec<{ status: string; current_index: number; connected_json: string; current_flow_hash: string | null }>(
+        "SELECT status, current_index, connected_json, current_flow_hash FROM oauth_app_connect_batches WHERE batch_id = ?",
+        startJson.batchId,
+      )
+      .toArray()[0];
+    expect(batchMid?.status).toBe("running");
+    expect(batchMid?.current_index).toBe(1);
+    expect(JSON.parse(batchMid?.connected_json ?? "[]")).toEqual(["gmail"]);
+
+    // Direct concurrent advanceOAuthAppConnectBatch for step 2's flowHash ALSO coalesces cleanly
+    const step2FlowHash = batchMid?.current_flow_hash ?? "";
+    expect(step2FlowHash).toBeTruthy();
+    const [adv1, adv2] = await Promise.all([
+      advanceOAuthAppConnectBatch({
+        storage,
+        env,
+        armPruneAlarm: async () => undefined,
+        userId: "alice",
+        batchId: startJson.batchId,
+        flowHash: step2FlowHash,
+        outcome: { ok: true, serverName: "google-calendar" },
+        selfOrigin: origin,
+      }),
+      advanceOAuthAppConnectBatch({
+        storage,
+        env,
+        armPruneAlarm: async () => undefined,
+        userId: "alice",
+        batchId: startJson.batchId,
+        flowHash: step2FlowHash,
+        outcome: { ok: true, serverName: "google-calendar" },
+        selfOrigin: origin,
+      }),
+    ]);
+    expect(adv1.matched).toBe(true);
+    expect(adv2).toEqual(adv1);
+    expect(adv1.redirectUrl).toContain("connect_done=gmail%2Cgoogle-calendar");
+
+    // Stale flowHash CAS guard: calling advance with an unrelated stale flowHash never regresses completed batch
+    const staleAdv = await advanceOAuthAppConnectBatch({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      batchId: startJson.batchId,
+      flowHash: await sha256Hex("stale-step-flow"),
+      outcome: { ok: false, error: "stale error", declined: false },
+      selfOrigin: origin,
+    });
+    expect(staleAdv).toEqual({ matched: false, redirectUrl: null });
+    const batchFinal = sql
+      .exec<{ status: string; current_index: number }>(
+        "SELECT status, current_index FROM oauth_app_connect_batches WHERE batch_id = ?",
+        startJson.batchId,
+      )
+      .toArray()[0];
+    expect(batchFinal).toEqual({ status: "completed", current_index: 2 });
+  });
+
+  it("clears servers.oauth_app_id and pending_oauth_servers.oauth_app_id when switching to a manual OAuth client", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { sql, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    // Create a custom OAuth app and connect a custom MCP server explicitly bound to it
+    const createRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: "custom",
+          name: "Corp SSO App",
+          clientId: "corp-app-client-id",
+          clientSecret: "corp-app-secret",
+          authorizationEndpoint: "https://auth.corp.example/authorize",
+          tokenEndpoint: "https://auth.corp.example/token",
+        }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(createRes.status).toBe(201);
+    const { app } = (await createRes.json()) as { app: { id: string } };
+
+    // Insert a connected MCP server explicitly bound to this OAuth app
+    const nowIso = new Date().toISOString();
+    const discoveryJson = JSON.stringify({
+      resource: "https://mcp.corp.example/mcp",
+      issuer: "https://auth.corp.example",
+      authorizationEndpoint: "https://auth.corp.example/authorize",
+      tokenEndpoint: "https://auth.corp.example/token",
+      registrationEndpoint: null,
+      scopes: ["mcp:read"],
+    });
+    sql.exec(
+      `INSERT INTO servers (
+         name, url, kind, connector_config_json, headers_enc, has_headers, updated_at,
+         status, last_error, oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+         oauth_generation, oauth_expires_at_ms, oauth_app_id
+       ) VALUES (?, ?, 'mcp', NULL, NULL, 0, ?, 'ready', NULL, ?, ?, ?, 1, NULL, ?)`,
+      "corp-mcp",
+      "https://mcp.corp.example/mcp",
+      nowIso,
+      discoveryJson,
+      "enc-client-app",
+      "enc-grant-app",
+      app.id,
+    );
+
+    // Confirm the app initially claims corp-mcp via matchSource === "explicit"
+    const beforeConn = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app.id)}/connections`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(beforeConn.status).toBe(200);
+    const beforeJson = (await beforeConn.json()) as {
+      connections: Array<{ serverName: string; matchSource: string }>;
+    };
+    expect(beforeJson.connections.find((c) => c.serverName === "corp-mcp")?.matchSource).toBe("explicit");
+
+    // Switch corp-mcp to a manually configured OAuth client via setServerOAuthClient
+    const setManual = await stub.setServerOAuthClient(
+      "alice",
+      "corp-mcp",
+      { clientId: "manual-client-id", clientSecret: "manual-client-secret" },
+      origin,
+    );
+    expect(setManual.ok).toBe(true);
+    if (!setManual.ok) throw new Error("Expected setServerOAuthClient ok");
+
+    // servers.oauth_app_id must be cleared immediately
+    const rowAfterManual = sql
+      .exec<{ oauth_app_id: string | null }>("SELECT oauth_app_id FROM servers WHERE name = ?", "corp-mcp")
+      .toArray()[0];
+    expect(rowAfterManual?.oauth_app_id).toBeNull();
+
+    // Complete the manual OAuth sign-in callback and verify oauth_app_id stays NULL
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://auth.corp.example/token") {
+          return Response.json({
+            access_token: "manual-access-tok",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "mcp:read",
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const openManual = await handleWorkerRequest(
+      new Request(setManual.value.signInUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(openManual.status).toBe(302);
+    const manualCookie = extractCookiePair(openManual.headers.get("Set-Cookie"));
+    const manualState = new URL(openManual.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+
+    const cbManual = await handleWorkerRequest(
+      new Request(
+        `${origin}/auth/mcp/callback?code=manual-code&state=${encodeURIComponent(manualState)}`,
+        { headers: { Cookie: manualCookie } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(cbManual.status).toBe(200);
+
+    const rowAfterCallback = sql
+      .exec<{ oauth_app_id: string | null }>("SELECT oauth_app_id FROM servers WHERE name = ?", "corp-mcp")
+      .toArray()[0];
+    expect(rowAfterCallback?.oauth_app_id).toBeNull();
+
+    // App connections no longer claims corp-mcp as explicit (only endpoint match if same endpoints, never explicit)
+    const afterConn = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app.id)}/connections`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const afterJson = (await afterConn.json()) as {
+      connections: Array<{ serverName: string; matchSource: string }>;
+    };
+    expect(afterJson.connections.find((c) => c.serverName === "corp-mcp")?.matchSource).not.toBe("explicit");
+
+    // Also verify pending_oauth_servers.oauth_app_id is cleared when attaching a manual client to a pending server
+    const now = Date.now();
+    sql.exec(
+      `INSERT INTO pending_oauth_servers (
+         flow_id, flow_hash, server_name, url, kind, connector_config_json,
+         headers_enc, has_headers, oauth_discovery_json, oauth_client_enc, oauth_app_id,
+         status, tools_count, error, created_at_ms, expires_at_ms, return_to
+       ) VALUES (?, ?, ?, ?, 'mcp', NULL, NULL, 0, ?, NULL, ?, 'pending', NULL, NULL, ?, ?, NULL)`,
+      "flow-pending-manual",
+      await sha256Hex("old-pending-flow"),
+      "pending-corp-mcp",
+      "https://pending.corp.example/mcp",
+      discoveryJson,
+      app.id,
+      now,
+      now + 600_000,
+    );
+
+    const setPendingManual = await stub.setServerOAuthClient(
+      "alice",
+      "pending-corp-mcp",
+      { clientId: "pending-manual-client", clientSecret: "pending-manual-secret" },
+      origin,
+    );
+    expect(setPendingManual.ok).toBe(true);
+    const pendingAfter = sql
+      .exec<{ oauth_app_id: string | null }>(
+        "SELECT oauth_app_id FROM pending_oauth_servers WHERE flow_id = ?",
+        "flow-pending-manual",
+      )
+      .toArray()[0];
+    expect(pendingAfter?.oauth_app_id).toBeNull();
   });
 });

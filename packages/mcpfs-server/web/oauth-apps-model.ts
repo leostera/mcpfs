@@ -592,3 +592,57 @@ export function formatOAuthAppConnectSummary(
     retryLabel,
   };
 }
+
+export interface OAuthAppsRefreshDecision {
+  readonly shouldLoadApps: boolean;
+  readonly shouldRefreshServers: boolean;
+  readonly shouldClearConnectorCache: boolean;
+}
+
+export interface OAuthAppsRefreshTracker {
+  readonly evaluate: (connectSummaryKey: string | null) => OAuthAppsRefreshDecision;
+}
+
+/**
+ * Coordinates initial OAuth apps loading and post-connect summary refreshes so
+ * returning to `/oauth_apps?connect_app=...` triggers a single apps + servers
+ * refresh rather than looping when parent server-list state re-renders.
+ */
+export function createOAuthAppsRefreshTracker(): OAuthAppsRefreshTracker {
+  let hasLoadedInitial = false;
+  let lastHandledConnectKey: string | null = null;
+  return {
+    evaluate(connectSummaryKey: string | null): OAuthAppsRefreshDecision {
+      if (connectSummaryKey !== null) {
+        if (lastHandledConnectKey === connectSummaryKey) {
+          return {
+            shouldLoadApps: false,
+            shouldRefreshServers: false,
+            shouldClearConnectorCache: false,
+          };
+        }
+        lastHandledConnectKey = connectSummaryKey;
+        hasLoadedInitial = true;
+        return {
+          shouldLoadApps: true,
+          shouldRefreshServers: true,
+          shouldClearConnectorCache: true,
+        };
+      }
+      lastHandledConnectKey = null;
+      if (!hasLoadedInitial) {
+        hasLoadedInitial = true;
+        return {
+          shouldLoadApps: true,
+          shouldRefreshServers: false,
+          shouldClearConnectorCache: false,
+        };
+      }
+      return {
+        shouldLoadApps: false,
+        shouldRefreshServers: false,
+        shouldClearConnectorCache: false,
+      };
+    },
+  };
+}

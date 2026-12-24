@@ -5,6 +5,7 @@ import {
   buildCreateOAuthAppPayload,
   buildUpdateOAuthAppPayload,
   createInitialOAuthAppForm,
+  createOAuthAppsRefreshTracker,
   DEFAULT_OAUTH_APP_PROVIDERS,
   formatOAuthAppConnectSummary,
   formatOAuthAppUsage,
@@ -492,6 +493,46 @@ describe("oauth-apps web model", () => {
         "Connected 1 of 3 for Google Workspace (Gmail). Google Calendar was cancelled. 1 more not started yet.",
       detail: "User declined",
       retryLabel: "Retry remaining (2)",
+    });
+  });
+
+  it("coordinates initial load and post-connect summary refresh without repeating across re-renders", () => {
+    const tracker = createOAuthAppsRefreshTracker();
+    const connectSearch = "?connect_app=app_google_1&connect_total=1&connect_done=gmail";
+
+    // Mounting directly with a connect summary triggers exactly one apps + servers refresh
+    expect(tracker.evaluate(connectSearch)).toEqual({
+      shouldLoadApps: true,
+      shouldRefreshServers: true,
+      shouldClearConnectorCache: true,
+    });
+
+    // Repeated re-renders with the same summary key do NOT re-fetch
+    for (let i = 0; i < 5; i += 1) {
+      expect(tracker.evaluate(connectSearch)).toEqual({
+        shouldLoadApps: false,
+        shouldRefreshServers: false,
+        shouldClearConnectorCache: false,
+      });
+    }
+
+    // Dismissing the banner (search becomes empty -> null) does NOT re-fetch
+    expect(tracker.evaluate(null)).toEqual({
+      shouldLoadApps: false,
+      shouldRefreshServers: false,
+      shouldClearConnectorCache: false,
+    });
+
+    // A later connect return triggers exactly one refresh again
+    expect(tracker.evaluate(connectSearch)).toEqual({
+      shouldLoadApps: true,
+      shouldRefreshServers: true,
+      shouldClearConnectorCache: true,
+    });
+    expect(tracker.evaluate(connectSearch)).toEqual({
+      shouldLoadApps: false,
+      shouldRefreshServers: false,
+      shouldClearConnectorCache: false,
     });
   });
 });

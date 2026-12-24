@@ -609,7 +609,7 @@ export async function prepareOAuthForServerRow(
         masterKeyMaterial: masterKey,
       });
       sql.exec(
-        "UPDATE servers SET oauth_client_enc = ?, oauth_app_id = COALESCE(?, oauth_app_id), updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        "UPDATE servers SET oauth_client_enc = ?, oauth_app_id = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
         clientEnc,
         resolvedOAuthAppId,
         new Date().toISOString(),
@@ -640,7 +640,7 @@ export async function prepareOAuthForServerRow(
         masterKeyMaterial: masterKey,
       });
       sql.exec(
-        "UPDATE servers SET oauth_client_enc = ?, oauth_app_id = COALESCE(?, oauth_app_id), updated_at = ? WHERE name = ? AND oauth_generation = ?",
+        "UPDATE servers SET oauth_client_enc = ?, oauth_app_id = ?, updated_at = ? WHERE name = ? AND oauth_generation = ?",
         clientEnc,
         resolvedOAuthAppId,
         new Date().toISOString(),

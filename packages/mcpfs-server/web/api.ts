@@ -1,9 +1,4 @@
-import {
-  serverNeedsOAuthSignIn,
-  type SerializedCatalogEntry,
-} from "../src/account/catalog/types";
-
-export { serverNeedsOAuthSignIn };
+import type { SerializedCatalogEntry } from "../src/account/catalog/types";
 
 export interface AuthenticatedMe {
   readonly authenticated: true;
