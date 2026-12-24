@@ -25,7 +25,15 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import {
   ApiError,
   apiRequest,
@@ -39,7 +47,11 @@ import {
   type OAuthAppsListResponse,
   type OAuthAppView,
 } from "../api";
-import { oauthAppProvidersSwrCache, oauthAppsSwrCache } from "../cache-slots";
+import {
+  connectorTemplatesSwrCache,
+  oauthAppProvidersSwrCache,
+  oauthAppsSwrCache,
+} from "../cache-slots";
 import { AppLogo } from "../components/AppLogo";
 import {
   applyProviderPresetSelection,
@@ -48,6 +60,7 @@ import {
   createInitialOAuthAppForm,
   findProviderPreset,
   formatOAuthAppUsage,
+  getOAuthAppDialogSessionKey,
   getOAuthProviderBrand,
   mergeProviderPresets,
   removeOAuthAppFromList,
@@ -229,6 +242,9 @@ function OAuthAppDialog({
   onNotify,
 }: OAuthAppDialogProps) {
   const isEdit = editingApp !== null;
+  const presetsRef = useRef(presets);
+  presetsRef.current = presets;
+  const providerBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [form, setForm] = useState<OAuthAppFormState>(() =>
     createInitialOAuthAppForm(editingApp, presets, initialProvider),
   );
@@ -236,13 +252,23 @@ function OAuthAppDialog({
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Key initialization to (open, editingApp?.id, initialProvider) rather than
+  // `presets` so background /api/oauth-apps/providers refreshes never wipe in-progress edits.
+  const dialogSessionKey = getOAuthAppDialogSessionKey(open, editingApp, initialProvider);
+  const lastSessionKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!open) return;
-    setForm(createInitialOAuthAppForm(editingApp, presets, initialProvider));
+    if (!dialogSessionKey) {
+      lastSessionKeyRef.current = null;
+      return;
+    }
+    if (lastSessionKeyRef.current === dialogSessionKey) return;
+    lastSessionKeyRef.current = dialogSessionKey;
+    setForm(createInitialOAuthAppForm(editingApp, presetsRef.current, initialProvider));
     setNameTouched(editingApp !== null);
     setFormError(null);
     setSaving(false);
-  }, [open, editingApp, initialProvider, presets]);
+  }, [dialogSessionKey, editingApp, initialProvider]);
 
   const selectedPreset = useMemo(
     () => findProviderPreset(presets, form.provider),
@@ -251,10 +277,33 @@ function OAuthAppDialog({
   const selectedBrand = getOAuthProviderBrand(form.provider);
   const isCustom = form.provider === "custom";
   const hasDiscovery = form.discoveryUrl.trim().length > 0;
+  const hasAuth = form.authorizationEndpoint.trim().length > 0;
+  const hasToken = form.tokenEndpoint.trim().length > 0;
 
   function handleSelectProvider(key: OAuthAppProviderKey) {
+    if (isEdit) return;
     setForm((prev) => applyProviderPresetSelection(prev, key, presets, nameTouched));
     setFormError(null);
+  }
+
+  function handleProviderKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (isEdit || saving || presets.length === 0) return;
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (index + 1) % presets.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (index - 1 + presets.length) % presets.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = presets.length - 1;
+    }
+    if (nextIndex === null) return;
+    const nextPreset = presets[nextIndex];
+    if (!nextPreset) return;
+    e.preventDefault();
+    handleSelectProvider(nextPreset.key);
+    providerBtnRefs.current[nextIndex]?.focus();
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -328,7 +377,10 @@ function OAuthAppDialog({
         <form className="form-stack" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field-group">
             <div className="headers-section-head">
-              <span className="field-label">Provider</span>
+              <span className="oauth-field-label-row">
+                <span className="field-label">Provider</span>
+                {isEdit ? <span className="kind-badge">Read-only</span> : null}
+              </span>
               {selectedBrand.consoleUrl ? (
                 <a
                   href={selectedBrand.consoleUrl}
@@ -341,19 +393,29 @@ function OAuthAppDialog({
                 </a>
               ) : null}
             </div>
-            <div className="oauth-provider-grid" role="radiogroup" aria-label="OAuth provider">
-              {presets.map((preset) => {
+            <div
+              className="oauth-provider-grid"
+              role="radiogroup"
+              aria-label="OAuth provider"
+              aria-disabled={isEdit ? "true" : undefined}
+            >
+              {presets.map((preset, index) => {
                 const selected = form.provider === preset.key;
                 return (
                   <button
                     key={preset.key}
+                    ref={(el) => {
+                      providerBtnRefs.current[index] = el;
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={selected}
                     data-selected={selected ? "true" : undefined}
                     className="provider-option oauth-provider-option"
-                    disabled={saving}
+                    tabIndex={isEdit ? -1 : selected ? 0 : -1}
+                    disabled={saving || isEdit}
                     onClick={() => handleSelectProvider(preset.key)}
+                    onKeyDown={(e) => handleProviderKeyDown(e, index)}
                   >
                     <div className="oauth-provider-option-head">
                       <ProviderBadgeIcon provider={preset.key} size="sm" />
@@ -366,7 +428,11 @@ function OAuthAppDialog({
                 );
               })}
             </div>
-            <p className="field-hint">{selectedBrand.hint}</p>
+            <p className="field-hint">
+              {isEdit
+                ? "Provider cannot be changed after creation. Create a new OAuth app to use a different provider."
+                : selectedBrand.hint}
+            </p>
           </div>
 
           <div className="oauth-redirect-box">
@@ -420,38 +486,70 @@ function OAuthAppDialog({
             />
           </label>
 
-          <label className="field-group">
-            <span className="field-label">Client secret (optional)</span>
-            <input
-              className="field-input mono"
-              type="password"
-              disabled={saving}
-              value={form.clientSecret}
-              onChange={(e) => setForm((prev) => ({ ...prev, clientSecret: e.target.value }))}
-              placeholder={
-                isEdit ? "Leave blank to keep current" : "Leave blank for public PKCE clients"
-              }
-              autoComplete="new-password"
-            />
+          <div className="field-group">
+            <label className="field-group">
+              <span className="field-label">Client secret (optional)</span>
+              <input
+                className="field-input mono"
+                type="password"
+                disabled={saving || form.clearClientSecret}
+                value={form.clientSecret}
+                onChange={(e) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    clientSecret: e.target.value,
+                    clearClientSecret: false,
+                  }))
+                }
+                placeholder={
+                  form.clearClientSecret
+                    ? "Stored secret will be removed on save"
+                    : isEdit
+                      ? "Leave blank to keep current"
+                      : "Leave blank for public PKCE clients"
+                }
+                autoComplete="new-password"
+              />
+            </label>
+            {isEdit && editingApp.hasClientSecret ? (
+              <label className="oauth-clear-secret-toggle">
+                <input
+                  type="checkbox"
+                  checked={form.clearClientSecret}
+                  disabled={saving}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setForm((prev) => ({
+                      ...prev,
+                      clearClientSecret: checked,
+                      clientSecret: checked ? "" : prev.clientSecret,
+                    }));
+                  }}
+                />
+                <span>Clear stored secret (switch to public PKCE client)</span>
+              </label>
+            ) : null}
             {isEdit ? (
               <span className="field-hint">
                 {editingApp.hasClientSecret
-                  ? "A secret is currently stored. Leave blank to keep it unchanged."
+                  ? form.clearClientSecret
+                    ? "The stored client secret will be removed when you save."
+                    : "A secret is currently stored. Leave blank to keep it unchanged."
                   : "No secret is stored. Enter one to switch to a confidential client."}
               </span>
             ) : null}
-          </label>
+          </div>
 
           {isCustom ? (
             <>
               <label className="field-group">
                 <span className="field-label">
-                  Authorization endpoint{hasDiscovery ? " (optional)" : ""}
+                  Authorization endpoint{hasDiscovery && !hasToken ? " (optional)" : ""}
                 </span>
                 <input
                   className="field-input mono"
                   type="url"
-                  required={!hasDiscovery}
+                  required={!hasDiscovery || hasToken}
                   disabled={saving}
                   value={form.authorizationEndpoint}
                   onChange={(e) =>
@@ -464,12 +562,12 @@ function OAuthAppDialog({
 
               <label className="field-group">
                 <span className="field-label">
-                  Token endpoint{hasDiscovery ? " (optional)" : ""}
+                  Token endpoint{hasDiscovery && !hasAuth ? " (optional)" : ""}
                 </span>
                 <input
                   className="field-input mono"
                   type="url"
-                  required={!hasDiscovery}
+                  required={!hasDiscovery || hasAuth}
                   disabled={saving}
                   value={form.tokenEndpoint}
                   onChange={(e) =>
@@ -617,7 +715,9 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
       oauthAppsSwrCache.set(next);
       return next;
     });
+    connectorTemplatesSwrCache.clear();
     onNotify(isEdit ? `Updated ${savedApp.name}` : `Saved ${savedApp.name}`);
+    void loadData();
   }
 
   async function handleDelete(app: OAuthAppView) {
@@ -633,8 +733,10 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
         oauthAppsSwrCache.set(next);
         return next;
       });
+      connectorTemplatesSwrCache.clear();
       setConfirmDeleteId(null);
       onNotify(`Deleted ${app.name}`);
+      void loadData();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();

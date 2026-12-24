@@ -7,6 +7,7 @@ import {
   createInitialOAuthAppForm,
   DEFAULT_OAUTH_APP_PROVIDERS,
   formatOAuthAppUsage,
+  getOAuthAppDialogSessionKey,
   getOAuthProviderBrand,
   mergeProviderPresets,
   removeOAuthAppFromList,
@@ -97,6 +98,7 @@ describe("oauth-apps web model", () => {
     expect(form.name).toBe("Google Workspace");
     expect(form.clientId).toBe("123456.apps.googleusercontent.com");
     expect(form.clientSecret).toBe("");
+    expect(form.clearClientSecret).toBe(false);
   });
 
   it("updates default name on preset switch only when untouched", () => {
@@ -143,6 +145,32 @@ describe("oauth-apps web model", () => {
         ...custom,
         name: "Internal",
         clientId: "cid",
+        authorizationEndpoint: "https://idp.example.com/authorize",
+      }),
+    ).toBe("Provide both authorization and token endpoints, or leave both blank.");
+    expect(
+      validateOAuthAppForm({
+        ...custom,
+        name: "Internal",
+        clientId: "cid",
+        tokenEndpoint: "https://idp.example.com/token",
+        discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
+      }),
+    ).toBe("Provide both authorization and token endpoints, or leave both blank.");
+    expect(
+      validateOAuthAppForm({
+        ...custom,
+        name: "Internal",
+        clientId: "cid",
+        authorizationEndpoint: "https://idp.example.com/authorize",
+        discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
+      }),
+    ).toBe("Provide both authorization and token endpoints, or leave both blank.");
+    expect(
+      validateOAuthAppForm({
+        ...custom,
+        name: "Internal",
+        clientId: "cid",
         discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
       }),
     ).toBeNull();
@@ -157,36 +185,55 @@ describe("oauth-apps web model", () => {
     ).toBeNull();
   });
 
-  it("omits blank clientSecret on update and excludes endpoint overrides for presets", () => {
+  it("omits provider on update and handles secret keep/replace/clear semantics", () => {
     const editForm = createInitialOAuthAppForm(SAMPLE_GOOGLE_APP, DEFAULT_OAUTH_APP_PROVIDERS);
     const keepSecretPayload = buildUpdateOAuthAppPayload({
       ...editForm,
       name: "Google Updated",
       clientSecret: "   ",
+      clearClientSecret: false,
     });
     expect(keepSecretPayload).toEqual({
-      provider: "google",
       name: "Google Updated",
       clientId: "123456.apps.googleusercontent.com",
     });
+    expect("provider" in keepSecretPayload).toBe(false);
     expect("clientSecret" in keepSecretPayload).toBe(false);
+    expect("authorizationEndpoint" in keepSecretPayload).toBe(false);
+    expect("tokenEndpoint" in keepSecretPayload).toBe(false);
+    expect("discoveryUrl" in keepSecretPayload).toBe(false);
 
     const rotateSecretPayload = buildUpdateOAuthAppPayload({
       ...editForm,
       clientSecret: "new-secret-value",
+      clearClientSecret: false,
     });
     expect(rotateSecretPayload.clientSecret).toBe("new-secret-value");
+    expect("provider" in rotateSecretPayload).toBe(false);
 
-    const customPayload = buildCreateOAuthAppPayload({
+    const clearSecretPayload = buildUpdateOAuthAppPayload({
+      ...editForm,
+      clientSecret: "",
+      clearClientSecret: true,
+    });
+    expect(clearSecretPayload).toEqual({
+      name: "Google Workspace",
+      clientId: "123456.apps.googleusercontent.com",
+      clientSecret: null,
+    });
+    expect("provider" in clearSecretPayload).toBe(false);
+
+    const customCreatePayload = buildCreateOAuthAppPayload({
       provider: "custom",
       name: "Corp IdP",
       clientId: "corp-client",
       clientSecret: "",
+      clearClientSecret: false,
       authorizationEndpoint: "https://idp.example.com/auth",
       tokenEndpoint: "https://idp.example.com/token",
       discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
     });
-    expect(customPayload).toEqual({
+    expect(customCreatePayload).toEqual({
       provider: "custom",
       name: "Corp IdP",
       clientId: "corp-client",
@@ -194,10 +241,10 @@ describe("oauth-apps web model", () => {
       tokenEndpoint: "https://idp.example.com/token",
       discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
     });
-    expect("clientSecret" in customPayload).toBe(false);
+    expect("clientSecret" in customCreatePayload).toBe(false);
   });
 
-  it("preserves discoveryUrl when editing a discovery-only custom app", () => {
+  it("preserves discoveryUrl and sends null for cleared custom fields on update", () => {
     const discoveryOnlyApp: OAuthAppView = {
       id: "app_custom_oidc",
       provider: "custom",
@@ -216,26 +263,83 @@ describe("oauth-apps web model", () => {
     expect(form.clientSecret).toBe("");
     expect(validateOAuthAppForm(form)).toBeNull();
 
-    const updatedPayload = buildUpdateOAuthAppPayload({
+    const updatedDiscoveryOnly = buildUpdateOAuthAppPayload({
       ...form,
       name: "Corp OIDC Renamed",
     });
-    expect(updatedPayload).toEqual({
-      provider: "custom",
+    expect(updatedDiscoveryOnly).toEqual({
       name: "Corp OIDC Renamed",
       clientId: "corp-oidc-client",
+      authorizationEndpoint: null,
+      tokenEndpoint: null,
       discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
     });
-    expect("clientSecret" in updatedPayload).toBe(false);
+    expect("provider" in updatedDiscoveryOnly).toBe(false);
+    expect("clientSecret" in updatedDiscoveryOnly).toBe(false);
+
+    // Switching custom app from discoveryUrl to explicit endpoints clears discoveryUrl with null
+    const switchedToExplicit = buildUpdateOAuthAppPayload({
+      ...form,
+      authorizationEndpoint: "https://idp.example.com/oauth/authorize",
+      tokenEndpoint: "https://idp.example.com/oauth/token",
+      discoveryUrl: "",
+    });
+    expect(switchedToExplicit).toEqual({
+      name: "Corp OIDC",
+      clientId: "corp-oidc-client",
+      authorizationEndpoint: "https://idp.example.com/oauth/authorize",
+      tokenEndpoint: "https://idp.example.com/oauth/token",
+      discoveryUrl: null,
+    });
+
+    // Switching custom app from explicit endpoints to discoveryUrl clears both endpoints with null
+    const switchedToDiscovery = buildUpdateOAuthAppPayload({
+      ...form,
+      authorizationEndpoint: "",
+      tokenEndpoint: "",
+      discoveryUrl: "https://new-idp.example.com/.well-known/openid-configuration",
+    });
+    expect(switchedToDiscovery).toEqual({
+      name: "Corp OIDC",
+      clientId: "corp-oidc-client",
+      authorizationEndpoint: null,
+      tokenEndpoint: null,
+      discoveryUrl: "https://new-idp.example.com/.well-known/openid-configuration",
+    });
+  });
+
+  it("keeps dialog session key stable across background preset/data refreshes", () => {
+    expect(getOAuthAppDialogSessionKey(false, null, "google")).toBeNull();
+    expect(getOAuthAppDialogSessionKey(false, SAMPLE_GOOGLE_APP, "google")).toBeNull();
+
+    const addKey1 = getOAuthAppDialogSessionKey(true, null, "google");
+    const addKey2 = getOAuthAppDialogSessionKey(true, null, "google");
+    expect(addKey1).toBe("add:google");
+    expect(addKey1).toBe(addKey2);
+    expect(getOAuthAppDialogSessionKey(true, null, "github")).toBe("add:github");
+
+    // Same app ID across refreshed OAuthAppView object references yields identical session key
+    const refreshedGoogleApp: OAuthAppView = {
+      ...SAMPLE_GOOGLE_APP,
+      updatedAt: "2026-12-24T13:00:00.000Z",
+    };
+    const editKey1 = getOAuthAppDialogSessionKey(true, SAMPLE_GOOGLE_APP, "google");
+    const editKey2 = getOAuthAppDialogSessionKey(true, refreshedGoogleApp, "google");
+    expect(editKey1).toBe("edit:app_google_1");
+    expect(editKey1).toBe(editKey2);
   });
 
   it("handles unknown provider labels and list mutations cleanly", () => {
     expect(getOAuthProviderBrand("unknown-idp").label).toBe("unknown-idp");
-    const added = upsertOAuthAppInList([], SAMPLE_GOOGLE_APP);
-    expect(added).toHaveLength(1);
-    const updated = upsertOAuthAppInList(added, { ...SAMPLE_GOOGLE_APP, name: "Renamed" });
-    expect(updated).toHaveLength(1);
-    expect(updated[0]?.name).toBe("Renamed");
-    expect(removeOAuthAppFromList(updated, SAMPLE_GOOGLE_APP.id)).toEqual([]);
+    const secondApp: OAuthAppView = { ...SAMPLE_GOOGLE_APP, id: "app_google_2", name: "Second" };
+    const firstList = upsertOAuthAppInList([], SAMPLE_GOOGLE_APP);
+    expect(firstList).toHaveLength(1);
+    const appended = upsertOAuthAppInList(firstList, secondApp);
+    expect(appended.map((a) => a.id)).toEqual(["app_google_1", "app_google_2"]);
+    const updated = upsertOAuthAppInList(appended, { ...SAMPLE_GOOGLE_APP, name: "Renamed" });
+    expect(updated.map((a) => a.name)).toEqual(["Renamed", "Second"]);
+    expect(removeOAuthAppFromList(updated, SAMPLE_GOOGLE_APP.id).map((a) => a.id)).toEqual([
+      "app_google_2",
+    ]);
   });
 });

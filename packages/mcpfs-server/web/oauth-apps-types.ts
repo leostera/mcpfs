@@ -61,13 +61,12 @@ export interface CreateOAuthAppPayload {
 }
 
 export interface UpdateOAuthAppPayload {
-  readonly provider?: OAuthAppProviderKey;
   readonly name?: string;
   readonly clientId?: string;
-  readonly clientSecret?: string;
-  readonly authorizationEndpoint?: string;
-  readonly tokenEndpoint?: string;
-  readonly discoveryUrl?: string;
+  readonly clientSecret?: string | null;
+  readonly authorizationEndpoint?: string | null;
+  readonly tokenEndpoint?: string | null;
+  readonly discoveryUrl?: string | null;
 }
 
 export interface OAuthAppMutationResponse {

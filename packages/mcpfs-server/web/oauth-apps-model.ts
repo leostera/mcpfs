@@ -240,9 +240,20 @@ export interface OAuthAppFormState {
   readonly name: string;
   readonly clientId: string;
   readonly clientSecret: string;
+  readonly clearClientSecret: boolean;
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
   readonly discoveryUrl: string;
+}
+
+export function getOAuthAppDialogSessionKey(
+  open: boolean,
+  editingApp: Pick<OAuthAppView, "id"> | null,
+  initialProvider: OAuthAppProviderKey,
+): string | null {
+  if (!open) return null;
+  if (editingApp) return `edit:${editingApp.id}`;
+  return `add:${initialProvider}`;
 }
 
 export function findProviderPreset(
@@ -266,6 +277,7 @@ export function createInitialOAuthAppForm(
       name: editingApp.name,
       clientId: editingApp.clientId,
       clientSecret: "",
+      clearClientSecret: false,
       authorizationEndpoint: editingApp.authorizationEndpoint,
       tokenEndpoint: editingApp.tokenEndpoint,
       discoveryUrl: editingApp.discoveryUrl ?? "",
@@ -277,6 +289,7 @@ export function createInitialOAuthAppForm(
     name: initialProvider === "custom" ? "" : (preset?.label ?? getOAuthProviderBrand(initialProvider).label),
     clientId: "",
     clientSecret: "",
+    clearClientSecret: false,
     authorizationEndpoint: preset?.authorizationEndpoint ?? "",
     tokenEndpoint: preset?.tokenEndpoint ?? "",
     discoveryUrl: "",
@@ -321,7 +334,10 @@ export function validateOAuthAppForm(form: OAuthAppFormState): string | null {
     const hasDiscovery = form.discoveryUrl.trim().length > 0;
     const hasAuth = form.authorizationEndpoint.trim().length > 0;
     const hasToken = form.tokenEndpoint.trim().length > 0;
-    if (!hasDiscovery && (!hasAuth || !hasToken)) {
+    if (hasAuth !== hasToken) {
+      return "Provide both authorization and token endpoints, or leave both blank.";
+    }
+    if (!hasDiscovery && !hasAuth) {
       return "Provide both authorization and token endpoints, or a discovery URL.";
     }
   }
@@ -364,23 +380,27 @@ export function buildUpdateOAuthAppPayload(form: OAuthAppFormState): UpdateOAuth
   const tokenEndpoint = form.tokenEndpoint.trim();
   const discoveryUrl = form.discoveryUrl.trim();
 
+  const secretPatch: { readonly clientSecret?: string | null } = form.clearClientSecret
+    ? { clientSecret: null }
+    : clientSecret
+      ? { clientSecret }
+      : {};
+
   if (form.provider === "custom") {
     return {
-      provider: "custom",
       name,
       clientId,
-      ...(clientSecret ? { clientSecret } : {}),
-      ...(authorizationEndpoint ? { authorizationEndpoint } : {}),
-      ...(tokenEndpoint ? { tokenEndpoint } : {}),
-      ...(discoveryUrl ? { discoveryUrl } : {}),
+      ...secretPatch,
+      authorizationEndpoint: authorizationEndpoint || null,
+      tokenEndpoint: tokenEndpoint || null,
+      discoveryUrl: discoveryUrl || null,
     };
   }
 
   return {
-    provider: form.provider,
     name,
     clientId,
-    ...(clientSecret ? { clientSecret } : {}),
+    ...secretPatch,
   };
 }
 
@@ -390,7 +410,7 @@ export function upsertOAuthAppInList(
 ): readonly OAuthAppView[] {
   const idx = list.findIndex((item) => item.id === app.id);
   if (idx === -1) {
-    return [app, ...list];
+    return [...list, app];
   }
   return list.map((item) => (item.id === app.id ? app : item));
 }
