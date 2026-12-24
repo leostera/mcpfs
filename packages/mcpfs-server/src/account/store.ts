@@ -2428,6 +2428,13 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
       ? parseConnectorConfigJson(row.connector_config_json)
       : null;
   const localCfg = kind === "local" ? parseLocalMcpConfigJson(row.connector_config_json) : null;
+  const effectiveStatus = resolveEffectiveServerStatus(row);
+  const exposedToolsCount =
+    toolsCount === undefined
+      ? undefined
+      : effectiveStatus === "needs_sign_in" || effectiveStatus === "needs_client"
+        ? 0
+        : toolsCount;
   return {
     name: row.name,
     url: row.url,
@@ -2438,10 +2445,10 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
     ...(localCfg ? { localConfig: localCfg } : {}),
     hasHeaders: row.has_headers === 1,
     updatedAt: row.updated_at,
-    status: resolveEffectiveServerStatus(row),
+    status: effectiveStatus,
     oauthGeneration: row.oauth_generation,
     hasOAuth: Boolean(row.oauth_grant_enc),
-    ...(toolsCount !== undefined ? { toolsCount } : {}),
+    ...(exposedToolsCount !== undefined ? { toolsCount: exposedToolsCount } : {}),
     ...(row.last_error !== null ? { lastError: row.last_error } : {}),
   };
 }

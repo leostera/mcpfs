@@ -402,7 +402,7 @@ async function runUpstreamToolCall(params: {
     selfOrigin,
   });
 
-  const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
+  const { servers: decryptedServers, extraSecrets, missingOAuthServers } = await decryptServerRowsWithOAuth({
     sql: storage.sql,
     env,
     userId,
@@ -421,6 +421,8 @@ async function runUpstreamToolCall(params: {
     userId,
     targetRow: liveTargetRow,
     selfOrigin,
+    missingOAuthGrant: missingOAuthServers.has(targetRow.name),
+    previousGeneration: targetRow.oauth_generation,
   });
   const targetServer = decryptedServers.find((s) => s.name === input.server);
   if (!targetServer) {
@@ -737,7 +739,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             authEnv: extractAuthEnv(this.env),
             resolveServerConfig: async (serverName) => {
               const row = readServerRow(this.ctx.storage.sql, serverName);
-              if (!row) return null;
+              if (!row || resolveEffectiveServerStatus(row) !== "ready") return null;
               const decrypted = await decryptServerRowsWithOAuth({
                 sql: this.ctx.storage.sql,
                 env: this.env,
@@ -746,6 +748,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                 selfOrigin: origin,
                 renewGrant: (r, force) => this.renewOAuthGrant(accountId, r, origin, force),
               });
+              if (decrypted.missingOAuthServers.has(serverName)) return null;
+              const liveRow = readServerRow(this.ctx.storage.sql, serverName);
+              if (!liveRow || resolveEffectiveServerStatus(liveRow) !== "ready") return null;
               return decrypted.servers[0] ?? null;
             },
           });
@@ -1437,6 +1442,19 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             ...(input.oauthAppId ? { oauthAppId: input.oauthAppId } : {}),
           });
         }
+        if (existing.has_headers === 1 && !hasHeaders) {
+          // User explicitly switched an existing static-header server back to OAuth:
+          // drop stale static headers before preparing the OAuth flow so old API keys/PATs
+          // do not leak into pending OAuth rows or subsequent OAuth-authenticated requests.
+          this.ctx.storage.sql.exec(
+            `UPDATE servers
+             SET headers_enc = NULL, has_headers = 0, updated_at = ?
+             WHERE name = ? AND oauth_generation = ?`,
+            updatedAt,
+            name,
+            existing.oauth_generation,
+          );
+        }
         const prep = await prepareOAuthForServerRow(
           this.ctx.storage,
           this.env,
@@ -1563,7 +1581,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       if (!deleteServerRowAtomic(this.ctx.storage, name)) {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
-      if (existingRowBeforeDelete && removedSep3415Subs.length > 0) {
+      if (
+        existingRowBeforeDelete &&
+        removedSep3415Subs.length > 0 &&
+        resolveEffectiveServerStatus(existingRowBeforeDelete) === "ready"
+      ) {
         const authEnv = extractAuthEnv(this.env);
         const receiverOrigin = resolveSep3415ReceiverOrigin(
           selfOrigin,
@@ -1581,6 +1603,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                 selfOrigin,
                 renewGrant: (r, force) => this.renewOAuthGrant(userId, r, selfOrigin, force),
               });
+              if (decrypted.missingOAuthServers.has(name)) return;
               const cfg = decrypted.servers[0];
               if (!cfg) return;
               const client = createUpstreamClient(cfg, selfOrigin, authEnv, { timeoutMs: 8_000 });
@@ -2633,8 +2656,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         if (!serverRow) {
           throw new HttpError(404, `Unknown MCP server "${query.server}"`);
         }
+        const serverStatus = resolveEffectiveServerStatus(serverRow);
+        if (serverStatus === "needs_sign_in" || serverStatus === "needs_client") {
+          throw new HttpError(404, `Unknown tool "${query.tool}" on server "${query.server}"`);
+        }
         let row = readSingleToolCatalogRow(this.ctx.storage.sql, query.server, query.tool);
-        if (!row && resolveEffectiveServerStatus(serverRow) === "ready") {
+        if (!row && serverStatus === "ready") {
           await backfillMissingToolCatalog({
             storage: this.ctx.storage,
             env: this.env,
@@ -2676,7 +2703,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         });
       }
 
-      return searchToolCatalogFts(this.ctx.storage.sql, query.query, query.limit, allowedServers);
+      const eligibleServers = readServerRows(this.ctx.storage.sql)
+        .filter((r) => {
+          const st = resolveEffectiveServerStatus(r);
+          if (st === "needs_sign_in" || st === "needs_client") return false;
+          return allowedServers === undefined || allowedServers.includes(r.name);
+        })
+        .map((r) => r.name);
+      return searchToolCatalogFts(this.ctx.storage.sql, query.query, query.limit, eligibleServers);
     });
   }
 
@@ -2694,7 +2728,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       row.oauth_grant_enc,
       masterKey,
     );
-    if (!currentGrant) return null;
+    if (!currentGrant) {
+      markServerNeedsSignInRow(
+        this.ctx.storage.sql,
+        row.name,
+        row.oauth_generation,
+        "Stored OAuth grant is invalid",
+      );
+      await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
+      return null;
+    }
 
     const due =
       force ||
@@ -2803,7 +2846,12 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         syncableRows.push(row);
       }
     }
-    const { servers: decryptedServersRaw, extraSecrets } = await decryptServerRowsWithOAuth({
+    const preRenewalGenByName = new Map(syncableRows.map((row) => [row.name, row.oauth_generation]));
+    const {
+      servers: decryptedServersRaw,
+      extraSecrets,
+      missingOAuthServers,
+    } = await decryptServerRowsWithOAuth({
       sql: this.ctx.storage.sql,
       env: this.env,
       userId,
@@ -2812,7 +2860,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       renewGrant: (row, force) => this.renewOAuthGrant(userId, row, selfOrigin, force),
     });
     // Re-read live SQLite rows after OAuth grant renewal: if renewal cleared an
-    // expired/refused grant (markServerNeedsSignInRow), drop the server BEFORE
+    // expired/refused grant (markServerNeedsSignInRow) or failed to produce a grant
+    // (corrupt grant / concurrent generation rotation), drop the server BEFORE
     // discovery so unauthenticated tools/list or static connector tools are never
     // published and status can never flip back to ready.
     const liveRowsByName = new Map(readServerRows(this.ctx.storage.sql).map((row) => [row.name, row]));
@@ -2821,7 +2870,18 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const liveRow = liveRowsByName.get(srv.name);
       if (!liveRow) continue;
       const liveStatus = resolveEffectiveServerStatus(liveRow);
+      const missingGrant = missingOAuthServers.has(srv.name);
       if (
+        missingGrant &&
+        liveRow.oauth_generation > (preRenewalGenByName.get(srv.name) ?? 0) &&
+        liveStatus === "ready"
+      ) {
+        // Concurrent sign-in rotated oauth_generation; skip unauthenticated probe
+        // and let config_version chase re-sync with the new generation.
+        continue;
+      }
+      if (
+        missingGrant ||
         serverRowLacksRequiredOAuthGrant(liveRow) ||
         liveStatus === "needs_sign_in" ||
         liveStatus === "needs_client"

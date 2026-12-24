@@ -264,7 +264,7 @@ export async function executeUpstreamUploadRequest(
     selfOrigin,
   });
 
-  const { servers: decryptedServers, extraSecrets } = await decryptServerRowsWithOAuth({
+  const { servers: decryptedServers, extraSecrets, missingOAuthServers } = await decryptServerRowsWithOAuth({
     sql: storage.sql,
     env,
     userId,
@@ -283,6 +283,8 @@ export async function executeUpstreamUploadRequest(
     userId,
     targetRow: liveTargetRow,
     selfOrigin,
+    missingOAuthGrant: missingOAuthServers.has(targetRow.name),
+    previousGeneration: targetRow.oauth_generation,
   });
   const targetServer = decryptedServers.find((s) => s.name === input.server);
   if (!targetServer) {

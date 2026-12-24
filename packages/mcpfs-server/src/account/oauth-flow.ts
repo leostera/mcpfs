@@ -707,11 +707,16 @@ export async function decryptServerRowsWithOAuth(params: {
   readonly selfOrigin: string;
   readonly targetServerName?: string;
   readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
-}): Promise<{ servers: UpstreamServerConfig[]; extraSecrets: string[] }> {
+}): Promise<{
+  servers: UpstreamServerConfig[];
+  extraSecrets: string[];
+  missingOAuthServers: ReadonlySet<string>;
+}> {
   const { env, userId, rows, selfOrigin, targetServerName, renewGrant } = params;
   const needsDecrypt = rows.some((r) => Boolean(r.headers_enc || r.oauth_grant_enc));
   const masterKey = needsDecrypt ? resolveMasterKeyForEnv(env, selfOrigin) : "";
   const extraSecrets: string[] = [];
+  const missingOAuthServers = new Set<string>();
 
   const servers = await Promise.all(
     rows.map(async (row): Promise<UpstreamServerConfig> => {
@@ -726,16 +731,18 @@ export async function decryptServerRowsWithOAuth(params: {
         Object.assign(mergedHeaders, decrypted);
       }
       if (row.oauth_grant_enc) {
-        const grant =
-          targetServerName === undefined || targetServerName === row.name
-            ? await renewGrant(row, false)
-            : await decryptStoredOAuthGrant(userId, row.name, row.oauth_grant_enc, masterKey);
+        const isTargeted = targetServerName === undefined || targetServerName === row.name;
+        const grant = isTargeted
+          ? await renewGrant(row, false)
+          : await decryptStoredOAuthGrant(userId, row.name, row.oauth_grant_enc, masterKey);
         if (grant) {
           mergedHeaders.Authorization = `Bearer ${grant.accessToken}`;
           extraSecrets.push(grant.accessToken);
           if (grant.refreshToken) {
             extraSecrets.push(grant.refreshToken);
           }
+        } else if (isTargeted) {
+          missingOAuthServers.add(row.name);
         }
       }
       const kind = parseServerKind(row.kind);
@@ -749,7 +756,7 @@ export async function decryptServerRowsWithOAuth(params: {
     }),
   );
 
-  return { servers, extraSecrets };
+  return { servers, extraSecrets, missingOAuthServers };
 }
 
 export async function executeSingleOAuthRefresh(params: {
@@ -838,36 +845,58 @@ export async function assertServerAuthReady(params: {
   readonly userId: string;
   readonly targetRow: ServerRow;
   readonly selfOrigin: string;
+  readonly missingOAuthGrant?: boolean;
+  readonly previousGeneration?: number;
 }): Promise<void> {
   const { sql, armPrunePendingOAuth, userId, targetRow, selfOrigin } = params;
   const status = resolveEffectiveServerStatus(targetRow);
-  if (status !== "needs_sign_in" && status !== "needs_client") {
-    return;
+  if (status === "needs_sign_in" || status === "needs_client") {
+    const serverKind = parseServerKind(targetRow.kind);
+    const canBuildLink =
+      status === "needs_sign_in" &&
+      targetRow.oauth_client_enc &&
+      (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
+    const signInUrl = canBuildLink
+      ? await createOAuthFlowLinkRow(
+          sql,
+          armPrunePendingOAuth,
+          userId,
+          targetRow.name,
+          selfOrigin,
+          serverKind,
+        )
+      : null;
+    throw new HttpError(
+      401,
+      status === "needs_client"
+        ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
+        : `Server "${targetRow.name}" requires sign-in`,
+      undefined,
+      status,
+      { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
+    );
   }
-  const serverKind = parseServerKind(targetRow.kind);
-  const canBuildLink =
-    status === "needs_sign_in" &&
-    targetRow.oauth_client_enc &&
-    (serverKind === "oauth_api" || targetRow.oauth_discovery_json);
-  const signInUrl = canBuildLink
-    ? await createOAuthFlowLinkRow(
-        sql,
-        armPrunePendingOAuth,
-        userId,
-        targetRow.name,
-        selfOrigin,
-        serverKind,
-      )
-    : null;
-  throw new HttpError(
-    401,
-    status === "needs_client"
-      ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
-      : `Server "${targetRow.name}" requires sign-in`,
-    undefined,
-    status,
-    { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
-  );
+  if (params.missingOAuthGrant) {
+    if (
+      params.previousGeneration !== undefined &&
+      targetRow.oauth_generation > params.previousGeneration
+    ) {
+      throw new HttpError(
+        401,
+        `Server "${targetRow.name}" credentials rotated during request; retry`,
+        undefined,
+        "credentials_rotated",
+        { server: targetRow.name },
+      );
+    }
+    throw new HttpError(
+      401,
+      `Server "${targetRow.name}" requires sign-in`,
+      undefined,
+      "needs_sign_in",
+      { server: targetRow.name },
+    );
+  }
 }
 
 export async function backfillMissingToolCatalog(params: {
@@ -878,7 +907,7 @@ export async function backfillMissingToolCatalog(params: {
   readonly selfOrigin: string;
   readonly renewGrant: (row: ServerRow, force: boolean) => Promise<OAuthGrant | null>;
 }): Promise<void> {
-  const { servers } = await decryptServerRowsWithOAuth({
+  const { servers, missingOAuthServers } = await decryptServerRowsWithOAuth({
     sql: params.storage.sql,
     env: params.env,
     userId: params.userId,
@@ -888,6 +917,7 @@ export async function backfillMissingToolCatalog(params: {
   });
   const remoteServers = servers.filter((srv) => {
     if (srv.kind === "local") return false;
+    if (missingOAuthServers.has(srv.name)) return false;
     const liveRow = readServerRow(params.storage.sql, srv.name);
     if (!liveRow) return false;
     return resolveEffectiveServerStatus(liveRow) === "ready";

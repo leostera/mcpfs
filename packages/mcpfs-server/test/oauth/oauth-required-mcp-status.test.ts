@@ -1336,4 +1336,250 @@ describe("OAuth-required MCP server status, add, and sync invariants", () => {
     expect(serialized).not.toContain("SUPER_SECRET_GRANT_CIPHERTEXT");
     expect(serialized).not.toContain("SUPER_SECRET_HEADER_CIPHERTEXT");
   });
+
+  it("audit(A): invalid stored grant payload downgrades to needs_sign_in and concurrent generation rotation fails with 401 credentials_rotated (never sends unauthenticated upstream requests)", async () => {
+    const googleDiscovery = JSON.stringify({
+      resource: GOOGLE_MAPS_URL,
+      issuer: "https://accounts.google.com",
+      authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+      registrationEndpoint: null,
+      scopes: ["https://www.googleapis.com/auth/maps-platform.mapstools"],
+    });
+
+    // A1: Encrypted grant envelope whose decrypted JSON fails parseDecryptedOAuthGrant (empty accessToken)
+    {
+      const { account, sql } = createTestAccount();
+      await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+      const invalidGrantEnc = await encryptJsonEnvelope({
+        payload: { accessToken: "", refreshToken: null, expiresAtMs: null },
+        purpose: "oauth-grant",
+        accountId: "alice",
+        serverName: "google-maps",
+        masterKeyMaterial: MASTER_KEY,
+      });
+      sql.exec(
+        `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, oauth_discovery_json, oauth_grant_enc, oauth_generation)
+         VALUES ('google-maps', ?, 'mcp', 0, '2026-12-24T00:00:00.000Z', 'ready', ?, ?, 1)`,
+        GOOGLE_MAPS_URL,
+        googleDiscovery,
+        invalidGrantEnc,
+      );
+
+      const upstreamCalls: string[] = [];
+      mockMcpAndOAuthFetch({
+        onMcpRequest: (url, method) => upstreamCalls.push(`${method}@${url}`),
+      });
+
+      const rpcRes = await account.invokeTool(
+        "alice",
+        { server: "google-maps", tool: "search_places", arguments: {} },
+        SELF_ORIGIN,
+      );
+      expect(rpcRes.ok).toBe(false);
+      if (!rpcRes.ok) {
+        expect(rpcRes.status).toBe(401);
+        expect(rpcRes.errorCode).toBe("needs_sign_in");
+      }
+      expect(upstreamCalls).toEqual([]);
+      expect(readServerRow(sql, "google-maps")?.status).toBe("needs_sign_in");
+      expect(readServerRow(sql, "google-maps")?.oauth_grant_enc).toBeNull();
+    }
+
+    // A2: Concurrent generation rotation during refresh -> executeSingleOAuthRefresh returns null (landed=0)
+    // while live row is ready at gen 2. Must return 401 credentials_rotated and NEVER call upstream unauthenticated!
+    {
+      const { account, sql } = createTestAccount();
+      await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+      const expiredGrantEnc = await encryptJsonEnvelope({
+        payload: {
+          accessToken: "expired-gen1-token",
+          refreshToken: "refresh-gen1",
+          expiresAtMs: Date.now() - 60_000,
+        },
+        purpose: "oauth-grant",
+        accountId: "alice",
+        serverName: "google-maps",
+        masterKeyMaterial: MASTER_KEY,
+      });
+      const clientEnc = await encryptJsonEnvelope({
+        payload: { clientId: "google-client-1", clientSecret: "google-secret-1" },
+        purpose: "oauth-client",
+        accountId: "alice",
+        serverName: "google-maps",
+        masterKeyMaterial: MASTER_KEY,
+      });
+      sql.exec(
+        `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, oauth_discovery_json, oauth_client_enc, oauth_grant_enc, oauth_generation, oauth_expires_at_ms)
+         VALUES ('google-maps', ?, 'mcp', 0, '2026-12-24T00:00:00.000Z', 'ready', ?, ?, ?, 1, ?)`,
+        GOOGLE_MAPS_URL,
+        googleDiscovery,
+        clientEnc,
+        expiredGrantEnc,
+        Date.now() - 60_000,
+      );
+
+      const upstreamCalls: string[] = [];
+      mockMcpAndOAuthFetch({
+        onMcpRequest: (url, method) => upstreamCalls.push(`${method}@${url}`),
+        onTokenRefresh: () => {
+          // Simulate concurrent re-sign-in rotating oauth_generation from 1 -> 2 before UPDATE lands
+          sql.exec(
+            `UPDATE servers SET oauth_generation = 2, status = 'ready' WHERE name = 'google-maps'`,
+          );
+          return Response.json({
+            access_token: "refreshed-gen1-token",
+            token_type: "Bearer",
+            expires_in: 3600,
+          });
+        },
+      });
+
+      const rpcRes = await account.invokeTool(
+        "alice",
+        { server: "google-maps", tool: "search_places", arguments: {} },
+        SELF_ORIGIN,
+      );
+      expect(rpcRes.ok).toBe(false);
+      if (!rpcRes.ok) {
+        expect(rpcRes.status).toBe(401);
+        expect(rpcRes.errorCode).toBe("credentials_rotated");
+      }
+      expect(upstreamCalls).toEqual([]);
+    }
+  });
+
+  it("audit(C): switching a server BACK from static headers to OAuth clears stale static headers and starts OAuth cleanly", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+
+    const appRes = await account.oauthApps(
+      "alice",
+      {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "Google",
+          clientId: "514409806935-test.apps.googleusercontent.com",
+          clientSecret: "google-secret-1234",
+        },
+      },
+      SELF_ORIGIN,
+    );
+    expect(appRes.ok).toBe(true);
+
+    mockMcpAndOAuthFetch();
+
+    // Start in static-header mode
+    const initial = await account.upsertServer(
+      "alice",
+      {
+        name: "google-maps",
+        url: GOOGLE_MAPS_URL,
+        headers: { "X-Goog-Api-Key": "AIza-old-static-key" },
+        sync: true,
+      },
+      SELF_ORIGIN,
+    );
+    expect(initial.ok).toBe(true);
+    expect(readServerRow(sql, "google-maps")?.has_headers).toBe(1);
+
+    // Switch back to OAuth by omitting headers with sync: true
+    const switched = await account.upsertServer(
+      "alice",
+      { name: "google-maps", url: GOOGLE_MAPS_URL, sync: true },
+      SELF_ORIGIN,
+    );
+    expect(switched.ok).toBe(true);
+    if (!switched.ok) return;
+    expect(switched.value).toMatchObject({
+      status: "pending_auth",
+      server: "google-maps",
+    });
+    expect("signInUrl" in switched.value && switched.value.signInUrl).toMatch(
+      /^https:\/\/alice\.mcpfs\.xyz\/auth\/mcp\/start\?flow=/,
+    );
+
+    const row = readServerRow(sql, "google-maps");
+    expect(row?.status).toBe("needs_sign_in");
+    expect(row?.has_headers).toBe(0);
+    expect(row?.headers_enc).toBeNull();
+    expect(row?.oauth_grant_enc).toBeNull();
+    const pending = readLatestPendingOAuthServerByName(sql, "google-maps", Date.now());
+    expect(pending?.has_headers).toBe(0);
+    expect(pending?.headers_enc).toBeNull();
+  });
+
+  it("audit(D): stale cached tool_catalog entries are hidden from listServers toolsCount and queryToolCatalog for needs_sign_in servers while preserved for ready and transient error servers", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, oauth_grant_enc, oauth_generation)
+       VALUES ('google-maps', ?, 'mcp', 0, '2026-12-24T00:00:00.000Z', 'ready', NULL, 0)`,
+      GOOGLE_MAPS_URL,
+    );
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, last_error, oauth_grant_enc, oauth_generation)
+       VALUES ('public-blip', ?, 'mcp', 0, '2026-12-24T00:00:00.000Z', 'error', 'temporary 503', NULL, 0)`,
+      CUSTOM_PUBLIC_URL,
+    );
+    sql.exec(
+      `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+       VALUES ('google-maps', 'search_places', 'Search places', '{"type":"object"}', NULL, '2026-12-24T00:00:00.000Z')`,
+    );
+    sql.exec(
+      `INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, output_schema_json, updated_at)
+       VALUES ('public-blip', 'ping', 'Ping tool', '{"type":"object"}', NULL, '2026-12-24T00:00:00.000Z')`,
+    );
+
+    const listed = await account.listServers();
+    const byName = new Map(listed.servers.map((s) => [s.name, s]));
+    expect(byName.get("google-maps")).toMatchObject({
+      status: "needs_sign_in",
+      toolsCount: 0,
+    });
+    expect(byName.get("public-blip")).toMatchObject({
+      status: "error",
+      toolsCount: 1,
+    });
+
+    // search_tools must not expose stale google-maps tools, while keeping transient-error public-blip tools
+    const searchAll = await account.queryToolCatalog(
+      "alice",
+      { mode: "search", query: "", limit: 20 },
+      SELF_ORIGIN,
+    );
+    expect(searchAll.ok).toBe(true);
+    if (searchAll.ok && "tools" in searchAll.value) {
+      expect(searchAll.value.tools.map((t) => `${t.server}:${t.tool}`)).toEqual(["public-blip:ping"]);
+    }
+
+    // GET /api/servers/google-maps/tools equivalent (scoped search) returns 0 tools
+    const searchMaps = await account.queryToolCatalog(
+      "alice",
+      { mode: "search", query: "", limit: 20 },
+      SELF_ORIGIN,
+      ["google-maps"],
+    );
+    expect(searchMaps.ok).toBe(true);
+    if (searchMaps.ok && "tools" in searchMaps.value) {
+      expect(searchMaps.value.tools).toEqual([]);
+      expect(searchMaps.value.totalMatches).toBe(0);
+    }
+
+    // describe_tool must not expose stale google-maps tool schema
+    const describeMaps = await account.queryToolCatalog(
+      "alice",
+      { mode: "describe", server: "google-maps", tool: "search_places" },
+      SELF_ORIGIN,
+    );
+    expect(describeMaps.ok).toBe(false);
+    if (!describeMaps.ok) {
+      expect(describeMaps.status).toBe(404);
+    }
+
+    // Non-destructive: SQLite tool_catalog row was not deleted by read paths
+    expect(queryToolCatalogRows(sql, ["google-maps"])).toHaveLength(1);
+  });
 });
