@@ -5,7 +5,6 @@
  */
 
 import {
-  isSkillAllowed,
   isSkillPathAllowed,
   isWorkspaceAllowed,
 } from "../../auth.js";
@@ -829,10 +828,7 @@ export async function handleSkillsList(
 ): Promise<McpSkillsListResult> {
   decodePageCursor(params.cursor);
   const skillsRepo = await fetchSkillsRepoList(auth, url.origin);
-  const visibleSkills =
-    auth.allowedSkills !== undefined
-      ? skillsRepo.skills.filter((s) => isSkillAllowed(auth.allowedSkills, s.name))
-      : skillsRepo.skills;
+  const visibleSkills = filterVisibleSkills(skillsRepo.skills, auth.allowedSkills);
   const entries = buildSpecSkillEntries(visibleSkills);
   const { page, nextCursor } = paginateItems(entries, params.cursor, pageSize);
   return {
@@ -863,7 +859,8 @@ export async function handleSkillsGet(
     );
   }
   const skillsRepo = await fetchSkillsRepoList(auth, url.origin);
-  const entries = buildSpecSkillEntries(skillsRepo.skills);
+  const visibleSkills = filterVisibleSkills(skillsRepo.skills, auth.allowedSkills);
+  const entries = buildSpecSkillEntries(visibleSkills);
   const match = entries.find((entry) => entry.uri === target.canonicalUri);
   if (!match) {
     throw new McpJsonRpcError(
@@ -877,6 +874,24 @@ export async function handleSkillsGet(
     ttlMs: MCP_SKILLS_TTL_MS,
     cacheScope: "private",
   };
+}
+
+function filterVisibleSkills(
+  skills: readonly SkillSummary[],
+  allowedSkills: readonly string[] | undefined,
+): SkillSummary[] {
+  if (allowedSkills === undefined) return [...skills];
+  // Frontmatter names are author-controlled labels, not authorization identities.
+  return skills
+    .filter(
+      (skill) =>
+        isSkillPathAllowed(allowedSkills, skill.entryPath) &&
+        isSkillPathAllowed(allowedSkills, `${skill.dir}/SKILL.md`),
+    )
+    .map((skill) => ({
+      ...skill,
+      files: skill.files.filter((file) => isSkillPathAllowed(allowedSkills, file.path)),
+    }));
 }
 
 function buildSpecSkillEntries(skills: readonly SkillSummary[]): McpSkillEntry[] {

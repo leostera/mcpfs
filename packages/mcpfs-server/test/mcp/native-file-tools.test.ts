@@ -156,6 +156,78 @@ describe("native skills/workspaces tool facade through POST /mcp", () => {
     expect(f.repoFiles).toHaveBeenCalledWith("alice", action, "https://alice.mcpfs.xyz");
   });
 
+  const conditionalDeleteCases: readonly [string, Record<string, unknown>, Record<string, unknown>][] = [
+    [
+      "mcpfs_skills_delete",
+      { path: "guide/SKILL.md", message: "remove safely", ifMatch: " sha256:abc123 " },
+      { scope: "skills", op: "delete", path: "guide/SKILL.md", message: "remove safely", precondition: { mode: "if_match", expectedRevision: "sha256:abc123" } },
+    ],
+    [
+      "mcpfs_workspaces_delete_file",
+      { name: "notes", path: "note.md", branch: "qa/review", ifMatch: "sha256:def456" },
+      { scope: "workspace", workspace: "notes", op: "delete", path: "note.md", message: undefined, branch: "qa/review", precondition: { mode: "if_match", expectedRevision: "sha256:def456" } },
+    ],
+  ];
+  it.each(conditionalDeleteCases)("%s forwards optional ifMatch as an if_match delete precondition", async (name, args, action) => {
+    const f = fixture();
+    const { body } = await f.call(name, args);
+    expect(body.result.isError).not.toBe(true);
+    expect(f.repoFiles).toHaveBeenCalledExactlyOnceWith("alice", action, origin);
+  });
+
+  it("propagates 412 revision_mismatch and 409 operation_not_supported on conditional delete", async () => {
+    const f = fixture();
+    f.repoFiles.mockResolvedValueOnce({
+      ok: false,
+      status: 412,
+      error: "ifMatch does not match current revision of guide/SKILL.md",
+      errorCode: "revision_mismatch",
+      extra: { currentRevision: "sha256:current" },
+    });
+    const mismatch = await f.call("mcpfs_skills_delete", { path: "guide/SKILL.md", ifMatch: "sha256:stale" });
+    expect(mismatch.body.result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        status: 412,
+        code: "revision_mismatch",
+        currentRevision: "sha256:current",
+      },
+    });
+
+    f.repoFiles.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      error: 'Deleting directory "subdir" is not supported',
+      errorCode: "operation_not_supported",
+    });
+    const dirConflict = await f.call("mcpfs_workspaces_delete_file", { name: "notes", path: "subdir", ifMatch: "sha256:any" });
+    expect(dirConflict.body.result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        status: 409,
+        code: "operation_not_supported",
+      },
+    });
+  });
+
+  const invalidConditionalDeleteCases: readonly [string, Record<string, unknown>, string][] = [
+    ["mcpfs_skills_delete", { path: "guide/", ifMatch: "sha256:abc" }, "invalid_path"],
+    ["mcpfs_workspaces_delete_file", { name: "notes", path: "dir/", ifMatch: "sha256:abc" }, "invalid_path"],
+    ["mcpfs_skills_delete", { path: "guide/SKILL.md", ifMatch: "" }, "invalid_if_match"],
+    ["mcpfs_skills_delete", { path: "guide/SKILL.md", ifMatch: "   " }, "invalid_if_match"],
+    ["mcpfs_workspaces_delete_file", { name: "notes", path: "note.md", ifMatch: 42 }, "invalid_if_match"],
+    ["mcpfs_workspaces_delete_file", { name: "notes", path: "note.md", ifMatch: "a".repeat(129) }, "invalid_if_match"],
+  ];
+  it.each(invalidConditionalDeleteCases)("rejects invalid conditional delete %s before repository effects", async (name, args, expectedCode) => {
+    const f = fixture();
+    const { body } = await f.call(name, args);
+    expect(body.result).toMatchObject({
+      isError: true,
+      structuredContent: { status: 400, code: expectedCode },
+    });
+    expect(f.repoFiles).not.toHaveBeenCalled();
+  });
+
   it("keeps account failures inside the existing MCP tool error envelope", async () => {
     const f = fixture();
     f.repoFiles.mockResolvedValue({ ok: false, status: 409, error: "Revision conflict", errorCode: "revision_conflict", extra: { currentRevision: "new" } });

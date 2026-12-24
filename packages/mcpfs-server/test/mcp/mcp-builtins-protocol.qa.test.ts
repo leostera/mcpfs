@@ -60,8 +60,23 @@ function fixture(scopes: {
         return { ok: true as const, value: { path, size: new TextEncoder().encode(action.input.content).length, changed: true, commit: "b".repeat(40) } };
       }
       if (action.op === "delete") {
-        const path = normalizeRepoRelativePath(action.path, { allowTrailingSlash: true });
+        const path = normalizeRepoRelativePath(action.path, { allowTrailingSlash: action.precondition === undefined });
         const explicitDirectory = action.path.trim().endsWith("/");
+        if (action.precondition) {
+          const existing = files.get(path);
+          if (existing === undefined) {
+            if ([...files.keys()].some(key => key.startsWith(path + "/"))) {
+              return { ok: false as const, status: 409, error: `Deleting directory "${path}" is not supported`, errorCode: "operation_not_supported" };
+            }
+            return { ok: false as const, status: 404, error: "Missing fixture file", errorCode: "file_not_found" };
+          }
+          const currentRevision = `rev:${existing.length}`;
+          if (action.precondition.expectedRevision !== currentRevision) {
+            return { ok: false as const, status: 412, error: `ifMatch does not match current revision of ${path}`, errorCode: "revision_mismatch", extra: { currentRevision } };
+          }
+          files.delete(path);
+          return { ok: true as const, value: { path, deletedFiles: [path], changed: true, commit: "c".repeat(40) } };
+        }
         const deletedFiles = !explicitDirectory && files.has(path)
           ? [path]
           : [...files.keys()].filter(key => key.startsWith(path + "/"));
@@ -149,13 +164,13 @@ const optionalFields: Record<string, string[]> = {
   mcpfs_skills_read: ["at", "commit"],
   mcpfs_skills_history: ["commit"],
   mcpfs_skills_write: ["message", "ifMatch", "ifNoneMatch"],
-  mcpfs_skills_delete: ["message"],
+  mcpfs_skills_delete: ["message", "ifMatch"],
   mcpfs_skills_import: ["name", "branch", "subpath", "token"],
   mcpfs_workspaces_tree: ["branch"],
   mcpfs_workspaces_read: ["branch", "at", "commit"],
   mcpfs_workspaces_history: ["branch", "commit"],
   mcpfs_workspaces_write: ["branch", "message", "ifMatch", "ifNoneMatch"],
-  mcpfs_workspaces_delete_file: ["branch", "message"],
+  mcpfs_workspaces_delete_file: ["branch", "message", "ifMatch"],
   mcpfs_workspaces_import: ["name", "branch", "subpath", "token"],
   mcpfs_workspaces_export: ["access", "ttlSeconds"],
 };
@@ -361,6 +376,40 @@ describe("independent /mcp built-in protocol QA", () => {
     }
     expect(f.skills.has("visible/SKILL.md")).toBe(true);
     expect(f.workspaces.get("visible")!.has("notes.md")).toBe(true);
+  });
+
+  it("enforces optional ifMatch preconditions on single-file delete and rejects trailing-slash directories with ifMatch", async () => {
+    const f = fixture();
+    const skillText = f.skills.get("visible/SKILL.md");
+    const visibleWs = f.workspaces.get("visible");
+    const wsText = visibleWs?.get("notes.md");
+    if (skillText === undefined || !visibleWs || wsText === undefined) {
+      throw new Error("Expected seeded visible skill and workspace files");
+    }
+
+    // Trailing-slash directory path with ifMatch is rejected before storage access
+    const dirWithIfMatch = await f.call("mcpfs_skills_delete", { path: "visible/", ifMatch: `rev:${skillText.length}` });
+    expect(result(dirWithIfMatch).isError).toBe(true);
+    expect(payload(dirWithIfMatch)).toMatchObject({ status: 400, code: "invalid_path" });
+    expect(f.repoFiles).not.toHaveBeenCalled();
+
+    // Revision mismatch returns 412 with currentRevision and leaves file intact
+    const staleSkill = await f.call("mcpfs_skills_delete", { path: "visible/SKILL.md", ifMatch: "rev:stale" });
+    expect(result(staleSkill).isError).toBe(true);
+    expect(payload(staleSkill)).toMatchObject({ status: 412, code: "revision_mismatch", currentRevision: `rev:${skillText.length}` });
+    expect(f.skills.has("visible/SKILL.md")).toBe(true);
+
+    const staleWs = await f.call("mcpfs_workspaces_delete_file", { name: "visible", path: "notes.md", ifMatch: "rev:stale" });
+    expect(result(staleWs).isError).toBe(true);
+    expect(payload(staleWs)).toMatchObject({ status: 412, code: "revision_mismatch", currentRevision: `rev:${wsText.length}` });
+    expect(visibleWs.has("notes.md")).toBe(true);
+
+    // Matching revision deletes the file cleanly
+    expect(result(await f.call("mcpfs_skills_delete", { path: "visible/SKILL.md", ifMatch: `rev:${skillText.length}` })).isError).not.toBe(true);
+    expect(f.skills.has("visible/SKILL.md")).toBe(false);
+
+    expect(result(await f.call("mcpfs_workspaces_delete_file", { name: "visible", path: "notes.md", ifMatch: `rev:${wsText.length}` })).isError).not.toBe(true);
+    expect(visibleWs.has("notes.md")).toBe(false);
   });
 
   it("redacts Git tokens in both family and legacy workspace operations", async () => {

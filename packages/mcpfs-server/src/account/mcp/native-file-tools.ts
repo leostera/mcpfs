@@ -9,6 +9,7 @@ import {
   parseWorkspaceExportInput,
   parseWorkspaceImportInput,
   parseWorkspaceName,
+  type RepoDeletePrecondition,
   type RepoFileAction,
 } from "../../types.js";
 import type { McpSelfAuthContext, McpDoResult } from "./self-types.js";
@@ -26,6 +27,13 @@ const write = {
   message: { type: "string", maxLength: 240 },
   ifMatch: { type: "string", minLength: 1, maxLength: 128 },
   ifNoneMatch: { const: "*", type: "string" },
+};
+const deleteIfMatch = {
+  type: "string",
+  minLength: 1,
+  maxLength: 128,
+  description:
+    "Optional expected file revision (e.g. sha256:<hex>) for conditional single-file delete. Not supported for directory paths (ending with '/').",
 };
 const gitImport = {
   url: { type: "string", minLength: 1, maxLength: 2048 },
@@ -45,7 +53,12 @@ export const NATIVE_FILE_TOOLS = [
   tool("mcpfs_skills_read", "Read a skill file, optionally at a historical commit.", { path, ...read }, ["path"]),
   tool("mcpfs_skills_history", "List commit history for a skill file.", { path, ...history }, ["path"]),
   tool("mcpfs_skills_write", "Save a skill file with secret scanning and optional revision preconditions. Unscoped sessions only.", write, ["path", "content"]),
-  tool("mcpfs_skills_delete", "Delete a skill file or directory. Unscoped sessions only.", { path, message: string }, ["path"]),
+  tool(
+    "mcpfs_skills_delete",
+    "Delete a skill file or directory (trailing '/'). Accepts optional ifMatch for conditional single-file delete (not supported for directories). Unscoped sessions only.",
+    { path, message: string, ifMatch: deleteIfMatch },
+    ["path"],
+  ),
   tool("mcpfs_skills_import", "Import skills from a Git repository using existing account import rules. Unscoped sessions only.", gitImport, ["url"]),
   tool("mcpfs_workspaces_list", "List visible workspaces and summaries without Git credentials."),
   tool("mcpfs_workspaces_create", "Explicitly create or recreate a workspace. Unscoped sessions only.", { name }, ["name"]),
@@ -54,7 +67,12 @@ export const NATIVE_FILE_TOOLS = [
   tool("mcpfs_workspaces_read", "Read a workspace file, optionally at a historical commit.", { name, path, branch, ...read }, ["name", "path"]),
   tool("mcpfs_workspaces_history", "List commit history for a workspace file.", { name, path, branch, ...history }, ["name", "path"]),
   tool("mcpfs_workspaces_write", "Save a workspace file with secret scanning and optional revision preconditions. Unscoped sessions only.", { name, branch, ...write }, ["name", "path", "content"]),
-  tool("mcpfs_workspaces_delete_file", "Delete a workspace file or directory. Unscoped sessions only.", { name, path, branch, message: string }, ["name", "path"]),
+  tool(
+    "mcpfs_workspaces_delete_file",
+    "Delete a workspace file or directory (trailing '/'). Accepts optional ifMatch for conditional single-file delete (not supported for directories). Unscoped sessions only.",
+    { name, path, branch, message: string, ifMatch: deleteIfMatch },
+    ["name", "path"],
+  ),
   tool("mcpfs_workspaces_import", "Import a Git repository as a workspace. Unscoped sessions only.", gitImport, ["url"]),
   tool("mcpfs_workspaces_export", "Explicitly issue temporary Git access credentials for a workspace (sensitive result). Unscoped sessions only.", {
     name, access: { type: "string", enum: ["read", "write"] }, ttlSeconds: { type: "integer", minimum: 300, maximum: 86400 },
@@ -83,10 +101,28 @@ function optionalString(args: Record<string, unknown>, key: string): string | un
   return args[key];
 }
 
-function parseDeletePath(args: Record<string, unknown>): string {
+function parseDeletePrecondition(args: Record<string, unknown>): RepoDeletePrecondition | undefined {
+  const raw = args.ifMatch;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'ifMatch' must be a non-empty string", undefined, "invalid_if_match");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new HttpError(
+      400,
+      "Field 'ifMatch' must be a non-empty string up to 128 characters",
+      undefined,
+      "invalid_if_match",
+    );
+  }
+  return { mode: "if_match", expectedRevision: trimmed };
+}
+
+function parseDeletePath(args: Record<string, unknown>, hasPrecondition: boolean): string {
   const rawPath = requiredString(args, "path");
-  const path = normalizeRepoRelativePath(rawPath, { allowTrailingSlash: true });
-  // Preserve the explicit directory marker consumed by deleteArtifactsRepoPath.
+  const path = normalizeRepoRelativePath(rawPath, { allowTrailingSlash: !hasPrecondition });
+  // Preserve the explicit directory marker consumed by deleteArtifactsRepoPath (only when unconditional).
   return rawPath.endsWith("/") ? `${path}/` : path;
 }
 
@@ -138,7 +174,17 @@ export async function executeNativeFileTool(
       case "list": action = { scope: "skills", op: "list" }; break;
       case "import": action = { scope: "skills", op: "import", input: parseSkillImportInput(args) }; break;
       case "write": action = { scope: "skills", op: "write", input: parseRepoFileWriteInput(args) }; break;
-      case "delete": action = { scope: "skills", op: "delete", path: parseDeletePath(args), message: optionalString(args, "message") }; break;
+      case "delete": {
+        const precondition = parseDeletePrecondition(args);
+        action = {
+          scope: "skills",
+          op: "delete",
+          path: parseDeletePath(args, precondition !== undefined),
+          message: optionalString(args, "message"),
+          ...(precondition ? { precondition } : {}),
+        };
+        break;
+      }
       case "read":
       case "history": {
         const path = normalizeRepoRelativePath(requiredString(args, "path"));
@@ -161,7 +207,19 @@ export async function executeNativeFileTool(
       case "read":
       case "history": action = { scope: "workspace", workspace, op, path: normalizeRepoRelativePath(requiredString(args, "path")), ...(branch ? { branch } : {}), ...revisionOptions(args, op === "read") }; break;
       case "write": action = { scope: "workspace", workspace, op, input: parseRepoFileWriteInput(args), ...(branch ? { branch } : {}) }; break;
-      case "delete_file": action = { scope: "workspace", workspace, op: "delete", path: parseDeletePath(args), message: optionalString(args, "message"), ...(branch ? { branch } : {}) }; break;
+      case "delete_file": {
+        const precondition = parseDeletePrecondition(args);
+        action = {
+          scope: "workspace",
+          workspace,
+          op: "delete",
+          path: parseDeletePath(args, precondition !== undefined),
+          message: optionalString(args, "message"),
+          ...(precondition ? { precondition } : {}),
+          ...(branch ? { branch } : {}),
+        };
+        break;
+      }
       case "export": action = { scope: "workspace", workspace, op, input: parseWorkspaceExportInput(args) }; break;
       default: throw new HttpError(404, `Unknown mcpfs tool "${toolName}"`);
     }

@@ -79,7 +79,7 @@ const SERVER_CAPABILITIES = {
 };
 
 const SERVER_INSTRUCTIONS =
-  "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls). Skills and workspace files are exposed as MCP resources under file:///skills/... and file:///workspaces/<name>/... with SEP-2640 Skills (skills/list, skills/get, resources/directory/read) and MCP Filesystems resource operations (resources/stat, resources/write, resources/delete with revision-checked concurrency).";
+  "Use search_tools to discover tools across connected MCP servers, describe_tool to inspect schemas, and run_code to batch multi-tool workflows in a single sandboxed JavaScript turn (or call_tool for one-off calls). For skills and workspaces, use the native tools mcpfs_skills_{list,read,history,write,delete,import} and mcpfs_workspaces_{list,create,delete,tree,read,history,write,delete_file,import,export} — preferred on tool-only clients and when you need branch/history/import/export or workspace lifecycle; reads/lists honor allowedSkills and allowedWorkspaces, while mutations require an unscoped session, are Git-committed and secret-scanned, and support optional ifMatch/ifNoneMatch revision checks. Clients that support MCP Resources and extensions can also access file:///skills/... and file:///workspaces/<name>/... via SEP-2640 Skills (skills/list, skills/get, resources/directory/read) and MCP Filesystems resource operations (resources/stat, resources/write, resources/delete with revision-checked concurrency).";
 
 interface McpSelfToolDefinition {
   readonly name: string;

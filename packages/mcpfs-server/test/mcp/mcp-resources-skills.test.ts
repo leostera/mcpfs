@@ -111,6 +111,7 @@ interface InMemoryRepoFixture {
   readonly workspaces: Map<string, { readonly files: Map<string, Uint8Array>; readonly commitMs: number }>;
   readonly skillsCommitMs?: number;
   readonly allowedServers?: readonly string[];
+  readonly allowedSkills?: readonly string[];
 }
 
 function makeRepoBackedStub(token: string, fixture: InMemoryRepoFixture): AccountStub {
@@ -139,6 +140,7 @@ function makeRepoBackedStub(token: string, fixture: InMemoryRepoFixture): Accoun
             deviceId: "dev-1",
             deviceName: "agent",
             ...(fixture.allowedServers ? { allowedServers: fixture.allowedServers } : {}),
+            ...(fixture.allowedSkills ? { allowedSkills: fixture.allowedSkills } : {}),
           }
         : null,
     listSessions: unimplemented,
@@ -959,6 +961,88 @@ describe("MCP Resources (resources/*) & Final SEP-2640 Skills Extension (io.mode
     expect(scopedSkills.status).toBe(200);
     const scopedResult = expectRecord(scopedSkills.json.result, "scoped skills/list");
     expect(expectRecordArray(scopedResult.skills, "scoped skills")).toHaveLength(2);
+  });
+
+  it("enforces path-based allowedSkills scoping in skills/list and skills/get against colliding frontmatter names", async () => {
+    const token = generateDeviceToken("alice");
+    const skillFiles = new Map<string, Uint8Array>([
+      [
+        "triage/SKILL.md",
+        encoder.encode("---\nname: triage\ndescription: Allowed top-level skill.\n---\n# Triage\n"),
+      ],
+      [
+        "triage/sub-helper/SKILL.md",
+        encoder.encode("---\nname: sub-helper\ndescription: Nested skill under allowed top-level directory.\n---\n# Sub Helper\n"),
+      ],
+      [
+        "hidden/triage/SKILL.md",
+        encoder.encode("---\nname: triage\ndescription: Disallowed path claiming an allowed frontmatter name.\n---\n# Spoofed\n"),
+      ],
+      [
+        "other/SKILL.md",
+        encoder.encode("---\nname: other\ndescription: Unrelated disallowed skill.\n---\n# Other\n"),
+      ],
+    ]);
+    const stub = makeRepoBackedStub(token, {
+      skillFiles,
+      workspaces: new Map(),
+      skillsCommitMs: Date.UTC(2026, 4, 10, 12, 0, 0),
+      allowedSkills: ["triage"],
+    });
+
+    const listRes = await callMcpJson(
+      stub,
+      { jsonrpc: "2.0", id: 93, method: "skills/list", params: {} },
+      token,
+    );
+    expect(listRes.status).toBe(200);
+    const listResult = expectRecord(listRes.json.result, "path-scoped skills/list");
+    const listedSkills = expectRecordArray(listResult.skills, "listed skills");
+    const listedUris = listedSkills.map((s) => expectString(s.uri, "skill.uri"));
+
+    // Must include allowed top-level AND allowed nested skill (even though nested frontmatter.name !== "triage"),
+    // and must NOT include hidden/triage/SKILL.md even though its frontmatter.name === "triage".
+    expect(listedUris).toEqual([
+      "file:///skills/triage/SKILL.md",
+      "file:///skills/triage/sub-helper/SKILL.md",
+    ]);
+    expect(JSON.stringify(listResult)).not.toContain("hidden/");
+    expect(JSON.stringify(listResult)).not.toContain("other/");
+
+    // skills/get mirrors the exact same path-based allowlist:
+    // 1. Disallowed path with spoofed frontmatter name is rejected
+    const spoofedGet = await callMcpJson(
+      stub,
+      { jsonrpc: "2.0", id: 94, method: "skills/get", params: { uri: "file:///skills/hidden/triage/SKILL.md" } },
+      token,
+    );
+    expect(spoofedGet.json.error).toMatchObject({ code: MCP_INVALID_PARAMS_CODE });
+
+    // 2. Allowed nested skill whose frontmatter name differs from top-level allowlist entry succeeds
+    const nestedGet = await callMcpJson(
+      stub,
+      { jsonrpc: "2.0", id: 95, method: "skills/get", params: { uri: "file:///skills/triage/sub-helper/SKILL.md" } },
+      token,
+    );
+    const nestedResult = expectRecord(nestedGet.json.result, "nested skills/get");
+    const nestedSkill = expectRecord(nestedResult.skill, "nested skill");
+    expect(nestedSkill.uri).toBe("file:///skills/triage/sub-helper/SKILL.md");
+    expect(expectRecord(nestedSkill.frontmatter, "nested frontmatter").name).toBe("sub-helper");
+
+    // resources/read enforces the exact same path-based boundary
+    const spoofedRead = await callMcpJson(
+      stub,
+      { jsonrpc: "2.0", id: 96, method: "resources/read", params: { uri: "file:///skills/hidden/triage/SKILL.md" } },
+      token,
+    );
+    expect(spoofedRead.json.error).toMatchObject({ code: MCP_RESOURCE_NOT_FOUND_CODE });
+
+    const nestedRead = await callMcpJson(
+      stub,
+      { jsonrpc: "2.0", id: 97, method: "resources/read", params: { uri: "file:///skills/triage/sub-helper/SKILL.md" } },
+      token,
+    );
+    expect(expectRecord(nestedRead.json.result, "nested resources/read").contents).toHaveLength(1);
   });
 
   it("parses YAML frontmatter verbatim including nested maps, sequences, flow syntax, and block scalars", () => {

@@ -153,6 +153,14 @@ describe("POST /mcp self-hosted MCP Streamable HTTP endpoint", () => {
     expect(isRecord(initJson) && isRecord(initJson.result) && initJson.result.protocolVersion).toBe(
       "2025-03-26",
     );
+    const initInstructions =
+      isRecord(initJson) && isRecord(initJson.result) && typeof initJson.result.instructions === "string"
+        ? initJson.result.instructions
+        : "";
+    expect(initInstructions).toContain("mcpfs_skills_");
+    expect(initInstructions).toContain("mcpfs_workspaces_");
+    expect(initInstructions).toContain("file:///skills/");
+    expect(initInstructions).toContain("skills/list");
 
     const notifRes = await handleWorkerRequest(
       mcpReq(

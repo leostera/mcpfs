@@ -62,9 +62,12 @@ return urgent.slice(0, 5);
 Hosted and mobile agents (Cloudflare Managed Agents, Claude Managed Agents, Grokbot, Claude Desktop/iOS, ChatGPT) connect one personal MCP URL over OAuth 2.1:
 
 - **URL:** `https://<username>.mcpfs.xyz/mcp`
-- **Tool discovery & execution:** `search_tools`, `describe_tool`, `call_tool`, and **`run_code`** — executes multi-tool JS scripts (`mcpfs.<server>.<tool>(args)`) inside an isolated zero-egress cloud sandbox with full `act_…` audit logging.
+- **Tool discovery & execution (4):** `search_tools`, `describe_tool`, `call_tool`, and **`run_code`** — executes multi-tool JS scripts (`mcpfs.<server>.<tool>(args)`) inside an isolated zero-egress cloud sandbox with full `act_…` audit logging.
+- **Account tools (7):** `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `sync_mcp_servers`, `list_workspaces`, `create_workspace`, `audit_log`.
+- **Native skills tools (6):** `mcpfs_skills_list`, `mcpfs_skills_read`, `mcpfs_skills_history`, `mcpfs_skills_write`, `mcpfs_skills_delete`, `mcpfs_skills_import` — full skills CRUD/history/import for tool-only and hosted clients.
+- **Native workspace tools (10):** `mcpfs_workspaces_list`, `mcpfs_workspaces_create`, `mcpfs_workspaces_delete`, `mcpfs_workspaces_tree`, `mcpfs_workspaces_read`, `mcpfs_workspaces_history`, `mcpfs_workspaces_write`, `mcpfs_workspaces_delete_file`, `mcpfs_workspaces_import`, `mcpfs_workspaces_export` — workspace lifecycle, branch-aware file CRUD/history, import, and explicit temporary Git credential export (`list`/`create` omit Git credentials).
+  - *Scoping, secret scanning, and concurrency:* reads/lists honor `allowedSkills` (authorized by repository path) and `allowedWorkspaces`; mutations and credential export require an unscoped session. File writes are Git-committed and secret-scanned with optional `ifMatch` / `ifNoneMatch: "*"` preconditions. File deletes accept optional `ifMatch` for conditional single-file deletion (directory paths ending in `/` are incompatible with `ifMatch` and delete recursively only when `ifMatch` is omitted).
 - **MCP Resources, Final `SEP-2640` Skills (`io.modelcontextprotocol/skills`), & MCP Filesystems (`io.modelcontextprotocol/resource-operations`):** exposes `file:///skills/...` and `file:///workspaces/<name>/...` over `resources/list`, `resources/read`, `resources/templates/list`, `resources/directory/read`, `resources/stat`, conditional `resources/write` (`ifMatch` / `ifNoneMatch: "*"`), and `resources/delete` (Git-backed with ETag concurrency + secret scanning), plus `skills/list` and `skills/get` with verbatim YAML frontmatter and SHA-256 manifests.
-- **Account tools:** `list_mcp_servers`, `add_mcp_server`, `remove_mcp_server`, `sync_mcp_servers`, `list_workspaces`, `create_workspace`, `audit_log`.
 
 ```js
 // Executed inside run_code on POST /mcp
