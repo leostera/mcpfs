@@ -23,7 +23,7 @@ Maps readiness tests use it as well). Rust checks use the workspace toolchain an
 
 - `specs/` contains 19 finite and temporal formal models. `spock check`
   explores the finite models; `spock prove --filter safe` proves the selected
-  safety models with Z3.
+  safety models via SMT (native solver by default; Z3/CVC5 optional).
 - `specs-dst/inbound_webhooks.spock` is a native simulation configuration kept
   outside `specs/`. It drives the production webhook path against file-backed
   SQLite through `packages/mcpfs-server/test/inbound-webhook-dst.ts`.
@@ -70,7 +70,7 @@ specs import explicitly.
 
 - Official latest stable release: `leostera/spock` `v0.20.0` (npm `spock-cli`
   and `vitest-spock` `0.20.0`).
-- Exact model checks after the closure migration: **149/149** models passed.
+- Model checks after the closure migration (default COI+POR reductions): **149/149** models passed.
 - Unbounded proofs: **33/33** safe models passed, zero unchecked.
 - Root Vitest: **58 files / 541 tests** passed.
 - Rust workspace tests passed, including `spock_trace` `0.20.0`.
@@ -80,5 +80,6 @@ specs import explicitly.
 - `pnpm acceptance:offline`: passed all offline checks (runner contracts, Worker
   and web typechecks, root and groceries tests, Maps readiness). This is offline
   acceptance, not live-provider or release approval.
-- Native webhook DST was run on the pinned toolchain; see the delivery receipt
-  for the exact commit and run results.
+- Native webhook DST (`pnpm spock:dst`, Bun 1.4.5, file-backed SQLite): **1/1**
+  passed (8 seeds, actions 5/5, fields 11/11); `pnpm spock:dst --seed 0`
+  replay passed.

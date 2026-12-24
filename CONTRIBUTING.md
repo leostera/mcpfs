@@ -70,7 +70,7 @@ cargo gc test --workspace
 RUSTFLAGS='--cfg loom' cargo gc test -p mcpfs-sync-core --lib
 cargo gc clippy --workspace --all-targets
 
-# 3. Formal specs (finite checks + Z3 unbounded inductive proofs) & static invariants (must be 0 violations)
+# 3. Formal specs (finite checks + SMT unbounded inductive proofs) & static invariants (must be 0 violations)
 pnpm spock:check
 pnpm spock:prove
 pnpm spock:dst # real SQLite webhook simulation: seeds 0–7, 32 steps/seed, strict coverage
