@@ -16,10 +16,11 @@
     "acceptance:offline": "node scripts/offline-acceptance.mjs",
     "spock:check": "spock check specs",
     "spock:prove": "spock prove specs --filter safe",
+    "spock:dst": "spock test specs-dst/inbound_webhooks.spock --root . --mode=dst --test ingress_sqlite_dst",
     "smoke:e2e": "node scripts/smoke-e2e.ts",
     "smoke:volume": "node scripts/smoke-volume.ts"
   },
   "devDependencies": {
-    "spock-cli": "0.15.0"
+    "spock-cli": "0.20.0"
   }
 }

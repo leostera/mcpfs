@@ -57,7 +57,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 [dev-dependencies]
 loom = "0.7"
 rand = "0.9"
-spock_trace = "0.15.0"
+spock_trace = "=0.20.0"
 tempfile = "3.15"
 tokio = { version = "1.43", features = ["full", "test-util"] }
 turmoil = "0.7"

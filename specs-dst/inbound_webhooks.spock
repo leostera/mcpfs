@@ -1,5 +1,5 @@
-// Spock 0.18-only test configuration kept OUTSIDE specs/ so the existing pinned
-// 0.15 checker continues to parse/check all legacy finite models unchanged.
+// Native DST configuration for the project-local Spock 0.20 toolchain.
+// Kept outside specs/ to select runtime simulations separately from model checks.
 // Run from repo root with --root . so this import has one explicit source root.
 use specs::inbound_webhooks as hooks {
     const RECHECK_AT_COMMIT = true;

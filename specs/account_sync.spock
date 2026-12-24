@@ -189,8 +189,8 @@ impl State {
 
     fn always_converges() -> Temporal {
         leads_to(
-            |s: State| s.synced_ver < s.config_ver || s.repo_ver < s.config_ver,
-            |s: State| s.synced_ver == s.config_ver && s.repo_ver == s.config_ver,
+            fn(s: State) { s.synced_ver < s.config_ver || s.repo_ver < s.config_ver },
+            fn(s: State) { s.synced_ver == s.config_ver && s.repo_ver == s.config_ver },
         )
     }
 }
@@ -227,10 +227,10 @@ model liveness {
     properties = [State::always_converges];
     fairness = [
         all w: Worker {
-            weakly_fair(|s: State| s.start_sync(w))
+            weakly_fair(fn(s: State) { s.start_sync(w) })
         },
         all w: Worker {
-            weakly_fair(|s: State| s.finish_sync_clean(w))
+            weakly_fair(fn(s: State) { s.finish_sync_clean(w) })
         },
     ];
 }

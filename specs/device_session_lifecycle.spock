@@ -187,10 +187,10 @@ impl State {
 
     fn active_sessions_eventually_pruned() -> Temporal {
         leads_to(
-            |s: State| match s.dev_early { Active(_) => true, _ => false }
-                || match s.dev_late { Active(_) => true, _ => false },
-            |s: State| match s.dev_early { Active(_) => false, _ => true }
-                && match s.dev_late { Active(_) => false, _ => true },
+            fn(s: State) { match s.dev_early { Active(_) => true, _ => false }
+                || match s.dev_late { Active(_) => true, _ => false } },
+            fn(s: State) { match s.dev_early { Active(_) => false, _ => true }
+                && match s.dev_late { Active(_) => false, _ => true } },
         )
     }
 }
@@ -210,8 +210,8 @@ model liveness {
     ..safe;
     properties = [State::active_sessions_eventually_pruned];
     fairness = [
-        weakly_fair(|s: State| s.tick()),
-        weakly_fair(|s: State| s.run_prune()),
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.run_prune() }),
     ];
 }
 

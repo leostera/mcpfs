@@ -1,4 +1,4 @@
-// Native Spock 0.18 DST target. Production code, file-backed SQLite, no live traffic.
+// Native Spock 0.20 DST target. Production code, file-backed SQLite, no live traffic.
 // The model owner defines test blocks in specs-dst/inbound_webhooks.spock.
 // Entry exports the run(ctx) protocol required by Spock's built-in Bun driver.
 import { mkdtempSync, rmSync } from "node:fs";

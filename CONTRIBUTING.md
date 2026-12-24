@@ -8,7 +8,8 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 - **pnpm** (workspace package manager; `cf` CLI is installed as a project devDependency — use `pnpm exec cf`)
 - **Rust (stable)** with **`cargo gc`** (builds `mount/` → `bin/mcpfs`)
 - **git** with **`git twig`** for linked worktrees
-- **Spock 0.15.0** (pinned project devDependency `spock-cli`) — formal model checker for `specs/*.spock`; use `pnpm exec spock`
+- **Spock 0.20.0** (pinned project devDependency `spock-cli`) — model checks, proofs and native webhook DST; use `pnpm exec spock` (no global installation)
+- **Bun** on `PATH` — native webhook DST and Maps readiness tests
 - **`semguard`** (`~/.local/bin/semguard`) — static invariant checker (`semguard.toml`)
 
 ## Repository Layout
@@ -31,7 +32,8 @@ Thanks for helping build `mcpfs`. This repo uses a clean split between the Cloud
 ## Local Setup
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+pnpm exec spock --version # spock 0.20.0
 pnpm types
 ```
 
@@ -71,6 +73,8 @@ cargo gc clippy --workspace --all-targets
 # 3. Formal specs (finite checks + Z3 unbounded inductive proofs) & static invariants (must be 0 violations)
 pnpm spock:check
 pnpm spock:prove
+pnpm spock:dst # real SQLite webhook simulation: seeds 0–7, 32 steps/seed, strict coverage
+pnpm spock:dst --seed 0 # deterministic replay
 ~/.local/bin/semguard check
 
 # 4. End-to-end live Worker + volume smoke tests
@@ -83,6 +87,11 @@ pnpm --dir sites/mcpfs.leostera.dev build
 ```
 
 > Note: `smoke:e2e` and `smoke:volume` spawn isolated `cf dev` instances on dedicated ports (`8791` / `8792`) and temporary mount directories so they do not disturb a running dev gateway on `8787` or `/Users/Shared/mcpfs`.
+
+The CLI, `vitest-spock` and Rust `spock_trace` are pinned to **0.20.0** in the
+workspace manifests and lockfiles. See [Spock tooling](docs/tooling/spock.md) for
+setup, scope, reproducible commands and the upgrade validation record. The ordinary
+`pnpm acceptance:offline` bundle does not run formal checks or native Spock DST.
 
 ## Git & Worktree Workflow
 
