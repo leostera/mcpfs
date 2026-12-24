@@ -21,7 +21,7 @@ import {
   WrenchIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   suggestNextConnectionAlias,
   type AppCategoryId,
@@ -35,6 +35,7 @@ import {
   type ToolSummary,
   type UpsertServerResponse,
 } from "../api";
+import { createOAuthNavigationGuard } from "../oauth-navigation";
 import { AppLogo } from "./AppLogo";
 import { OAuthAppsHint } from "./OAuthAppsHint";
 
@@ -333,6 +334,14 @@ export function ServerDetailDrawer({
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [bearerToken, setBearerToken] = useState("");
+  const navGuardRef = useRef(createOAuthNavigationGuard());
+
+  const appId = app?.id ?? null;
+
+  useEffect(() => {
+    navGuardRef.current.reset();
+    setBusyAction(null);
+  }, [appId]);
 
   useEffect(() => {
     setError(null);
@@ -347,7 +356,19 @@ export function ServerDetailDrawer({
     }
   }, [app, allServerNames]);
 
+  useEffect(() => {
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) {
+        navGuardRef.current.reset();
+        setBusyAction(null);
+      }
+    }
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
+
   async function submitConnect(alias: string, payload: Record<string, unknown>) {
+    if (!navGuardRef.current.tryBegin()) return;
     setError(null);
     setBusyAction(`connect:${alias}`);
     try {
@@ -357,6 +378,7 @@ export function ServerDetailDrawer({
         payload,
       );
       if (res.status === "pending_auth" && res.signInUrl) {
+        navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
         return;
       }
@@ -371,11 +393,15 @@ export function ServerDetailDrawer({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {
-      setBusyAction(null);
+      navGuardRef.current.finish();
+      if (!navGuardRef.current.isLocked()) {
+        setBusyAction(null);
+      }
     }
   }
 
   async function handleSignIn(serverName: string) {
+    if (!navGuardRef.current.tryBegin()) return;
     setError(null);
     setBusyAction(`signin:${serverName}`);
     try {
@@ -385,6 +411,7 @@ export function ServerDetailDrawer({
         { returnTo: "/mcp_servers" },
       );
       if (res.signInUrl) {
+        navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
         return;
       }
@@ -392,12 +419,16 @@ export function ServerDetailDrawer({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start sign-in");
     } finally {
-      setBusyAction(null);
+      navGuardRef.current.finish();
+      if (!navGuardRef.current.isLocked()) {
+        setBusyAction(null);
+      }
     }
   }
 
   async function handleSaveClient(e: FormEvent, serverName: string) {
     e.preventDefault();
+    if (!navGuardRef.current.tryBegin()) return;
     setError(null);
     setBusyAction(`client:${serverName}`);
     try {
@@ -411,6 +442,7 @@ export function ServerDetailDrawer({
         },
       );
       if (res.signInUrl) {
+        navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
         return;
       }
@@ -419,7 +451,10 @@ export function ServerDetailDrawer({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save OAuth client");
     } finally {
-      setBusyAction(null);
+      navGuardRef.current.finish();
+      if (!navGuardRef.current.isLocked()) {
+        setBusyAction(null);
+      }
     }
   }
 

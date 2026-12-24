@@ -7,8 +7,9 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import { CheckIcon, CopyIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiRequest, type UpsertServerResponse } from "../api";
+import { createOAuthNavigationGuard } from "../oauth-navigation";
 import { OAuthAppsHint } from "./OAuthAppsHint";
 
 type AddMode = "mcp" | "oauth_api" | "apikey_api";
@@ -146,18 +147,32 @@ export function AddCustomMcpDialog({
   const [needsClientServer, setNeedsClientServer] = useState<string | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+  const navGuardRef = useRef(createOAuthNavigationGuard());
 
   const callbackUrl =
     typeof window !== "undefined" ? `${window.location.origin}/api/auth/connector/callback` : "/api/auth/connector/callback";
 
   useEffect(() => {
     if (!open) {
+      navGuardRef.current.reset();
+      setBusy(false);
       setError(null);
       setNeedsClientServer(null);
       setClientId("");
       setClientSecret("");
     }
   }, [open]);
+
+  useEffect(() => {
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) {
+        navGuardRef.current.reset();
+        setBusy(false);
+      }
+    }
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
 
   function handleChangeHeaderField(id: string, field: "key" | "value", val: string) {
     setHeaders((prev) => updateHeaderPair(prev, id, field, val));
@@ -229,9 +244,11 @@ export function AddCustomMcpDialog({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!navGuardRef.current.tryBegin()) return;
     setError(null);
     const cleanName = name.trim();
     if (!cleanName || !url.trim()) {
+      navGuardRef.current.finish();
       setError("Alias and URL are required.");
       return;
     }
@@ -244,12 +261,12 @@ export function AddCustomMcpDialog({
         buildPayload(),
       );
       if (res.status === "pending_auth" && res.signInUrl) {
+        navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
         return;
       }
       if (res.status === "needs_client") {
         setNeedsClientServer(cleanName);
-        setBusy(false);
         return;
       }
       resetFields();
@@ -258,13 +275,17 @@ export function AddCustomMcpDialog({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {
-      setBusy(false);
+      navGuardRef.current.finish();
+      if (!navGuardRef.current.isLocked()) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleClientSubmit(e: FormEvent) {
     e.preventDefault();
     if (!needsClientServer) return;
+    if (!navGuardRef.current.tryBegin()) return;
     setError(null);
     setBusy(true);
     try {
@@ -278,6 +299,7 @@ export function AddCustomMcpDialog({
         },
       );
       if (res.signInUrl) {
+        navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
         return;
       }
@@ -286,7 +308,10 @@ export function AddCustomMcpDialog({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save OAuth client");
     } finally {
-      setBusy(false);
+      navGuardRef.current.finish();
+      if (!navGuardRef.current.isLocked()) {
+        setBusy(false);
+      }
     }
   }
 
