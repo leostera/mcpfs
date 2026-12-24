@@ -32,7 +32,7 @@ import { handleWorkerRequest, type AccountStub } from "../../src/index";
 import { OAUTH_FLOW_COOKIE_NAME, sealFlowState } from "../../src/mcp-oauth";
 import { encryptJsonEnvelope, sha256Hex } from "../../src/secrets";
 import { AsyncMutex } from "../../src/sync-lock";
-import type { DiscoveredServer } from "../../src/types";
+import { HttpError, type DiscoveredServer } from "../../src/types";
 
 const MASTER_KEY = "test-master-key-for-oauth-callback-idempotency-0123456789";
 const SELF_ORIGIN = "https://alice.mcpfs.xyz";
@@ -57,11 +57,15 @@ function requireDefined<T>(value: T | null | undefined, label: string): T {
   return value;
 }
 
-function createSqliteStorage(skipEnsure = false): {
+function createSqliteStorage(options?: {
+  readonly skipEnsure?: boolean;
+  readonly onBeforeSelectOAuthFlow?: (db: DatabaseSync, count: number) => void;
+}): {
   readonly storage: DurableObjectStorage;
   readonly sql: SqlStorage;
 } {
   const db = new DatabaseSync(":memory:");
+  let oauthFlowSelectCount = 0;
   const sqlImpl: SqlExecLike = {
     exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
       query: string,
@@ -72,6 +76,10 @@ function createSqliteStorage(skipEnsure = false): {
       if (isMulti && !trimmed.toUpperCase().startsWith("SELECT")) {
         db.exec(trimmed);
         return { toArray: () => [] };
+      }
+      if (trimmed.includes("FROM oauth_flows WHERE flow_hash = ?")) {
+        oauthFlowSelectCount += 1;
+        options?.onBeforeSelectOAuthFlow?.(db, oauthFlowSelectCount);
       }
       const stmt = db.prepare(trimmed);
       const params = bindings.map((b) => {
@@ -94,7 +102,7 @@ function createSqliteStorage(skipEnsure = false): {
     },
   };
 
-  if (!skipEnsure) {
+  if (!options?.skipEnsure) {
     ensureAccountSchema(sqlImpl);
   }
 
@@ -124,6 +132,8 @@ function createTestAccountHarness(options?: {
   readonly syncStarted?: Deferred;
   readonly syncGate?: Deferred;
   readonly discoveredToolsCount?: number;
+  readonly onBeforeSelectOAuthFlow?: (db: DatabaseSync, count: number) => void;
+  readonly onRefreshOAuthGrantsAlarm?: (atMs: number) => Promise<void>;
 }): {
   readonly account: Account;
   readonly storage: DurableObjectStorage;
@@ -131,9 +141,16 @@ function createTestAccountHarness(options?: {
   readonly stub: AccountStub;
   readonly getSyncCalls: () => number;
 } {
-  const { storage, sql } = createSqliteStorage();
+  const { storage, sql } = createSqliteStorage(
+    options?.onBeforeSelectOAuthFlow
+      ? { onBeforeSelectOAuthFlow: options.onBeforeSelectOAuthFlow }
+      : undefined,
+  );
   const env = { MCPFS_MASTER_KEY: MASTER_KEY };
   const noopAlarm = Object.assign(async () => undefined, { cancel: async () => undefined });
+  const refreshAlarm = options?.onRefreshOAuthGrantsAlarm
+    ? Object.assign(options.onRefreshOAuthGrantsAlarm, { cancel: async () => undefined })
+    : noopAlarm;
   let syncCalls = 0;
 
   const account: Account = Object.assign(Object.create(Account.prototype), {
@@ -157,7 +174,7 @@ function createTestAccountHarness(options?: {
       },
       alarms: {
         pruneExpiredSessions: noopAlarm,
-        refreshOAuthGrants: noopAlarm,
+        refreshOAuthGrants: refreshAlarm,
         pruneAuditLog: noopAlarm,
         prunePendingOAuth: noopAlarm,
         deliverEventWebhooks: noopAlarm,
@@ -917,8 +934,229 @@ describe("OAuth callback idempotency, race safety, and replay security", () => {
     expect(await expiredRouteRes.text()).toContain("Sign-in expired");
   });
 
+  it("returns outcome written during the SQLite fallback poll when the in-memory inflight map is empty", async () => {
+    let targetFlowHash = "";
+    let pollReads = 0;
+    const { storage, sql, stub } = createTestAccountHarness({
+      onBeforeSelectOAuthFlow: (db) => {
+        if (!targetFlowHash) return;
+        pollReads += 1;
+        // Simulate another isolate/writer committing completed_result_json on the 3rd SELECT
+        // (1st: initial read in completeOAuthFlow; 2nd: 1st poll read; 3rd: 2nd poll read).
+        if (pollReads === 3) {
+          db.prepare(
+            `UPDATE oauth_flows
+             SET completed_result_json = ?, completed_at_ms = ?
+             WHERE flow_hash = ?`,
+          ).run(
+            JSON.stringify({
+              serverName: "google-calendar",
+              generation: 1,
+              toolsCount: 6,
+              returnTo: "/mcp_servers",
+            }),
+            Date.now(),
+            targetFlowHash,
+          );
+        }
+      },
+    });
+    const opened = await openConnectorFlowViaRoute({
+      stub,
+      storage,
+      sql,
+      serverName: "google-calendar",
+      templateId: "google-calendar",
+      returnTo: "/mcp_servers",
+    });
+
+    // Simulate an in-flight flow with redeemed = 1, completed_* = NULL, and empty in-memory map.
+    sql.exec("UPDATE oauth_flows SET redeemed = 1 WHERE flow_hash = ?", opened.flowHash);
+    targetFlowHash = opened.flowHash;
+
+    const res = await handleWorkerRequest(
+      new Request(
+        `${SELF_ORIGIN}/api/auth/connector/callback?state=${encodeURIComponent(opened.state)}&code=dup-code`,
+        { headers: { Cookie: opened.cookieHeader } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+
+    expect(pollReads).toBeGreaterThanOrEqual(3);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("/mcp_servers?connected=google-calendar");
+  });
+
+  it("returns retryable 503 oauth_in_progress when the SQLite fallback poll expires while redeemed and unexpired", async () => {
+    const { account, storage, sql, stub } = createTestAccountHarness();
+    const opened = await openConnectorFlowViaRoute({
+      stub,
+      storage,
+      sql,
+      serverName: "google-calendar",
+      templateId: "google-calendar",
+      returnTo: "/mcp_servers",
+    });
+
+    // Redeemed and unexpired, with no terminal outcome and no in-memory inflight entry.
+    sql.exec("UPDATE oauth_flows SET redeemed = 1 WHERE flow_hash = ?", opened.flowHash);
+
+    const callbackUrl = `${SELF_ORIGIN}/api/auth/connector/callback?state=${encodeURIComponent(opened.state)}&code=dup-code`;
+    const withCookieRes = await handleWorkerRequest(
+      new Request(callbackUrl, { headers: { Cookie: opened.cookieHeader } }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(withCookieRes.status).toBe(503);
+    expect(withCookieRes.headers.get("Retry-After")).toBe("2");
+    expect(withCookieRes.headers.get("Location")).toBeNull();
+    expect(withCookieRes.headers.get("Set-Cookie")).toBeNull();
+    const body = await withCookieRes.text();
+    expect(body).toContain("Sign-in still completing");
+    expect(body).toContain("Sign-in is still completing");
+    expect(body).not.toContain("already completed");
+
+    // Direct DO call exposes structured errorCode = "oauth_in_progress" (503) rather than 400.
+    const nonceHash = await sha256Hex(opened.cookieNonce);
+    const direct = await account.completeOAuthFlow("alice", {
+      flowHash: opened.flowHash,
+      cookieNonceHash: nonceHash,
+      code: "dup-code",
+      selfOrigin: SELF_ORIGIN,
+    });
+    expect(direct.ok).toBe(false);
+    if (!direct.ok) {
+      expect(direct.status).toBe(503);
+      expect(direct.errorCode).toBe("oauth_in_progress");
+    }
+
+    // Cookieless replay during in-progress state also returns retryable 503 rather than 403/400.
+    const withoutCookieRes = await handleWorkerRequest(
+      new Request(callbackUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(withoutCookieRes.status).toBe(503);
+    expect(withoutCookieRes.headers.get("Retry-After")).toBe("2");
+    expect(withoutCookieRes.headers.get("Location")).toBeNull();
+  });
+
+  it("redacts flow secrets, caps error length, allowlists extra keys, and bounds oauthError before persisting completed_error_json", async () => {
+    const accessSecret = "ya29.super-secret-access-token-987654321";
+    const refreshSecret = "1//super-secret-refresh-token-123456789";
+    const clientSecret = "google-user-client-secret";
+    const longPadding = "x".repeat(400);
+
+    const { storage, sql, stub } = createTestAccountHarness({
+      onRefreshOAuthGrantsAlarm: async () => {
+        throw new HttpError(
+          500,
+          `Alarm scheduling failed with client=${clientSecret} access=${accessSecret} refresh=${refreshSecret} tail=${longPadding}`,
+          undefined,
+          "alarm_failed",
+          {
+            returnTo: "/mcp_servers",
+            leakedSecret: accessSecret,
+            internalNode: "do-shard-42",
+          },
+        );
+      },
+    });
+    const opened = await openConnectorFlowViaRoute({
+      stub,
+      storage,
+      sql,
+      serverName: "google-calendar",
+      templateId: "google-calendar",
+      returnTo: "/mcp_servers",
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const target =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === "https://oauth2.googleapis.com/token") {
+        return Response.json({
+          access_token: accessSecret,
+          refresh_token: refreshSecret,
+          expires_in: 3600,
+          token_type: "Bearer",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+
+    const callbackUrl = `${SELF_ORIGIN}/api/auth/connector/callback?state=${encodeURIComponent(opened.state)}&code=auth-code-secret-test`;
+    const first = await handleWorkerRequest(
+      new Request(callbackUrl, { headers: { Cookie: opened.cookieHeader } }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(first.status).toBe(302);
+    const firstLocation = requireDefined(first.headers.get("Location"), "Location");
+    expect(firstLocation).toContain("/mcp_servers?error=");
+    expect(firstLocation).not.toContain(clientSecret);
+    expect(firstLocation).not.toContain(accessSecret);
+    expect(firstLocation).not.toContain(refreshSecret);
+
+    // Inspect raw persisted JSON in SQLite directly.
+    const row = readOAuthFlowRow(sql, opened.flowHash);
+    const rawErrorJson = requireDefined(row?.completed_error_json, "completed_error_json");
+    expect(rawErrorJson).not.toContain(clientSecret);
+    expect(rawErrorJson).not.toContain(accessSecret);
+    expect(rawErrorJson).not.toContain(refreshSecret);
+    expect(rawErrorJson).not.toContain("leakedSecret");
+    expect(rawErrorJson).not.toContain("internalNode");
+    expect(rawErrorJson).toContain("[REDACTED]");
+
+    const parsed: unknown = JSON.parse(rawErrorJson);
+    expect(parsed).toMatchObject({
+      status: 500,
+      errorCode: "alarm_failed",
+      extra: { returnTo: "/mcp_servers" },
+    });
+    if (typeof parsed === "object" && parsed !== null && "error" in parsed && typeof parsed.error === "string") {
+      expect(parsed.error.length).toBeLessThanOrEqual(256);
+    } else {
+      throw new Error("Expected persisted error string");
+    }
+
+    // Cookieless replay returns the exact same sanitized redirect without secrets.
+    const replay = await handleWorkerRequest(
+      new Request(callbackUrl),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(replay.status).toBe(302);
+    expect(replay.headers.get("Location")).toBe(firstLocation);
+
+    // Also verify unbounded query-string oauthError is bounded before interpolation & persistence.
+    const secondHarness = createTestAccountHarness();
+    const declinedOpened = await openConnectorFlowViaRoute({
+      stub: secondHarness.stub,
+      storage: secondHarness.storage,
+      sql: secondHarness.sql,
+      serverName: "gmail",
+      templateId: "gmail",
+    });
+    const hugeOAuthError = "e".repeat(200);
+    const declinedRes = await handleWorkerRequest(
+      new Request(
+        `${SELF_ORIGIN}/api/auth/connector/callback?state=${encodeURIComponent(declinedOpened.state)}&error=${hugeOAuthError}`,
+        { headers: { Cookie: declinedOpened.cookieHeader } },
+      ),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => secondHarness.stub,
+    );
+    expect(declinedRes.status).toBe(400);
+    const declinedRow = readOAuthFlowRow(secondHarness.sql, declinedOpened.flowHash);
+    const declinedRaw = requireDefined(declinedRow?.completed_error_json, "declined completed_error_json");
+    expect(declinedRaw).not.toContain("e".repeat(65));
+    expect(declinedRaw).toContain("e".repeat(64));
+  });
+
   it("migrates legacy oauth_flows tables non-destructively while preserving existing rows", () => {
-    const { sql } = createSqliteStorage(true);
+    const { sql } = createSqliteStorage({ skipEnsure: true });
     sql.exec(`
       CREATE TABLE oauth_flows (
         flow_hash TEXT PRIMARY KEY,

@@ -140,7 +140,7 @@ function resolveConnectedServerBranding(result: {
 
 function oauthHtmlResponse(
   status: number,
-  setCookie: string,
+  setCookie: string | null,
   page: {
     readonly ok: boolean;
     readonly title: string;
@@ -148,6 +148,7 @@ function oauthHtmlResponse(
     readonly serverLogo?: OAuthResultServerLogo;
   },
   request?: Request,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): Response {
   const html = renderOAuthResultHtml(page);
   const themedHtml = request
@@ -157,10 +158,11 @@ function oauthHtmlResponse(
     status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "Set-Cookie": setCookie,
+      ...(setCookie !== null ? { "Set-Cookie": setCookie } : {}),
       "Cache-Control": "no-store",
       "Content-Security-Policy":
         "default-src 'none'; img-src 'self' https://cdn.mcpfs.xyz; style-src 'unsafe-inline'",
+      ...extraHeaders,
     },
   });
 }
@@ -943,6 +945,21 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
   ): Response {
     const { request, clearCookie, oauthError } = params;
     if (!result.ok) {
+      if (result.errorCode === "oauth_in_progress") {
+        // Keep the flow cookie intact and render a retryable 503 HTML page instead of
+        // redirecting to an error query or showing a misleading "already completed" failure.
+        return oauthHtmlResponse(
+          result.status,
+          null,
+          {
+            ok: false,
+            title: "Sign-in still completing",
+            message: result.error,
+          },
+          request,
+          { "Retry-After": "2" },
+        );
+      }
       const returnTo =
         result.extra && typeof result.extra.returnTo === "string"
           ? normalizeAppReturnTo(result.extra.returnTo)

@@ -273,6 +273,7 @@ import {
   encryptJsonEnvelope,
   generateDeviceToken,
   redactError,
+  redactString,
   redactToolCallResult,
   sha256Hex,
 } from "./secrets.js";
@@ -529,13 +530,55 @@ async function runUpstreamToolCall(params: {
 const OAUTH_FLOW_INFLIGHT_WAIT_MS = 25_000;
 const OAUTH_FLOW_SQL_POLL_INTERVAL_MS = 40;
 const OAUTH_FLOW_SQL_POLL_MAX_MS = 400;
+const MAX_OAUTH_CALLBACK_ERROR_LENGTH = 256;
+const MAX_OAUTH_PROVIDER_ERROR_CODE_LENGTH = 64;
+const OAUTH_FLOW_IN_PROGRESS_MESSAGE =
+  "Sign-in is still completing. Please wait a moment and refresh, or check your connected servers.";
 
-function toCompletedOAuthFlowError(failure: DoFailure): CompletedOAuthFlowError {
+function buildOAuthFlowErrorRedactionPatterns(
+  explicitSecrets: readonly (string | null | undefined)[],
+  contextSecrets: readonly (string | null | undefined)[],
+): string[] {
+  const patterns = new Set<string>(
+    collectRedactionPatterns([], [...explicitSecrets, ...contextSecrets]),
+  );
+  for (const secret of explicitSecrets) {
+    if (typeof secret === "string") {
+      const trimmed = secret.trim();
+      if (trimmed.length > 0) {
+        patterns.add(trimmed);
+      }
+    }
+  }
+  return [...patterns].sort((a, b) => b.length - a.length);
+}
+
+function sanitizeOAuthFlowErrorMessage(
+  message: string,
+  explicitSecrets: readonly (string | null | undefined)[],
+  contextSecrets: readonly (string | null | undefined)[] = [],
+): string {
+  const patterns = buildOAuthFlowErrorRedactionPatterns(explicitSecrets, contextSecrets);
+  const redacted = patterns.length > 0 ? redactString(message, patterns) : message;
+  return redacted.length > MAX_OAUTH_CALLBACK_ERROR_LENGTH
+    ? redacted.slice(0, MAX_OAUTH_CALLBACK_ERROR_LENGTH)
+    : redacted;
+}
+
+function toCompletedOAuthFlowError(
+  failure: DoFailure,
+  explicitSecrets: readonly (string | null | undefined)[] = [],
+  contextSecrets: readonly (string | null | undefined)[] = [],
+): CompletedOAuthFlowError {
+  const safeReturnTo =
+    failure.extra && typeof failure.extra.returnTo === "string"
+      ? failure.extra.returnTo
+      : undefined;
   return {
     status: failure.status,
-    error: failure.error,
+    error: sanitizeOAuthFlowErrorMessage(failure.error, explicitSecrets, contextSecrets),
     ...(failure.errorCode !== undefined ? { errorCode: failure.errorCode } : {}),
-    ...(failure.extra !== undefined ? { extra: failure.extra } : {}),
+    ...(safeReturnTo !== undefined ? { extra: { returnTo: safeReturnTo } } : {}),
   };
 }
 
@@ -1845,6 +1888,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         }
         rethrowRecordedOAuthFlowError(toCompletedOAuthFlowError(recorded));
       }
+      if (latest.redeemed === 1 && latest.expires_at_ms > Date.now()) {
+        throw new HttpError(
+          503,
+          OAUTH_FLOW_IN_PROGRESS_MESSAGE,
+          undefined,
+          "oauth_in_progress",
+        );
+      }
     }
     throw new HttpError(400, "OAuth flow is invalid, expired, or already completed");
   }
@@ -1886,7 +1937,19 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       if (!latest || latest.expires_at_ms <= Date.now()) {
         return null;
       }
-      return resolveRecordedOAuthFlowOutcome(latest);
+      const recorded = resolveRecordedOAuthFlowOutcome(latest);
+      if (recorded) {
+        return recorded;
+      }
+      if (latest.redeemed === 1) {
+        return {
+          ok: false,
+          status: 503,
+          error: OAUTH_FLOW_IN_PROGRESS_MESSAGE,
+          errorCode: "oauth_in_progress",
+        };
+      }
+      return null;
     });
   }
 
@@ -1947,13 +2010,27 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       inflightMap.set(params.flowHash, inflightPromise);
 
       let grantCommitted = false;
+      let resolvedClient: OAuthClient | null = null;
+      let resolvedGrant: OAuthGrant | null = null;
+      const getExplicitFlowSecrets = (): readonly (string | null | undefined)[] => [
+        resolvedClient?.clientSecret,
+        resolvedGrant?.accessToken,
+        resolvedGrant?.refreshToken,
+      ];
+      const getContextFlowSecrets = (): readonly (string | null | undefined)[] => [
+        flow.code_verifier,
+        params.code,
+      ];
       try {
         const pending = readPendingOAuthServerByFlowHash(this.ctx.storage.sql, params.flowHash);
         const flowId = pending?.flow_id ?? flow.flow_id;
         const returnTo = flow.return_to ?? pending?.return_to ?? null;
 
         if (params.oauthError) {
-          const errMsg = `The MCP provider declined sign-in (${params.oauthError}).`;
+          const safeOAuthError = params.oauthError
+            .trim()
+            .slice(0, MAX_OAUTH_PROVIDER_ERROR_CODE_LENGTH);
+          const errMsg = `The MCP provider declined sign-in (${safeOAuthError}).`;
           if (flowId) {
             await recordTerminalPendingStatus(
               this.ctx.storage.sql,
@@ -1998,6 +2075,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         if (!client) {
           throw new HttpError(500, "Stored OAuth client configuration could not be decrypted");
         }
+        resolvedClient = client;
 
         let grant: OAuthGrant;
         try {
@@ -2028,16 +2106,22 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             throw new HttpError(400, "Server OAuth discovery configuration is missing");
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = sanitizeOAuthFlowErrorMessage(
+            rawMsg,
+            getExplicitFlowSecrets(),
+            getContextFlowSecrets(),
+          );
           if (flowId) {
             await recordTerminalPendingStatus(
               this.ctx.storage.sql,
               (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-              { flowId, status: "failed", error: msg, nowMs: now },
+              { flowId, status: "failed", error: safeMsg, nowMs: now },
             );
           }
           throw err;
         }
+        resolvedGrant = grant;
 
         const grantEnc = await encryptJsonEnvelope({
           payload: grant,
@@ -2184,12 +2268,18 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         return finalResult;
       } catch (err) {
         if (!grantCommitted) {
+          const sanitized = toCompletedOAuthFlowError(
+            toDoFailure(err),
+            getExplicitFlowSecrets(),
+            getContextFlowSecrets(),
+          );
           recordOAuthFlowTerminalError(
             this.ctx.storage.sql,
             params.flowHash,
-            toCompletedOAuthFlowError(toDoFailure(err)),
+            sanitized,
             Date.now(),
           );
+          rethrowRecordedOAuthFlowError(sanitized);
         }
         throw err;
       } finally {
