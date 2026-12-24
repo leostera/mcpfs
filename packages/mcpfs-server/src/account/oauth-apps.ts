@@ -350,6 +350,9 @@ function parseOptionalEndpointInput(
     return { present: true, value: null };
   }
   const parsed = validatePublicHttpsUrl(trimmed, field);
+  if (parsed.hash !== "") {
+    throw new HttpError(400, `Field '${field}' must not contain a URL fragment`);
+  }
   return { present: true, value: parsed.toString() };
 }
 
@@ -594,72 +597,61 @@ export function readOAuthAppRow(sql: OAuthAppsSqlLike, id: string): OAuthAppRow 
   }
 }
 
-function normalizeEndpointUrl(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    const port =
-      (parsed.protocol === "https:" && (parsed.port === "" || parsed.port === "443")) ||
-      (parsed.protocol === "http:" && (parsed.port === "" || parsed.port === "80"))
-        ? ""
-        : `:${parsed.port}`;
-    const pathname = parsed.pathname.replace(/\/+$/, "") || "";
-    return `${parsed.protocol}//${host}${port}${pathname}${parsed.search}`;
-  } catch {
-    return null;
-  }
-}
-
-function normalizeIssuerUrl(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    const port =
-      (parsed.protocol === "https:" && (parsed.port === "" || parsed.port === "443")) ||
-      (parsed.protocol === "http:" && (parsed.port === "" || parsed.port === "80"))
-        ? ""
-        : `:${parsed.port}`;
-
-    let pathname = parsed.pathname.replace(/\/+$/, "");
-    // Strip RFC 8414 / OIDC well-known suffixes (both root-inserted and path-appended)
-    const wellKnownPrefixes = [
-      "/.well-known/oauth-authorization-server",
-      "/.well-known/openid-configuration",
-    ];
-    for (const prefix of wellKnownPrefixes) {
-      if (pathname === prefix) {
-        pathname = "";
-        break;
-      }
-      if (pathname.startsWith(`${prefix}/`)) {
-        pathname = pathname.slice(prefix.length);
-        break;
-      }
-      if (pathname.endsWith(prefix)) {
-        pathname = pathname.slice(0, -prefix.length);
-        break;
-      }
-    }
-    pathname = pathname.replace(/\/+$/, "");
-    return `${parsed.protocol}//${host}${port}${pathname}`;
-  } catch {
-    return null;
-  }
-}
-
-function extractHttpsHost(raw: string | null | undefined): string | null {
+function parseStrictHttpsUrl(raw: string | null | undefined): URL | null {
   if (!raw) return null;
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== "https:") return null;
-    return parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    if (parsed.port !== "" && parsed.port !== "443") return null;
+    if (parsed.hash !== "") return null;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+function normalizeEndpointUrl(raw: string | null | undefined): string | null {
+  const parsed = parseStrictHttpsUrl(raw);
+  if (!parsed) return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const pathname = parsed.pathname.replace(/\/+$/, "") || "";
+  return `https://${host}${pathname}${parsed.search}`;
+}
+
+function normalizeIssuerUrl(raw: string | null | undefined): string | null {
+  const parsed = parseStrictHttpsUrl(raw);
+  if (!parsed || parsed.search !== "") return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  // Strip RFC 8414 / OIDC well-known suffixes (both root-inserted and path-appended)
+  const wellKnownPrefixes = [
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/openid-configuration",
+  ];
+  for (const prefix of wellKnownPrefixes) {
+    if (pathname === prefix) {
+      pathname = "";
+      break;
+    }
+    if (pathname.startsWith(`${prefix}/`)) {
+      pathname = pathname.slice(prefix.length);
+      break;
+    }
+    if (pathname.endsWith(prefix)) {
+      pathname = pathname.slice(0, -prefix.length);
+      break;
+    }
+  }
+  pathname = pathname.replace(/\/+$/, "");
+  return `https://${host}${pathname}`;
+}
+
+function extractHttpsHost(raw: string | null | undefined): string | null {
+  const parsed = parseStrictHttpsUrl(raw);
+  if (!parsed) return null;
+  return parsed.hostname.toLowerCase().replace(/\.$/, "");
 }
 
 function doesAppRowMatchEndpoints(
@@ -676,11 +668,23 @@ function doesAppRowMatchEndpoints(
     const appAuth = normalizeEndpointUrl(app.authorization_endpoint);
     const appToken = normalizeEndpointUrl(app.token_endpoint);
     if (appAuth && appToken) {
-      return normAuth === appAuth && normToken === appToken;
+      return normAuth !== null && normToken !== null && normAuth === appAuth && normToken === appToken;
     }
     const appIssuer = normalizeIssuerUrl(app.discovery_url);
     const targetIssuer = normalizeIssuerUrl(endpoints.issuer);
-    if (appIssuer && targetIssuer) {
+    const discoveryHost = extractHttpsHost(app.discovery_url);
+    const authHost = extractHttpsHost(endpoints.authorizationEndpoint);
+    const tokenHost = extractHttpsHost(endpoints.tokenEndpoint);
+    // Pin BOTH discovered authorization and token endpoints to the discoveryUrl's
+    // HTTPS host (port 443, no embedded creds/fragments) so a spoofed issuer can
+    // never redirect a custom app's client_secret to an untrusted host.
+    if (
+      appIssuer &&
+      targetIssuer &&
+      discoveryHost &&
+      authHost === discoveryHost &&
+      tokenHost === discoveryHost
+    ) {
       return appIssuer === targetIssuer;
     }
     return false;

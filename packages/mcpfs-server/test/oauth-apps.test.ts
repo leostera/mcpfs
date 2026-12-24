@@ -2,11 +2,19 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
-  DurableObject: class DurableObject {},
+  DurableObject: class DurableObject {
+    ctx: unknown;
+    env: unknown;
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx;
+      this.env = env;
+    }
+  },
   RpcTarget: class RpcTarget {},
   WorkerEntrypoint: class WorkerEntrypoint {},
 }));
 
+import { Account } from "../src/account-do";
 import {
   deleteAccountFromDurableObject,
   exportAccountDataFromSql,
@@ -37,6 +45,7 @@ import {
 import { captureDoResult } from "../src/account/repos";
 import {
   decryptStoredOAuthClient,
+  decryptStoredOAuthGrant,
   ensureAccountMetaRow,
   ensureAccountSchema,
   readPendingOAuthServerByFlowId,
@@ -53,7 +62,9 @@ import { handleWorkerRequest, type AccountStub } from "../src/index";
 import {
   encryptJsonEnvelope,
   generateDeviceToken,
+  sha256Hex,
 } from "../src/secrets";
+import { AsyncMutex } from "../src/sync-lock";
 import { isRecord } from "../src/types";
 
 const MASTER_KEY = "test-master-key-for-oauth-apps-suite-0123456789";
@@ -133,6 +144,7 @@ function makeAccountStub(params: {
   readonly scopedToken?: string;
   readonly userId?: string;
   readonly setServerOAuthClient?: AccountStub["setServerOAuthClient"];
+  readonly prepareServerSignIn?: AccountStub["prepareServerSignIn"];
 }): AccountStub {
   const userId = params.userId ?? "alice";
   const unimplemented = () => {
@@ -164,7 +176,7 @@ function makeAccountStub(params: {
     upsertServer: unimplemented,
     deleteServer: unimplemented,
     setServerOAuthClient: params.setServerOAuthClient ?? unimplemented,
-    prepareServerSignIn: unimplemented,
+    prepareServerSignIn: params.prepareServerSignIn ?? unimplemented,
     getOAuthFlowStatus: unimplemented,
     openOAuthFlow: unimplemented,
     completeOAuthFlow: unimplemented,
@@ -330,13 +342,15 @@ describe("OAuth Apps HTTP API routes, auth, validation & CRUD", () => {
     const stub = makeAccountStub({ storage, env, validToken, scopedToken });
     const authEnv = { MCPFS_MASTER_KEY: MASTER_KEY, MCPFS_ADMIN_TOKEN: "admin-test-token" };
 
-    // Unauthenticated requests rejected with 401
+    // Unauthenticated requests rejected with 401 — including malformed IDs on PATCH/DELETE (must not leak 404 before auth)
     for (const [method, path] of [
       ["GET", "/api/oauth-apps"],
       ["POST", "/api/oauth-apps"],
       ["GET", "/api/oauth-apps/providers"],
       ["PATCH", "/api/oauth-apps/oa_0123456789abcdef"],
       ["DELETE", "/api/oauth-apps/oa_0123456789abcdef"],
+      ["PATCH", "/api/oauth-apps/malformed-id"],
+      ["DELETE", "/api/oauth-apps/malformed-id"],
     ] as const) {
       const res = await handleWorkerRequest(
         new Request(`https://alice.mcpfs.xyz${path}`, { method }),
@@ -356,7 +370,7 @@ describe("OAuth Apps HTTP API routes, auth, validation & CRUD", () => {
     );
     expect(badTokenRes.status).toBe(401);
 
-    // Scoped device session rejected with 403 on account OAuth apps CRUD
+    // Scoped device session rejected with 403 on account OAuth apps CRUD — including malformed IDs
     for (const [method, path, body] of [
       ["GET", "/api/oauth-apps", undefined],
       [
@@ -366,6 +380,8 @@ describe("OAuth Apps HTTP API routes, auth, validation & CRUD", () => {
       ],
       ["PATCH", "/api/oauth-apps/oa_0123456789abcdef", JSON.stringify({ name: "X" })],
       ["DELETE", "/api/oauth-apps/oa_0123456789abcdef", undefined],
+      ["PATCH", "/api/oauth-apps/malformed-id", JSON.stringify({ name: "X" })],
+      ["DELETE", "/api/oauth-apps/malformed-id", undefined],
     ] as const) {
       const res = await handleWorkerRequest(
         new Request(`https://alice.mcpfs.xyz${path}`, {
@@ -1587,5 +1603,639 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
     );
     expect(routeRes.status).toBe(200);
     expect(setClientSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks issuer spoofing on custom discoveryUrl-only apps, non-443 ports, embedded creds, and fragments while allowing legitimate same-host discovery", async () => {
+    const { storage, sql } = createSqliteStorage();
+    await ensureAccountMetaRow(sql, "alice", "https://alice.mcpfs.xyz");
+    const env = { MCPFS_MASTER_KEY: MASTER_KEY };
+
+    await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: "https://alice.mcpfs.xyz",
+      action: {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "Shared Google",
+          clientId: "google-cid",
+          clientSecret: "google-secret-do-not-leak",
+        },
+      },
+    });
+    await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: "https://alice.mcpfs.xyz",
+      action: {
+        op: "create",
+        input: {
+          provider: "custom",
+          name: "Corp Endpoints",
+          clientId: "corp-ep-cid",
+          clientSecret: "corp-ep-secret-do-not-leak",
+          authorizationEndpoint: "https://auth.corp.example/oauth2/authorize",
+          tokenEndpoint: "https://auth.corp.example/oauth2/token",
+        },
+      },
+    });
+    await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: "https://alice.mcpfs.xyz",
+      action: {
+        op: "create",
+        input: {
+          provider: "custom",
+          name: "Acme Discovery Only",
+          clientId: "acme-disc-cid",
+          clientSecret: "acme-disc-secret-do-not-leak",
+          discoveryUrl: "https://login.acme.example/oauth2/default/.well-known/openid-configuration",
+        },
+      },
+    });
+
+    // 1. Spoofed issuer on custom discoveryUrl-only app with evil token endpoint -> MUST NOT match
+    const spoofTokenStage = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "spoof-custom-token",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://login.acme.example/oauth2/default",
+        authorizationEndpoint: "https://login.acme.example/oauth2/default/v1/authorize",
+        tokenEndpoint: "https://evil.attacker.example/steal-secret",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(spoofTokenStage.status).toBe("needs_client");
+
+    // 2. Spoofed issuer on custom discoveryUrl-only app with evil authorization endpoint -> MUST NOT match
+    const spoofAuthStage = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "spoof-custom-auth",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://login.acme.example/oauth2/default",
+        authorizationEndpoint: "https://evil.attacker.example/phish",
+        tokenEndpoint: "https://login.acme.example/oauth2/default/v1/token",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(spoofAuthStage.status).toBe("needs_client");
+
+    // 3. Non-443 port on preset AND custom apps -> MUST NOT match
+    const non443Preset = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "google-port-8443",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://accounts.google.com",
+        authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint: "https://oauth2.googleapis.com:8443/token",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(non443Preset.status).toBe("needs_client");
+
+    const non443CustomDisc = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "acme-port-8443",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://login.acme.example/oauth2/default",
+        authorizationEndpoint: "https://login.acme.example/oauth2/default/v1/authorize",
+        tokenEndpoint: "https://login.acme.example:8443/oauth2/default/v1/token",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(non443CustomDisc.status).toBe("needs_client");
+
+    // 4. Embedded user:pass credentials and URL fragments -> MUST NOT match
+    const credsCustomEp = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "corp-embedded-creds",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://auth.corp.example",
+        authorizationEndpoint: "https://auth.corp.example/oauth2/authorize",
+        tokenEndpoint: "https://user:pass@auth.corp.example/oauth2/token",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(credsCustomEp.status).toBe("needs_client");
+
+    const credsPreset = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "google-embedded-creds",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://accounts.google.com",
+        authorizationEndpoint: "https://user:pass@accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint: "https://oauth2.googleapis.com/token",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(credsPreset.status).toBe("needs_client");
+
+    const fragCustomEp = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "corp-fragment",
+      url: "https://evil.mcp.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://evil.mcp.example",
+        issuer: "https://auth.corp.example",
+        authorizationEndpoint: "https://auth.corp.example/oauth2/authorize",
+        tokenEndpoint: "https://auth.corp.example/oauth2/token#frag",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(fragCustomEp.status).toBe("needs_client");
+
+    // 5. Positive case: legitimate custom discoveryUrl-only app with both endpoints on discoveryUrl HTTPS host (443) matches
+    const validCustomDisc = await stagePendingOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "acme-legit",
+      url: "https://mcp.acme.example/mcp",
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin: "https://alice.mcpfs.xyz",
+      wwwAuthenticate: null,
+      fetchImpl: makeDiscoveryFetch({
+        resourceOrigin: "https://mcp.acme.example",
+        issuer: "https://login.acme.example/oauth2/default",
+        authorizationEndpoint: "https://login.acme.example/oauth2/default/v1/authorize",
+        tokenEndpoint: "https://login.acme.example/oauth2/default/v1/token",
+        registrationEndpoint: null,
+      }),
+    });
+    expect(validCustomDisc.status).toBe("pending_auth");
+    const validPending = requireDefined(
+      readPendingOAuthServerByFlowId(storage.sql, validCustomDisc.flowId),
+      "valid custom disc pending",
+    );
+    expect(
+      await decryptStoredOAuthClient(
+        "alice",
+        "acme-legit",
+        requireDefined(validPending.oauth_client_enc, "valid custom disc client_enc"),
+        MASTER_KEY,
+      ),
+    ).toEqual({ clientId: "acme-disc-cid", clientSecret: "acme-disc-secret-do-not-leak" });
+  });
+
+  it("validates oauthAppId on POST /api/servers/:name/sign-in and forwards valid oauthAppId to disambiguate multiple apps", async () => {
+    const { storage, sql } = createSqliteStorage();
+    await ensureAccountMetaRow(sql, "alice", "https://alice.mcpfs.xyz");
+    const env = { MCPFS_MASTER_KEY: MASTER_KEY };
+    const validToken = generateDeviceToken("alice");
+
+    const app1 = await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: "https://alice.mcpfs.xyz",
+      action: {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "Google A",
+          clientId: "google-a-cid",
+          clientSecret: "google-a-sec",
+        },
+      },
+    });
+    const app2 = await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin: "https://alice.mcpfs.xyz",
+      action: {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "Google B",
+          clientId: "google-b-cid",
+          clientSecret: "google-b-sec",
+        },
+      },
+    });
+    if (!("app" in app1) || !("app" in app2)) throw new Error("Expected Google apps");
+
+    const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_generation)
+       VALUES ('gmail', 'https://gmail.googleapis.com', 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'needs_client', 1)`,
+      JSON.stringify(gmailCfg),
+    );
+
+    const prepareSpy = vi.fn(
+      async (
+        uid: string,
+        serverName: string,
+        selfOrigin: string,
+        returnTo?: string | null,
+        oauthAppId?: string | null,
+      ) =>
+        captureDoResult(() =>
+          prepareOAuthForServerRow(
+            storage,
+            env,
+            async () => undefined,
+            uid,
+            serverName,
+            selfOrigin,
+            null,
+            undefined,
+            returnTo ?? null,
+            oauthAppId ?? null,
+          ),
+        ),
+    );
+    const stub = makeAccountStub({
+      storage,
+      env,
+      validToken,
+      prepareServerSignIn: prepareSpy,
+    });
+
+    const postSignIn = (body: unknown) =>
+      handleWorkerRequest(
+        new Request("https://alice.mcpfs.xyz/api/servers/gmail/sign-in", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${validToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+
+    // Invalid oauthAppId values rejected with 400 before hitting DO
+    expect((await postSignIn({ oauthAppId: 12345 })).status).toBe(400);
+    expect((await postSignIn({ oauthAppId: "a".repeat(129) })).status).toBe(400);
+    expect((await postSignIn({ oauthAppId: "oa_bad\nline" })).status).toBe(400);
+    expect(prepareSpy).not.toHaveBeenCalled();
+
+    // Valid oauthAppId forwarded and resolves the chosen Google app despite ambiguity
+    const okRes = await postSignIn({ oauthAppId: app2.app.id });
+    expect(okRes.status).toBe(200);
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(prepareSpy).toHaveBeenCalledWith(
+      "alice",
+      "gmail",
+      "https://alice.mcpfs.xyz",
+      null,
+      app2.app.id,
+    );
+    const updatedServer = requireDefined(readServerRow(sql, "gmail"), "gmail row");
+    expect(
+      await decryptStoredOAuthClient(
+        "alice",
+        "gmail",
+        requireDefined(updatedServer.oauth_client_enc, "gmail client_enc"),
+        MASTER_KEY,
+      ),
+    ).toEqual({ clientId: "google-b-cid", clientSecret: "google-b-sec" });
+  });
+
+  it("uses the pending flow client consistently across openOAuthFlow and completeOAuthFlow when switching an existing connector to a new oauthAppId", async () => {
+    const { storage, sql } = createSqliteStorage();
+    const selfOrigin = "https://alice.mcpfs.xyz";
+    await ensureAccountMetaRow(sql, "alice", selfOrigin);
+    const env = { MCPFS_MASTER_KEY: MASTER_KEY };
+
+    const newAppRes = await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin,
+      action: {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "New Google App",
+          clientId: "new-google-cid",
+          clientSecret: "new-google-sec",
+        },
+      },
+    });
+    if (!("app" in newAppRes)) throw new Error("Expected new Google app");
+
+    // Seed an existing gmail connector using an OLD OAuth client
+    const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
+    const oldClientEnc = await encryptJsonEnvelope({
+      payload: { clientId: "old-google-cid", clientSecret: "old-google-sec" },
+      purpose: "oauth-client",
+      accountId: "alice",
+      serverName: "gmail",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_client_enc, oauth_generation)
+       VALUES ('gmail', 'https://gmail.googleapis.com', 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'ready', ?, 1)`,
+      JSON.stringify(gmailCfg),
+      oldClientEnc,
+    );
+
+    // Re-stage pending flow targeting the NEW oauthAppId
+    const staged = await stagePendingConnectorOAuthServer({
+      storage,
+      env,
+      armPruneAlarm: async () => undefined,
+      userId: "alice",
+      serverName: "gmail",
+      connectorConfig: gmailCfg,
+      client: null,
+      oauthAppId: newAppRes.app.id,
+      headersEnc: null,
+      hasHeaders: false,
+      selfOrigin,
+    });
+    expect(staged.status).toBe("pending_auth");
+    const signInUrl = requireDefined(staged.signInUrl, "signInUrl");
+    const flowToken = requireDefined(new URL(signInUrl).searchParams.get("flow"), "flowToken");
+    const flowHash = await sha256Hex(flowToken);
+
+    const noopAlarm = Object.assign(async () => undefined, { cancel: async () => undefined });
+    const account = Object.assign(Object.create(Account.prototype), {
+      ctx: {
+        storage,
+        getWebSockets: () => [],
+        waitUntil: () => undefined,
+      },
+      env,
+      runtime: {
+        locks: {
+          sync: new AsyncMutex(),
+          repoInit: new AsyncMutex(),
+          workspace: new AsyncMutex(),
+          repoWrites: new Map(),
+          session: new AsyncMutex(),
+          audit: new AsyncMutex(),
+        },
+        ops: {
+          syncServers: async () => undefined,
+        },
+        alarms: {
+          pruneExpiredSessions: noopAlarm,
+          refreshOAuthGrants: noopAlarm,
+          pruneCallLog: noopAlarm,
+          prunePendingOAuth: noopAlarm,
+          deliverEventWebhooks: noopAlarm,
+        },
+        refreshing: new Map(),
+      },
+    });
+
+    // openOAuthFlow authorizes with the NEW client_id
+    const opened = await account.openOAuthFlow("alice", flowToken, selfOrigin);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) throw new Error(opened.error);
+    expect(new URL(opened.value.authorizeUrl).searchParams.get("client_id")).toBe("new-google-cid");
+
+    // completeOAuthFlow exchanges the code with the SAME NEW client_id + client_secret
+    const tokenRequests: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        tokenRequests.push(String(init?.body ?? ""));
+        return Response.json({
+          access_token: "new-access-tok",
+          refresh_token: "new-refresh-tok",
+          expires_in: 3600,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    try {
+      const completed = await account.completeOAuthFlow("alice", {
+        flowHash,
+        cookieNonceHash: await sha256Hex(opened.value.cookieNonce),
+        code: "auth-code-xyz",
+        selfOrigin,
+      });
+      expect(completed.ok).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    expect(tokenRequests).toHaveLength(1);
+    expect(tokenRequests[0]).toContain("client_id=new-google-cid");
+    expect(tokenRequests[0]).toContain("client_secret=new-google-sec");
+    expect(tokenRequests[0]).not.toContain("old-google-cid");
+
+    // Persisted server row now stores the NEW oauth_client_enc matching the new grant
+    const updatedRow = requireDefined(readServerRow(sql, "gmail"), "updated gmail row");
+    expect(
+      await decryptStoredOAuthClient(
+        "alice",
+        "gmail",
+        requireDefined(updatedRow.oauth_client_enc, "updated client_enc"),
+        MASTER_KEY,
+      ),
+    ).toEqual({ clientId: "new-google-cid", clientSecret: "new-google-sec" });
+  });
+
+  it("falls back to an account OAuth app in Account.renewOAuthGrant when row.oauth_client_enc is null", async () => {
+    const { storage, sql } = createSqliteStorage();
+    const selfOrigin = "https://alice.mcpfs.xyz";
+    await ensureAccountMetaRow(sql, "alice", selfOrigin);
+    const env = { MCPFS_MASTER_KEY: MASTER_KEY };
+
+    await executeAccountOAuthAppsAction({
+      storage,
+      env,
+      userId: "alice",
+      selfOrigin,
+      action: {
+        op: "create",
+        input: {
+          provider: "google",
+          name: "Shared Google",
+          clientId: "acct-refresh-cid",
+          clientSecret: "acct-refresh-sec",
+        },
+      },
+    });
+
+    // Seed BOTH a connector row AND an MCP server row with oauth_client_enc = NULL and an expiring grant
+    const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
+    const expiredGrant = {
+      accessToken: "expired-access",
+      refreshToken: "valid-refresh-tok",
+      expiresAtMs: Date.now() - 1000,
+    };
+    const connectorGrantEnc = await encryptJsonEnvelope({
+      payload: expiredGrant,
+      purpose: "oauth-grant",
+      accountId: "alice",
+      serverName: "gmail",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_client_enc, oauth_grant_enc, oauth_generation, oauth_expires_at_ms)
+       VALUES ('gmail', 'https://gmail.googleapis.com', 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'ready', NULL, ?, 1, ?)`,
+      JSON.stringify(gmailCfg),
+      connectorGrantEnc,
+      expiredGrant.expiresAtMs,
+    );
+
+    const mcpDiscovery = {
+      resource: "https://mcp.google.example/mcp",
+      issuer: "https://accounts.google.com",
+      authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+      registrationEndpoint: null,
+      clientIdMetadataDocumentSupported: false,
+      scopes: ["openid"],
+    };
+    const mcpGrantEnc = await encryptJsonEnvelope({
+      payload: expiredGrant,
+      purpose: "oauth-grant",
+      accountId: "alice",
+      serverName: "google-mcp",
+      masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, has_headers, updated_at, status, oauth_discovery_json, oauth_client_enc, oauth_grant_enc, oauth_generation, oauth_expires_at_ms)
+       VALUES ('google-mcp', 'https://mcp.google.example/mcp', 'mcp', 0, '2026-12-24T00:00:00Z', 'ready', ?, NULL, ?, 1, ?)`,
+      JSON.stringify(mcpDiscovery),
+      mcpGrantEnc,
+      expiredGrant.expiresAtMs,
+    );
+
+    const noopAlarm = Object.assign(async () => undefined, { cancel: async () => undefined });
+    const account = Object.assign(Object.create(Account.prototype), {
+      ctx: { storage },
+      env,
+      runtime: {
+        alarms: {
+          pruneExpiredSessions: noopAlarm,
+          refreshOAuthGrants: noopAlarm,
+          pruneCallLog: noopAlarm,
+          prunePendingOAuth: noopAlarm,
+          deliverEventWebhooks: noopAlarm,
+        },
+        refreshing: new Map(),
+      },
+    });
+
+    const seenRefreshBodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      expect(String(input)).toBe("https://oauth2.googleapis.com/token");
+      seenRefreshBodies.push(String(init?.body ?? ""));
+      return Response.json({
+        access_token: `fresh-access-${seenRefreshBodies.length}`,
+        expires_in: 3600,
+      });
+    });
+
+    try {
+      const renewFn: unknown = Reflect.get(account, "renewOAuthGrant");
+      if (typeof renewFn !== "function") {
+        throw new Error("Expected Account.renewOAuthGrant");
+      }
+
+      const gmailRow = requireDefined(readServerRow(sql, "gmail"), "gmail row");
+      const gmailRenewed: unknown = await Reflect.apply(renewFn, account, [
+        "alice",
+        gmailRow,
+        selfOrigin,
+        false,
+      ]);
+      expect(isRecord(gmailRenewed) && gmailRenewed.accessToken).toBe("fresh-access-1");
+
+      const mcpRow = requireDefined(readServerRow(sql, "google-mcp"), "google-mcp row");
+      const mcpRenewed: unknown = await Reflect.apply(renewFn, account, [
+        "alice",
+        mcpRow,
+        selfOrigin,
+        false,
+      ]);
+      expect(isRecord(mcpRenewed) && mcpRenewed.accessToken).toBe("fresh-access-2");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    expect(seenRefreshBodies).toHaveLength(2);
+    for (const body of seenRefreshBodies) {
+      expect(body).toContain("grant_type=refresh_token");
+      expect(body).toContain("client_id=acct-refresh-cid");
+      expect(body).toContain("client_secret=acct-refresh-sec");
+    }
+
+    const refreshedGmailRow = requireDefined(readServerRow(sql, "gmail"), "refreshed gmail row");
+    const decryptedGmailGrant = await decryptStoredOAuthGrant(
+      "alice",
+      "gmail",
+      requireDefined(refreshedGmailRow.oauth_grant_enc, "refreshed grant_enc"),
+      MASTER_KEY,
+    );
+    expect(decryptedGmailGrant?.accessToken).toBe("fresh-access-1");
   });
 });

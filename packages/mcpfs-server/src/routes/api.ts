@@ -23,6 +23,7 @@ import {
   parseAuditQuery,
   parseLoginInput,
   parseOAuthClientInput,
+  parseOptionalOAuthAppId,
   parseRpcCallInput,
   parseServerUpsertInput,
   parseUpstreamResourceRequest,
@@ -635,10 +636,9 @@ export function createApiRoutes(): Hono<McpfsAppEnv> {
     assertUnscopedDeviceSession(auth);
     const rawBody = await readOptionalJsonBody(c.req.raw);
     const returnTo = isRecord(rawBody) ? normalizeAppReturnTo(rawBody.returnTo) : null;
-    const oauthAppId =
-      isRecord(rawBody) && typeof rawBody.oauthAppId === "string" && rawBody.oauthAppId.trim()
-        ? rawBody.oauthAppId.trim()
-        : null;
+    const oauthAppId = isRecord(rawBody)
+      ? (parseOptionalOAuthAppId(rawBody.oauthAppId) ?? null)
+      : null;
     return Response.json(
       unwrapDoResult(
         await auth.stub.prepareServerSignIn(

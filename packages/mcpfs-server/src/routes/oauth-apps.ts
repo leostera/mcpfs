@@ -55,9 +55,9 @@ export function createOAuthAppsRoutes(): Hono<McpfsAppEnv> {
 
   app.patch("/api/oauth-apps/:id", async (c) => {
     const url = c.get("reqUrl");
-    const id = parseOAuthAppId(decodePathParam(c.req.param("id"), "oauth app id"));
     const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
+    const id = parseOAuthAppId(decodePathParam(c.req.param("id"), "oauth app id"));
     if (!auth.stub.oauthApps) {
       throw new HttpError(501, "OAuth apps registry is unavailable");
     }
@@ -71,9 +71,9 @@ export function createOAuthAppsRoutes(): Hono<McpfsAppEnv> {
 
   app.delete("/api/oauth-apps/:id", async (c) => {
     const url = c.get("reqUrl");
-    const id = parseOAuthAppId(decodePathParam(c.req.param("id"), "oauth app id"));
     const auth = await authenticateContextDeviceOrControlPlane(c);
     assertUnscopedDeviceSession(auth);
+    const id = parseOAuthAppId(decodePathParam(c.req.param("id"), "oauth app id"));
     if (!auth.stub.oauthApps) {
       throw new HttpError(501, "OAuth apps registry is unavailable");
     }

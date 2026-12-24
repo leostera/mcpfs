@@ -661,12 +661,15 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
   };
 }
 
-function parseOptionalOAuthAppId(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
+export function parseOptionalOAuthAppId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Field 'oauthAppId' must be a string");
+  }
   const trimmed = raw.trim();
   if (trimmed.length === 0) return undefined;
-  if (/[\r\n\0]/.test(trimmed)) {
-    throw new HttpError(400, "Field 'oauthAppId' contains invalid control characters");
+  if (trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
+    throw new HttpError(400, "Field 'oauthAppId' must be 1..128 printable characters");
   }
   return trimmed;
 }

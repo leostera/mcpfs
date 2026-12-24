@@ -119,7 +119,7 @@ Token exchange and refresh use the resolved client credentials while preserving 
 2. Explicit `oauthAppId` binding (when provided)
 3. Account OAuth app auto-match:
    - Preset apps match when both discovered `authorizationEndpoint` and `tokenEndpoint` use HTTPS on the preset's trusted hosts (e.g. Google: `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com`; GitHub: `github.com`; GitLab: `gitlab.com`; Slack: `slack.com`; Discord: `discord.com`; Spotify: `accounts.spotify.com`; Strava: `www.strava.com`).
-   - `custom` apps match on exact normalized endpoint equality (`authorizationEndpoint` + `tokenEndpoint`) or exact normalized issuer equality from `discoveryUrl`.
+   - `custom` apps match on exact normalized HTTPS endpoint equality (`authorizationEndpoint` + `tokenEndpoint`, port 443, no embedded credentials or fragments) or exact normalized issuer equality from `discoveryUrl` with both discovered `authorizationEndpoint` and `tokenEndpoint` pinned to the `discoveryUrl`'s HTTPS host (port 443, no embedded credentials or fragments).
    - Auto-match applies **only when exactly one** account app matches; multiple matches skip auto-match to avoid ambiguity.
    - When an account app supplies the client, Client ID Metadata Document and Dynamic Client Registration are skipped.
 4. Existing CIMD / Dynamic Client Registration / `needs_client` fallback

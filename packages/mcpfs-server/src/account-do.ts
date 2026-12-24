@@ -1791,13 +1791,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       }
 
       const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
-      if (existingRow && pending && pending.url !== existingRow.url) {
+      const activePending = pending && pending.expires_at_ms > now ? pending : null;
+      if (existingRow && activePending && activePending.url !== existingRow.url) {
         throw new HttpError(
           409,
           `Server "${flow.server_name}" URL changed while sign-in was in progress; start sign-in again`,
         );
       }
-      const oauthConfig = existingRow ?? pending;
+      const oauthConfig = activePending ?? existingRow;
       const isConnector = parseServerKind(oauthConfig?.kind) === "oauth_api";
       const connectorConfig = isConnector
         ? parseConnectorConfigJson(oauthConfig?.connector_config_json ?? null)
@@ -1898,8 +1899,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
           this.ctx.storage.sql.exec(
             `UPDATE servers
-             SET oauth_discovery_json = COALESCE(oauth_discovery_json, ?),
-                 oauth_client_enc = COALESCE(oauth_client_enc, ?),
+             SET connector_config_json = COALESCE(?, connector_config_json),
+                 oauth_discovery_json = COALESCE(?, oauth_discovery_json),
+                 oauth_client_enc = COALESCE(?, oauth_client_enc),
                  oauth_grant_enc = ?,
                  oauth_expires_at_ms = ?,
                  oauth_generation = ?,
@@ -1907,6 +1909,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                  last_error = NULL,
                  updated_at = ?
              WHERE name = ?`,
+            oauthConfig.connector_config_json,
             oauthConfig.oauth_discovery_json,
             oauthConfig.oauth_client_enc,
             grantEnc,
