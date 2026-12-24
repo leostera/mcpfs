@@ -21,7 +21,7 @@ Maps readiness tests use it as well). Rust checks use the workspace toolchain an
 
 ## What is checked
 
-- `specs/` contains the 14 finite and temporal formal models. `spock check`
+- `specs/` contains 19 finite and temporal formal models. `spock check`
   explores the finite models; `spock prove --filter safe` proves the selected
   safety models with Z3.
 - `specs-dst/inbound_webhooks.spock` is a native simulation configuration kept
