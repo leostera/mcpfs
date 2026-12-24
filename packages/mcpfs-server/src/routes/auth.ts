@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import type { DoResult } from "../account/repos.js";
+import type { CompletedOAuthFlowResult } from "../account/store.js";
 import {
   claimUsernameSharded,
   resolveAccountProfileSharded,
@@ -931,6 +933,71 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
     });
   }
 
+  function renderOAuthCallbackOutcome(
+    result: DoResult<CompletedOAuthFlowResult>,
+    params: {
+      readonly request: Request;
+      readonly clearCookie: string;
+      readonly oauthError: string | null;
+    },
+  ): Response {
+    const { request, clearCookie, oauthError } = params;
+    if (!result.ok) {
+      const returnTo =
+        result.extra && typeof result.extra.returnTo === "string"
+          ? normalizeAppReturnTo(result.extra.returnTo)
+          : null;
+      if (returnTo === DEFAULT_APP_PATH) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: `${DEFAULT_APP_PATH}?error=${encodeURIComponent(result.error)}`,
+            "Set-Cookie": clearCookie,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      return oauthHtmlResponse(
+        result.status,
+        clearCookie,
+        {
+          ok: false,
+          title: oauthError || result.errorCode === "oauth_declined" ? "Sign-in cancelled" : "Sign-in failed",
+          message: result.error,
+        },
+        request,
+      );
+    }
+
+    if (normalizeAppReturnTo(result.value.returnTo) === DEFAULT_APP_PATH) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: `${DEFAULT_APP_PATH}?connected=${encodeURIComponent(result.value.serverName)}`,
+          "Set-Cookie": clearCookie,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    const { displayName, serverLogo } = resolveConnectedServerBranding(result.value);
+    const toolsSummary =
+      result.value.toolsCount !== undefined
+        ? `${result.value.toolsCount} ${result.value.toolsCount === 1 ? "tool" : "tools"} ready across your devices and agents.`
+        : "Ready across your devices and agents.";
+    return oauthHtmlResponse(
+      200,
+      clearCookie,
+      {
+        ok: true,
+        title: `${displayName} connected`,
+        message: toolsSummary,
+        serverLogo,
+      },
+      request,
+    );
+  }
+
   async function handleOAuthCallbackRequest(params: {
     readonly request: Request;
     readonly url: URL;
@@ -978,9 +1045,25 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
 
     assertSubdomainMatchesUser(url.hostname, state.accountId);
 
+    const stub = resolveAccountStub(state.accountId);
     const cookieNonce = readCookieValue(request.headers.get("Cookie"), cookieName);
     const cookieValid = await verifyFlowCookieMatchesState(cookieNonce, state.nonceHash);
     if (!cookieValid || !cookieNonce) {
+      // Missing cookie replay: the first callback response clears the flow cookie with
+      // `Set-Cookie: Max-Age=0`, so a subsequent browser reload / back-navigation arrives
+      // with no flow cookie. Only when the cookie is absent (never on a wrong non-empty
+      // cookie), perform a strictly read-only lookup for an already-redeemed outcome bound
+      // to this exact sealed `flowHash` + `nonceHash` on this account's subdomain. Unredeemed
+      // flows (login CSRF) always return `null` and fall through to 403 without mutating state.
+      if (!cookieNonce && typeof stub.getCompletedOAuthFlowOutcome === "function") {
+        const replayed = await stub.getCompletedOAuthFlowOutcome({
+          flowHash: state.flowHash,
+          expectedNonceHash: state.nonceHash,
+        });
+        if (replayed.ok && replayed.value !== null) {
+          return renderOAuthCallbackOutcome(replayed.value, { request, clearCookie, oauthError });
+        }
+      }
       return oauthHtmlResponse(
         403,
         clearCookie,
@@ -993,7 +1076,6 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       );
     }
 
-    const stub = resolveAccountStub(state.accountId);
     const cookieNonceHash = await sha256Hex(cookieNonce);
     const result = await stub.completeOAuthFlow(state.accountId, {
       flowHash: state.flowHash,
@@ -1002,60 +1084,7 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       selfOrigin: url.origin,
       ...(oauthError ? { oauthError } : {}),
     });
-    if (!result.ok) {
-      const returnTo =
-        result.extra && typeof result.extra.returnTo === "string"
-          ? normalizeAppReturnTo(result.extra.returnTo)
-          : null;
-      if (returnTo === DEFAULT_APP_PATH) {
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: `${DEFAULT_APP_PATH}?error=${encodeURIComponent(result.error)}`,
-            "Set-Cookie": clearCookie,
-            "Cache-Control": "no-store",
-          },
-        });
-      }
-      return oauthHtmlResponse(
-        result.status,
-        clearCookie,
-        {
-          ok: false,
-          title: oauthError ? "Sign-in cancelled" : "Sign-in failed",
-          message: result.error,
-        },
-        request,
-      );
-    }
-
-    if (normalizeAppReturnTo(result.value.returnTo) === DEFAULT_APP_PATH) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: `${DEFAULT_APP_PATH}?connected=${encodeURIComponent(result.value.serverName)}`,
-          "Set-Cookie": clearCookie,
-          "Cache-Control": "no-store",
-        },
-      });
-    }
-
-    const { displayName, serverLogo } = resolveConnectedServerBranding(result.value);
-    const toolsSummary =
-      result.value.toolsCount !== undefined
-        ? `${result.value.toolsCount} ${result.value.toolsCount === 1 ? "tool" : "tools"} ready across your devices and agents.`
-        : "Ready across your devices and agents.";
-    return oauthHtmlResponse(
-      200,
-      clearCookie,
-      {
-        ok: true,
-        title: `${displayName} connected`,
-        message: toolsSummary,
-        serverLogo,
-      },
-      request,
-    );
+    return renderOAuthCallbackOutcome(result, { request, clearCookie, oauthError });
   }
 
   app.get("/auth/mcp/start", (c) =>

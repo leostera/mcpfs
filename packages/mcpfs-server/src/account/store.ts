@@ -74,6 +74,22 @@ export interface SessionLookupRow {
   allowed_workspaces_json: string | null;
 }
 
+export interface CompletedOAuthFlowResult {
+  readonly serverName: string;
+  readonly serverUrl?: string;
+  readonly templateId?: string;
+  readonly generation: number;
+  readonly toolsCount?: number;
+  readonly returnTo?: string;
+}
+
+export interface CompletedOAuthFlowError {
+  readonly status: number;
+  readonly error: string;
+  readonly errorCode?: string;
+  readonly extra?: Record<string, unknown>;
+}
+
 export interface OAuthFlowRow {
   [key: string]: SqlStorageValue;
   flow_hash: string;
@@ -86,6 +102,9 @@ export interface OAuthFlowRow {
   created_at_ms: number;
   expires_at_ms: number;
   return_to: string | null;
+  completed_result_json: string | null;
+  completed_error_json: string | null;
+  completed_at_ms: number | null;
 }
 
 export interface PendingOAuthServerRow {
@@ -273,7 +292,10 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       redeemed INTEGER NOT NULL DEFAULT 0,
       created_at_ms INTEGER NOT NULL,
       expires_at_ms INTEGER NOT NULL,
-      return_to TEXT
+      return_to TEXT,
+      completed_result_json TEXT,
+      completed_error_json TEXT,
+      completed_at_ms INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_oauth_flows_expires
       ON oauth_flows (expires_at_ms);
@@ -445,6 +467,9 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     "ALTER TABLE device_sessions ADD COLUMN user_agent TEXT",
     "ALTER TABLE oauth_flows ADD COLUMN flow_id TEXT",
     "ALTER TABLE oauth_flows ADD COLUMN return_to TEXT",
+    "ALTER TABLE oauth_flows ADD COLUMN completed_result_json TEXT",
+    "ALTER TABLE oauth_flows ADD COLUMN completed_error_json TEXT",
+    "ALTER TABLE oauth_flows ADD COLUMN completed_at_ms INTEGER",
     "ALTER TABLE pending_oauth_servers ADD COLUMN return_to TEXT",
     "ALTER TABLE call_log ADD COLUMN device_name TEXT",
     "ALTER TABLE call_log ADD COLUMN session_kind TEXT",
@@ -636,12 +661,101 @@ export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRo
   const rows = sql
     .exec<OAuthFlowRow>(
       `SELECT flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash,
-              opened, redeemed, created_at_ms, expires_at_ms, return_to
+              opened, redeemed, created_at_ms, expires_at_ms, return_to,
+              completed_result_json, completed_error_json, completed_at_ms
        FROM oauth_flows WHERE flow_hash = ?`,
       flowHash,
     )
     .toArray();
   return rows[0] ?? null;
+}
+
+export function parseCompletedOAuthFlowResult(
+  raw: string | null | undefined,
+): CompletedOAuthFlowResult | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.serverName !== "string" ||
+      typeof parsed.generation !== "number"
+    ) {
+      return null;
+    }
+    return {
+      serverName: parsed.serverName,
+      ...(typeof parsed.serverUrl === "string" ? { serverUrl: parsed.serverUrl } : {}),
+      ...(typeof parsed.templateId === "string" ? { templateId: parsed.templateId } : {}),
+      generation: parsed.generation,
+      ...(typeof parsed.toolsCount === "number" ? { toolsCount: parsed.toolsCount } : {}),
+      ...(typeof parsed.returnTo === "string" ? { returnTo: parsed.returnTo } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseCompletedOAuthFlowError(
+  raw: string | null | undefined,
+): CompletedOAuthFlowError | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.status !== "number" ||
+      typeof parsed.error !== "string"
+    ) {
+      return null;
+    }
+    return {
+      status: parsed.status,
+      error: parsed.error,
+      ...(typeof parsed.errorCode === "string" ? { errorCode: parsed.errorCode } : {}),
+      ...(isRecord(parsed.extra) ? { extra: parsed.extra } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function recordOAuthFlowTerminalResult(
+  sql: SqlStorage,
+  flowHash: string,
+  result: CompletedOAuthFlowResult,
+  completedAtMs: number,
+): void {
+  sql.exec(
+    `UPDATE oauth_flows
+     SET completed_result_json = ?,
+         completed_error_json = NULL,
+         completed_at_ms = COALESCE(completed_at_ms, ?)
+     WHERE flow_hash = ?`,
+    JSON.stringify(result),
+    completedAtMs,
+    flowHash,
+  );
+}
+
+export function recordOAuthFlowTerminalError(
+  sql: SqlStorage,
+  flowHash: string,
+  failure: CompletedOAuthFlowError,
+  completedAtMs: number,
+): void {
+  // Never overwrite an already-committed success with a post-commit error.
+  sql.exec(
+    `UPDATE oauth_flows
+     SET completed_error_json = ?,
+         completed_at_ms = COALESCE(completed_at_ms, ?)
+     WHERE flow_hash = ?
+       AND completed_result_json IS NULL
+       AND completed_error_json IS NULL`,
+    JSON.stringify(failure),
+    completedAtMs,
+    flowHash,
+  );
 }
 
 export function readPublicSessions(sql: SqlStorage, nowMs: number): PublicSessionInfo[] {
@@ -1283,6 +1397,7 @@ export function promotePendingOAuthServerAtomic(
     readonly grantEnc: string;
     readonly expiresAtMs: number | null;
     readonly updatedAt: string;
+    readonly onCommitted?: (generation: number) => void;
   },
 ): number {
   const sql = storage.sql;
@@ -1323,6 +1438,7 @@ export function promotePendingOAuthServerAtomic(
       params.expiresAtMs,
     );
     bumpAccountConfigVersion(sql);
+    params.onCommitted?.(nextGen);
     return nextGen;
   });
 }

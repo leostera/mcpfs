@@ -42,47 +42,53 @@ export type DoResult<T> =
       readonly extra?: Record<string, unknown>;
     };
 
+export type DoFailure = Extract<DoResult<never>, { readonly ok: false }>;
+
+export function toDoFailure(err: unknown): DoFailure {
+  if (err instanceof HttpError) {
+    return {
+      ok: false,
+      status: err.status,
+      error: err.message,
+      ...(err.details !== undefined ? { details: err.details } : {}),
+      ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
+      ...(err.extra !== undefined ? { extra: err.extra } : {}),
+    };
+  }
+  if (err instanceof McpCloudflareAccessError) {
+    return {
+      ok: false,
+      status: err.status,
+      error: err.message,
+      errorCode: err.errorCode,
+      extra: { url: err.url },
+    };
+  }
+  if (err instanceof McpTimeoutError) {
+    return {
+      ok: false,
+      status: err.status,
+      error: err.message,
+      errorCode: "upstream_timeout",
+    };
+  }
+  if (err instanceof McpRpcError) {
+    return {
+      ok: false,
+      status: 502,
+      error: err.message,
+      code: err.code,
+    };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return { ok: false, status: 500, error: message };
+}
+
 export async function captureDoResult<T>(fn: () => Promise<T>): Promise<DoResult<T>> {
   try {
     return { ok: true, value: await fn() };
   } catch (err) {
-    if (err instanceof HttpError) {
-      return {
-        ok: false,
-        status: err.status,
-        error: err.message,
-        ...(err.details !== undefined ? { details: err.details } : {}),
-        ...(err.errorCode !== undefined ? { errorCode: err.errorCode } : {}),
-        ...(err.extra !== undefined ? { extra: err.extra } : {}),
-      };
-    }
-    if (err instanceof McpCloudflareAccessError) {
-      return {
-        ok: false,
-        status: err.status,
-        error: err.message,
-        errorCode: err.errorCode,
-        extra: { url: err.url },
-      };
-    }
-    if (err instanceof McpTimeoutError) {
-      return {
-        ok: false,
-        status: err.status,
-        error: err.message,
-        errorCode: "upstream_timeout",
-      };
-    }
-    if (err instanceof McpRpcError) {
-      return {
-        ok: false,
-        status: 502,
-        error: err.message,
-        code: err.code,
-      };
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: 500, error: message };
+    return toDoFailure(err);
   }
 }
 
