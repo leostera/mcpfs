@@ -146,17 +146,19 @@ function CopyableCodeRow({
 function EndpointsCollapsible({
   authorizationEndpoint,
   tokenEndpoint,
+  discoveryUrl,
   defaultOpen,
   label = "Endpoints",
 }: {
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
+  readonly discoveryUrl?: string | null;
   readonly defaultOpen: boolean;
   readonly label?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
 
-  if (!authorizationEndpoint && !tokenEndpoint) return null;
+  if (!authorizationEndpoint && !tokenEndpoint && !discoveryUrl) return null;
 
   return (
     <Collapsible
@@ -186,6 +188,14 @@ function EndpointsCollapsible({
               <dt>Token</dt>
               <dd>
                 <code className="mono">{tokenEndpoint}</code>
+              </dd>
+            </div>
+          ) : null}
+          {discoveryUrl ? (
+            <div className="oauth-endpoint-item">
+              <dt>Discovery</dt>
+              <dd>
+                <code className="mono">{discoveryUrl}</code>
               </dd>
             </div>
           ) : null}
@@ -865,6 +875,7 @@ export function OAuthAppsPage({ onSignedOut, onNotify }: OAuthAppsPageProps) {
                 <EndpointsCollapsible
                   authorizationEndpoint={app.authorizationEndpoint}
                   tokenEndpoint={app.tokenEndpoint}
+                  discoveryUrl={app.discoveryUrl}
                   defaultOpen={app.provider === "custom"}
                 />
               </article>

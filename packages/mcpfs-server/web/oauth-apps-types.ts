@@ -21,6 +21,7 @@ export interface OAuthAppView {
   readonly hasClientSecret: boolean;
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
+  readonly discoveryUrl?: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly usage?: OAuthAppUsage;

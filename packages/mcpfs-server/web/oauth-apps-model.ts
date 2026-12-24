@@ -209,7 +209,7 @@ export function resolveOAuthRedirectUris(
   const cleanOrigin = origin.replace(/\/+$/, "");
   return {
     connector: redirectUris?.connector || `${cleanOrigin}/api/auth/connector/callback`,
-    mcp: redirectUris?.mcp || `${cleanOrigin}/api/oauth/callback`,
+    mcp: redirectUris?.mcp || `${cleanOrigin}/auth/mcp/callback`,
   };
 }
 
@@ -268,7 +268,7 @@ export function createInitialOAuthAppForm(
       clientSecret: "",
       authorizationEndpoint: editingApp.authorizationEndpoint,
       tokenEndpoint: editingApp.tokenEndpoint,
-      discoveryUrl: "",
+      discoveryUrl: editingApp.discoveryUrl ?? "",
     };
   }
   const preset = findProviderPreset(presets, initialProvider);

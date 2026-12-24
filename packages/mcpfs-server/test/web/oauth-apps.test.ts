@@ -61,7 +61,7 @@ describe("oauth-apps web model", () => {
   it("resolves redirect URIs from server response or falls back to origin", () => {
     expect(resolveOAuthRedirectUris(null, "https://alice.mcpfs.xyz/")).toEqual({
       connector: "https://alice.mcpfs.xyz/api/auth/connector/callback",
-      mcp: "https://alice.mcpfs.xyz/api/oauth/callback",
+      mcp: "https://alice.mcpfs.xyz/auth/mcp/callback",
     });
     expect(
       resolveOAuthRedirectUris(
@@ -195,6 +195,38 @@ describe("oauth-apps web model", () => {
       discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
     });
     expect("clientSecret" in customPayload).toBe(false);
+  });
+
+  it("preserves discoveryUrl when editing a discovery-only custom app", () => {
+    const discoveryOnlyApp: OAuthAppView = {
+      id: "app_custom_oidc",
+      provider: "custom",
+      name: "Corp OIDC",
+      clientId: "corp-oidc-client",
+      hasClientSecret: true,
+      authorizationEndpoint: "",
+      tokenEndpoint: "",
+      discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
+      createdAt: "2026-12-24T10:00:00.000Z",
+      updatedAt: "2026-12-24T12:00:00.000Z",
+    };
+
+    const form = createInitialOAuthAppForm(discoveryOnlyApp, DEFAULT_OAUTH_APP_PROVIDERS);
+    expect(form.discoveryUrl).toBe("https://idp.example.com/.well-known/openid-configuration");
+    expect(form.clientSecret).toBe("");
+    expect(validateOAuthAppForm(form)).toBeNull();
+
+    const updatedPayload = buildUpdateOAuthAppPayload({
+      ...form,
+      name: "Corp OIDC Renamed",
+    });
+    expect(updatedPayload).toEqual({
+      provider: "custom",
+      name: "Corp OIDC Renamed",
+      clientId: "corp-oidc-client",
+      discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
+    });
+    expect("clientSecret" in updatedPayload).toBe(false);
   });
 
   it("handles unknown provider labels and list mutations cleanly", () => {
