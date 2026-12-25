@@ -28,10 +28,12 @@ import {
   type OAuthAppConnectionsResponse,
   type OAuthAppView,
 } from "../src/account/oauth-apps";
+import { createOAuthFlowLinkRow } from "../src/account/oauth-flow";
 import {
   ensureAccountMetaRow,
   ensureAccountSchema,
   readServerRow,
+  readServerRows,
   type SqlExecLike,
 } from "../src/account/store";
 import { buildValidatedConnectorConfig } from "../src/connectors/registry";
@@ -193,7 +195,8 @@ function createRealAccountHarness(params: {
     deleteServer: unimplemented,
     setServerOAuthClient: (u, n, input, origin, returnTo) =>
       account.setServerOAuthClient(u, n, input, origin, returnTo),
-    prepareServerSignIn: unimplemented,
+    prepareServerSignIn: (u, n, origin, returnTo, oauthAppId) =>
+      account.prepareServerSignIn(u, n, origin, returnTo, oauthAppId),
     getOAuthFlowStatus: unimplemented,
     openOAuthFlow: (u, token, origin) => account.openOAuthFlow(u, token, origin),
     completeOAuthFlow: (u, p) => account.completeOAuthFlow(u, p),
@@ -1583,5 +1586,167 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       )
       .toArray()[0];
     expect(pendingAfter?.oauth_app_id).toBeNull();
+  });
+
+  it("preserves servers.oauth_app_id across re-authentication via both prepareServerSignIn (with activePending) and createOAuthFlowLinkRow (without activePending), while still clearing it on manual client switch", async () => {
+    const origin = "https://alice.mcpfs.xyz";
+    const token = generateDeviceToken("alice");
+    const { storage, sql, stub } = createRealAccountHarness({
+      userId: "alice",
+      selfOrigin: origin,
+      validToken: token,
+    });
+    await ensureAccountMetaRow(sql, "alice", origin);
+
+    // Create TWO Google OAuth apps so explicit oauth_app_id binding is the only thing keeping
+    // the server exclusively attached to app 2 (detachment would shift or drop explicit ownership).
+    const createApp = async (name: string, clientId: string) => {
+      const res = await handleWorkerRequest(
+        new Request(`${origin}/api/oauth-apps`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            provider: "google",
+            name,
+            clientId,
+            clientSecret: `${clientId}-secret`,
+          }),
+        }),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { app: { id: string } }).app;
+    };
+    const app1 = await createApp("Google Primary", "google-reauth-1.apps.googleusercontent.com");
+    const app2 = await createApp("Google Secondary", "google-reauth-2.apps.googleusercontent.com");
+
+    // Connect gmail explicitly via app2
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://oauth2.googleapis.com/token") {
+          return Response.json({
+            access_token: "google-reauth-access",
+            refresh_token: "google-reauth-refresh",
+            token_type: "Bearer",
+            expires_in: 3600,
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const completeConnectorSignIn = async (signInUrl: string, code: string) => {
+      const openRes = await handleWorkerRequest(
+        new Request(signInUrl),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+      expect(openRes.status).toBe(302);
+      const cookie = extractCookiePair(openRes.headers.get("Set-Cookie"));
+      const state = new URL(openRes.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+      expect(state).toBeTruthy();
+      return handleWorkerRequest(
+        new Request(
+          `${origin}/api/auth/connector/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+          { headers: { Cookie: cookie } },
+        ),
+        { MCPFS_MASTER_KEY: MASTER_KEY },
+        () => stub,
+      );
+    };
+
+    const startRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app2.id)}/connect`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ targets: ["gmail"] }),
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    expect(startRes.status).toBe(200);
+    const startJson = (await startRes.json()) as { signInUrl: string };
+    const initialCb = await completeConnectorSignIn(startJson.signInUrl, "code-initial");
+    expect(initialCb.status).toBe(302);
+
+    // Verify readServerRow & readServerRows both return oauth_app_id === app2.id
+    expect(readServerRow(sql, "gmail")?.oauth_app_id).toBe(app2.id);
+    expect(readServerRows(sql).find((r) => r.name === "gmail")?.oauth_app_id).toBe(app2.id);
+
+    // Re-auth path A: prepareServerSignIn (creates pending_oauth_servers row -> activePending !== null)
+    const prep = await stub.prepareServerSignIn("alice", "gmail", origin);
+    expect(prep.ok).toBe(true);
+    if (!prep.ok || !prep.value.signInUrl) {
+      throw new Error("Expected prepareServerSignIn signInUrl");
+    }
+    const pendingRow = sql
+      .exec<{ oauth_app_id: string | null }>(
+        "SELECT oauth_app_id FROM pending_oauth_servers WHERE flow_id = ?",
+        prep.value.flowId,
+      )
+      .toArray()[0];
+    expect(pendingRow?.oauth_app_id).toBe(app2.id);
+
+    const reauthACb = await completeConnectorSignIn(prep.value.signInUrl, "code-reauth-a");
+    expect(reauthACb.status).toBe(200);
+    expect(readServerRow(sql, "gmail")?.oauth_app_id).toBe(app2.id);
+
+    // Re-auth path B: createOAuthFlowLinkRow (no pending_oauth_servers row -> activePending === null)
+    const directLink = await createOAuthFlowLinkRow(
+      storage.sql,
+      async () => undefined,
+      "alice",
+      "gmail",
+      origin,
+      "oauth_api",
+    );
+    const reauthBCb = await completeConnectorSignIn(directLink, "code-reauth-b");
+    expect(reauthBCb.status).toBe(200);
+    expect(readServerRow(sql, "gmail")?.oauth_app_id).toBe(app2.id);
+
+    // App 2 must still own gmail via matchSource === "explicit", and App 1 must NOT claim it
+    const app2ConnsRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app2.id)}/connections`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const app2Conns = (await app2ConnsRes.json()) as OAuthAppConnectionsResponse;
+    expect(app2Conns.connections.find((c) => c.serverName === "gmail")?.matchSource).toBe("explicit");
+
+    const app1ConnsRes = await handleWorkerRequest(
+      new Request(`${origin}/api/oauth-apps/${encodeURIComponent(app1.id)}/connections`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      { MCPFS_MASTER_KEY: MASTER_KEY },
+      () => stub,
+    );
+    const app1Conns = (await app1ConnsRes.json()) as OAuthAppConnectionsResponse;
+    expect(app1Conns.connections.find((c) => c.serverName === "gmail")).toBeUndefined();
+
+    // Switching to a manual client via setServerOAuthClient STILL clears oauth_app_id immediately and after callback
+    const manualPrep = await stub.setServerOAuthClient(
+      "alice",
+      "gmail",
+      { clientId: "manual-gmail-cid", clientSecret: "manual-gmail-secret" },
+      origin,
+    );
+    expect(manualPrep.ok).toBe(true);
+    if (!manualPrep.ok) throw new Error("Expected manual setServerOAuthClient ok");
+    expect(readServerRow(sql, "gmail")?.oauth_app_id).toBeNull();
+
+    const manualCb = await completeConnectorSignIn(manualPrep.value.signInUrl, "code-manual");
+    expect(manualCb.status).toBe(200);
+    expect(readServerRow(sql, "gmail")?.oauth_app_id).toBeNull();
   });
 });

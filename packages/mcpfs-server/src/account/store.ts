@@ -65,6 +65,7 @@ export interface ServerRow {
   oauth_grant_enc: string | null;
   oauth_generation: number;
   oauth_expires_at_ms: number | null;
+  oauth_app_id: string | null;
 }
 
 export interface SessionLookupRow {
@@ -542,14 +543,28 @@ export function allocateNextOAuthGeneration(sql: SqlStorage): number {
 }
 
 export function readServerRows(sql: SqlExecLike): ServerRow[] {
-  return sql
-    .exec<ServerRow>(
-      `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
-              oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-              oauth_generation, oauth_expires_at_ms
-       FROM servers ORDER BY name ASC`,
-    )
-    .toArray();
+  try {
+    return sql
+      .exec<ServerRow>(
+        `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
+                oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+                oauth_generation, oauth_expires_at_ms, oauth_app_id
+         FROM servers ORDER BY name ASC`,
+      )
+      .toArray();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such column.*oauth_app_id/i.test(msg)) throw err;
+    return sql
+      .exec<ServerRow>(
+        `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
+                oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+                oauth_generation, oauth_expires_at_ms
+         FROM servers ORDER BY name ASC`,
+      )
+      .toArray()
+      .map((row) => ({ ...row, oauth_app_id: null }));
+  }
 }
 
 export function upsertServerRowAtomic(
@@ -657,16 +672,32 @@ export function deleteServerRowAtomic(storage: DurableObjectStorage, name: strin
 }
 
 export function readServerRow(sql: SqlExecLike, name: string): ServerRow | null {
-  const rows = sql
-    .exec<ServerRow>(
-      `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
-              oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-              oauth_generation, oauth_expires_at_ms
-       FROM servers WHERE name = ?`,
-      name,
-    )
-    .toArray();
-  return rows[0] ?? null;
+  try {
+    const rows = sql
+      .exec<ServerRow>(
+        `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
+                oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+                oauth_generation, oauth_expires_at_ms, oauth_app_id
+         FROM servers WHERE name = ?`,
+        name,
+      )
+      .toArray();
+    return rows[0] ?? null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such column.*oauth_app_id/i.test(msg)) throw err;
+    const rows = sql
+      .exec<ServerRow>(
+        `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
+                oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
+                oauth_generation, oauth_expires_at_ms
+         FROM servers WHERE name = ?`,
+        name,
+      )
+      .toArray();
+    const row = rows[0];
+    return row ? { ...row, oauth_app_id: null } : null;
+  }
 }
 
 export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRow | null {

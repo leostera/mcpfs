@@ -149,6 +149,7 @@ describe("local MCP replication validation & discovery", () => {
       oauth_grant_enc: null,
       oauth_generation: 0,
       oauth_expires_at_ms: null,
+      oauth_app_id: null,
     };
     const pub = toPublicServerInfo(row, 1);
     expect(pub.kind).toBe("local");

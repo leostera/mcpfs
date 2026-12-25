@@ -584,7 +584,7 @@ export async function prepareOAuthForServerRow(
   }
 
   let clientEnc = row.oauth_client_enc;
-  let resolvedOAuthAppId: string | null = null;
+  let resolvedOAuthAppId: string | null = row.oauth_app_id ?? null;
   if (isConnector && !clientEnc) {
     const connectorCfg = parseConnectorConfigJson(row.connector_config_json);
     const accountAppMatch = connectorCfg
