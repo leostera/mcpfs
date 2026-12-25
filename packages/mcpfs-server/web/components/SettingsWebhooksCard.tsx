@@ -7,17 +7,14 @@ import {
   WebhookIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, apiRequest, formatRelativeTime } from "../api";
-import {
-  buildIncomingSourcePollSnippet,
-  validateIncomingSourceName,
-  type EventSubscriptionView,
-  type IncomingWebhookSourcesResponse,
-  type IncomingWebhookSourceView,
-  type PublicWebhookView,
-  type UpstreamSep3415View,
-} from "../events-setup-model";
+import { buildIncomingSourcePollSnippet } from "../events-setup-model";
+import { useSettingsWebhooks } from "../use-server-events";
+
+function isUnauthorizedApiError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
 
 interface SettingsWebhooksCardProps {
   readonly onSignedOut: () => void;
@@ -63,154 +60,35 @@ function CopyMiniButton({
 }
 
 export function SettingsWebhooksCard({ onSignedOut, onNotify }: SettingsWebhooksCardProps) {
-  const [sources, setSources] = useState<readonly IncomingWebhookSourceView[]>([]);
-  const [serverWebhooks, setServerWebhooks] = useState<readonly PublicWebhookView[]>([]);
-  const [upstreamSubs, setUpstreamSubs] = useState<readonly UpstreamSep3415View[]>([]);
-  const [outboundSubs, setOutboundSubs] = useState<readonly EventSubscriptionView[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [sourceName, setSourceName] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [revealedSource, setRevealedSource] = useState<IncomingWebhookSourceView | null>(null);
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [sourcesRes, webhooksRes, upstreamRes, subsRes] = await Promise.all([
-        apiRequest<IncomingWebhookSourcesResponse>("GET", "/api/events/sources").catch(() => ({
-          sources: [],
-        })),
-        apiRequest<{ readonly webhooks: readonly PublicWebhookView[] }>("GET", "/api/webhooks").catch(
-          () => ({ webhooks: [] }),
-        ),
-        apiRequest<{ readonly subscriptions: readonly UpstreamSep3415View[] }>(
-          "GET",
-          "/api/events/upstream",
-        ).catch(() => ({ subscriptions: [] })),
-        apiRequest<{ readonly subscriptions: readonly EventSubscriptionView[] }>(
-          "GET",
-          "/api/events/subscriptions",
-        ).catch(() => ({ subscriptions: [] })),
-      ]);
-      setSources(sourcesRes.sources);
-      setServerWebhooks(webhooksRes.webhooks);
-      setUpstreamSubs(upstreamRes.subscriptions);
-      setOutboundSubs(subsRes.subscriptions);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [onSignedOut]);
-
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  const {
+    sources,
+    serverWebhooks,
+    upstreamSubs,
+    outboundSubs,
+    loading,
+    sourceName,
+    setSourceName,
+    busy,
+    error,
+    setError,
+    revealedSource,
+    handleCreateSource,
+    handleTestSource,
+    handleRevokeSource,
+    handleDeleteServerWebhook,
+    handleDeleteOutboundSub,
+  } = useSettingsWebhooks({
+    onSignedOut,
+    onNotify,
+    request: apiRequest,
+    isUnauthorizedError: isUnauthorizedApiError,
+  });
 
   const copyError = () => onNotify("Copy failed — select and copy manually");
 
-  async function handleCreateSource(e: FormEvent) {
+  function onCreateFormSubmit(e: FormEvent) {
     e.preventDefault();
-    const validationError = validateIncomingSourceName(sourceName);
-    if (validationError) {
-      setError(validationError);
-      return;
-    }
-    setBusy("create-source");
-    setError(null);
-    try {
-      const created = await apiRequest<IncomingWebhookSourceView>("POST", "/api/events/sources", {
-        name: sourceName.trim(),
-      });
-      setRevealedSource(created);
-      setSourceName("");
-      onNotify(`Created incoming webhook source "${created.name}"`);
-      await loadAll();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to create incoming webhook source");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleTestSource(source: IncomingWebhookSourceView) {
-    setBusy(`test-source:${source.id}`);
-    setError(null);
-    try {
-      await apiRequest("POST", `/api/events/sources/${encodeURIComponent(source.id)}/test`);
-      onNotify(`Sent test event to ${source.server}`);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to send test event");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleRevokeSource(source: IncomingWebhookSourceView) {
-    setBusy(`revoke-source:${source.id}`);
-    setError(null);
-    try {
-      await apiRequest("DELETE", `/api/events/sources/${encodeURIComponent(source.id)}`);
-      if (revealedSource?.id === source.id) {
-        setRevealedSource(null);
-      }
-      onNotify(`Revoked incoming source "${source.name}"`);
-      await loadAll();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to revoke incoming source");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleDeleteServerWebhook(id: string) {
-    setBusy(`del-wh:${id}`);
-    setError(null);
-    try {
-      await apiRequest("DELETE", `/api/webhooks/${encodeURIComponent(id)}`);
-      onNotify("Removed server webhook");
-      await loadAll();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to remove webhook");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleDeleteOutboundSub(id: string) {
-    setBusy(`del-sub:${id}`);
-    setError(null);
-    try {
-      await apiRequest("DELETE", `/api/events/subscriptions/${encodeURIComponent(id)}`);
-      onNotify("Removed outbound subscription");
-      await loadAll();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to remove subscription");
-    } finally {
-      setBusy(null);
-    }
+    void handleCreateSource();
   }
 
   const activeSources = sources.filter((s) => s.active);
@@ -248,7 +126,7 @@ export function SettingsWebhooksCard({ onSignedOut, onNotify }: SettingsWebhooks
             </span>
           </div>
 
-          <form className="events-source-form" onSubmit={(e) => void handleCreateSource(e)}>
+          <form className="events-source-form" onSubmit={onCreateFormSubmit}>
             <input
               className="field-input mono"
               type="text"

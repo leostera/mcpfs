@@ -63,9 +63,19 @@ interface ServerDetailDrawerProps {
   readonly onClose: () => void;
   readonly onRefresh: (toast?: string) => Promise<void>;
   readonly onNavigate?: (path: string) => void;
+  readonly onSignedOut?: () => void;
+  readonly onNotify?: (message: string) => void;
 }
 
-function ProfileEventsCollapsible({ server }: { readonly server: ServerInfo }) {
+function ProfileEventsCollapsible({
+  server,
+  onSignedOut,
+  onNotify,
+}: {
+  readonly server: ServerInfo;
+  readonly onSignedOut?: () => void;
+  readonly onNotify?: (message: string) => void;
+}) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -83,7 +93,13 @@ function ProfileEventsCollapsible({ server }: { readonly server: ServerInfo }) {
       </CollapsibleTrigger>
       <CollapsiblePanel className="tools-panel">
         <div className="tools-panel-inner">
-          {open ? <ServerEventsPanel serverName={server.name} /> : null}
+          {open ? (
+            <ServerEventsPanel
+              serverName={server.name}
+              {...(onSignedOut !== undefined ? { onSignedOut } : {})}
+              {...(onNotify !== undefined ? { onNotify } : {})}
+            />
+          ) : null}
         </div>
       </CollapsiblePanel>
     </Collapsible>
@@ -345,6 +361,8 @@ export function ServerDetailDrawer({
   onClose,
   onRefresh,
   onNavigate,
+  onSignedOut,
+  onNotify,
 }: ServerDetailDrawerProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -768,7 +786,13 @@ export function ServerDetailDrawer({
                           ) : null}
 
                           <ProfileToolsCollapsible server={srv} />
-                          {status === "ready" ? <ProfileEventsCollapsible server={srv} /> : null}
+                          {status === "ready" ? (
+                            <ProfileEventsCollapsible
+                              server={srv}
+                              onSignedOut={onSignedOut}
+                              onNotify={onNotify}
+                            />
+                          ) : null}
                         </div>
                       );
                     })}

@@ -279,7 +279,7 @@ export function AuthenticatedShell({
               syncing={syncing}
               onNavigate={(to) => onNavigate(to)}
               onSyncTools={handleSyncTools}
-              onSignedOut={() => onSignedOut()}
+              onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
             />
           ) : (
@@ -291,6 +291,8 @@ export function AuthenticatedShell({
               onOpenAddCustom={() => setCustomOpen(true)}
               onNavigate={(to) => onNavigate(to)}
               onClearQueryBanner={() => onNavigate("/mcp_servers", { replace: true })}
+              onSignedOut={handleSignedOutCurrentPath}
+              onNotify={showToast}
             />
           )}
         </Suspense>

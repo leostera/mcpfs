@@ -407,6 +407,41 @@ describe("Account DO server events setup orchestration", () => {
     const body2 = (await res2.json()) as ServerEventsSetupResponse;
     expect(body2.created).toBe(false);
     expect(subscribedCalls).toHaveLength(1);
+
+    // Transient probe failure on an already-configured SEP-3415 server must NOT create a spurious webhook
+    for (const reqMode of ["auto", "sep3415"] as const) {
+      const failRes = await handleInternalServerEventsRequest({
+        ctx,
+        sql,
+        env: TEST_ENV,
+        authEnv: TEST_ENV,
+        request: new Request(`${ORIGIN}${INTERNAL_SERVER_EVENTS_PREFIX}/clankmail/setup`, {
+          method: "POST",
+          headers: {
+            [SERVER_EVENTS_USER_ID_HEADER]: "alice",
+            [SERVER_EVENTS_ORIGIN_HEADER]: ORIGIN,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ mode: reqMode }),
+        }),
+        resolveReadyServerConfig: async (name) => ({
+          name,
+          url: "https://clank.im/mcp",
+          kind: "mcp",
+        }),
+        discoverServer: async () => {
+          throw new Error("upstream 503 unavailable");
+        },
+        scheduleEventsAlarm,
+      });
+      expect(failRes.status).toBe(502);
+      const failBody = (await failRes.json()) as { code?: string };
+      expect(failBody.code).toBe("sep3415_probe_failed");
+    }
+    const orphanWebhooks = db
+      .prepare("SELECT COUNT(*) AS c FROM upstream_webhooks WHERE server = 'clankmail'")
+      .get() as { c: number };
+    expect(orphanWebhooks.c).toBe(0);
   });
 
   it("creates signed webhook for REST connector, stays idempotent, supports outbound callback, and delivers signed + test events", async () => {
@@ -550,6 +585,63 @@ describe("Account DO server events setup orchestration", () => {
     expect(repeat.created).toBe(false);
     expect(repeat.webhookSecret).toBeUndefined();
     expect(repeat.webhooks).toHaveLength(1);
+
+    // 3b. Updating outbound callbackUrl preserves secret when URL is unchanged and rotates+returns secret when URL changes
+    const sameUrlRes = await handleInternalServerEventsRequest({
+      ctx,
+      sql,
+      env: TEST_ENV,
+      authEnv: TEST_ENV,
+      request: new Request(`${ORIGIN}${INTERNAL_SERVER_EVENTS_PREFIX}/github/setup`, {
+        method: "POST",
+        headers: {
+          [SERVER_EVENTS_USER_ID_HEADER]: "alice",
+          [SERVER_EVENTS_ORIGIN_HEADER]: ORIGIN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          callbackUrl: "https://hooks.example.com/mcpfs-events",
+        }),
+      }),
+      scheduleEventsAlarm,
+    });
+    expect(sameUrlRes.status).toBe(200);
+    const sameUrlBody = (await sameUrlRes.json()) as ServerEventsSetupResponse;
+    expect(sameUrlBody.eventSubscription?.secret).toBeUndefined();
+    const subRowSame = db
+      .prepare("SELECT secret_enc FROM event_subscriptions WHERE id = ?")
+      .get(setup.eventSubscription!.id) as { secret_enc: string };
+    expect(subRowSame.secret_enc).toBe(subRow.secret_enc);
+
+    const newUrlRes = await handleInternalServerEventsRequest({
+      ctx,
+      sql,
+      env: TEST_ENV,
+      authEnv: TEST_ENV,
+      request: new Request(`${ORIGIN}${INTERNAL_SERVER_EVENTS_PREFIX}/github/setup`, {
+        method: "POST",
+        headers: {
+          [SERVER_EVENTS_USER_ID_HEADER]: "alice",
+          [SERVER_EVENTS_ORIGIN_HEADER]: ORIGIN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          callbackUrl: "https://hooks-v2.example.com/mcpfs-events",
+        }),
+      }),
+      scheduleEventsAlarm,
+    });
+    expect(newUrlRes.status).toBe(200);
+    const newUrlBody = (await newUrlRes.json()) as ServerEventsSetupResponse;
+    expect(newUrlBody.eventSubscription?.id).toBe(setup.eventSubscription!.id);
+    expect(newUrlBody.eventSubscription?.callbackUrl).toBe("https://hooks-v2.example.com/mcpfs-events");
+    expect(newUrlBody.eventSubscription?.secret?.startsWith("whsec_")).toBe(true);
+    expect(newUrlBody.eventSubscription?.secret).not.toBe(setup.eventSubscription!.secret);
+    const subRowRotated = db
+      .prepare("SELECT secret_enc FROM event_subscriptions WHERE id = ?")
+      .get(setup.eventSubscription!.id) as { secret_enc: string };
+    expect(subRowRotated.secret_enc).not.toBe(subRow.secret_enc);
+    expect(subRowRotated.secret_enc).not.toContain(newUrlBody.eventSubscription!.secret!);
 
     // 4. Signed delivery to the generated webhook succeeds with X-Hub-Signature-256
     const rawPayload = JSON.stringify({ type: "push", ref: "refs/heads/main" });

@@ -25,7 +25,7 @@ import {
   WebhookIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, apiRequest, formatRelativeTime } from "../api";
 import { subscribeAccountEvents } from "../events-client";
 import {
@@ -33,14 +33,13 @@ import {
   formatMcpSubscribeSnippet,
   pickInitialEventTarget,
   summarizeServerEventsBadge,
-  validateOptionalCallbackUrl,
-  type EventSubscriptionView,
   type EventTargetOption,
-  type PublicWebhookView,
-  type ServerEventsSetupResponse,
-  type ServerEventsStatus,
-  type ServerEventsTestResponse,
 } from "../events-setup-model";
+import { useServerEventsPanel } from "../use-server-events";
+
+function isUnauthorizedApiError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
 
 function CopyInlineButton({
   value,
@@ -100,194 +99,43 @@ export function ServerEventsPanel({
   onSignedOut,
   onNotify,
 }: ServerEventsPanelProps) {
-  const [status, setStatus] = useState<ServerEventsStatus | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<"setup" | "test" | "forward" | string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [revealedWebhook, setRevealedWebhook] = useState<{
-    readonly webhook: PublicWebhookView;
-    readonly secret: string;
-  } | null>(null);
-  const [revealedSubSecret, setRevealedSubSecret] = useState<{
-    readonly subscription: EventSubscriptionView;
-    readonly secret: string;
-  } | null>(null);
+  const {
+    status,
+    loading,
+    busy,
+    error,
+    setError,
+    revealedWebhook,
+    revealedSubSecret,
+    callbackUrl,
+    setCallbackUrl,
+    callbackLabel,
+    setCallbackLabel,
+    confirmDeleteWebhookId,
+    setConfirmDeleteWebhookId,
+    lastTestBanner,
+    loadStatus,
+    handleSetup,
+    handleForwardSubmit,
+    handleSendTest,
+    handleDeleteWebhook,
+    handleDeleteOutboundSub,
+  } = useServerEventsPanel({
+    serverName,
+    ...(serverLabel !== undefined ? { serverLabel } : {}),
+    ...(onSignedOut !== undefined ? { onSignedOut } : {}),
+    ...(onNotify !== undefined ? { onNotify } : {}),
+    request: apiRequest,
+    isUnauthorizedError: isUnauthorizedApiError,
+    subscribeEvents: subscribeAccountEvents,
+  });
+
   const [forwardOpen, setForwardOpen] = useState(false);
-  const [callbackUrl, setCallbackUrl] = useState("");
-  const [callbackLabel, setCallbackLabel] = useState("");
   const [mcpOpen, setMcpOpen] = useState(false);
-  const [confirmDeleteWebhookId, setConfirmDeleteWebhookId] = useState<string | null>(null);
-  const [lastTestBanner, setLastTestBanner] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiRequest<ServerEventsStatus>(
-        "GET",
-        `/api/servers/${encodeURIComponent(serverName)}/events`,
-      );
-      setStatus(res);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut?.();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to load event status");
-    } finally {
-      setLoading(false);
-    }
-  }, [serverName, onSignedOut]);
-
-  useEffect(() => {
-    setStatus(null);
-    setRevealedWebhook(null);
-    setRevealedSubSecret(null);
-    setConfirmDeleteWebhookId(null);
-    setLastTestBanner(null);
-    setCallbackUrl("");
-    setCallbackLabel("");
-    void loadStatus();
-  }, [loadStatus]);
-
-  useEffect(() => {
-    return subscribeAccountEvents((event) => {
-      if (event.type === "upstream.event" && event.server === serverName) {
-        void loadStatus();
-      }
-    });
-  }, [serverName, loadStatus]);
-
-  async function handleSetup(opts?: {
-    readonly createNewWebhook?: boolean;
-    readonly callbackUrl?: string;
-    readonly callbackLabel?: string;
-  }) {
-    const actionKey = opts?.callbackUrl ? "forward" : "setup";
-    setBusy(actionKey);
-    setError(null);
-    setLastTestBanner(null);
-    try {
-      const payload: Record<string, unknown> = {
-        mode: "auto",
-        ...(opts?.createNewWebhook ? { createNewWebhook: true } : {}),
-        ...(opts?.callbackUrl ? { callbackUrl: opts.callbackUrl } : {}),
-        ...(opts?.callbackLabel ? { callbackLabel: opts.callbackLabel } : {}),
-      };
-      const res = await apiRequest<ServerEventsSetupResponse>(
-        "POST",
-        `/api/servers/${encodeURIComponent(serverName)}/events/setup`,
-        payload,
-      );
-      setStatus(res);
-      if (res.webhook && res.webhookSecret) {
-        setRevealedWebhook({ webhook: res.webhook, secret: res.webhookSecret });
-      }
-      if (res.eventSubscription?.secret) {
-        setRevealedSubSecret({
-          subscription: res.eventSubscription,
-          secret: res.eventSubscription.secret,
-        });
-      }
-      if (opts?.callbackUrl) {
-        setCallbackUrl("");
-        setCallbackLabel("");
-        onNotify?.(`Subscribed ${opts.callbackUrl} to ${serverLabel ?? serverName} events`);
-      } else if (res.mode === "sep3415_upstream") {
-        onNotify?.(`MCP events active for ${serverLabel ?? serverName}`);
-      } else if (res.created) {
-        onNotify?.(`Created signed webhook for ${serverLabel ?? serverName}`);
-      } else {
-        onNotify?.(`Events already configured for ${serverLabel ?? serverName}`);
-      }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut?.();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to set up events");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleSendTest() {
-    setBusy("test");
-    setError(null);
-    setLastTestBanner(null);
-    try {
-      const res = await apiRequest<ServerEventsTestResponse>(
-        "POST",
-        `/api/servers/${encodeURIComponent(serverName)}/events/test`,
-      );
-      setLastTestBanner(`Sent test event #${res.seq} (${res.eventType})`);
-      onNotify?.(`Sent test event for ${serverLabel ?? serverName}`);
-      await loadStatus();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut?.();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to send test event");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleDeleteWebhook(id: string) {
-    setBusy(`del-wh:${id}`);
-    setError(null);
-    try {
-      await apiRequest("DELETE", `/api/webhooks/${encodeURIComponent(id)}`);
-      if (revealedWebhook?.webhook.id === id) {
-        setRevealedWebhook(null);
-      }
-      setConfirmDeleteWebhookId(null);
-      onNotify?.("Removed webhook");
-      await loadStatus();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut?.();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to remove webhook");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleDeleteOutboundSub(id: string) {
-    setBusy(`del-sub:${id}`);
-    setError(null);
-    try {
-      await apiRequest("DELETE", `/api/events/subscriptions/${encodeURIComponent(id)}`);
-      if (revealedSubSecret?.subscription.id === id) {
-        setRevealedSubSecret(null);
-      }
-      onNotify?.("Removed outbound subscription");
-      await loadStatus();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSignedOut?.();
-        return;
-      }
-      setError(err instanceof Error ? err.message : "Failed to remove subscription");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  function handleForwardSubmit(e: FormEvent) {
+  function onForwardFormSubmit(e: FormEvent) {
     e.preventDefault();
-    const validationErr = validateOptionalCallbackUrl(callbackUrl);
-    if (validationErr || !callbackUrl.trim()) {
-      setError(validationErr ?? "Enter an https:// webhook callback URL.");
-      return;
-    }
-    void handleSetup({
-      callbackUrl: callbackUrl.trim(),
-      ...(callbackLabel.trim() ? { callbackLabel: callbackLabel.trim() } : {}),
-    });
+    void handleForwardSubmit();
   }
 
   if (loading && !status) {
@@ -335,7 +183,7 @@ export function ServerEventsPanel({
               type="button"
               className="btn-secondary-sm"
               disabled={busy !== null || !status.ready}
-              onClick={() => void handleSetup()}
+              onClick={() => void handleSetup({ mode: "sep3415" })}
             >
               <RefreshCwIcon
                 size={12}
@@ -596,10 +444,10 @@ export function ServerEventsPanel({
           <ChevronDownIcon size={13} aria-hidden="true" className="tools-chevron" />
         </CollapsibleTrigger>
         <CollapsiblePanel className="tools-panel">
-          <form className="events-forward-form" onSubmit={handleForwardSubmit}>
+          <form className="events-forward-form" onSubmit={onForwardFormSubmit}>
             <p className="muted-sm">
               Deliver signed events for <code className="mono">{status.server}</code> to your own
-              HTTPS receiver with automatic retries.
+              HTTPS receiver with automatic retries. Changing the URL rotates its signing secret.
             </p>
             <input
               className="field-input mono"
@@ -735,11 +583,31 @@ export function ServerEventsDialog({
   const [selectedServer, setSelectedServer] = useState<string | null>(() =>
     pickInitialEventTarget(targets, initialServer),
   );
+  const wasOpenRef = useRef(open);
 
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) return;
-    setSelectedServer(pickInitialEventTarget(targets, initialServer));
+    if (justOpened) {
+      setSelectedServer(pickInitialEventTarget(targets, initialServer));
+      return;
+    }
+    const targetNames = new Set(targets.map((t) => t.serverName));
+    setSelectedServer((prev) =>
+      prev && targetNames.has(prev) ? prev : pickInitialEventTarget(targets, initialServer),
+    );
   }, [open, targets, initialServer]);
+
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const onSignedOutRef = useRef(onSignedOut);
+  onSignedOutRef.current = onSignedOut;
+
+  const handleDialogSignedOut = useCallback(() => {
+    onOpenChangeRef.current(false);
+    onSignedOutRef.current?.();
+  }, []);
 
   const activeTarget = targets.find((t) => t.serverName === selectedServer) ?? targets[0] ?? null;
 
@@ -784,10 +652,7 @@ export function ServerEventsDialog({
             key={activeTarget.serverName}
             serverName={activeTarget.serverName}
             serverLabel={activeTarget.label}
-            onSignedOut={() => {
-              onOpenChange(false);
-              onSignedOut?.();
-            }}
+            onSignedOut={handleDialogSignedOut}
             onNotify={onNotify}
           />
         ) : (

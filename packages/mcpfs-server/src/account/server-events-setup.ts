@@ -463,7 +463,7 @@ export async function handleInternalServerEventsRequest(
           try {
             discovered = await probe(serverConfig, origin, authEnv, sql);
           } catch (err) {
-            if (body.mode === "sep3415") {
+            if (body.mode === "sep3415" || beforeCount > 0) {
               throw new HttpError(
                 502,
                 `Failed to probe MCP events on "${row.name}": ${err instanceof Error ? err.message : String(err)}`,
@@ -495,6 +495,9 @@ export async function handleInternalServerEventsRequest(
               undefined,
               "sep3415_unsupported",
             );
+          } else if (beforeCount > 0) {
+            // Preserve existing SEP-3415 mode instead of silently creating an orphan webhook.
+            usedSep3415 = true;
           }
         } else if (body.mode === "sep3415") {
           throw new HttpError(
@@ -554,6 +557,7 @@ export async function handleInternalServerEventsRequest(
           topics: ["upstream"],
           filters: { servers: [row.name] },
           active: true,
+          rotateSecretOnUrlChange: true,
           allowLoopbackHttp,
         });
         eventSubscription = subRes.subscription;

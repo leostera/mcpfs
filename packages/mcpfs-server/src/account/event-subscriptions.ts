@@ -714,6 +714,7 @@ export async function upsertEventSubscriptionRecord(params: {
   readonly label?: string;
   readonly secret?: string;
   readonly rotateSecret?: boolean;
+  readonly rotateSecretOnUrlChange?: boolean;
   readonly topics?: readonly AccountEventTopic[];
   readonly filters?: EventSubscriptionFilters;
   readonly active?: boolean;
@@ -725,6 +726,7 @@ export async function upsertEventSubscriptionRecord(params: {
   const label = parseOptionalLabelInput(params.label);
   const providedSecret = parseOptionalSecretInput(params.secret);
   const rotateSecret = params.rotateSecret ?? false;
+  const rotateSecretOnUrlChange = params.rotateSecretOnUrlChange ?? false;
   const topics =
     params.topics && params.topics.length > 0
       ? [...params.topics]
@@ -745,10 +747,12 @@ export async function upsertEventSubscriptionRecord(params: {
       if (!canCallerAccessSubscription(callerScopes, existing)) {
         throw new HttpError(403, "This token is not authorized to update this event subscription");
       }
+      const shouldRotate =
+        rotateSecret || (rotateSecretOnUrlChange && existing.callback_url !== callbackUrl);
       const nextSecret =
         providedSecret !== undefined
           ? providedSecret
-          : rotateSecret
+          : shouldRotate
             ? generateEventSubscriptionSecret()
             : undefined;
       const nextSecretEnc =

@@ -33,6 +33,8 @@ interface McpServersPageProps {
   readonly onOpenAddCustom: () => void;
   readonly onNavigate?: (path: string) => void;
   readonly onClearQueryBanner: () => void;
+  readonly onSignedOut?: () => void;
+  readonly onNotify?: (message: string) => void;
 }
 
 const CATALOG_PAGE_SIZE = 24;
@@ -214,6 +216,8 @@ export function McpServersPage({
   onOpenAddCustom,
   onNavigate,
   onClearQueryBanner,
+  onSignedOut,
+  onNotify,
 }: McpServersPageProps) {
   const initialCatalog = catalogPagesSwrCache.get(buildCatalogCacheKey("all", "", 0));
   const initialTemplates = connectorTemplatesSwrCache.get();
@@ -764,6 +768,8 @@ export function McpServersPage({
             onClose={() => setSelectedId(null)}
             onRefresh={onRefresh}
             onNavigate={onNavigate}
+            onSignedOut={onSignedOut}
+            onNotify={onNotify}
           />
         </Suspense>
       ) : null}
