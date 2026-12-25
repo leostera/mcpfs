@@ -31,6 +31,42 @@ pub(crate) enum EventsAction {
         #[arg(long)]
         once: bool,
     },
+    /// One-step event & webhook setup for a connected app/server
+    Setup {
+        /// Connected MCP server or connector name (e.g. github, clankmail)
+        server: String,
+        /// Setup mode: auto (default), sep3415, or webhook
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// Optional resource URI associated with a generated webhook
+        #[arg(long)]
+        uri: Option<String>,
+        /// Optional HTTPS callback URL to also register as an outbound event subscription
+        #[arg(long)]
+        callback_url: Option<String>,
+        /// Always generate a new webhook even if one already exists
+        #[arg(long)]
+        new_webhook: bool,
+        /// Print machine-readable JSON (includes any one-time signing secret)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show event & webhook configuration status for a connected app/server
+    Status {
+        /// Connected MCP server or connector name
+        server: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a test event for a connected app/server through the live MCP event pipeline
+    Test {
+        /// Connected MCP server or connector name
+        server: String,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage signed upstream webhook ingress endpoints
     Webhooks {
         #[command(subcommand)]
@@ -270,6 +306,132 @@ pub(crate) async fn cmd_events(action: EventsAction) -> Result<()> {
                     Ok(!once)
                 })
                 .await
+        }
+        EventsAction::Setup {
+            server,
+            mode,
+            uri,
+            callback_url,
+            new_webhook,
+            json,
+        } => {
+            let cfg = load_config()?;
+            let client = ApiClient::from_config(&cfg, default_token_store())?;
+            let res = client
+                .setup_server_events(
+                    &server,
+                    Some(&mode),
+                    uri.as_deref(),
+                    callback_url.as_deref(),
+                    new_webhook,
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            println!(
+                "{} Configured events for {} ({})",
+                style("✓").green().bold(),
+                style(&res.server).bold(),
+                style(&res.mode).cyan()
+            );
+            for sub in &res.upstream_subscriptions {
+                println!(
+                    "  {} {} [{}] {}",
+                    style("mcp:").dim(),
+                    sub.event_name,
+                    sub.status,
+                    style(&sub.callback_url).dim()
+                );
+            }
+            if let Some(wh) = &res.webhook {
+                println!("  {} {}", style("url:").dim(), wh.webhook_url);
+                println!(
+                    "  {} {} ({})",
+                    style("header:").dim(),
+                    res.webhook_hint.signature_header,
+                    res.webhook_hint.signature_format
+                );
+            }
+            if let Some(secret) = &res.webhook_secret {
+                println!(
+                    "  {} {} {}",
+                    style("secret:").dim(),
+                    secret,
+                    style("(shown once)").yellow()
+                );
+            }
+            if let Some(sub) = &res.event_subscription {
+                println!(
+                    "  {} {} -> {}",
+                    style("forward:").dim(),
+                    sub.id,
+                    sub.callback_url
+                );
+                if let Some(secret) = &sub.secret {
+                    println!(
+                        "  {} {} {}",
+                        style("forward secret:").dim(),
+                        secret,
+                        style("(shown once)").yellow()
+                    );
+                }
+            }
+            println!(
+                "  {} {}",
+                style("watch:").dim(),
+                res.mcp_subscribe.cli_watch_command
+            );
+            Ok(())
+        }
+        EventsAction::Status { server, json } => {
+            let cfg = load_config()?;
+            let client = ApiClient::from_config(&cfg, default_token_store())?;
+            let res = client.get_server_events(&server).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            println!(
+                "{} [{}] mode={} upstream={} webhooks={} outbound={} recent={}",
+                style(&res.server).bold(),
+                res.server_status,
+                style(&res.mode).cyan(),
+                res.upstream_subscriptions.len(),
+                res.webhooks.len(),
+                res.event_subscriptions.len(),
+                res.recent_events.len()
+            );
+            for wh in &res.webhooks {
+                println!("  {} {}", style("webhook:").dim(), wh.webhook_url);
+            }
+            for sub in &res.upstream_subscriptions {
+                println!(
+                    "  {} {} [{}]",
+                    style("upstream:").dim(),
+                    sub.event_name,
+                    sub.status
+                );
+            }
+            Ok(())
+        }
+        EventsAction::Test { server, json } => {
+            let cfg = load_config()?;
+            let client = ApiClient::from_config(&cfg, default_token_store())?;
+            let res = client.test_server_events(&server).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            println!(
+                "{} Sent test event #{} ({}) for {}",
+                style("✓").green().bold(),
+                res.seq,
+                style(&res.event_type).cyan(),
+                style(&res.server).bold()
+            );
+            Ok(())
         }
         EventsAction::Webhooks { action } => cmd_webhooks(action).await,
         EventsAction::Elicitations { action } => cmd_elicitations(action).await,

@@ -30,12 +30,23 @@ import {
   SEP3415_UPSTREAM_ORIGIN_HEADER,
   SEP3415_UPSTREAM_USER_ID_HEADER,
 } from "../account/sep3415-upstream.js";
+import {
+  INTERNAL_SERVER_EVENTS_PREFIX,
+  SERVER_EVENTS_ALLOWED_SERVERS_HEADER,
+  SERVER_EVENTS_ORIGIN_HEADER,
+  SERVER_EVENTS_USER_ID_HEADER,
+} from "../account/server-events-setup.js";
+import {
+  MAX_INCOMING_WEBHOOK_SETUP_BYTES,
+  readBoundedIncomingWebhookBody,
+} from "../incoming-webhooks.js";
 import { extractTenantSubdomain, isPublicDomainHost, resolvePublicDomain } from "../email-auth.js";
 import { HttpError, parseValidName } from "../types.js";
 import {
+  assertUnscopedDeviceSession,
   authenticateContextDeviceOrWebCookie,
-  authenticateDeviceToken,
   decodePathParam,
+  parseServerPathParam,
   type McpfsAppEnv,
 } from "./context.js";
 
@@ -105,8 +116,121 @@ function buildEventSubscriptionHeaders(params: {
   return headers;
 }
 
+function clonePrivateResponse(res: Response): Response {
+  const headers = new Headers(res.headers);
+  headers.set("Cache-Control", "private, no-store");
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+function buildServerEventsHeaders(params: {
+  readonly userId: string;
+  readonly origin: string;
+  readonly allowedServers?: readonly string[];
+  readonly contentType?: string;
+}): Headers {
+  const headers = new Headers({
+    [SERVER_EVENTS_USER_ID_HEADER]: params.userId,
+    [SERVER_EVENTS_ORIGIN_HEADER]: params.origin,
+  });
+  if (params.allowedServers !== undefined) {
+    headers.set(SERVER_EVENTS_ALLOWED_SERVERS_HEADER, JSON.stringify(params.allowedServers));
+  }
+  if (params.contentType) {
+    headers.set("Content-Type", params.contentType);
+  }
+  return headers;
+}
+
 export function createEventsRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
+
+  app.get("/api/servers/:name/events", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Server events are not available on this AccountStub");
+    }
+    const serverName = parseServerPathParam(c.req.param("name"));
+    if (auth.allowedServers !== undefined && !auth.allowedServers.includes(serverName)) {
+      throw new HttpError(403, `This device is not authorized to access server "${serverName}"`);
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    return clonePrivateResponse(
+      await auth.stub.fetch(
+        new Request(
+          `${url.origin}${INTERNAL_SERVER_EVENTS_PREFIX}/${encodeURIComponent(serverName)}`,
+          {
+            method: "GET",
+            headers: buildServerEventsHeaders({
+              userId: auth.userId,
+              origin: webhookOrigin,
+              allowedServers: auth.allowedServers,
+            }),
+          },
+        ),
+      ),
+    );
+  });
+
+  app.post("/api/servers/:name/events/setup", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Server events are not available on this AccountStub");
+    }
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const body = await readBoundedIncomingWebhookBody(c.req.raw, MAX_INCOMING_WEBHOOK_SETUP_BYTES);
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    return clonePrivateResponse(
+      await auth.stub.fetch(
+        new Request(
+          `${url.origin}${INTERNAL_SERVER_EVENTS_PREFIX}/${encodeURIComponent(serverName)}/setup`,
+          {
+            method: "POST",
+            headers: buildServerEventsHeaders({
+              userId: auth.userId,
+              origin: webhookOrigin,
+              contentType: "application/json",
+            }),
+            body,
+          },
+        ),
+      ),
+    );
+  });
+
+  app.post("/api/servers/:name/events/test", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    assertUnscopedDeviceSession(auth);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Server events are not available on this AccountStub");
+    }
+    const serverName = parseServerPathParam(c.req.param("name"));
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    return clonePrivateResponse(
+      await auth.stub.fetch(
+        new Request(
+          `${url.origin}${INTERNAL_SERVER_EVENTS_PREFIX}/${encodeURIComponent(serverName)}/test`,
+          {
+            method: "POST",
+            headers: buildServerEventsHeaders({
+              userId: auth.userId,
+              origin: webhookOrigin,
+            }),
+          },
+        ),
+      ),
+    );
+  });
 
   app.get("/.well-known/mcp-webhook-receiver.json", (c) => {
     const url = c.get("reqUrl");
@@ -383,13 +507,12 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
   app.get("/api/webhooks", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
     const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
-    return cloneMutableResponse(
+    return clonePrivateResponse(
       await auth.stub.fetch(
         new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
           method: "GET",
@@ -406,14 +529,13 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
   app.post("/api/webhooks", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
     const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
     const bodyText = await c.req.raw.text();
-    return cloneMutableResponse(
+    return clonePrivateResponse(
       await auth.stub.fetch(
         new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}`, {
           method: "POST",
@@ -432,14 +554,13 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
   app.delete("/api/webhooks/:id", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
-    const resolveAccountStub = c.get("resolveAccountStub");
-    const auth = await authenticateDeviceToken(c.req.raw, url, resolveAccountStub);
+    const auth = await authenticateContextDeviceOrWebCookie(c);
     if (typeof auth.stub.fetch !== "function") {
       throw new HttpError(501, "Webhooks are not available on this AccountStub");
     }
     const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
     const id = decodePathParam(c.req.param("id"), "webhook id");
-    return cloneMutableResponse(
+    return clonePrivateResponse(
       await auth.stub.fetch(
         new Request(`${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/${encodeURIComponent(id)}`, {
           method: "DELETE",

@@ -123,3 +123,7 @@ Token exchange and refresh use the resolved client credentials while preserving 
    - Auto-match applies **only when exactly one** account app matches; multiple matches skip auto-match to avoid ambiguity.
    - When an account app supplies the client, Client ID Metadata Document and Dynamic Client Registration are skipped.
 4. Existing CIMD / Dynamic Client Registration / `needs_client` fallback
+
+## Post-connect webhook & MCP event setup
+
+After connecting services via an OAuth app (including the Connect All flow), click **Set up events** on the completion banner or **Events** on the app card (or call `POST /api/servers/:name/events/setup` / `mcpfs events setup <server>`). Connected MCP servers advertising SEP-3415 events subscribe automatically; REST connectors and non-SEP-3415 servers receive a signed webhook URL, one-time encrypted signing secret, optional outbound callback forwarding, test event trigger, and ready-to-use MCP `events/poll` / `events/subscribe` snippets. See `docs/api/incoming-webhooks.md` for endpoint details.

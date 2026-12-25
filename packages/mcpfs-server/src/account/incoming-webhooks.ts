@@ -60,6 +60,26 @@ export async function handleInternalIncomingWebhookRequest(params: {
       return privateJson({ ok: true, duplicate: published.duplicate, eventId: published.eventId });
     }
     const itemPrefix = `${INTERNAL_INCOMING_WEBHOOKS_PREFIX}/`;
+    if (path.startsWith(itemPrefix) && path.endsWith("/test") && request.method === "POST") {
+      const id = path.slice(itemPrefix.length, -"/test".length);
+      if (!/^iwh_[0-9a-f]{32}$/.test(id)) return privateJson({ error: "Not Found" }, 404);
+      const deliveryId = `test_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
+      const published = publishIncomingWebhook({
+        ...account,
+        storage,
+        id,
+        delivery: { deliveryId, eventType: "test", bodyBytes: 0 },
+      });
+      if (published.event) broadcastRecordedAccountEvent(params.ctx, published.event);
+      await params.scheduleNextAlarm();
+      return privateJson({
+        ok: true,
+        eventId: published.eventId,
+        deliveryId,
+        eventType: "incoming.test",
+        at: published.event?.at ?? new Date().toISOString(),
+      });
+    }
     if (path.startsWith(itemPrefix) && request.method === "DELETE") {
       const id = path.slice(itemPrefix.length);
       if (!/^iwh_[0-9a-f]{32}$/.test(id)) return privateJson({ error: "Not Found" }, 404);

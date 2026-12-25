@@ -11,6 +11,7 @@ import {
   DrawerTitle,
 } from "@ui-sdk/react/drawer";
 import {
+  BellIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
@@ -39,6 +40,7 @@ import { createOAuthNavigationGuard } from "../oauth-navigation";
 import { effectiveServerStatus, formatServerStatusBadge } from "../server-status";
 import { AppLogo } from "./AppLogo";
 import { OAuthAppsHint } from "./OAuthAppsHint";
+import { ServerEventsPanel } from "./ServerEventsSection";
 
 export interface AppCardModel {
   readonly id: string;
@@ -61,6 +63,31 @@ interface ServerDetailDrawerProps {
   readonly onClose: () => void;
   readonly onRefresh: (toast?: string) => Promise<void>;
   readonly onNavigate?: (path: string) => void;
+}
+
+function ProfileEventsCollapsible({ server }: { readonly server: ServerInfo }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={(next) => setOpen(next)}
+      className="tools-collapsible"
+    >
+      <CollapsibleTrigger className="tools-trigger">
+        <span className="tools-trigger-label">
+          <BellIcon size={13} aria-hidden="true" />
+          <span>Events &amp; webhooks</span>
+        </span>
+        <ChevronDownIcon size={14} aria-hidden="true" className="tools-chevron" />
+      </CollapsibleTrigger>
+      <CollapsiblePanel className="tools-panel">
+        <div className="tools-panel-inner">
+          {open ? <ServerEventsPanel serverName={server.name} /> : null}
+        </div>
+      </CollapsiblePanel>
+    </Collapsible>
+  );
 }
 
 function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
@@ -741,6 +768,7 @@ export function ServerDetailDrawer({
                           ) : null}
 
                           <ProfileToolsCollapsible server={srv} />
+                          {status === "ready" ? <ProfileEventsCollapsible server={srv} /> : null}
                         </div>
                       );
                     })}

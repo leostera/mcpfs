@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import {
+  BellIcon,
   CheckCircle2Icon,
   CheckIcon,
   ChevronDownIcon,
@@ -55,6 +56,8 @@ import {
   oauthAppsSwrCache,
 } from "../cache-slots";
 import { AppLogo } from "../components/AppLogo";
+import { ServerEventsDialog } from "../components/ServerEventsSection";
+import type { EventTargetOption } from "../events-setup-model";
 import { createOAuthNavigationGuard } from "../oauth-navigation";
 import {
   applyProviderPresetSelection,
@@ -724,6 +727,11 @@ export function OAuthAppsPage({
   const [copiedClientId, setCopiedClientId] = useState<string | null>(null);
   const [recentlyAddedAppId, setRecentlyAddedAppId] = useState<string | null>(null);
   const [connectingKey, setConnectingKey] = useState<string | null>(null);
+  const [eventsDialog, setEventsDialog] = useState<{
+    readonly title: string;
+    readonly targets: readonly EventTargetOption[];
+    readonly initialServer?: string | null;
+  } | null>(null);
   const navGuardRef = useRef(createOAuthNavigationGuard());
 
   const connectBanner = useMemo(
@@ -868,6 +876,37 @@ export function OAuthAppsPage({
     }
   }
 
+  function openEventsForApp(app: OAuthAppView, initialServer?: string) {
+    const conn = summarizeOAuthAppConnections(app);
+    const connectedTargets: EventTargetOption[] = conn.connected.map((t) => ({
+      serverName: t.serverName,
+      label: t.label,
+    }));
+    if (connectedTargets.length === 0) return;
+    setEventsDialog({
+      title: `Events · ${app.name}`,
+      targets: connectedTargets,
+      initialServer: initialServer ?? connectedTargets[0]?.serverName ?? null,
+    });
+  }
+
+  function openEventsForConnectSummary() {
+    if (!connectSummary || connectSummary.done.length === 0) return;
+    const matchedApp = apps.find((item) => item.id === connectSummary.appId);
+    const labelByServer = new Map(
+      (matchedApp?.connections ?? []).map((c) => [c.serverName, c.label]),
+    );
+    const targets: EventTargetOption[] = connectSummary.done.map((serverName) => ({
+      serverName,
+      label: labelByServer.get(serverName) ?? serverName,
+    }));
+    setEventsDialog({
+      title: matchedApp ? `Set up events · ${matchedApp.name}` : "Set up events",
+      targets,
+      initialServer: targets[0]?.serverName ?? null,
+    });
+  }
+
   async function handleCopyClientId(app: OAuthAppView) {
     try {
       await navigator.clipboard.writeText(app.clientId);
@@ -933,6 +972,17 @@ export function OAuthAppsPage({
             ) : null}
           </div>
           <div className="oauth-alert-actions">
+            {connectSummary.done.length > 0 ? (
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                disabled={isAnyConnecting}
+                onClick={openEventsForConnectSummary}
+              >
+                <BellIcon size={12} aria-hidden="true" />
+                <span>Set up events</span>
+              </button>
+            ) : null}
             {connectBanner.retryLabel && connectSummary.retryTargets.length > 0 ? (
               <button
                 type="button"
@@ -1202,6 +1252,17 @@ export function OAuthAppsPage({
                             <span>All connected</span>
                           </span>
                         ) : null}
+                        {connSummary.connected.length > 0 ? (
+                          <button
+                            type="button"
+                            className="btn-secondary-sm"
+                            disabled={deletingId !== null || isAnyConnecting}
+                            onClick={() => openEventsForApp(app)}
+                          >
+                            <BellIcon size={12} aria-hidden="true" />
+                            <span>Events</span>
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="btn-secondary-sm"
@@ -1245,6 +1306,18 @@ export function OAuthAppsPage({
         redirectUris={redirectUris}
         onOpenChange={setDialogOpen}
         onSaved={handleSaved}
+        onSignedOut={onSignedOut}
+        onNotify={onNotify}
+      />
+
+      <ServerEventsDialog
+        open={eventsDialog !== null}
+        title={eventsDialog?.title ?? "Set up events"}
+        targets={eventsDialog?.targets ?? []}
+        initialServer={eventsDialog?.initialServer ?? null}
+        onOpenChange={(next) => {
+          if (!next) setEventsDialog(null);
+        }}
         onSignedOut={onSignedOut}
         onNotify={onNotify}
       />

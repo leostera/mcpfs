@@ -38,7 +38,8 @@ function isAccountEvent(raw: unknown): raw is AccountEvent {
     eventType === "server.changed" ||
     eventType === "agent.changed" ||
     eventType === "session.changed" ||
-    eventType === "activity.recorded"
+    eventType === "activity.recorded" ||
+    eventType === "upstream.event"
   );
 }
 

@@ -6679,6 +6679,155 @@ button:disabled {
   text-decoration: underline;
 }
 
+/* Server events & webhook setup */
+.events-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.events-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.events-panel-status-row,
+.events-panel-actions,
+.events-target-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.events-panel-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.events-secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--warn);
+  background: var(--warn-bg);
+}
+
+.events-secret-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.events-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.events-subsection-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.events-list,
+.events-recent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.events-item {
+  padding: 8px 10px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.events-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.events-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.events-recent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  font-size: 12px;
+}
+
+.events-sub-collapsible {
+  border-top: 1px solid var(--hair);
+  padding-top: 8px;
+}
+
+.events-forward-form,
+.events-mcp-snippets,
+.events-snippet-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.events-forward-row,
+.events-source-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.events-forward-row .field-input,
+.events-source-form .field-input {
+  flex: 1 1 200px;
+}
+
+.events-code-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--surface-subtle);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  color: var(--ink);
+}
+
+.settings-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
 @media (max-width: 640px) {
   .oauth-provider-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

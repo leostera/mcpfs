@@ -972,6 +972,26 @@ async function handleDeliverSep3415Webhook(params: {
   });
 }
 
+export function listUpstreamSep3415SubscriptionsForServer(
+  sql: SqlExecLike,
+  origin: string,
+  server: string,
+): PublicUpstreamSep3415Subscription[] {
+  ensureUpstreamSep3415Tables(sql);
+  const rows = sql
+    .exec<UpstreamSep3415Row>(
+      `SELECT local_id, server, event_name, arguments_json, remote_subscription_id,
+              secret_enc, prev_secret_enc, prev_secret_expires_at_ms, cursor,
+              expires_at_ms, refresh_before_ms, status, last_error, created_at, updated_at
+       FROM upstream_sep3415_subscriptions
+       WHERE server = ?
+       ORDER BY event_name ASC, local_id ASC`,
+      server,
+    )
+    .toArray();
+  return rows.map((row) => rowToPublicSubscription(row, origin));
+}
+
 function handleListUpstreamSubscriptions(params: {
   readonly sql: SqlExecLike;
   readonly origin: string;

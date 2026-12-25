@@ -24,6 +24,7 @@ import {
   type GitHubConnectionStatusResponse,
   type GitLabConnectionStatusResponse,
 } from "../api";
+import { SettingsWebhooksCard } from "../components/SettingsWebhooksCard";
 import { ThemeSegmentedControl } from "../components/ThemeToggle";
 
 interface SettingsPageProps {
@@ -372,6 +373,8 @@ export function SettingsPage({
           </div>
         </div>
       </section>
+
+      <SettingsWebhooksCard onSignedOut={onSignedOut} onNotify={onNotify} />
 
       <section className="settings-card" aria-labelledby="settings-git-heading">
         <div className="settings-card-head">

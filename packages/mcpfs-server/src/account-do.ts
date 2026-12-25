@@ -79,6 +79,12 @@ import {
   resolveSep3415ReceiverOrigin,
 } from "./account/sep3415-upstream.js";
 import {
+  INTERNAL_SERVER_EVENTS_PREFIX,
+  SERVER_EVENTS_ORIGIN_HEADER,
+  SERVER_EVENTS_USER_ID_HEADER,
+  handleInternalServerEventsRequest,
+} from "./account/server-events-setup.js";
+import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
   buildConnectorOAuthStartUrl,
@@ -969,6 +975,45 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         sql: this.ctx.storage.sql,
         env: this.env,
         request,
+      });
+    }
+    if (
+      reqPathname === INTERNAL_SERVER_EVENTS_PREFIX ||
+      reqPathname.startsWith(`${INTERNAL_SERVER_EVENTS_PREFIX}/`)
+    ) {
+      const hdrUser = request.headers.get(SERVER_EVENTS_USER_ID_HEADER)?.trim();
+      const hdrOrigin = request.headers.get(SERVER_EVENTS_ORIGIN_HEADER)?.trim();
+      if (hdrUser) this.lastKnownAccountId = hdrUser;
+      if (hdrOrigin) this.lastKnownOrigin = hdrOrigin;
+      const effectiveUserId = hdrUser || this.lastKnownAccountId || "account";
+      const effectiveOrigin = hdrOrigin || this.lastKnownOrigin || new URL(request.url).origin;
+      return handleInternalServerEventsRequest({
+        ctx: this.ctx,
+        sql: this.ctx.storage.sql,
+        env: this.env,
+        authEnv: extractAuthEnv(this.env),
+        request,
+        allowLoopbackHttp: allowsLoopbackEventCallbackHttp(effectiveOrigin),
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+        scheduleEventsAlarm: async () => {
+          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "events");
+        },
+        resolveReadyServerConfig: async (serverName) => {
+          const row = readServerRow(this.ctx.storage.sql, serverName);
+          if (!row || resolveEffectiveServerStatus(row) !== "ready") return null;
+          const decrypted = await decryptServerRowsWithOAuth({
+            sql: this.ctx.storage.sql,
+            env: this.env,
+            userId: effectiveUserId,
+            rows: [row],
+            selfOrigin: effectiveOrigin,
+            renewGrant: (r, force) => this.renewOAuthGrant(effectiveUserId, r, effectiveOrigin, force),
+          });
+          if (decrypted.missingOAuthServers.has(serverName)) return null;
+          const liveRow = readServerRow(this.ctx.storage.sql, serverName);
+          if (!liveRow || resolveEffectiveServerStatus(liveRow) !== "ready") return null;
+          return decrypted.servers[0] ?? null;
+        },
       });
     }
     if (

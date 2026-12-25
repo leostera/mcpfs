@@ -606,6 +606,111 @@ pub struct WebhooksResponse {
     pub webhooks: Vec<WebhookRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamEventSubscriptionRecord {
+    pub id: String,
+    pub server: String,
+    pub event_name: String,
+    #[serde(default)]
+    pub remote_subscription_id: String,
+    pub callback_url: String,
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundEventSubscriptionRecord {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub callback_url: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerWebhookHint {
+    pub signature_header: String,
+    pub signature_format: String,
+    #[serde(default)]
+    pub console_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMcpSubscribeInfo {
+    pub mcp_url: String,
+    pub event_name: String,
+    pub cli_watch_command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentServerEventRecord {
+    pub id: String,
+    pub seq: u64,
+    pub event_type: String,
+    pub occurred_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEventsStatusResponse {
+    pub server: String,
+    pub server_status: String,
+    pub ready: bool,
+    pub kind: String,
+    pub mode: String,
+    #[serde(default)]
+    pub upstream_subscriptions: Vec<UpstreamEventSubscriptionRecord>,
+    #[serde(default)]
+    pub webhooks: Vec<WebhookRecord>,
+    #[serde(default)]
+    pub event_subscriptions: Vec<OutboundEventSubscriptionRecord>,
+    #[serde(default)]
+    pub recent_events: Vec<RecentServerEventRecord>,
+    pub webhook_hint: ServerWebhookHint,
+    pub mcp_subscribe: ServerMcpSubscribeInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEventsSetupResponse {
+    pub server: String,
+    pub mode: String,
+    pub created: bool,
+    #[serde(default)]
+    pub upstream_subscriptions: Vec<UpstreamEventSubscriptionRecord>,
+    #[serde(default)]
+    pub webhooks: Vec<WebhookRecord>,
+    #[serde(default)]
+    pub webhook: Option<WebhookRecord>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub event_subscription: Option<OutboundEventSubscriptionRecord>,
+    pub webhook_hint: ServerWebhookHint,
+    pub mcp_subscribe: ServerMcpSubscribeInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEventsTestResponse {
+    pub ok: bool,
+    pub server: String,
+    pub event_type: String,
+    pub event_id: String,
+    pub seq: u64,
+    pub delivery_id: String,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ElicitationAction {

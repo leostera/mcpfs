@@ -24,7 +24,21 @@ Use an **unscoped authenticated account session** for management:
 
 - `POST /api/events/sources` with `{"name":"orders"}` creates a source and returns its ID, `webhookUrl`, and a **one-time `webhookSecret`**. Keep that secret in your sender's secret store.
 - `GET /api/events/sources` lists safe source metadata, never secrets.
+- `POST /api/events/sources/:id/test` emits a synthetic `incoming.test` event through the live MCP event pipeline for an active source.
 - `DELETE /api/events/sources/:id` revokes the source; future deliveries fail. Existing replay history is not deleted.
+
+## One-step setup for connected apps & servers
+
+For already-connected MCP servers and REST connectors, an unscoped authenticated session can configure event ingestion and optional outbound forwarding in a single step:
+
+- `GET /api/servers/:name/events` returns current event/webhook mode (`sep3415_upstream`, `webhook`, or `unconfigured`), active upstream MCP subscriptions, server webhook URLs (never secrets), matching outbound subscriptions, recent `upstream.event` entries, provider signature hints, and copyable MCP `events/poll` / `mcpfs events watch` snippets.
+- `POST /api/servers/:name/events/setup` (optional body `{ mode?: "auto" | "sep3415" | "webhook", uri?, createNewWebhook?, callbackUrl?, callbackLabel? }`) requires the server to be `ready` with a valid grant:
+  - For remote MCP servers advertising `io.modelcontextprotocol/events` (SEP-3415), it discovers and subscribes automatically with an encrypted `whsec_` signing secret and renewal alarm.
+  - Otherwise (REST connectors and non-SEP-3415 MCP servers), it idempotently reuses an existing server webhook or creates a new signed webhook (`/api/webhooks/upstream/:server/:id`) returning its **one-time `webhookSecret`** (stored encrypted at rest).
+  - When `callbackUrl` is provided, it also upserts a durable outbound subscription in `event_subscriptions` (`topics: ["upstream"]`, `filters: { servers: [name] }`) with automatic retries.
+- `POST /api/servers/:name/events/test` emits a live `webhook.test` event (`upstream.event`) through `account_events`, WebSocket `/api/events`, outbound subscriptions, and MCP `events/poll` / `events/subscribe`.
+
+The Web UI exposes this directly from **OAuth Apps** (after Connect All and on connected app cards), **MCP Servers** (server detail drawer), and **Settings → Webhooks & MCP events**. CLI parity is available via `mcpfs events setup <server>`, `mcpfs events status <server>`, and `mcpfs events test <server>`.
 
 Deliver `POST` JSON objects to the returned URL with Standard Webhooks v1 headers:
 

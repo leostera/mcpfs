@@ -695,29 +695,43 @@ function readSubscriptionByExternalId(
   return rows[0] ?? null;
 }
 
-async function handleCreateOrUpsertSubscription(params: {
+export interface RecentServerEventEntry {
+  readonly id: string;
+  readonly seq: number;
+  readonly eventType: string;
+  readonly occurredAt: string;
+  readonly uri?: string;
+}
+
+export async function upsertEventSubscriptionRecord(params: {
   readonly sql: SqlExecLike;
   readonly env: unknown;
   readonly userId: string;
   readonly origin: string;
   readonly callerScopes: EventTokenScopes;
-  readonly request: Request;
+  readonly callbackUrl: string;
+  readonly externalId?: string;
+  readonly label?: string;
+  readonly secret?: string;
+  readonly rotateSecret?: boolean;
+  readonly topics?: readonly AccountEventTopic[];
+  readonly filters?: EventSubscriptionFilters;
+  readonly active?: boolean;
   readonly allowLoopbackHttp?: boolean;
-}): Promise<Response> {
-  const { sql, env, userId, origin, callerScopes, request, allowLoopbackHttp } = params;
-  const body = await readJsonObjectBody(request);
-  if (typeof body.callbackUrl !== "string") {
-    throw new HttpError(400, "Missing required 'callbackUrl' field");
-  }
-  const callbackUrl = validateEventCallbackUrl(body.callbackUrl, { allowLoopbackHttp }).toString();
-  const externalId = parseOptionalExternalIdInput(body.externalId);
-  const label = parseOptionalLabelInput(body.label);
-  const providedSecret = parseOptionalSecretInput(body.secret);
-  const rotateSecret = parseOptionalBooleanInput(body.rotateSecret, "rotateSecret") ?? false;
-  const topics = parseTopicsInputOrDefault(body.topics, DEFAULT_EVENT_SUBSCRIPTION_TOPICS);
-  const filters = parseFiltersInput(body.filters);
+}): Promise<{ readonly subscription: CreatedEventSubscription; readonly created: boolean }> {
+  const { sql, env, userId, origin, callerScopes, allowLoopbackHttp } = params;
+  const callbackUrl = validateEventCallbackUrl(params.callbackUrl, { allowLoopbackHttp }).toString();
+  const externalId = parseOptionalExternalIdInput(params.externalId);
+  const label = parseOptionalLabelInput(params.label);
+  const providedSecret = parseOptionalSecretInput(params.secret);
+  const rotateSecret = params.rotateSecret ?? false;
+  const topics =
+    params.topics && params.topics.length > 0
+      ? [...params.topics]
+      : [...DEFAULT_EVENT_SUBSCRIPTION_TOPICS];
+  const filters = params.filters ?? {};
   assertFilterServersAuthorized(filters, callerScopes.allowedServers);
-  const active = parseOptionalBooleanInput(body.active, "active") ?? true;
+  const active = params.active ?? true;
 
   ensureEventSubscriptionsSchema(sql);
   const nowIso = new Date().toISOString();
@@ -770,11 +784,13 @@ async function handleCreateOrUpsertSubscription(params: {
       if (!updated) {
         throw new HttpError(500, "Failed to read updated event subscription");
       }
-      const responseBody: CreatedEventSubscription = {
-        ...formatPublicSubscription(updated),
-        ...(nextSecret !== undefined ? { secret: nextSecret } : {}),
+      return {
+        subscription: {
+          ...formatPublicSubscription(updated),
+          ...(nextSecret !== undefined ? { secret: nextSecret } : {}),
+        },
+        created: false,
       };
-      return Response.json(responseBody, { status: 200 });
     }
   }
 
@@ -823,11 +839,104 @@ async function handleCreateOrUpsertSubscription(params: {
   if (!created) {
     throw new HttpError(500, "Failed to read created event subscription");
   }
-  const responseBody: CreatedEventSubscription = {
-    ...formatPublicSubscription(created),
-    secret,
+  return {
+    subscription: {
+      ...formatPublicSubscription(created),
+      secret,
+    },
+    created: true,
   };
-  return Response.json(responseBody, { status: 201 });
+}
+
+export function listEventSubscriptionsForServer(
+  sql: SqlExecLike,
+  server: string,
+  callerScopes: EventTokenScopes = {},
+): PublicEventSubscription[] {
+  ensureEventSubscriptionsSchema(sql);
+  const rows = sql
+    .exec<EventSubscriptionRow>(
+      `SELECT ${SUBSCRIPTION_COLUMNS} FROM event_subscriptions ORDER BY created_at DESC, id ASC`,
+    )
+    .toArray();
+  const expectedExternalId = `server-events:${server}`;
+  return rows
+    .filter((row) => {
+      if (!canCallerAccessSubscription(callerScopes, row)) return false;
+      if (row.external_id === expectedExternalId) return true;
+      const filters = parseStoredFilters(row.filters_json);
+      return Boolean(filters.servers?.includes(server));
+    })
+    .map(formatPublicSubscription);
+}
+
+export function listRecentAccountEventsForServer(
+  sql: SqlExecLike,
+  server: string,
+  limit = 10,
+): RecentServerEventEntry[] {
+  ensureEventSubscriptionsSchema(sql);
+  const boundedLimit = Math.max(1, Math.min(limit, 50));
+  const rows = sql
+    .exec<AccountEventRow>(
+      `SELECT seq, id, topic, event_type, server_name, resource_uri,
+              occurred_at, occurred_at_ms, event_json
+       FROM account_events
+       WHERE server_name = ? AND topic = 'upstream'
+       ORDER BY seq DESC
+       LIMIT ?`,
+      server,
+      boundedLimit,
+    )
+    .toArray();
+  return rows.map((row) => ({
+    id: row.id,
+    seq: row.seq,
+    eventType: row.event_type,
+    occurredAt: row.occurred_at,
+    ...(row.resource_uri ? { uri: row.resource_uri } : {}),
+  }));
+}
+
+async function handleCreateOrUpsertSubscription(params: {
+  readonly sql: SqlExecLike;
+  readonly env: unknown;
+  readonly userId: string;
+  readonly origin: string;
+  readonly callerScopes: EventTokenScopes;
+  readonly request: Request;
+  readonly allowLoopbackHttp?: boolean;
+}): Promise<Response> {
+  const { sql, env, userId, origin, callerScopes, request, allowLoopbackHttp } = params;
+  const body = await readJsonObjectBody(request);
+  if (typeof body.callbackUrl !== "string") {
+    throw new HttpError(400, "Missing required 'callbackUrl' field");
+  }
+  const externalId = parseOptionalExternalIdInput(body.externalId);
+  const label = parseOptionalLabelInput(body.label);
+  const providedSecret = parseOptionalSecretInput(body.secret);
+  const rotateSecret = parseOptionalBooleanInput(body.rotateSecret, "rotateSecret") ?? false;
+  const topics = parseTopicsInputOrDefault(body.topics, DEFAULT_EVENT_SUBSCRIPTION_TOPICS);
+  const filters = parseFiltersInput(body.filters);
+  const active = parseOptionalBooleanInput(body.active, "active") ?? true;
+
+  const { subscription, created } = await upsertEventSubscriptionRecord({
+    sql,
+    env,
+    userId,
+    origin,
+    callerScopes,
+    callbackUrl: body.callbackUrl,
+    ...(externalId !== undefined ? { externalId } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(providedSecret !== undefined ? { secret: providedSecret } : {}),
+    rotateSecret,
+    topics,
+    filters,
+    active,
+    allowLoopbackHttp,
+  });
+  return Response.json(subscription, { status: created ? 201 : 200 });
 }
 
 function handleListSubscriptions(params: {

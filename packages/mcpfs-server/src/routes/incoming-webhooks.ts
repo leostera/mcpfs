@@ -29,7 +29,7 @@ function sourceId(c: McpfsContext): string {
   return parseIncomingWebhookId(decodePathParam(c.req.param("id") ?? "", "source identifier"));
 }
 
-async function manageSources(c: McpfsContext, id?: string): Promise<Response> {
+async function manageSources(c: McpfsContext, id?: string, suffix = ""): Promise<Response> {
   const auth = await authenticateContextDeviceOrWebCookie(c);
   assertUnscopedDeviceSession(auth);
   if (typeof auth.stub.fetch !== "function") {
@@ -44,11 +44,11 @@ async function manageSources(c: McpfsContext, id?: string): Promise<Response> {
     [INCOMING_WEBHOOK_USER_ID_HEADER]: auth.userId,
     [INCOMING_WEBHOOK_ORIGIN_HEADER]: origin,
   });
-  const body = c.req.method === "POST"
+  const body = c.req.method === "POST" && suffix === ""
     ? await readBoundedIncomingWebhookBody(c.req.raw, MAX_INCOMING_WEBHOOK_SETUP_BYTES)
     : undefined;
   if (body !== undefined) headers.set("Content-Type", "application/json");
-  const path = `${INTERNAL_INCOMING_WEBHOOKS_PREFIX}${id === undefined ? "" : `/${id}`}`;
+  const path = `${INTERNAL_INCOMING_WEBHOOKS_PREFIX}${id === undefined ? "" : `/${id}${suffix}`}`;
   return privateResponse(await auth.stub.fetch(new Request(`${url.origin}${path}`, {
     method: c.req.method,
     headers,
@@ -60,6 +60,7 @@ export function createIncomingWebhookRoutes(): Hono<McpfsAppEnv> {
   const app = new Hono<McpfsAppEnv>();
   app.get("/api/events/sources", (c) => manageSources(c));
   app.post("/api/events/sources", (c) => manageSources(c));
+  app.post("/api/events/sources/:id/test", (c) => manageSources(c, sourceId(c), "/test"));
   app.delete("/api/events/sources/:id", (c) => manageSources(c, sourceId(c)));
 
   app.post(`${INCOMING_WEBHOOK_CALLBACK_PREFIX}:id`, async (c) => {

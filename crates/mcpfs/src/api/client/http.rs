@@ -15,6 +15,7 @@ use super::types::{
     LoginResponse, McpAuthStatusResponse, RemoveServerResponse, ResourceRequest, RpcForwarder,
     RpcRequest, RpcResponse, ServersResponse, SyncMode, SyncPolicy, SyncRecord, SyncStreamEvent,
     CreatedWebhookRecord, ElicitationAction, ElicitationRespondResponse, ElicitationsResponse,
+    ServerEventsSetupResponse, ServerEventsStatusResponse, ServerEventsTestResponse,
     UploadRequest,
     WebhooksResponse,
     UsernameClaimCompletion, WebHandoffResponse, WhoamiResponse, WorkspaceBootstrap,
@@ -136,6 +137,50 @@ impl ApiClient {
             ));
         }
         Ok(())
+    }
+
+    pub async fn get_server_events(&self, server: &str) -> Result<ServerEventsStatusResponse> {
+        let path = format!("/servers/{}/events", urlencoding::encode(server));
+        self.send_api_json(reqwest::Method::GET, &path, None, &[], true)
+            .await
+    }
+
+    pub async fn setup_server_events(
+        &self,
+        server: &str,
+        mode: Option<&str>,
+        uri: Option<&str>,
+        callback_url: Option<&str>,
+        create_new_webhook: bool,
+    ) -> Result<ServerEventsSetupResponse> {
+        let path = format!("/servers/{}/events/setup", urlencoding::encode(server));
+        let mut body = serde_json::Map::new();
+        if let Some(m) = mode.filter(|s| !s.trim().is_empty()) {
+            body.insert("mode".to_string(), serde_json::json!(m.trim()));
+        }
+        if let Some(u) = uri.filter(|s| !s.trim().is_empty()) {
+            body.insert("uri".to_string(), serde_json::json!(u.trim()));
+        }
+        if let Some(cb) = callback_url.filter(|s| !s.trim().is_empty()) {
+            body.insert("callbackUrl".to_string(), serde_json::json!(cb.trim()));
+        }
+        if create_new_webhook {
+            body.insert("createNewWebhook".to_string(), serde_json::json!(true));
+        }
+        self.send_api_json(
+            reqwest::Method::POST,
+            &path,
+            Some(Value::Object(body)),
+            &[],
+            true,
+        )
+        .await
+    }
+
+    pub async fn test_server_events(&self, server: &str) -> Result<ServerEventsTestResponse> {
+        let path = format!("/servers/{}/events/test", urlencoding::encode(server));
+        self.send_api_json(reqwest::Method::POST, &path, None, &[], true)
+            .await
     }
 
     pub async fn list_elicitations(&self) -> Result<ElicitationsResponse> {

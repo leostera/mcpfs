@@ -125,40 +125,25 @@ function extractSignatureHeader(headers: Headers): string | null {
   );
 }
 
-async function handleCreateWebhook(params: {
+export async function createUpstreamWebhookRecord(params: {
   readonly sql: SqlExecLike;
   readonly env: unknown;
   readonly userId: string;
   readonly origin: string;
-  readonly allowedServers?: readonly string[];
-  readonly request: Request;
-}): Promise<Response> {
-  const { sql, env, userId, origin, allowedServers, request } = params;
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    throw new HttpError(400, "Body must be valid JSON");
-  }
-  if (!isRecord(body)) {
-    throw new HttpError(400, "Body must be a JSON object");
-  }
-  const rawServer = typeof body.server === "string" ? body.server.trim() : "";
-  if (!rawServer) {
-    throw new HttpError(400, "Missing required 'server' field");
-  }
-  const server = parseValidName(rawServer, "server name");
-  if (allowedServers !== undefined && !allowedServers.includes(server)) {
-    throw new HttpError(403, `This device is not authorized to access server "${server}"`);
-  }
+  readonly server: string;
+  readonly uri?: string;
+  readonly secret?: string;
+}): Promise<CreatedWebhookRecord> {
+  const { sql, env, userId, origin } = params;
+  const server = parseValidName(params.server.trim(), "server name");
   const row = readServerRow(sql, server);
   if (!row) {
     throw new HttpError(404, `Unknown MCP server "${server}"`);
   }
-  const uri = typeof body.uri === "string" ? body.uri.trim() : "";
+  const uri = typeof params.uri === "string" ? params.uri.trim() : "";
   let webhookSecret: string;
-  if (typeof body.secret === "string" && body.secret.trim().length > 0) {
-    const candidate = body.secret.trim();
+  if (typeof params.secret === "string" && params.secret.trim().length > 0) {
+    const candidate = params.secret.trim();
     if (candidate.length < MIN_WEBHOOK_SECRET_LEN) {
       throw new HttpError(400, `Webhook secret must be at least ${MIN_WEBHOOK_SECRET_LEN} characters`);
     }
@@ -189,7 +174,7 @@ async function handleCreateWebhook(params: {
     createdAt,
   );
 
-  const created: CreatedWebhookRecord = {
+  return {
     id,
     server,
     uri,
@@ -197,6 +182,64 @@ async function handleCreateWebhook(params: {
     webhookSecret,
     createdAt,
   };
+}
+
+export function listUpstreamWebhooksForServer(
+  sql: SqlExecLike,
+  origin: string,
+  server: string,
+): PublicWebhookRecord[] {
+  ensureUpstreamWebhooksTable(sql);
+  const rows = sql
+    .exec<WebhookRow>(
+      "SELECT id, server, uri, created_at FROM upstream_webhooks WHERE server = ? ORDER BY created_at DESC",
+      server,
+    )
+    .toArray();
+  return rows.map((r) => ({
+    id: r.id,
+    server: r.server,
+    uri: r.uri,
+    webhookUrl: buildPublicWebhookUrl(origin, r.server, r.id),
+    createdAt: r.created_at,
+  }));
+}
+
+async function handleCreateWebhook(params: {
+  readonly sql: SqlExecLike;
+  readonly env: unknown;
+  readonly userId: string;
+  readonly origin: string;
+  readonly allowedServers?: readonly string[];
+  readonly request: Request;
+}): Promise<Response> {
+  const { sql, env, userId, origin, allowedServers, request } = params;
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    throw new HttpError(400, "Body must be valid JSON");
+  }
+  if (!isRecord(body)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+  const rawServer = typeof body.server === "string" ? body.server.trim() : "";
+  if (!rawServer) {
+    throw new HttpError(400, "Missing required 'server' field");
+  }
+  const server = parseValidName(rawServer, "server name");
+  if (allowedServers !== undefined && !allowedServers.includes(server)) {
+    throw new HttpError(403, `This device is not authorized to access server "${server}"`);
+  }
+  const created = await createUpstreamWebhookRecord({
+    sql,
+    env,
+    userId,
+    origin,
+    server,
+    ...(typeof body.uri === "string" ? { uri: body.uri } : {}),
+    ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+  });
   return Response.json(created, { status: 201 });
 }
 
