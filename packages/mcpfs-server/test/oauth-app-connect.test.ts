@@ -730,11 +730,12 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     expect(remainingJson.skipped).toEqual(["gmail"]);
 
     // If another connection takes a queued name, its write scope must not replace the selected read scope.
+    const nextQueuedName = remainingJson.targets[1]!;
     const docsWrite = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "google-docs-write" });
     sql.exec(
       `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_app_id)
-       VALUES ('google-docs', ?, 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'needs_sign_in', ?)`,
-      docsWrite.apiOrigin, JSON.stringify(docsWrite), googleApp.id,
+       VALUES (?, ?, 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'needs_sign_in', ?)`,
+      nextQueuedName, docsWrite.apiOrigin, JSON.stringify(docsWrite), googleApp.id,
     );
     const flow = new URL(remainingJson.signInUrl ?? "").searchParams.get("flow") ?? "";
     const advanced = await advanceOAuthAppConnectBatch({
@@ -744,7 +745,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     });
     const stopped = new URL(advanced.redirectUrl ?? "", origin);
     expect(stopped.pathname).toBe("/oauth_apps");
-    expect(stopped.searchParams.get("connect_failed")).toBe("google-docs");
+    expect(stopped.searchParams.get("connect_failed")).toBe(nextQueuedName);
     expect(stopped.searchParams.get("connect_error")).toContain("changed");
   });
 

@@ -54,6 +54,10 @@ There is **no YouTube write preset**. `drive.file` is per-file authority, not fu
 5. Sign in as the intended user, inspect the actual consent screen, and decline any unexpected service or write scope. Google's [authorization metadata](https://accounts.google.com/.well-known/openid-configuration) identifies `https://accounts.google.com/o/oauth2/v2/auth` and `https://oauth2.googleapis.com/token`. For the [web-server flow](https://developers.google.com/identity/protocols/oauth2/web-server), the connector exchanges the code server-side; offline access requests a refresh token but does not guarantee an indefinite grant. Handle denial, partial consent, revoked access and expiry without silently escalating permissions. External/Testing [authorizations can expire after seven days](https://support.google.com/cloud/answer/15549945).
 6. After a separately approved test connection, inspect its named tools and try **one** authorized read against a disposable fixture. A 403 can mean missing scope, disabled API, resource ACL, admin policy or quota; fix the identified cause rather than retrying with broader permission. Do not sweep an inbox, enumerate a directory or run quota-consuming searches as a default test.
 
+## Google Cloud project administration
+
+[Google Cloud presets](google-cloud.md) are a separate Cloud capability set: read project metadata/direct IAM policy and API status with `cloud-platform.read-only`, plus an explicitly selected API-enable preset using `service.management`. The two Cloud readers join new Google **Connect All** flows; the enable preset does not. Existing stored grants are not silently broadened. General OAuth consent/client/redirect configuration remains a console action, not an invented REST tool. See that page for verified public API limits, deferred service-account/deployment capabilities and official hosted/local Google Cloud MCP options.
+
 ## Future services — candidates, not presets
 
 Each row identifies a narrow first task and a separate decision before expansion. Routing or preview availability is not a verified integration. The links specify the REST method paths and scopes, not MCP tool names.

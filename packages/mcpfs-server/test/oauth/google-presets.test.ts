@@ -67,7 +67,10 @@ async function request(preset: string, name: string, args: Record<string, unknow
 describe("first-party Google presets", () => {
   it("registers the complete Google catalogue once", () => {
     const google = CONNECTOR_TEMPLATES.filter(t => t.oauth?.envClientIdKey === "OAUTH_GOOGLE_CLIENT_ID");
-    expect(google.map(t => t.id).sort()).toEqual(presets.map(([id]) => id).sort());
+    // Cloud contracts are covered independently in google-cloud-presets.test.ts.
+    expect(google.map(t => t.id).sort()).toEqual([
+      ...presets.map(([id]) => id), "google-cloud-projects", "google-cloud-services", "google-cloud-services-write",
+    ].sort());
   });
 
   it.each(presets)("%s has one scope, one exact API host, and only its named tools", (id, host, scope, names) => {

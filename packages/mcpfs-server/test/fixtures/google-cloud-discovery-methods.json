@@ -1,0 +1,65 @@
+{
+  "reviewed": "2026-12-30",
+  "methods": {
+    "google-cloud-projects.get_project": {
+      "source": "https://cloudresourcemanager.googleapis.com/$discovery/rest?version=v3",
+      "id": "cloudresourcemanager.projects.get",
+      "method": "GET",
+      "path": "/v3/{+name}",
+      "scopes": [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/cloud-platform.read-only"
+      ]
+    },
+    "google-cloud-projects.get_project_iam_policy": {
+      "source": "https://cloudresourcemanager.googleapis.com/$discovery/rest?version=v3",
+      "id": "cloudresourcemanager.projects.getIamPolicy",
+      "method": "POST",
+      "path": "/v3/{+resource}:getIamPolicy",
+      "scopes": [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/cloud-platform.read-only"
+      ]
+    },
+    "google-cloud-services.list_services": {
+      "source": "https://serviceusage.googleapis.com/$discovery/rest?version=v1",
+      "id": "serviceusage.services.list",
+      "method": "GET",
+      "path": "/v1/{+parent}/services",
+      "scopes": [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/cloud-platform.read-only"
+      ]
+    },
+    "google-cloud-services.get_service": {
+      "source": "https://serviceusage.googleapis.com/$discovery/rest?version=v1",
+      "id": "serviceusage.services.get",
+      "method": "GET",
+      "path": "/v1/{+name}",
+      "scopes": [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/cloud-platform.read-only"
+      ]
+    },
+    "google-cloud-services-write.enable_service": {
+      "source": "https://serviceusage.googleapis.com/$discovery/rest?version=v1",
+      "id": "serviceusage.services.enable",
+      "method": "POST",
+      "path": "/v1/{+name}:enable",
+      "scopes": [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/service.management"
+      ]
+    },
+    "google-cloud-services-write.get_operation": {
+      "source": "https://serviceusage.googleapis.com/$discovery/rest?version=v1",
+      "id": "serviceusage.operations.get",
+      "method": "GET",
+      "path": "/v1/{+name}",
+      "scopes": [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/service.management"
+      ]
+    }
+  }
+}
