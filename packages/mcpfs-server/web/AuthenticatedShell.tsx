@@ -212,6 +212,7 @@ export function AuthenticatedShell({
         pathname={pathname}
         username={me.username}
         syncing={syncing}
+        notification={toast}
         onNavigate={(to) => onNavigate(to)}
         onOpenOnboard={() => setOnboardOpen(true)}
         onOpenAddCustom={() => setCustomOpen(true)}
@@ -327,11 +328,6 @@ export function AuthenticatedShell({
         </Suspense>
       ) : null}
 
-      {toast ? (
-        <div className="toast" role="status" aria-live="polite">
-          {toast}
-        </div>
-      ) : null}
     </div>
   );
 }
