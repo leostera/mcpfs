@@ -24,6 +24,8 @@ import {
   ensureAccountMetaRow,
   ensureAccountSchema,
   readOAuthFlowRow,
+  readPendingOAuthServerByFlowHash,
+  toPublicServerInfo,
   readServerRow,
   type SqlExecLike,
 } from "../../src/account/store";
@@ -419,6 +421,49 @@ describe("OAuth callback idempotency, race safety, and replay security", () => {
       expect(result).toMatchObject({ ok: false, errorCode: "oauth_missing_scope", error: expect.stringContaining(readScope) });
       expect(readServerRow(sql, "mail")).toBeNull();
     }
+  });
+
+  it.each([null, readScope])("preserves the prior profile on rejected reconnect (prior evidence=%s)", async priorScope => {
+    const fixture = useSingleScopeFixture();
+    const { account, storage, sql, stub, getSyncCalls } = createTestAccountHarness();
+    const config = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: fixture.id });
+    const retainedGrant = await encryptJsonEnvelope({
+      purpose: "oauth-grant", accountId: "alice", serverName: "mail", masterKeyMaterial: MASTER_KEY,
+      payload: { accessToken: "retained-old-access", refreshToken: "retained-old-refresh", expiresAtMs: Date.now() + 3600_000,
+        ...(priorScope ? { grantedScopes: [priorScope] } : {}) },
+    });
+    const retainedClient = await encryptJsonEnvelope({
+      purpose: "oauth-client", accountId: "alice", serverName: "mail", masterKeyMaterial: MASTER_KEY,
+      payload: { clientId: "old-client", clientSecret: "retained-old-client-secret" },
+    });
+    sql.exec(`INSERT INTO servers (name,url,kind,connector_config_json,has_headers,updated_at,status,
+      oauth_client_enc,oauth_grant_enc,oauth_generation,oauth_verified_scope,oauth_expires_at_ms)
+      VALUES ('mail',?,'oauth_api',?,0,'original','ready',?,?,7,?,?)`,
+      config.apiOrigin, JSON.stringify(config), retainedClient, retainedGrant, priorScope, Date.now() + 3600_000);
+    const original = readServerRow(sql, "mail");
+    const cases = [undefined, "", "openid email", [readScope], `bad"token ${readScope}`];
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    for (const scope of cases) {
+      const flow = await openConnectorFlowViaRoute({ stub, storage, sql, serverName: "mail", templateId: fixture.id });
+      // Older open flows cannot infer omitted scope; explicit bad scopes reject regardless.
+      if (scope === undefined) sql.exec("UPDATE oauth_flows SET requested_google_scope = NULL WHERE flow_hash = ?", flow.flowHash);
+      fetchSpy.mockResolvedValueOnce(Response.json({ access_token: "rejected-new-access", refresh_token: "rejected-new-refresh", scope }));
+      const params = { flowHash: flow.flowHash, cookieNonceHash: await sha256Hex(flow.cookieNonce),
+        code: "reconnect-code", selfOrigin: SELF_ORIGIN };
+      const result = await account.completeOAuthFlow("alice", params);
+      expect(result).toMatchObject({ ok: false, errorCode: "oauth_missing_scope" });
+      expect(await account.completeOAuthFlow("alice", params)).toEqual(result);
+      expect(readServerRow(sql, "mail")).toEqual(original);
+      expect(readPendingOAuthServerByFlowHash(sql, flow.flowHash)?.status).toBe("failed");
+      expect(toPublicServerInfo(readServerRow(sql, "mail")!, 3)).toMatchObject({
+        status: priorScope ? "ready" : "needs_sign_in", toolsCount: priorScope ? 3 : 0,
+      });
+      const publicResult = JSON.stringify(result);
+      for (const secret of ["retained-old-access", "retained-old-refresh", "retained-old-client-secret",
+        "rejected-new-access", "rejected-new-refresh"]) expect(publicResult).not.toContain(secret);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(cases.length);
+    expect(getSyncCalls()).toBe(0);
   });
 
   it("handles concurrent duplicate connector callbacks with one token exchange, one grant commit, and identical success redirects", async () => {

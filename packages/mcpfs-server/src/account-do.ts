@@ -2335,14 +2335,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           ? missingGoogleScopeMessage(requiredScope)
           : missingScopes.length ? formatMissingScopeError(oauthConfig.url, missingScopes) : null;
         if (scopeError) {
-          if (existingRow) {
-            markServerNeedsSignInRow(
-              this.ctx.storage.sql,
-              flow.server_name,
-              existingRow.oauth_generation,
-              scopeError,
-            );
-          }
+          // Reject only this candidate grant. A failed reconnect must not revoke or
+          // mutate the previous profile; its own consent evidence still gates access.
           if (flowId) {
             await recordTerminalPendingStatus(
               this.ctx.storage.sql,
