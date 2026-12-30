@@ -316,6 +316,54 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("hosted web search tool discovery", () => {
+  it("indexes an authenticated Linkup tools/list response and exposes its discovered schema", async () => {
+    const { account } = createTestAccount();
+    const url = "https://mcp.linkup.so/mcp";
+    const tool = "linkup-search";
+    // Small provider fixture, not a locally maintained copy of the upstream schema.
+    const inputSchema = {
+      type: "object",
+      properties: { query: { type: "string" } },
+      required: ["query"],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = new Request(input, init);
+      expect(req.url).toBe(url);
+      expect(req.headers.get("Authorization")).toBe("Bearer fixture-only");
+      const rpc = await req.json();
+      if (!isRecord(rpc)) throw new Error("Expected MCP request");
+      const { method, id } = rpc;
+      switch (method) {
+        case "initialize":
+          return jsonRpcOk(id, {
+            protocolVersion: "2025-03-26", capabilities: { tools: {} },
+            serverInfo: { name: "linkup-fixture", version: "1" },
+          });
+        case "notifications/initialized":
+          return new Response(null, { status: 202 });
+        case "tools/list":
+          return jsonRpcOk(id, { tools: [{ name: tool, description: "Web search", inputSchema }] });
+        default:
+          throw new Error(`Unexpected MCP method: ${method}`);
+      }
+    });
+
+    const profile = "research";
+    expect(await account.upsertServer("alice", {
+      name: profile, url, headers: { Authorization: "Bearer fixture-only" }, sync: true,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { server: { status: "ready" } } });
+    expect(await account.queryToolCatalog("alice", {
+      mode: "search", query: "web search", limit: 10,
+    }, SELF_ORIGIN)).toMatchObject({
+      ok: true, value: { tools: [{ server: profile, tool }] },
+    });
+    expect(await account.queryToolCatalog("alice", {
+      mode: "describe", server: profile, tool,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { server: profile, tool, inputSchema } });
+  });
+});
+
 describe("OAuth-required MCP server status, add, and sync invariants", () => {
   it("(a) curated oauth MCP server whose unauthenticated tools/list succeeds returns pending_auth + signInUrl, never ready, and no grant", async () => {
     const { account, sql } = createTestAccount();

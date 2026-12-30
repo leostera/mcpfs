@@ -682,6 +682,26 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(searchData.items.some((i) => i.id === "cloudflare")).toBe(true);
   });
 
+  it("lists hosted search providers with their connection mode under AI, Search & Data", async () => {
+    const response = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/api/catalog?category=ai-data&q=web%20search&limit=60"),
+      {},
+      () => makeStub({}),
+    );
+    expect(response.status).toBe(200);
+    const page = await response.json();
+    if (!isRecord(page) || !Array.isArray(page.items)) throw new Error("Expected catalog items");
+    for (const [id, url, auth] of [
+      ["kagi", "https://mcp.kagi.com/mcp", "bearer"],
+      ["linkup", "https://mcp.linkup.so/mcp", "bearer"],
+      ["perplexity", "https://api.perplexity.ai/mcp", "bearer"],
+      ["valyu", "https://mcp.valyu.ai/mcp", "oauth"],
+    ]) {
+      expect(page.items).toContainEqual(expect.objectContaining({ id, url, auth }));
+    }
+    expect(page.items).not.toContainEqual(expect.objectContaining({ id: "perplexity-docs" }));
+  });
+
   it("maintains a deduplicated, well-formed remote MCP catalog across all categories", () => {
     const validCategories = new Set(APP_CATEGORIES.map((c) => c.id));
     const categoryCounts = new Map<string, number>();

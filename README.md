@@ -54,7 +54,7 @@ return urgent.slice(0, 5);
 
 ## 409+ Verified MCP Servers & REST Connectors
 
-- **409+ Live-Verified MCP Catalog:** Browse `/mcp_servers` with paginated loading, instant search, categories, and multi-account connections.
+- **Curated MCP catalog:** Browse `/mcp_servers` by provider or category. For [web search and research](docs/web-search.md), look under **AI, Search & Data**. Adding a catalog entry does not connect an account or grant access to its tools.
 - **OAuth 2.0 & API-Key REST Connectors:** Bridge non-MCP services — **Gmail, Google Calendar, Google Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise**, or any custom OAuth 2.0 / Bearer / API-key REST API — into typed MCP tools plus a `request` escape hatch, backed by strict host allowlisting and encrypted auto-refreshing tokens.
 
 ## Cloud Code Mode (`run_code`) on `POST /mcp`
