@@ -249,8 +249,8 @@ export function AuthenticatedShell({
             <SkillsPage
               pathname={pathname}
               search={search}
-              onNavigate={(to) => onNavigate(to)}
-              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNavigate={onNavigate}
+              onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
             />
           ) : pathname === "/workspaces/import" ? (
@@ -262,8 +262,8 @@ export function AuthenticatedShell({
             />
           ) : pathname === "/workspaces" || pathname.startsWith("/workspaces/") ? (
             <WorkspacesPage
-              onNavigate={(to) => onNavigate(to)}
-              onSignedOut={() => onSignedOut(`${pathname}${search}`)}
+              onNavigate={onNavigate}
+              onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
             />
           ) : pathname === "/access" || pathname === "/devices" ? (
