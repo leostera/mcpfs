@@ -1270,7 +1270,6 @@ export function OAuthAppsPage({
                     <ProviderBadgeIcon provider={app.provider} />
                     <div className="device-main">
                       <div className="device-title-row">
-                        <span className="device-name">{app.name}</span>
                         <span className="kind-badge">{brand.label}</span>
                         {app.hasClientSecret ? (
                           <span className="status-pill status-ok oauth-secret-pill">
