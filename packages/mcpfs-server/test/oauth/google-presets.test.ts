@@ -147,6 +147,13 @@ describe("first-party Google presets", () => {
     expect((await request(preset, name, args)).path).toBe(path);
   });
 
+  it("creates all-day events with an exclusive end date and no timezone conversion", async () => {
+    const r = await request("google-calendar-write", "create_event", {
+      summary: "Leap day", startIso: "2028-02-29", endIso: "2028-03-01",
+    });
+    expect(r.body).toEqual({ summary: "Leap day", start: { date: "2028-02-29" }, end: { date: "2028-03-01" } });
+  });
+
   it("sends Gmail UTF-8 text as base64url-encoded MIME", async () => {
     const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject: "Résumé", text: "一\n二", threadId: "123" });
     expect(r).toMatchObject({ method: "POST", path: "/gmail/v1/users/me/messages/send", body: { threadId: "123" } });
@@ -169,6 +176,10 @@ describe("first-party Google presets", () => {
   it.each([
     ["gmail-send", "send_message", { to: "a@example.test", subject: "x\r\nBcc: b@example.test", text: "" }],
     ["google-calendar-write", "create_event", { summary: "Meeting", startIso, endIso: startIso }],
+    ["google-calendar-write", "create_event", { summary: "Mixed", startIso: "2026-01-01", endIso }],
+    ["google-calendar-write", "create_event", { summary: "Invalid date", startIso: "2026-02-29", endIso: "2026-03-01" }],
+    ["google-calendar-write", "create_event", { summary: "Empty day", startIso: "2026-02-01", endIso: "2026-02-01" }],
+    ["google-calendar", "list_events", { timeMin: "2026-01-01T09:00Z" }],
     ["google-drive", "get_file_metadata", { fileId: ".." }],
     ["google-docs", "get_document", { documentId: ".." }],
     ["google-sheets", "get_values", { spreadsheetId: "1", range: ".." }],
