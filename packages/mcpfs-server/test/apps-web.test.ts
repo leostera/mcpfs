@@ -449,8 +449,9 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       ),
     };
     for (const path of [
-      "/mcp_servers", "/mcp_servers/google-calendar", "/mcp_servers/custom%20server",
-      "/oauth_apps/app_google", "/skills/my-skill", "/workspaces/project", "/w/project",
+      "/mcp_servers", "/mcp_servers/google-calendar", "/mcp_servers/server%3Acustom", "/mcp_servers/connector%3Agmail",
+      "/oauth_apps/app_google", "/skills/my-skill", "/skills/review%2FSKILL.md?file=review%2Fnotes.txt&at=abcdef123",
+      "/workspaces/project", "/w/project?file=src%2Fmain.ts&branch=feature%2Fui",
       "/access", "/activity",
     ]) {
       const spaRes = await handleWorkerRequest(
