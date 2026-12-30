@@ -11,6 +11,12 @@ export type AppCategoryId =
 
 export type AppAuthMode = "oauth" | "instant" | "bearer";
 
+/** Hosted search profiles that require a positive credential signal before discovery. */
+export function requiresSearchApiKey(entry?: { readonly auth: AppAuthMode; readonly id?: string } | null): boolean {
+  return entry?.auth === "bearer" &&
+    (entry.id === "kagi" || entry.id === "linkup" || entry.id === "perplexity");
+}
+
 export const MCPFS_CDN_HOST = "cdn.mcpfs.xyz";
 
 export interface CuratedAppEntry {

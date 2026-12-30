@@ -107,6 +107,7 @@ export interface PublicServerInfo {
   readonly status?: ServerConnectionStatus;
   readonly oauthGeneration?: number;
   readonly hasOAuth?: boolean;
+  readonly hasOAuthConfig?: boolean;
   readonly toolsCount?: number;
   readonly lastError?: string | null;
   readonly signInUrl?: string | null;

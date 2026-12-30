@@ -167,6 +167,9 @@ import {
   insertOAuthAuthCodeRow,
   insertWebHandoffRow,
   markServerNeedsSignInRow,
+  hasSearchApiKeyHeader,
+  isSearchApiKeyMcp,
+  isCuratedBearerMcp,
   mcpServerRequiresOAuth,
   normalizeAllowedServers,
   parseCatalogRowToTool,
@@ -205,6 +208,7 @@ import {
   revokeAllSessionsAndPauseAgentsAtomic,
   revokeSessionAndPauseAgentAtomic,
   searchToolCatalogFts,
+  serverRowLacksApiKey,
   serverRowLacksRequiredOAuthGrant,
   touchDeviceSessionLastSeen,
   updatePendingOAuthServerClient,
@@ -1490,9 +1494,21 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         }
       }
 
-      const hasHeaders = Boolean(effectiveHeaders && Object.keys(effectiveHeaders).length > 0);
+      const existing = readServerRow(this.ctx.storage.sql, name);
+      const urlChanged =
+        existing !== null && (existing.url !== effectiveUrl || parseServerKind(existing.kind) !== requestedKind);
+      const target = { kind: requestedKind, url: effectiveUrl };
+      const searchApiKey = isSearchApiKeyMcp(target);
+      const preserveHeaders = isCuratedBearerMcp(target) && !urlChanged && input.headers === undefined && existing !== null;
+      let hasHeaders = searchApiKey
+        ? hasSearchApiKeyHeader(effectiveHeaders)
+        : Boolean(effectiveHeaders && Object.keys(effectiveHeaders).length > 0);
       let headersEnc: string | null = null;
-      if (hasHeaders && effectiveHeaders) {
+      if (preserveHeaders) {
+        hasHeaders = existing.has_headers === 1;
+        headersEnc = existing.headers_enc;
+      }
+      if (!preserveHeaders && hasHeaders && effectiveHeaders) {
         headersEnc = await encryptHeaders({
           headers: effectiveHeaders,
           accountId: userId,
@@ -1524,10 +1540,10 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         });
       }
 
-      const existing = readServerRow(this.ctx.storage.sql, name);
-      const urlChanged =
-        existing !== null && (existing.url !== effectiveUrl || parseServerKind(existing.kind) !== requestedKind);
       const updatedAt = new Date().toISOString();
+      const sameTargetHasOAuth = !urlChanged &&
+        Boolean(existing?.oauth_grant_enc || existing?.oauth_discovery_json || existing?.oauth_client_enc);
+      const lacksApiKey = searchApiKey && !hasHeaders && !sameTargetHasOAuth;
       const existingDiscoveryJson = !urlChanged ? (existing?.oauth_discovery_json ?? null) : null;
       const targetRequiresOAuth = mcpServerRequiresOAuth({
         kind: requestedKind,
@@ -1596,6 +1612,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const shouldProbeTarget =
         requestedKind === "mcp" &&
         input.sync &&
+        !lacksApiKey &&
+        !(preserveHeaders && hasHeaders) &&
         (existing === null || urlChanged || hasHeaders || existing.oauth_grant_enc === null);
       if (shouldProbeTarget) {
         const probeConfig: UpstreamServerConfig =
@@ -1608,6 +1626,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         } catch (err) {
           if (err instanceof McpCloudflareAccessError) throw err;
           if (err instanceof McpAuthRequiredError) {
+            if (searchApiKey && !sameTargetHasOAuth) {
+              throw new HttpError(401, "The server rejected the API key");
+            }
             return initiateMcpOAuth(err.wwwAuthenticate);
           }
           throw redactError(err, probePatterns);
@@ -1629,7 +1650,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         }
       }
 
-      const nextStatus: ServerConnectionStatus = lacksRequiredOAuthGrant
+      const nextStatus: ServerConnectionStatus = lacksApiKey ? "needs_sign_in" : lacksRequiredOAuthGrant
         ? existing !== null && !urlChanged && parseServerStatus(existing.status) === "needs_client"
           ? "needs_client"
           : "needs_sign_in"
@@ -1640,6 +1661,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const switchingToStaticHeaders =
         requestedKind === "mcp" &&
         hasHeaders &&
+        !preserveHeaders &&
         existing !== null &&
         !urlChanged &&
         existing.oauth_grant_enc === null &&
@@ -3061,16 +3083,17 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     const version = metaBefore?.config_version ?? 0;
 
     const allRows = readServerRows(this.ctx.storage.sql);
-    const staleOAuthFailures: SyncServerFailure[] = [];
+    const staleAuthFailures: SyncServerFailure[] = [];
     const rowsNeedingDiscoveryBackfill: ServerRow[] = [];
     const syncableRows: ServerRow[] = [];
     for (const row of allRows) {
       const status = parseServerStatus(row.status);
-      if (serverRowLacksRequiredOAuthGrant(row)) {
-        if (status === "ready") {
-          const reason = row.last_error ?? "Sign-in required (OAuth grant missing)";
+      const missingKey = serverRowLacksApiKey(row);
+      if (missingKey || serverRowLacksRequiredOAuthGrant(row)) {
+        if (status === "ready" || missingKey) {
+          const reason = missingKey ? "API key required" : row.last_error ?? "Sign-in required (OAuth grant missing)";
           updateServerSyncStatusRow(this.ctx.storage.sql, row.name, "needs_sign_in", reason);
-          staleOAuthFailures.push({
+          staleAuthFailures.push({
             server: row.name,
             url: row.url,
             error: reason,
@@ -3078,6 +3101,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             status: "needs_sign_in",
           });
           if (
+            !missingKey &&
             parseServerKind(row.kind) === "mcp" &&
             row.has_headers === 0 &&
             row.oauth_discovery_json === null
@@ -3151,11 +3175,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         liveStatus === "needs_client"
       ) {
         const failureStatus = liveStatus === "needs_client" ? "needs_client" : "needs_sign_in";
-        const reason = liveRow.last_error ?? "Sign-in required (OAuth grant missing)";
+        const reason = serverRowLacksApiKey(liveRow) ? "API key required" : liveRow.last_error ?? "Sign-in required (OAuth grant missing)";
         if (parseServerStatus(liveRow.status) === "ready") {
           updateServerSyncStatusRow(this.ctx.storage.sql, liveRow.name, failureStatus, reason);
         }
-        staleOAuthFailures.push({
+        staleAuthFailures.push({
           server: liveRow.name,
           url: liveRow.url,
           error: reason,
@@ -3277,7 +3301,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       .map((s) => outcomeByName.get(s.name))
       .filter((o): o is SyncServerOutcome => o !== undefined);
 
-    const allFailedServers = [...staleOAuthFailures, ...failedServers];
+    const allFailedServers = [...staleAuthFailures, ...failedServers];
     const record: SyncRecord = {
       repo: pushResult.repo,
       remote: pushResult.remote,

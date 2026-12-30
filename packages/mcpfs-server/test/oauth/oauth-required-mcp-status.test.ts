@@ -52,6 +52,7 @@ import { exportAccountDataFromSql } from "../../src/account/identity/privacy-dat
 import { backfillMissingToolCatalog } from "../../src/account/oauth-flow";
 import {
   ensureAccountMetaRow,
+  markServerNeedsSignInRow,
   ensureAccountSchema,
   queryToolCatalogRows,
   readLatestPendingOAuthServerByName,
@@ -69,6 +70,8 @@ const MASTER_KEY = "test-master-key-for-oauth-required-mcp-status-0123456789";
 const SELF_ORIGIN = "https://alice.mcpfs.xyz";
 const GOOGLE_MAPS_URL = "https://mapstools.googleapis.com/mcp";
 const CLOUDFLARE_DOCS_URL = "https://docs.mcp.cloudflare.com/mcp";
+const BEARER_URL = "https://mcp.kagi.com/mcp";
+const SEARCH_BEARER_URLS = [BEARER_URL, "https://mcp.linkup.so/mcp", "https://api.perplexity.ai/mcp"];
 const CUSTOM_PUBLIC_URL = "https://public-mcp.example/mcp";
 const CUSTOM_OAUTH_URL = "https://custom-oauth.example/mcp";
 
@@ -264,6 +267,7 @@ function mockMcpAndOAuthFetch(options?: {
     if (
       url === GOOGLE_MAPS_URL ||
       url === CLOUDFLARE_DOCS_URL ||
+      SEARCH_BEARER_URLS.includes(url) || url === "https://mcp.serpapi.com/mcp" ||
       url === CUSTOM_PUBLIC_URL ||
       url === CUSTOM_OAUTH_URL
     ) {
@@ -361,6 +365,163 @@ describe("hosted web search tool discovery", () => {
     expect(await account.queryToolCatalog("alice", {
       mode: "describe", server: profile, tool,
     }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { server: profile, tool, inputSchema } });
+  });
+});
+
+describe("curated bearer MCP credentials", () => {
+  it.each(SEARCH_BEARER_URLS.flatMap((url) => [true, false].map((sync) => ({ url, sync }))))
+    ("saves keyless $url in needs_sign_in without probing or OAuth (sync=$sync)", async ({ url, sync }) => {
+    const { account, sql } = createTestAccount();
+    const fetchSpy = mockMcpAndOAuthFetch();
+    const missingHeaders: Record<string, string>[] = [
+      {}, { Authorization: "Bearer  " }, { "X-API-Key": "  " }, { Accept: "application/json" }, { Prefer: "respond-async" },
+      { "Content-Type": "application/json", "X-Request-ID": "request-123", traceparent: "trace-123" },
+    ];
+    for (const headers of missingHeaders) {
+      const res = await account.upsertServer("alice", { name: "search", url, headers, sync }, SELF_ORIGIN);
+      expect(res).toMatchObject({ ok: true, value: { server: { status: "needs_sign_in", hasHeaders: false, toolsCount: 0 } } });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(readServerRow(sql, "search")?.status).toBe("needs_sign_in");
+    expect(readLatestPendingOAuthServerByName(sql, "search", Date.now())).toBeNull();
+  });
+
+  it.each(SEARCH_BEARER_URLS)("accepts an explicit credential without probing %s when sync is disabled", async (url) => {
+    const { account } = createTestAccount();
+    const fetchSpy = mockMcpAndOAuthFetch();
+    for (const headers of [{ Authorization: "Bearer fixture" }, { "X-API-Key": "fixture" }] as Record<string, string>[]) {
+      expect(await account.upsertServer("alice", { name: "search", url, headers, sync: false }, SELF_ORIGIN))
+        .toMatchObject({ ok: true, value: { server: { status: "ready", hasHeaders: true } } });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a working key when its replacement is rejected and never starts OAuth", async () => {
+    const { account, sql } = createTestAccount();
+    const config = { name: "search", url: BEARER_URL, sync: true };
+    const authHeaders: (string | null)[] = [];
+    const fetchSpy = mockMcpAndOAuthFetch({ onMcpRequest: (_url, _method, auth) => authHeaders.push(auth) });
+    expect(await account.upsertServer("alice", {
+      ...config, headers: { authorization: "Bearer fixture-key" },
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { server: { status: "ready", toolsCount: 1 } } });
+    expect(authHeaders.length).toBeGreaterThan(0);
+    expect(new Set(authHeaders)).toEqual(new Set(["Bearer fixture-key"]));
+    const original = readServerRow(sql, "search");
+    fetchSpy.mockClear().mockResolvedValue(new Response(null, { status: 401 }));
+    expect(await account.upsertServer("alice", {
+      ...config, headers: { Authorization: "Bearer rejected" },
+    }, SELF_ORIGIN)).toMatchObject({ ok: false, status: 401, error: expect.stringContaining("API key") });
+    expect(fetchSpy.mock.calls.map(([url]) => String(url))).toEqual([BEARER_URL]);
+    expect(readServerRow(sql, "search")).toEqual(original);
+    expect(readLatestPendingOAuthServerByName(sql, "search", Date.now())).toBeNull();
+  });
+
+  it("preserves custom static headers on omitted-header updates, but never carries them to a changed URL", async () => {
+    const { account, sql } = createTestAccount();
+    const observedHeaders: (string | null | undefined)[] = [];
+    mockMcpAndOAuthFetch({ onMcpRequest: (_url, _method, _auth, headers) => observedHeaders.push(headers?.get("X-Search-Token")) });
+    const config = { name: "search", url: "https://mcp.serpapi.com/mcp", sync: true };
+    expect(await account.upsertServer("alice", { ...config, headers: { "X-Search-Token": "fixture-custom-key" } }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { server: { status: "ready" } } });
+    const original = readServerRow(sql, "search");
+    for (const sync of [false, true]) {
+      expect(await account.upsertServer("alice", { ...config, sync }, SELF_ORIGIN))
+        .toMatchObject({ ok: true, value: { server: { status: "ready", hasHeaders: true } } });
+      expect(readServerRow(sql, "search")?.headers_enc).toBe(original?.headers_enc);
+    }
+    expect(new Set(observedHeaders)).toEqual(new Set(["fixture-custom-key"]));
+    expect(await account.upsertServer("alice", { ...config, url: BEARER_URL, sync: false }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { server: { status: "needs_sign_in", hasHeaders: false } } });
+    expect(readServerRow(sql, "search")?.headers_enc).toBeNull();
+  });
+
+  it.each(["https://mcp.kagi.com/mcp", "https://api.perplexity.ai/mcp"])
+    ("retains OAuth grants, token refresh, and manual reauth on %s", async (url) => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const clientEnc = await encryptJsonEnvelope({
+      payload: { clientId: "manual-client", clientSecret: "manual-secret" },
+      purpose: "oauth-client", accountId: "alice", serverName: "search", masterKeyMaterial: MASTER_KEY,
+    });
+    const grantEnc = await encryptJsonEnvelope({
+      payload: { accessToken: "old-access", refreshToken: "fixture-refresh", expiresAtMs: Date.now() - 60_000 },
+      purpose: "oauth-grant", accountId: "alice", serverName: "search", masterKeyMaterial: MASTER_KEY,
+    });
+    const discovery = JSON.stringify({
+      resource: url, issuer: "https://auth.custom-oauth.example",
+      authorizationEndpoint: "https://auth.custom-oauth.example/authorize",
+      tokenEndpoint: "https://auth.custom-oauth.example/token", registrationEndpoint: null, scopes: [],
+    });
+    sql.exec(`INSERT INTO servers (name, url, has_headers, updated_at, status, oauth_discovery_json, oauth_client_enc, oauth_grant_enc, oauth_expires_at_ms)
+      VALUES ('search', ?, 0, 'now', 'ready', ?, ?, ?, ?)`, url, discovery, clientEnc, grantEnc, Date.now() - 60_000);
+    const headers: (string | null)[] = [];
+    const refresh = vi.fn(() => Response.json({ access_token: "fresh-access", expires_in: 3600, token_type: "Bearer" }));
+    mockMcpAndOAuthFetch({ onTokenRefresh: refresh, onMcpRequest: (_url, _method, auth) => headers.push(auth) });
+    expect(await account.upsertServer("alice", { name: "search", url, sync: true }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { server: { status: "ready", hasOAuth: true, hasOAuthConfig: true } } });
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(new Set(headers)).toEqual(new Set(["Bearer fresh-access"]));
+    markServerNeedsSignInRow(sql, "search", 0, "expired grant");
+    expect((await account.listServers()).servers).toMatchObject([{ status: "needs_sign_in", hasOAuthConfig: true }]);
+    expect(await account.prepareServerSignIn("alice", "search", SELF_ORIGIN)).toMatchObject({
+      ok: true, value: { signInUrl: expect.stringContaining("/auth/mcp/start?flow=") },
+    });
+    expect(readServerRow(sql, "search")?.oauth_client_enc).toBe(clientEnc);
+  });
+
+  it("does not reuse a previous URL's OAuth intent when the replacement key is rejected", async () => {
+    const { account, sql } = createTestAccount();
+    sql.exec(`INSERT INTO servers (name, url, has_headers, updated_at, status, oauth_client_enc, oauth_grant_enc)
+      VALUES ('search', ?, 0, 'now', 'ready', 'old-client', 'old-grant')`, GOOGLE_MAPS_URL);
+    const original = readServerRow(sql, "search");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 401 }));
+    expect(await account.upsertServer("alice", {
+      name: "search", url: BEARER_URL, headers: { "X-API-Key": "rejected-key" }, sync: true,
+    }, SELF_ORIGIN)).toMatchObject({ ok: false, status: 401, error: expect.stringContaining("API key") });
+    expect(fetchSpy.mock.calls.map(([url]) => String(url))).toEqual([BEARER_URL]);
+    expect(readServerRow(sql, "search")).toEqual(original);
+    expect(readLatestPendingOAuthServerByName(sql, "search", Date.now())).toBeNull();
+  });
+
+  it("does not start OAuth discovery after an API key is refused during a tool call", async () => {
+    const { account, sql } = createTestAccount();
+    const fetchSpy = mockMcpAndOAuthFetch();
+    await account.upsertServer("alice", {
+      name: "search", url: BEARER_URL, headers: { Authorization: "Bearer key" }, sync: true,
+    }, SELF_ORIGIN);
+    fetchSpy.mockClear().mockResolvedValue(new Response(null, { status: 401 }));
+    expect(await account.invokeTool("alice", { server: "search", tool: "ping", arguments: {} }, SELF_ORIGIN))
+      .toMatchObject({ ok: false, status: 401, errorCode: "needs_sign_in" });
+    expect(fetchSpy.mock.calls.map(([url]) => String(url))).toEqual([BEARER_URL]);
+    expect(readServerRow(sql, "search")?.status).toBe("needs_sign_in");
+    expect(readServerRow(sql, "search")?.oauth_discovery_json).toBeNull();
+  });
+
+  it.each(["ready", "error"])("blocks keyless legacy %s rows across reads, discovery, and calls until repaired", async (status) => {
+    const { account, sql } = createTestAccount();
+    const fetchSpy = mockMcpAndOAuthFetch();
+    sql.exec(
+      "INSERT INTO servers (name, url, has_headers, updated_at, status) VALUES ('search', ?, 0, 'now', ?)",
+      BEARER_URL, status,
+    );
+    sql.exec(`INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, updated_at)
+      VALUES ('search', 'ping', 'Ping', '{}', 'now')`);
+    expect((await account.listServers()).servers).toMatchObject([{ status: "needs_sign_in", toolsCount: 0 }]);
+    expect(await account.queryToolCatalog("alice", { mode: "search", query: "", limit: 10 }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { tools: [] } });
+    expect(await account.queryToolCatalog("alice", { mode: "describe", server: "search", tool: "ping" }, SELF_ORIGIN))
+      .toMatchObject({ ok: false, status: 404 });
+    expect(await account.invokeTool("alice", { server: "search", tool: "ping", arguments: {} }, SELF_ORIGIN))
+      .toMatchObject({ ok: false, status: 401, error: expect.stringContaining("API key") });
+    expect(await account.syncNow("alice", SELF_ORIGIN)).toMatchObject({
+      ok: true, value: { failedServers: [{ server: "search", status: "needs_sign_in", error: "API key required" }] },
+    });
+    expect(readServerRow(sql, "search")?.status).toBe("needs_sign_in");
+    expect(queryToolCatalogRows(sql, ["search"])).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await account.upsertServer("alice", {
+      name: "search", url: BEARER_URL, headers: { Authorization: "Bearer repaired" }, sync: true,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { server: { status: "ready", toolsCount: 1 } } });
   });
 });
 

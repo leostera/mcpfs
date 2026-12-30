@@ -67,6 +67,16 @@ interface ServerDetailDrawerProps {
   readonly onNotify?: (message: string) => void;
 }
 
+function ApiKeyField({ autoFocus = false }: { readonly autoFocus?: boolean }) {
+  return (
+    <label className="field-group">
+      <span className="field-label">API key / Bearer token</span>
+      <input className="field-input mono" name="apiKey" type="password" required
+        placeholder="Bearer … or API token" autoFocus={autoFocus} />
+    </label>
+  );
+}
+
 function ProfileEventsCollapsible({
   server,
   onSignedOut,
@@ -372,7 +382,6 @@ export function ServerDetailDrawer({
   const [clientCredServer, setClientCredServer] = useState<string | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
-  const [bearerToken, setBearerToken] = useState("");
   const navGuardRef = useRef(createOAuthNavigationGuard());
 
   const appId = app?.id ?? null;
@@ -389,7 +398,6 @@ export function ServerDetailDrawer({
     setClientCredServer(null);
     setClientId("");
     setClientSecret("");
-    setBearerToken("");
     if (app) {
       setProfileAlias(suggestNextConnectionAlias(app.baseName, allServerNames));
     }
@@ -427,12 +435,13 @@ export function ServerDetailDrawer({
         return;
       }
       setAddingProfile(false);
-      setBearerToken("");
       const nextToast =
         typeof res.server === "object" &&
         res.server !== null &&
         effectiveServerStatus(res.server, app?.curated) !== "ready"
-          ? `Added ${alias} — sign in to finish connecting`
+          ? effectiveServerStatus(res.server, app?.curated) === "needs_api_key"
+            ? `Added ${alias} — add an API key to finish connecting`
+            : `Added ${alias} — sign in to finish connecting`
           : `Connected ${alias}`;
       await onRefresh(nextToast);
     } catch (err) {
@@ -443,6 +452,25 @@ export function ServerDetailDrawer({
         setBusyAction(null);
       }
     }
+  }
+
+  function submitMcpProfile(e: FormEvent<HTMLFormElement>, alias: string, url: string) {
+    e.preventDefault();
+    if (!alias) return;
+    const value = new FormData(e.currentTarget).get("apiKey");
+    let authorization: string | undefined;
+    if (typeof value === "string") {
+      const key = value.trim().replace(/^Bearer(?:\s+|$)/i, "");
+      if (!key || /\s/.test(key)) {
+        setError("Enter a non-empty API key without spaces.");
+        return;
+      }
+      authorization = `Bearer ${key}`;
+    }
+    void submitConnect(alias, {
+      url, sync: true, returnTo: "/mcp_servers",
+      ...(authorization ? { headers: { Authorization: authorization } } : {}),
+    });
   }
 
   async function handleSignIn(serverName: string) {
@@ -604,38 +632,9 @@ export function ServerDetailDrawer({
                     {app.curated?.auth === "bearer" ? (
                       <form
                         className="form-stack"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const trimmedKey = bearerToken.trim();
-                          const authHeader =
-                            trimmedKey.length === 0
-                              ? undefined
-                              : /^Bearer\s+/i.test(trimmedKey)
-                                ? trimmedKey
-                                : `Bearer ${trimmedKey}`;
-                          void submitConnect(
-                            suggestNextConnectionAlias(app.baseName, allServerNames),
-                            {
-                              url: app.url,
-                              ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
-                              sync: true,
-                              returnTo: "/mcp_servers",
-                            },
-                          );
-                        }}
+                        onSubmit={(e) => submitMcpProfile(e, suggestNextConnectionAlias(app.baseName, allServerNames), app.url)}
                       >
-                        <label className="field-group">
-                          <span className="field-label">API key / Bearer token</span>
-                          <input
-                            className="field-input mono"
-                            type="password"
-                            required
-                            placeholder="Bearer … or API token"
-                            value={bearerToken}
-                            onChange={(e) => setBearerToken(e.target.value)}
-                            autoFocus
-                          />
-                        </label>
+                        <ApiKeyField autoFocus />
                         <button
                           type="submit"
                           className="btn-primary"
@@ -685,6 +684,7 @@ export function ServerDetailDrawer({
                       const canReauthOnError =
                         status === "error" &&
                         (Boolean(srv.hasOAuth) ||
+                          srv.hasOAuthConfig ||
                           srv.curated?.auth === "oauth" ||
                           app.curated?.auth === "oauth" ||
                           srv.kind === "oauth_api");
@@ -754,7 +754,14 @@ export function ServerDetailDrawer({
 
                           {visibleError ? <p className="error-sm">{visibleError}</p> : null}
 
-                          {showClientForm ? (
+                          {status === "needs_api_key" ? (
+                            <form className="form-stack" onSubmit={(e) => submitMcpProfile(e, srv.name, srv.url)}>
+                              <ApiKeyField />
+                              <button type="submit" className="btn-primary-sm" disabled={busyAction !== null}>
+                                Save API key
+                              </button>
+                            </form>
+                          ) : showClientForm ? (
                             <form
                               className="inline-client-form"
                               onSubmit={(e) => void handleSaveClient(e, srv.name)}
@@ -851,25 +858,7 @@ export function ServerDetailDrawer({
                     ) : (
                       <form
                         className="add-profile-form"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const alias = profileAlias.trim();
-                          if (alias) {
-                            const trimmedKey = bearerToken.trim();
-                            const authHeader =
-                              trimmedKey.length === 0
-                                ? undefined
-                                : /^Bearer\s+/i.test(trimmedKey)
-                                  ? trimmedKey
-                                  : `Bearer ${trimmedKey}`;
-                            void submitConnect(alias, {
-                              url: app.url,
-                              ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
-                              sync: true,
-                              returnTo: "/mcp_servers",
-                            });
-                          }
-                        }}
+                        onSubmit={(e) => submitMcpProfile(e, profileAlias.trim(), app.url)}
                       >
                         <label className="field-group">
                           <span className="field-label">New profile alias</span>
@@ -883,19 +872,7 @@ export function ServerDetailDrawer({
                             autoFocus
                           />
                         </label>
-                        {app.curated?.auth === "bearer" ? (
-                          <label className="field-group">
-                            <span className="field-label">API key / Bearer token</span>
-                            <input
-                              className="field-input mono"
-                              type="password"
-                              required
-                              placeholder="Bearer … or API token"
-                              value={bearerToken}
-                              onChange={(e) => setBearerToken(e.target.value)}
-                            />
-                          </label>
-                        ) : null}
+                        {app.curated?.auth === "bearer" ? <ApiKeyField /> : null}
                         <div className="add-profile-actions">
                           <button
                             type="button"

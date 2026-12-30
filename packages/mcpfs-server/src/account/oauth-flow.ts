@@ -50,6 +50,7 @@ import {
 import {
   decryptStoredOAuthGrant,
   insertPendingOAuthServerRow,
+  isSearchApiKeyMcp,
   markPendingOAuthServerTerminal,
   markServerNeedsSignInRow,
   pruneExpiredPendingOAuthRows,
@@ -540,6 +541,12 @@ export async function prepareOAuthForServerRow(
   if (!row) {
     throw new HttpError(404, `Unknown MCP server "${serverName}"`);
   }
+  // Automatic auth-error recovery must not start OAuth for API-key profiles.
+  // Explicit/manual sign-in (no generation guard) remains available on dual-mode servers.
+  if (expectedGeneration !== undefined && isSearchApiKeyMcp(row) &&
+      !row.oauth_grant_enc && !row.oauth_client_enc && !row.oauth_discovery_json) {
+    throw new HttpError(401, `Server "${serverName}" requires an API key`, undefined, "needs_sign_in", { server: serverName });
+  }
   const guardGen = expectedGeneration ?? row.oauth_generation;
   const isConnector = parseServerKind(row.kind) === "oauth_api";
   const masterKey = resolveMasterKeyForEnv(env, selfOrigin);
@@ -873,6 +880,10 @@ export async function assertServerAuthReady(params: {
   const { sql, armPrunePendingOAuth, userId, targetRow, selfOrigin } = params;
   const status = resolveEffectiveServerStatus(targetRow);
   if (status === "needs_sign_in" || status === "needs_client") {
+    if (isSearchApiKeyMcp(targetRow) && !targetRow.oauth_grant_enc &&
+        !targetRow.oauth_discovery_json && !targetRow.oauth_client_enc) {
+      throw new HttpError(401, `Server "${targetRow.name}" requires an API key`, undefined, "needs_sign_in", { server: targetRow.name });
+    }
     const serverKind = parseServerKind(targetRow.kind);
     const canBuildLink =
       status === "needs_sign_in" &&

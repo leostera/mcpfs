@@ -6,6 +6,20 @@ import {
 } from "../../web/server-status";
 
 describe("web server-status derivation and badges", () => {
+  it("offers API-key repair instead of OAuth for a keyless profile or a rejected key", () => {
+    const curated = { id: "kagi", auth: "bearer" } as const;
+    const keyless = { status: "ready", kind: "mcp", hasHeaders: false } as const;
+    const rejected = { ...keyless, status: "needs_sign_in", hasHeaders: true } as const;
+    expect(effectiveServerStatus(keyless, curated)).toBe("needs_api_key");
+    expect(effectiveServerStatus({ ...rejected, curated })).toBe("needs_api_key");
+    expect(formatCardConnectionsBadge([keyless, rejected], curated)).toEqual({
+      badge: { text: "API key needed", tone: "warn" }, allReady: false,
+    });
+    expect(effectiveServerStatus({ ...keyless, hasHeaders: true }, curated)).toBe("ready");
+    expect(effectiveServerStatus({ ...keyless, hasOAuth: true }, curated)).toBe("ready");
+    expect(effectiveServerStatus({ ...rejected, hasOAuthConfig: true }, curated)).toBe("needs_sign_in");
+  });
+
   it("never shows Connected for a curated OAuth MCP server without a grant", () => {
     const staleGoogleMaps = {
       status: "ready" as const,

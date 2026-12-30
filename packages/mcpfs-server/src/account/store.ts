@@ -10,6 +10,7 @@ import {
   type OAuthClient,
   type OAuthGrant,
 } from "../mcp-oauth.js";
+import { requiresSearchApiKey } from "./catalog/types.js";
 import { findCuratedAppByUrl } from "./catalog/apps-catalog.js";
 import { computeUserSlug, decryptJsonEnvelope } from "../secrets.js";
 import { formatPublicSessionRow } from "../auth.js";
@@ -2438,6 +2439,30 @@ export function mcpServerRequiresOAuth(params: {
   return findCuratedAppByUrl(params.url)?.auth === "oauth";
 }
 
+/** Generic request headers are not evidence of a key on hosted search endpoints. */
+export function hasSearchApiKeyHeader(headers: Readonly<Record<string, string>> | undefined): boolean {
+  return Object.entries(headers ?? {}).some(([name, value]) => {
+    return (name.toLowerCase() === "authorization" && /^Bearer\s+\S+$/i.test(value.trim())) ||
+      (name.toLowerCase() === "x-api-key" && /^\S+$/.test(value.trim()));
+  });
+}
+
+export function isSearchApiKeyMcp(server: { readonly kind?: string | null; readonly url: string }): boolean {
+  return parseServerKind(server.kind) === "mcp" && requiresSearchApiKey(findCuratedAppByUrl(server.url));
+}
+
+export function isCuratedBearerMcp(server: { readonly kind?: string | null; readonly url: string }): boolean {
+  return parseServerKind(server.kind) === "mcp" && findCuratedAppByUrl(server.url)?.auth === "bearer";
+}
+
+export function serverRowLacksApiKey(
+  row: Pick<ServerRow, "kind" | "url" | "has_headers" | "oauth_grant_enc" | "oauth_client_enc" | "oauth_discovery_json">,
+): boolean {
+  // Keep pre-existing authenticated connections, including real OAuth grants.
+  return !row.oauth_grant_enc && !row.oauth_client_enc && !row.oauth_discovery_json &&
+    row.has_headers !== 1 && isSearchApiKeyMcp(row);
+}
+
 export function serverRowLacksRequiredOAuthGrant(
   row: Pick<ServerRow, "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc">,
 ): boolean {
@@ -2460,9 +2485,10 @@ export function serverRowLacksRequiredOAuthGrant(
 export function resolveEffectiveServerStatus(
   row: Pick<
     ServerRow,
-    "status" | "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc"
+    "status" | "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc" | "oauth_client_enc"
   >,
 ): ServerConnectionStatus {
+  if (serverRowLacksApiKey(row)) return "needs_sign_in";
   const stored = parseServerStatus(row.status);
   if (stored === "ready" && serverRowLacksRequiredOAuthGrant(row)) {
     return "needs_sign_in";
@@ -2497,6 +2523,7 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
     status: effectiveStatus,
     oauthGeneration: row.oauth_generation,
     hasOAuth: Boolean(row.oauth_grant_enc),
+    ...(row.oauth_discovery_json || row.oauth_client_enc ? { hasOAuthConfig: true } : {}),
     ...(exposedToolsCount !== undefined ? { toolsCount: exposedToolsCount } : {}),
     ...(row.last_error !== null ? { lastError: row.last_error } : {}),
   };

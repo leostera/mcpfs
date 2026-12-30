@@ -18,6 +18,7 @@ import {
   parseServerStatus,
   queryToolCatalogRows,
   readServerRow,
+  serverRowLacksApiKey,
   serverRowLacksRequiredOAuthGrant,
   updateServerSyncStatusRow,
   type ServerRow,
@@ -252,6 +253,13 @@ export function reconcileSyncDiscoveryOutcomes(params: {
     // grant cleared during decryptServerRowsWithOAuth) are never masked by a
     // stale pre-renewal snapshot.
     const row = readServerRow(params.sql, outcome.server.name) ?? params.rowsByName.get(outcome.server.name);
+    if (row && serverRowLacksApiKey(row)) {
+      const status = "needs_sign_in";
+      const error = "API key required";
+      updateServerSyncStatusRow(params.sql, row.name, status, error);
+      failedServers.push({ server: row.name, url: row.url, status, error, errorCode: status });
+      continue;
+    }
     if (outcome.ok) {
       const storedStatus = row ? parseServerStatus(row.status) : "ready";
       const missingGrantAuthState =
