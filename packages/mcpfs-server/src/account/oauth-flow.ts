@@ -5,8 +5,8 @@ import {
   resolveEnvOAuthClient,
 } from "../connectors/oauth.js";
 import { findConnectorTemplate } from "../connectors/templates.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
-  parseConnectorConfigJson,
   parseServerKind,
   serializeConnectorConfig,
   type StoredConnectorConfig,

@@ -128,6 +128,7 @@ export interface ConnectorTemplate {
 }
 
 export interface PublicConnectorTemplate {
+  readonly tags?: readonly string[];
   readonly access?: "read" | "write";
   readonly id: string;
   readonly name: string;
@@ -235,54 +236,6 @@ export function normalizeConnectorHost(raw: string): string {
   return host;
 }
 
-export function parseConnectorConfigJson(rawJson: string | null): StoredConnectorConfig | null {
-  if (!rawJson) return null;
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (!isRecord(parsed)) return null;
-    const kind = parsed.kind;
-    if (kind !== "oauth_api" && kind !== "apikey_api") return null;
-    if (typeof parsed.apiOrigin !== "string" || !Array.isArray(parsed.hosts)) return null;
-    const hosts = parsed.hosts.filter((h): h is string => typeof h === "string" && h.length > 0);
-    if (hosts.length === 0) return null;
-
-    const customTools: ConnectorCustomToolDef[] = [];
-    if (Array.isArray(parsed.customTools)) {
-      for (const item of parsed.customTools) {
-        const checked = ConnectorCustomToolSchema.safeParse(item);
-        if (checked.success) customTools.push(checked.data);
-      }
-    }
-
-    return {
-      kind,
-      templateId: typeof parsed.templateId === "string" ? parsed.templateId : null,
-      ...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
-      apiOrigin: parsed.apiOrigin,
-      hosts,
-      ...(isStringMap(parsed.defaultHeaders) ? { defaultHeaders: parsed.defaultHeaders } : {}),
-      ...(typeof parsed.authorizeUrl === "string" ? { authorizeUrl: parsed.authorizeUrl } : {}),
-      ...(typeof parsed.tokenUrl === "string" ? { tokenUrl: parsed.tokenUrl } : {}),
-      ...(Array.isArray(parsed.scopes)
-        ? { scopes: parsed.scopes.filter((s): s is string => typeof s === "string") }
-        : {}),
-      ...(parsed.scopeSeparator === " " || parsed.scopeSeparator === ","
-        ? { scopeSeparator: parsed.scopeSeparator }
-        : {}),
-      ...(isStringMap(parsed.authorizeParams) ? { authorizeParams: parsed.authorizeParams } : {}),
-      ...(parsed.tokenAuth === "basic" || parsed.tokenAuth === "body"
-        ? { tokenAuth: parsed.tokenAuth }
-        : {}),
-      ...(typeof parsed.pkce === "boolean" ? { pkce: parsed.pkce } : {}),
-      ...(typeof parsed.authHeaderName === "string" ? { authHeaderName: parsed.authHeaderName } : {}),
-      ...(typeof parsed.authHeaderPrefix === "string" ? { authHeaderPrefix: parsed.authHeaderPrefix } : {}),
-      ...(customTools.length > 0 ? { customTools } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Serialize non-secret connector metadata for SQLite persistence.
  * Strips any unexpected fields so secrets can never enter `connector_config_json`.
@@ -326,12 +279,4 @@ export function validateHeaderNameOrThrow(raw: string, label: string): string {
 
 export function validateConnectorAlias(raw: string): string {
   return parseValidName(raw, "connector name");
-}
-
-function isStringMap(value: unknown): value is Record<string, string> {
-  if (!isRecord(value)) return false;
-  for (const v of Object.values(value)) {
-    if (typeof v !== "string") return false;
-  }
-  return true;
 }

@@ -7,11 +7,13 @@ import {
   isPrivateOrMetadataHost,
   validatePublicHttpsUrl,
 } from "./http.js";
+import { fixedPresetConfig } from "./config.js";
 import { resolveEnvOAuthClient } from "./oauth.js";
 import { CONNECTOR_TEMPLATES, findConnectorTemplate } from "./templates.js";
 import {
   ConnectorError,
   ConnectorHostBlockedError,
+  ConnectorUnauthorizedError,
   connectorToolToMcpTool,
   normalizeConnectorHost,
   validateHeaderNameOrThrow,
@@ -36,12 +38,14 @@ export function serializeConnectorTemplatesForClient(
   accountOAuthProviders?: ReadonlySet<string>,
 ): PublicConnectorTemplate[] {
   return CONNECTOR_TEMPLATES.map((tpl) => {
-    const toolNames = [...tpl.tools.map((t) => t.name), "request"];
+    const toolNames = tpl.tools.map((t) => t.name);
+    if (!tpl.access) toolNames.push("request");
     const providerKey = tpl.oauth ? ENV_CLIENT_ID_KEY_TO_PROVIDER[tpl.oauth.envClientIdKey] : undefined;
     const hasAccountApp = Boolean(providerKey && accountOAuthProviders?.has(providerKey));
     const hasEnvClient = tpl.oauth ? resolveEnvOAuthClient(env, tpl.oauth) !== null : false;
     return {
       id: tpl.id,
+      ...(tpl.access ? { access: tpl.access, tags: [providerKey ?? "oauth", tpl.category, tpl.access === "read" ? "read-only" : "opt-in write"] } : {}),
       name: tpl.name,
       title: tpl.title,
       category: tpl.category,
@@ -89,6 +93,8 @@ export function serializeConnectorTemplatesForClient(
 export function resolveConnectorTools(config: StoredConnectorConfig): ConnectorTool[] {
   const byName = new Map<string, ConnectorTool>();
   const template = findConnectorTemplate(config.templateId);
+
+  if (template?.access) return [...template.tools];
 
   if (template) {
     for (const tool of template.tools) {
@@ -138,9 +144,17 @@ export async function invokeConnectorTool(
   }
 
   const template = findConnectorTemplate(params.config.templateId);
+  let authHeaders = params.authHeaders;
+  if (template?.access) {
+    // Only the OAuth grant header, never profile-specific API or method-override headers.
+    const bearer = authHeaders.Authorization;
+    if (!bearer?.startsWith("Bearer ") || !bearer.slice(7).trim()) throw new ConnectorUnauthorizedError();
+    authHeaders = { Authorization: bearer };
+  }
   const api = createConnectorApi({
-    config: params.config,
-    authHeaders: params.authHeaders,
+    config: template?.access ? fixedPresetConfig(template, params.config.title) : params.config,
+    ...(template?.access ? { fixedPreset: true } : {}),
+    authHeaders,
     ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
     ...(template?.answerError ? { answerError: template.answerError } : {}),
   });
@@ -199,6 +213,18 @@ export function buildValidatedConnectorConfig(input: ConnectorBuildInput): Store
   }
   if (template && template.kind !== input.kind) {
     throw new HttpError(400, `Template "${template.id}" requires kind "${template.kind}"`);
+  }
+
+  if (template?.access) {
+    const fixed = fixedPresetConfig(template, input.title?.trim());
+    // The API accepts credentials separately; never merge an endpoint or consent override.
+    if ((input.apiOrigin && input.apiOrigin !== fixed.apiOrigin) || input.hosts ||
+        input.authorizeUrl || input.tokenUrl || input.scopes || input.scopeSeparator ||
+        input.authorizeParams || input.tokenAuth || input.pkce !== undefined ||
+        input.defaultHeaders || input.customTools) {
+      throw new HttpError(400, "This preset has fixed endpoints, scopes, and tools. Use a custom connector for overrides.");
+    }
+    return fixed;
   }
 
   const rawOrigin = input.apiOrigin?.trim() || template?.apiOrigin || "";

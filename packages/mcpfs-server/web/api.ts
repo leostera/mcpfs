@@ -55,6 +55,8 @@ export interface ServerInfo {
 }
 
 export interface ConnectorTemplateInfo {
+  readonly tags?: readonly string[];
+  readonly access?: "read" | "write";
   readonly id: string;
   readonly name: string;
   readonly title: string;

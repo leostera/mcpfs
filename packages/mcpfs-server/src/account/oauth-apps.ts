@@ -1,8 +1,8 @@
 import { findCuratedAppByUrl } from "./catalog/apps-catalog.js";
 import { validatePublicHttpsUrl } from "../connectors/http.js";
 import { CONNECTOR_TEMPLATES, findConnectorTemplate } from "../connectors/templates.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
-  parseConnectorConfigJson,
   parseServerKind,
   type ConnectorOAuthTokenAuth,
   type ConnectorTemplate,

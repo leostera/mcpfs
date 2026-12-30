@@ -20,9 +20,9 @@ import {
   type UpstreamServerConfig,
 } from "../types.js";
 import { invokeConnectorTool } from "../connectors/registry.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
   ConnectorUnauthorizedError,
-  parseConnectorConfigJson,
   type StoredConnectorConfig,
 } from "../connectors/types.js";
 

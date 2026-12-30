@@ -1,5 +1,5 @@
 import type { ControlPlaneAuthEnv } from "../auth.js";
-import { parseConnectorConfigJson } from "../connectors/types.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
   HttpError,
   isRecord,

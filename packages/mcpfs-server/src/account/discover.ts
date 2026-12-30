@@ -1,7 +1,7 @@
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth.js";
 import { parseLocalMcpConfigJson } from "../connectors/local-mcp.js";
 import { listConnectorMcpTools } from "../connectors/registry.js";
-import { parseConnectorConfigJson } from "../connectors/types.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import { handleFixtureMcp, handleFixtureOAuth } from "./mcp/fixture-mcp.js";
 import {
   McpAuthRequiredError,

@@ -1,6 +1,6 @@
 import { parseLocalMcpConfigJson } from "../connectors/local-mcp.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
-  parseConnectorConfigJson,
   parseServerKind,
 } from "../connectors/types.js";
 import {

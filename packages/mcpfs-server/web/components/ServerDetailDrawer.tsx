@@ -304,6 +304,13 @@ function ConnectorTemplateConnectForm({
         </label>
       ) : null}
 
+      {template.access && template.oauth ? (
+        <p className="field-hint">
+          {template.access === "read" ? "Read-only access" : "Optional write access"}
+          {": "}<code>{template.oauth.scopes.join(" ")}</code>
+        </p>
+      ) : null}
+
       {needsManualOAuthClient ? (
         <>
           <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onCloseDrawer} />

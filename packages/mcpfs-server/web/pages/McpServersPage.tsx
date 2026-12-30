@@ -105,6 +105,8 @@ function matchesLocalModelQuery(model: AppCardModel, q: string): boolean {
     model.baseName.toLowerCase().includes(q) ||
     model.description.toLowerCase().includes(q) ||
     model.host.toLowerCase().includes(q) ||
+    model.connectorTemplate?.tags?.some(tag => tag.includes(q)) ||
+    model.connectorTemplate?.toolNames.some(name => name.includes(q)) ||
     categoryLabel.includes(q) ||
     authLabel.includes(q)
   ) {

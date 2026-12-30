@@ -99,8 +99,8 @@ import {
 } from "./connectors/local-mcp.js";
 import { buildValidatedConnectorConfig } from "./connectors/registry.js";
 import { findConnectorTemplate } from "./connectors/templates.js";
+import { parseConnectorConfigJson } from "./connectors/config.js";
 import {
-  parseConnectorConfigJson,
   parseServerKind,
   serializeConnectorConfig,
   type StoredConnectorConfig,

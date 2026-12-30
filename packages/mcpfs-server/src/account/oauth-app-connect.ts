@@ -1,7 +1,7 @@
 import { buildConnectorOAuthStartUrl } from "../connectors/oauth.js";
 import { buildValidatedConnectorConfig } from "../connectors/registry.js";
+import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
-  parseConnectorConfigJson,
   serializeConnectorConfig,
   type StoredConnectorConfig,
 } from "../connectors/types.js";

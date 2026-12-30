@@ -55,7 +55,7 @@ return urgent.slice(0, 5);
 ## 409+ Verified MCP Servers & REST Connectors
 
 - **Curated MCP catalog:** Browse `/mcp_servers` by provider or category. For [web search and research](docs/web-search.md), look under **AI, Search & Data**. Adding a catalog entry does not connect an account or grant access to its tools.
-- **OAuth 2.0 & API-Key REST Connectors:** Bridge non-MCP services — **Gmail, Google Calendar, Google Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise**, or any custom OAuth 2.0 / Bearer / API-key REST API — into typed MCP tools plus a `request` escape hatch, backed by strict host allowlisting and encrypted auto-refreshing tokens.
+- **OAuth 2.0 & API-Key REST Connectors:** Connect [first-party Google services](docs/google-first-party.md) through named tools and per-service consent. Read presets never expose a generic `request` tool; write actions require a separate preset. Other REST connectors, including Spotify, Strava and custom APIs, retain the host-allowlisted `request` tool.
 
 ## Cloud Code Mode (`run_code`) on `POST /mcp`
 

@@ -162,6 +162,8 @@ export interface CreateConnectorApiParams {
   readonly authHeaders: Readonly<Record<string, string>>;
   readonly fetchImpl?: FetchLike;
   readonly answerError?: (json: unknown) => ConnectorAnswerError | null;
+  /** Named operations must not redirect into a different operation. */
+  readonly fixedPreset?: boolean;
 }
 
 /**
@@ -202,6 +204,7 @@ export function createConnectorApi(params: CreateConnectorApiParams): ConnectorA
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("Location");
       await response.body?.cancel().catch(() => {});
+      if (params.fixedPreset) throw new ConnectorError(502, "Google API unexpectedly redirected the request");
       if (hop >= MAX_CONNECTOR_REDIRECTS) {
         throw new ConnectorError(502, "Upstream API exceeded maximum redirect hops");
       }
@@ -282,6 +285,9 @@ export function createConnectorApi(params: CreateConnectorApiParams): ConnectorA
     }
 
     if (!response.ok) {
+      if (params.fixedPreset) {
+        throw new ConnectorError(response.status, await googleApiErrorMessage(response));
+      }
       const errText = await response.text().catch(() => "");
       const detail = extractApiErrorMessage(errText) ?? `HTTP ${response.status}`;
       throw new ConnectorError(response.status, `${config.title ?? "Connector"}: ${detail}`);
@@ -333,7 +339,7 @@ export function createConnectorApi(params: CreateConnectorApiParams): ConnectorA
 }
 
 /**
- * Automatic safe `request` escape-hatch tool exposed on every REST API connector.
+ * Automatic safe `request` escape-hatch tool exposed on customizable REST API connectors.
  * Never allows caller-supplied `Authorization` or credential headers.
  */
 export function createRequestTool(
@@ -493,6 +499,24 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   }
   return btoa(binary);
+}
+
+// Never echo provider error text: it may quote a private query, document, or payload.
+async function googleApiErrorMessage(response: Response): Promise<string> {
+  const quotaMessage = `Google API quota or rate limit reached (HTTP ${response.status}). Check quota before retrying.`;
+  if (response.status === 403) {
+    const json: unknown = await response.json().catch(() => null);
+    const error = isRecord(json) && isRecord(json.error) ? json.error : null;
+    const details = [...(Array.isArray(error?.errors) ? error.errors : []), ...(Array.isArray(error?.details) ? error.details : [])];
+    const reasons = details.filter(isRecord).map((detail) => detail.reason);
+    if (reasons.some((r) => r === "quotaExceeded" || r === "dailyLimitExceeded" || r === "rateLimitExceeded" || r === "userRateLimitExceeded" || r === "RATE_LIMIT_EXCEEDED")) return quotaMessage;
+    if (reasons.includes("SERVICE_DISABLED") || reasons.includes("accessNotConfigured")) {
+      return "Google API not enabled for this OAuth client project (HTTP 403). Enable the service before retrying.";
+    }
+    return "Google API denied access (HTTP 403). Check granted scope, resource sharing, and Workspace policy.";
+  }
+  await response.body?.cancel().catch(() => {});
+  return response.status === 429 ? quotaMessage : `Google API request failed (HTTP ${response.status}).`;
 }
 
 function extractApiErrorMessage(rawText: string): string | null {
