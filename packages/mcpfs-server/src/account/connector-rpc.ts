@@ -1,7 +1,9 @@
 import { createUpstreamClient } from "./discover.js";
 import { assertServerAuthReady, extractAuthEnv, prepareOAuthForServerRow } from "./oauth-flow.js";
 import {
+  googleConsentBlock,
   markServerNeedsSignInRow,
+  readBoundServerRow,
   readServerRow,
   type ServerRow,
 } from "./store.js";
@@ -20,6 +22,7 @@ import {
   type UpstreamServerConfig,
 } from "../types.js";
 import { requiredGoogleScope, missingGoogleScopeMessage } from "../connectors/google-consent.js";
+import { findConnectorTemplate } from "../connectors/templates.js";
 import { invokeConnectorTool } from "../connectors/registry.js";
 import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
@@ -34,6 +37,7 @@ export interface ExecuteConnectorRpcParams {
   readonly userId: string;
   readonly targetRow: ServerRow;
   readonly targetServer: UpstreamServerConfig;
+  readonly fixedGrant?: Pick<OAuthGrant, "accessToken" | "grantedScopes">;
   readonly input: RpcCallInput;
   readonly selfOrigin: string;
   readonly redactionPatterns: readonly string[];
@@ -57,7 +61,7 @@ export async function executeConnectorRpc(
   }
 
   const required = requiredGoogleScope(connectorConfig);
-  if (required && targetServer.verifiedGoogleScope !== required) {
+  if (required && (targetServer.verifiedGoogleScope !== required || !params.fixedGrant?.grantedScopes?.includes(required))) {
     throw new HttpError(401, missingGoogleScopeMessage(required), undefined, "oauth_missing_scope", { server: targetRow.name });
   }
 
@@ -65,6 +69,8 @@ export async function executeConnectorRpc(
     const rawResult = await invokeConnectorTool({
       config: connectorConfig,
       authHeaders: targetServer.headers ?? {},
+      fixedGrant: params.fixedGrant,
+      fetchImpl: boundConnectorFetch(params),
       toolName: input.tool,
       args: input.arguments,
     });
@@ -83,35 +89,43 @@ export async function executeConnectorRpc(
   }
 }
 
+/** Re-check at the actual fetch boundary (including multi-request tools and redirects). */
+function boundConnectorFetch({ storage, targetRow }: ExecuteConnectorRpcParams): typeof fetch {
+  return (input, init) => {
+    const live = readBoundServerRow(storage.sql, targetRow);
+    const blocked = googleConsentBlock(live);
+    if (blocked || live.status === "needs_sign_in" || live.status === "needs_client") {
+      throw new HttpError(401, blocked?.error ?? "Server authorization changed; retry", undefined, blocked?.errorCode ?? live.status);
+    }
+    return fetch(input, init);
+  };
+}
+
 async function retryConnectorAfterUnauthorized(
   params: ExecuteConnectorRpcParams,
   connectorConfig: StoredConnectorConfig,
 ): Promise<McpToolCallResult> {
   const { storage, env, armPrunePendingOAuth, userId, targetRow, input, selfOrigin, redactionPatterns } =
     params;
-  const latestRow = readServerRow(storage.sql, targetRow.name);
-  if (!latestRow) {
-    throw new HttpError(404, `Unknown connector "${targetRow.name}"`);
-  }
-  if (latestRow.oauth_generation > targetRow.oauth_generation) {
-    throw new HttpError(
-      401,
-      `Connector "${targetRow.name}" credentials rotated during request; retry`,
-      undefined,
-      "credentials_rotated",
-      { server: targetRow.name },
-    );
-  }
+  const latestRow = readBoundServerRow(storage.sql, targetRow);
 
   if (latestRow.oauth_grant_enc) {
     const renewed = await params.renewGrant(latestRow, true);
+    const afterRefresh = readBoundServerRow(storage.sql, targetRow);
     if (!renewed && requiredGoogleScope(connectorConfig)) {
       // A refresh can narrow consent. Preserve its recovery reason instead of replacing it with a generic 401.
-      const row = readServerRow(storage.sql, targetRow.name);
-      if (row) await assertServerAuthReady({ sql: storage.sql, armPrunePendingOAuth, userId, targetRow: row, selfOrigin,
+      await assertServerAuthReady({ sql: storage.sql, armPrunePendingOAuth, userId, targetRow: afterRefresh, selfOrigin,
         missingOAuthGrant: true, previousGeneration: latestRow.oauth_generation });
     }
     if (renewed) {
+      const required = requiredGoogleScope(connectorConfig);
+      if (required && !renewed.grantedScopes?.includes(required)) {
+        throw new HttpError(401, missingGoogleScopeMessage(required), undefined, "oauth_missing_scope");
+      }
+      if (findConnectorTemplate(connectorConfig.templateId)?.access === "write") {
+        throw new HttpError(401, "Authorization refreshed. The write was not retried; check its outcome before submitting again.",
+          undefined, "write_not_replayed", { server: targetRow.name });
+      }
       const retryHeaders = { Authorization: `Bearer ${renewed.accessToken}` };
       const retryPatterns = collectRedactionPatterns(
         [retryHeaders],
@@ -121,6 +135,8 @@ async function retryConnectorAfterUnauthorized(
         const retryResult = await invokeConnectorTool({
           config: connectorConfig,
           authHeaders: retryHeaders,
+          fixedGrant: renewed,
+          fetchImpl: boundConnectorFetch(params),
           toolName: input.tool,
           args: input.arguments,
         });
@@ -133,6 +149,7 @@ async function retryConnectorAfterUnauthorized(
     }
   }
 
+  readBoundServerRow(storage.sql, targetRow);
   markServerNeedsSignInRow(
     storage.sql,
     latestRow.name,

@@ -709,6 +709,21 @@ export function readServerRow(sql: SqlExecLike, name: string): ServerRow | null 
   }
 }
 
+/** Do not dispatch with credentials prepared for an earlier incarnation of this alias.
+ * A normal refresh changes the encrypted grant/expiry, not the target identity. */
+export function readBoundServerRow(sql: SqlExecLike, expected: ServerRow): ServerRow {
+  const live = readServerRow(sql, expected.name);
+  if (!live) throw new HttpError(404, `Unknown server "${expected.name}"`);
+  if (live.oauth_generation !== expected.oauth_generation || live.kind !== expected.kind ||
+      live.url !== expected.url || live.connector_config_json !== expected.connector_config_json ||
+      live.oauth_client_enc !== expected.oauth_client_enc || live.headers_enc !== expected.headers_enc ||
+      live.oauth_app_id !== expected.oauth_app_id) {
+    throw new HttpError(401, `Server "${expected.name}" credentials rotated during request; retry`,
+      undefined, "credentials_rotated", { server: expected.name });
+  }
+  return live;
+}
+
 export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRow | null {
   const rows = sql
     .exec<OAuthFlowRow>(

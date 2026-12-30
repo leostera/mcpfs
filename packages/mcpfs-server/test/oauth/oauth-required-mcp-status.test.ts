@@ -526,6 +526,75 @@ describe("curated bearer MCP credentials", () => {
   });
 });
 
+describe("Google preset dispatch consistency", () => {
+  async function prepare(templateId = "gmail") {
+    const { account, sql } = createTestAccount();
+    const cfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId });
+    const envelope = (purpose: "oauth-client" | "oauth-grant", payload: unknown) =>
+      encryptJsonEnvelope({ purpose, payload, accountId: "alice", serverName: "fixture", masterKeyMaterial: MASTER_KEY });
+    const grant = { accessToken: "initial", refreshToken: "refresh", grantedScopes: cfg.scopes };
+    const grantEnc = await envelope("oauth-grant", grant);
+    sql.exec(`INSERT INTO servers (name,url,kind,connector_config_json,has_headers,updated_at,status,oauth_client_enc,oauth_grant_enc,oauth_verified_scope)
+      VALUES ('fixture',?,'oauth_api',?,0,'now','ready',?,?,?)`, cfg.apiOrigin, JSON.stringify(cfg),
+      await envelope("oauth-client", { clientId: "fixture" }), grantEnc, cfg.scopes![0]);
+    const call = (tool = "get_profile", args = {}) =>
+      account.invokeTool("alice", { server: "fixture", tool, arguments: args }, SELF_ORIGIN);
+    return { account, sql, cfg, call, grant, grantEnc };
+  }
+
+  it.each([
+    "oauth_generation = oauth_generation + 1",
+    "kind = 'local'",
+    "url = 'https://example.invalid/changed'",
+    "connector_config_json = connector_config_json || ' '",
+  ])("rejects a changed target before the first dispatch: %s", async change => {
+    const { account, sql, call, grant } = await prepare();
+    Object.assign(account, { renewOAuthGrant: async () => {
+      sql.exec(`UPDATE servers SET ${change} WHERE name = 'fixture'`);
+      return grant;
+    } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network"));
+    expect(await call()).toMatchObject({ ok: false, status: 401, errorCode: "credentials_rotated" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not commit or replay a refresh for a changed same-generation target", async () => {
+    const { sql, cfg, grantEnc, call } = await prepare();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      if (String(input) === cfg.tokenUrl) {
+        sql.exec("UPDATE servers SET connector_config_json = connector_config_json || ' ' WHERE name = 'fixture'");
+        return Response.json({ access_token: "new", scope: cfg.scopes![0] });
+      }
+      return new Response(null, { status: 401 });
+    });
+    expect(await call()).toMatchObject({ ok: false, status: 401, errorCode: "credentials_rotated" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(readServerRow(sql, "fixture")?.oauth_grant_enc).toBe(grantEnc);
+  });
+
+  it("rechecks the target even if a completed refresh returns an otherwise valid grant", async () => {
+    const { account, sql, call, grant } = await prepare();
+    Object.assign(account, { renewOAuthGrant: async (_user: string, _row: unknown, _origin: string, force: boolean) => {
+      if (force) sql.exec("UPDATE servers SET oauth_generation = oauth_generation + 1 WHERE name = 'fixture'");
+      return grant;
+    } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 401 }));
+    expect(await call()).toMatchObject({ ok: false, status: 401, errorCode: "credentials_rotated" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes authorization without replaying a write after a 401", async () => {
+    const { cfg, call } = await prepare("google-docs-write");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async input => String(input) === cfg.tokenUrl
+      ? Response.json({ access_token: "new", scope: cfg.scopes![0] }) : new Response(null, { status: 401 }));
+    expect(await call("create_document", { title: "fixture" })).toMatchObject({
+      ok: false, status: 401, errorCode: "write_not_replayed",
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url) !== cfg.tokenUrl)).toHaveLength(1);
+  });
+});
+
 describe("Google preset readiness", () => {
   it.each([
     { tokenScope: undefined, permitted: true },

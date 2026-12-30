@@ -7,6 +7,8 @@ import {
   isPrivateOrMetadataHost,
   validatePublicHttpsUrl,
 } from "./http.js";
+import type { OAuthGrant } from "../mcp-oauth.js";
+import { requiredGoogleScope } from "./google-consent.js";
 import { fixedPresetConfig } from "./config.js";
 import { resolveEnvOAuthClient } from "./oauth.js";
 import { CONNECTOR_TEMPLATES, findConnectorTemplate } from "./templates.js";
@@ -118,6 +120,8 @@ export function listConnectorMcpTools(config: StoredConnectorConfig): McpTool[] 
 export interface InvokeConnectorToolParams {
   readonly config: StoredConnectorConfig;
   readonly authHeaders: Readonly<Record<string, string>>;
+  /** Obtained from account grant resolution, never from configured/static headers. */
+  readonly fixedGrant?: Pick<OAuthGrant, "accessToken" | "grantedScopes">;
   readonly toolName: string;
   readonly args: Record<string, unknown>;
   readonly fetchImpl?: FetchLike;
@@ -146,10 +150,11 @@ export async function invokeConnectorTool(
   const template = findConnectorTemplate(params.config.templateId);
   let authHeaders = params.authHeaders;
   if (template?.access) {
-    // Only the OAuth grant header, never profile-specific API or method-override headers.
-    const bearer = authHeaders.Authorization;
-    if (!bearer?.startsWith("Bearer ") || !bearer.slice(7).trim()) throw new ConnectorUnauthorizedError();
-    authHeaders = { Authorization: bearer };
+    const scope = requiredGoogleScope(params.config);
+    if (!scope || !params.fixedGrant?.accessToken || !params.fixedGrant.grantedScopes?.includes(scope)) {
+      throw new ConnectorUnauthorizedError();
+    }
+    authHeaders = { Authorization: `Bearer ${params.fixedGrant.accessToken}` };
   }
   const api = createConnectorApi({
     config: template?.access ? fixedPresetConfig(template, params.config.title) : params.config,

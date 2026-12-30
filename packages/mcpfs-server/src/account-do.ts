@@ -196,6 +196,7 @@ import {
   readPendingOAuthServerByFlowId,
   readPublicServers,
   readPublicSessions,
+  readBoundServerRow,
   readServerRow,
   readServerRows,
   readSingleToolCatalogRow,
@@ -440,7 +441,7 @@ async function runUpstreamToolCall(params: {
     selfOrigin,
   });
 
-  const { servers: decryptedServers, extraSecrets, missingOAuthServers } = await decryptServerRowsWithOAuth({
+  const { servers: decryptedServers, extraSecrets, missingOAuthServers, fixedGrants } = await decryptServerRowsWithOAuth({
     sql: storage.sql,
     env,
     userId,
@@ -449,10 +450,7 @@ async function runUpstreamToolCall(params: {
     targetServerName: targetRow.name,
     renewGrant,
   });
-  const liveTargetRow = readServerRow(storage.sql, input.server);
-  if (!liveTargetRow) {
-    throw new HttpError(404, `Unknown MCP server "${input.server}"`);
-  }
+  const liveTargetRow = readBoundServerRow(storage.sql, targetRow);
   await assertServerAuthReady({
     sql: storage.sql,
     armPrunePendingOAuth,
@@ -462,6 +460,7 @@ async function runUpstreamToolCall(params: {
     missingOAuthGrant: missingOAuthServers.has(targetRow.name),
     previousGeneration: targetRow.oauth_generation,
   });
+  readBoundServerRow(storage.sql, targetRow);
   const targetServer = decryptedServers.find((s) => s.name === input.server);
   if (!targetServer) {
     throw new HttpError(404, `Unknown MCP server "${input.server}"`);
@@ -478,8 +477,9 @@ async function runUpstreamToolCall(params: {
       env,
       armPrunePendingOAuth,
       userId,
-      targetRow: liveTargetRow,
+      targetRow,
       targetServer,
+      fixedGrant: fixedGrants.get(targetRow.name),
       input,
       selfOrigin,
       redactionPatterns,
@@ -773,7 +773,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             .exec<ServerRow>(
               `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
                       oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-                      oauth_generation, oauth_expires_at_ms
+                      oauth_generation, oauth_expires_at_ms, oauth_app_id, oauth_verified_scope
                FROM servers
                WHERE status = 'ready'
                  AND oauth_grant_enc IS NOT NULL
@@ -2992,12 +2992,22 @@ export class Account extends DurableObject<McpfsDurableEnv> {
   ): Promise<OAuthGrant | null> {
     if (!row.oauth_grant_enc) return null;
     const masterKey = resolveMasterKeyForEnv(this.env, selfOrigin);
+    const isConnector = parseServerKind(row.kind) === "oauth_api";
+    const connectorConfig = isConnector ? parseConnectorConfigJson(row.connector_config_json) : null;
+    const tpl = connectorConfig ? findConnectorTemplate(connectorConfig.templateId) : null;
+    const checkRefreshTarget = tpl?.access ? () => {
+      const live = readBoundServerRow(this.ctx.storage.sql, row);
+      if (live.oauth_grant_enc !== row.oauth_grant_enc) {
+        throw new HttpError(401, "OAuth grant changed during refresh; retry", undefined, "credentials_rotated");
+      }
+    } : undefined;
     const currentGrant = await decryptStoredOAuthGrant(
       userId,
       row.name,
       row.oauth_grant_enc,
       masterKey,
     );
+    checkRefreshTarget?.();
     if (!currentGrant) {
       markServerNeedsSignInRow(
         this.ctx.storage.sql,
@@ -3015,12 +3025,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         currentGrant.expiresAtMs - Date.now() <= OAUTH_REFRESH_LEAD_MS);
     if (!due) return currentGrant;
 
-    const isConnector = parseServerKind(row.kind) === "oauth_api";
-    const connectorConfig = isConnector
-      ? parseConnectorConfigJson(row.connector_config_json)
-      : null;
     const discovery = isConnector ? null : parseStoredDiscovery(row.oauth_discovery_json);
-    const tpl = isConnector ? findConnectorTemplate(connectorConfig?.templateId) : null;
     let client = row.oauth_client_enc
       ? await decryptStoredOAuthClient(userId, row.name, row.oauth_client_enc, masterKey)
       : null;
@@ -3043,6 +3048,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       client = resolveEnvOAuthClient(this.env, tpl.oauth);
     }
 
+    checkRefreshTarget?.();
     if (!currentGrant.refreshToken || (!isConnector && !discovery) || (isConnector && !connectorConfig) || !client) {
       markServerNeedsSignInRow(
         this.ctx.storage.sql,
@@ -3066,6 +3072,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       userId,
       serverName: row.name,
       generation,
+      checkRefreshTarget,
       discovery,
       ...(connectorConfig ? { connectorConfig } : {}),
       ...(tpl?.oauth?.adaptTokenResponse ? { adaptTokenResponse: tpl.oauth.adaptTokenResponse } : {}),

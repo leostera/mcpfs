@@ -742,17 +742,20 @@ export async function decryptServerRowsWithOAuth(params: {
   servers: UpstreamServerConfig[];
   extraSecrets: string[];
   missingOAuthServers: ReadonlySet<string>;
+  fixedGrants: ReadonlyMap<string, Pick<OAuthGrant, "accessToken" | "grantedScopes">>;
 }> {
   const { env, userId, rows, selfOrigin, targetServerName, renewGrant } = params;
   const needsDecrypt = rows.some((r) => Boolean(r.headers_enc || r.oauth_grant_enc));
   const masterKey = needsDecrypt ? resolveMasterKeyForEnv(env, selfOrigin) : "";
   const extraSecrets: string[] = [];
   const missingOAuthServers = new Set<string>();
+  const fixedGrants = new Map<string, Pick<OAuthGrant, "accessToken" | "grantedScopes">>();
 
   const servers = await Promise.all(
     rows.map(async (row): Promise<UpstreamServerConfig> => {
       const mergedHeaders: Record<string, string> = {};
       let verifiedScope: string | undefined;
+      const required = row.kind === "oauth_api" ? requiredGoogleScope(parseConnectorConfigJson(row.connector_config_json)) : null;
       if (row.headers_enc) {
         const decrypted = await decryptHeaders({
           envelopeJson: row.headers_enc,
@@ -760,17 +763,21 @@ export async function decryptServerRowsWithOAuth(params: {
           serverName: row.name,
           masterKeyMaterial: masterKey,
         });
-        Object.assign(mergedHeaders, decrypted);
+        if (required) extraSecrets.push(...Object.values(decrypted));
+        else Object.assign(mergedHeaders, decrypted);
       }
       if (row.oauth_grant_enc) {
         const isTargeted = targetServerName === undefined || targetServerName === row.name;
         const grant = isTargeted
           ? await renewGrant(row, false)
           : await decryptStoredOAuthGrant(userId, row.name, row.oauth_grant_enc, masterKey);
-        const required = row.kind === "oauth_api" ? requiredGoogleScope(parseConnectorConfigJson(row.connector_config_json)) : null;
         if (grant && (!required || (row.oauth_client_enc && grant.grantedScopes?.includes(required)))) {
-          verifiedScope = required ?? undefined;
-          mergedHeaders.Authorization = `Bearer ${grant.accessToken}`;
+          if (required) {
+            verifiedScope = required;
+            fixedGrants.set(row.name, { accessToken: grant.accessToken, grantedScopes: grant.grantedScopes });
+          } else {
+            mergedHeaders.Authorization = `Bearer ${grant.accessToken}`;
+          }
           extraSecrets.push(grant.accessToken);
           if (grant.refreshToken) {
             extraSecrets.push(grant.refreshToken);
@@ -791,7 +798,7 @@ export async function decryptServerRowsWithOAuth(params: {
     }),
   );
 
-  return { servers, extraSecrets, missingOAuthServers };
+  return { servers, extraSecrets, missingOAuthServers, fixedGrants };
 }
 
 export async function executeSingleOAuthRefresh(params: {
@@ -804,6 +811,7 @@ export async function executeSingleOAuthRefresh(params: {
   readonly discovery: OAuthDiscovery | null;
   readonly connectorConfig?: StoredConnectorConfig | null;
   readonly previousScopes?: readonly string[];
+  readonly checkRefreshTarget?: () => void;
   readonly adaptTokenResponse?: (response: Response) => Promise<Response>;
   readonly client: OAuthClient;
   readonly refreshToken: string;
@@ -812,6 +820,7 @@ export async function executeSingleOAuthRefresh(params: {
   readonly fetchImpl?: typeof fetch;
 }): Promise<OAuthGrant | null> {
   let renewed: OAuthGrant;
+  params.checkRefreshTarget?.();
   try {
     const fetchImpl = params.fetchImpl ?? createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env));
     if (params.connectorConfig) {
@@ -839,6 +848,7 @@ export async function executeSingleOAuthRefresh(params: {
     // Transient 5xx, network timeouts, or local storage/alarm faults must NOT
     // revoke a valid connection; rethrow so alarms retry or on-demand RPC recovers.
     if (err instanceof OAuthGrantRefusedError) {
+      params.checkRefreshTarget?.();
       markServerNeedsSignInRow(
         params.sql,
         params.serverName,
@@ -853,6 +863,7 @@ export async function executeSingleOAuthRefresh(params: {
 
   const requiredScope = requiredGoogleScope(params.connectorConfig ?? null);
   if (requiredScope && !renewed.grantedScopes?.includes(requiredScope)) {
+    params.checkRefreshTarget?.();
     markServerNeedsSignInRow(params.sql, params.serverName, params.generation, missingGoogleScopeMessage(requiredScope));
     await params.rescheduleOAuthAlarm();
     return null;
@@ -865,6 +876,7 @@ export async function executeSingleOAuthRefresh(params: {
     serverName: params.serverName,
     masterKeyMaterial: params.masterKey,
   });
+  params.checkRefreshTarget?.();
   // Monotonic generation guard: never overwrite a grant from a newer sign-in.
   const landed = params.sql
     .exec<{ [key: string]: SqlStorageValue; name: string }>(
