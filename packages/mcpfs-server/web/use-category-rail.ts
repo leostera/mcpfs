@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useCallback } from "react";
 
 /** Reveal within the rail only: never scroll the document or move focus. */
 export function observeCategoryRail(rail: HTMLUListElement) {
@@ -37,10 +37,6 @@ export function observeCategoryRail(rail: HTMLUListElement) {
 }
 
 export function useCategoryRail(activeCategory: string) {
-  const railRef = useRef<HTMLUListElement>(null);
-  useLayoutEffect(() => {
-    const rail = railRef.current;
-    if (rail) return observeCategoryRail(rail);
-  }, [activeCategory]);
-  return railRef;
+  // React 19 callback-ref cleanup follows the actual list DOM, including detail -> list navigation.
+  return useCallback((rail: HTMLUListElement | null) => rail ? observeCategoryRail(rail) : undefined, [activeCategory]);
 }

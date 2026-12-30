@@ -19,6 +19,7 @@ import { AppLogo } from "../components/AppLogo";
 import type { AppCardModel } from "../components/ServerDetailDrawer";
 import { formatCardConnectionsBadge } from "../server-status";
 import { findCatalogDetail, navigateServerLink, SERVER_LIST_PATH, serverDetailId, serverDetailPath } from "../server-navigation";
+import { useCategoryRail } from "../use-category-rail";
 
 const ServerDetailPage = lazy(() =>
   import("../components/ServerDetailDrawer").then((m) => ({ default: m.ServerDetailPage })),
@@ -227,6 +228,7 @@ export function McpServersPage({
   const initialCatalog = catalogPagesSwrCache.get(buildCatalogCacheKey("all", "", 0));
   const initialTemplates = connectorTemplatesSwrCache.get();
   const [category, setCategory] = useState<CategoryFilter>("all");
+  const categoryRailRef = useCategoryRail(category);
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const selectedId = serverDetailId(pathname);
@@ -667,7 +669,7 @@ export function McpServersPage({
           )}
         </div>
 
-        <ul className="cat-list" role="list">
+        <ul ref={categoryRailRef} className="cat-list" role="list">
           {sidebarCategories.map((cat) => {
             const active = category === cat.id;
             return (
