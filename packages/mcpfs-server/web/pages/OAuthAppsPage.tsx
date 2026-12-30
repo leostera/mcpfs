@@ -784,6 +784,13 @@ export function OAuthAppsPage({
   onSignedOut,
   onNotify,
 }: OAuthAppsPageProps) {
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
+  const activeRef = useRef(true);
+  useEffect(() => {
+    activeRef.current = true;
+    return () => { activeRef.current = false; };
+  }, []);
   const detailId = readEntityDetailId(pathname, "/oauth_apps");
   const isDetail = pathname.replace(/\/+$/, "") !== "/oauth_apps";
   const {
@@ -895,16 +902,19 @@ export function OAuthAppsPage({
     const activeKey = keyOverride ?? (targets && targets.length === 1 ? `${appId}:${targets[0]}` : appId);
     setConnectingKey(activeKey);
     setError(null);
+    const initiatingPath = pathnameRef.current;
     try {
       const payload: OAuthAppConnectPayload = {
         ...(targets && targets.length > 0 ? { targets } : {}),
-        returnTo: detailId ? entityDetailPath("/oauth_apps", detailId) : "/oauth_apps",
+        returnTo: isDetail ? entityDetailPath("/oauth_apps", appId) : "/oauth_apps",
       };
       const res = await apiRequest<OAuthAppConnectStartResponse>(
         "POST",
         `/api/oauth-apps/${encodeURIComponent(appId)}/connect`,
         payload,
       );
+      // Navigating away cancels the UI handoff, not the pending server-side flow.
+      if (!activeRef.current || pathnameRef.current !== initiatingPath) return;
       if (res.status === "already_connected") {
         onNotify(`No new connections needed for ${res.appName}`);
         void loadData();
@@ -949,7 +959,9 @@ export function OAuthAppsPage({
       }
       connectorTemplatesSwrCache.clear();
       setConfirmDeleteId(null);
-      onNavigate?.("/oauth_apps", { replace: true });
+      if (activeRef.current && readEntityDetailId(pathnameRef.current, "/oauth_apps") === app.id) {
+        onNavigate?.("/oauth_apps", { replace: true });
+      }
       onNotify(`Deleted ${app.name}`);
       void loadData();
     } catch (err) {
@@ -1110,7 +1122,7 @@ export function OAuthAppsPage({
         </div>
       ) : null}
 
-      {recentlyAddedApp &&
+      {recentlyAddedApp && (!isDetail || detailId === recentlyAddedApp.id) &&
       recentlyAddedSummary &&
       recentlyAddedSummary.defaultTargets.length > 0 &&
       recentlyAddedSummary.primaryActionLabel ? (
