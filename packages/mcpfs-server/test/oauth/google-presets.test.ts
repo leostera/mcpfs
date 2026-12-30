@@ -179,6 +179,13 @@ describe("first-party Google presets", () => {
     }
   });
 
+  it("accepts event list bounds on opposite sides of a second boundary", async () => {
+    const timeMin = "2026-01-01T09:00:00.999Z";
+    const timeMax = "2026-01-01T10:00:01.001+01:00";
+    const r = await request("google-calendar", "list_events", { timeMin, timeMax });
+    expect(Object.fromEntries(r.query)).toMatchObject({ timeMin, timeMax });
+  });
+
   it("creates all-day events with an exclusive end date and no timezone conversion", async () => {
     const r = await request("google-calendar-write", "create_event", {
       summary: "Leap day", startIso: "2028-02-29", endIso: "2028-03-01",
@@ -187,8 +194,9 @@ describe("first-party Google presets", () => {
   });
 
   it("sends Gmail UTF-8 text as base64url-encoded MIME", async () => {
-    const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject: "Résumé", text: "一\n二", threadId: "123" });
-    expect(r).toMatchObject({ method: "POST", path: "/gmail/v1/users/me/messages/send", body: { threadId: "123" } });
+    const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject: "Résumé", text: "一\n二" });
+    expect(r).toMatchObject({ method: "POST", path: "/gmail/v1/users/me/messages/send" });
+    expect(Object.keys(r.body)).toEqual(["raw"]);
     expect(r.body.raw).toMatch(/^[a-zA-Z0-9_-]+$/);
     const [headers, body] = Buffer.from(r.body.raw, "base64url").toString("ascii").split("\r\n\r\n");
     expect(headers).toContain(`Subject: =?UTF-8?B?${Buffer.from("Résumé").toString("base64")}?=`);
@@ -199,6 +207,8 @@ describe("first-party Google presets", () => {
     const subject = "資料🦆 ".repeat(60);
     const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject, text: "" });
     const mime = Buffer.from(r.body.raw, "base64url").toString("ascii");
+    const encodedLines = mime.split("\r\n").filter(line => line.includes("=?UTF-8?B?"));
+    for (const line of encodedLines) expect(line.length).toBeLessThanOrEqual(76);
     const words = Array.from(mime.matchAll(/=\?UTF-8\?B\?([^?]+)\?=/g));
     expect(words.length).toBeGreaterThan(1);
     for (const [word] of words) expect(word.length).toBeLessThanOrEqual(75);
@@ -207,6 +217,8 @@ describe("first-party Google presets", () => {
 
   it.each([
     ["gmail-send", "send_message", { to: "a@example.test", subject: "x\r\nBcc: b@example.test", text: "" }],
+    ["gmail-send", "send_message", { to: "a@example.test", subject: "Reply", text: "x", threadId: "123" }],
+    ["google-calendar", "list_events", { timeMin: "2026-01-01T09:00:00.001Z", timeMax: "2026-01-01T10:00:00.999+01:00" }],
     ["google-calendar-write", "create_event", { summary: "Meeting", startIso, endIso: startIso }],
     ["google-calendar-write", "create_event", { summary: "Mixed", startIso: "2026-01-01", endIso }],
     ["google-calendar-write", "create_event", { summary: "Invalid date", startIso: "2026-02-29", endIso: "2026-03-01" }],

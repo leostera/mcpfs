@@ -14,8 +14,9 @@ function base64Utf8(value: string): string {
   return btoa(binary);
 }
 
-// RFC 2047: each encoded word must fit in 75 ASCII characters. Fifteen Unicode
-// scalars can exceed 45 bytes, so chunk by UTF-8 length, not JS string length.
+// RFC 2047 limits each header line containing encoded words to 76 characters.
+// Allow 8 for "Subject: " and 12 for the encoded-word wrapper: the first
+// word can carry 56 base64 characters (42 bytes). Continuations allow 45 bytes.
 function subjectHeader(value: string): string {
   if (/^[\x20-\x7e]{1,69}$/.test(value) && !value.includes("=?")) return value;
   const chunks: string[] = [];
@@ -24,7 +25,8 @@ function subjectHeader(value: string): string {
   const encoder = new TextEncoder();
   for (const char of value) {
     const bytes = encoder.encode(char).length;
-    if (size + bytes > 45) {
+    const byteBudget = chunks.length === 0 ? 42 : 45;
+    if (size + bytes > byteBudget) {
       chunks.push(chunk);
       chunk = "";
       size = 0;
@@ -115,14 +117,13 @@ export const gmailSend = googlePreset(service, {
   tools: [
     defineConnectorTool({
       name: "send_message",
-      description: "Send a plain-text email via Gmail.",
+      description: "Send a standalone plain-text email via Gmail (not a reply in an existing thread).",
       schema: z
         .object({
           to: mailbox.describe("Recipient email address."),
           subject,
           text: z.string().max(200_000).describe("Plain-text body."),
           cc: mailbox.optional(),
-          threadId: resourceId.optional(),
         })
         .strict(),
       idempotent: false,
@@ -139,7 +140,7 @@ export const gmailSend = googlePreset(service, {
         ];
         const raw = base64Utf8(lines.join("\r\n")).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
         return api.request("POST", "/gmail/v1/users/me/messages/send", {
-          body: { raw, ...(input.threadId ? { threadId: input.threadId } : {}) },
+          body: { raw },
         });
       },
     }),

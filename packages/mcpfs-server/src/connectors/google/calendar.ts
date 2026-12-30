@@ -10,6 +10,11 @@ function eventDateTime(value: string) {
   return value.includes("T") ? { dateTime: value } : { date: value };
 }
 
+// events.list ignores fractional seconds on both query bounds.
+function listBoundSeconds(timestamp: string): number {
+  return Math.floor(Date.parse(timestamp) / 1000);
+}
+
 const service = {
   host: "www.googleapis.com",
   reference: "/workspace/calendar/api/v3/reference",
@@ -45,7 +50,8 @@ export const calendar = googlePreset(service, {
           maxResults: z.number().int().min(1).max(100).optional().describe("Default 20."),
         })
         .strict()
-        .refine(({ timeMin, timeMax }) => !timeMin || !timeMax || Date.parse(timeMin) < Date.parse(timeMax), "timeMax must follow timeMin"),
+        .refine(({ timeMin, timeMax }) => !timeMin || !timeMax || listBoundSeconds(timeMin) < listBoundSeconds(timeMax),
+          "timeMax must follow timeMin at whole-second precision"),
       idempotent: true,
       run: (api, input) =>
         api.request(
