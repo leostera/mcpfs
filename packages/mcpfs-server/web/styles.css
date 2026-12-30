@@ -4121,6 +4121,9 @@ button:disabled {
   .repo-layout-with-history {
     grid-template-columns: 1fr;
   }
+  .apps-layout {
+    align-content: start;
+  }
   .apps-sidebar {
     position: static;
     height: auto;
