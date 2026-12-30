@@ -419,12 +419,14 @@ describe("oauth-apps web model", () => {
       pending: true, connectable: true, matchSource: "explicit",
     } as const;
     const mixed = summarizeOAuthAppConnections({ connections: [...multiSummary.all, writeTarget] });
-    expect(mixed.primaryActionLabel).toBe("Connect defaults");
+    expect(mixed.primaryActionLabel).toBe("Connect 2 services");
     expect(mixed.defaultTargets).toEqual(multiSummary.defaultTargets);
     expect(mixed.all).toContain(writeTarget); // The individual Connect/Continue button remains available.
     const writeOnly = summarizeOAuthAppConnections({ connections: [writeTarget] });
     expect(writeOnly.defaultTargets).toEqual([]);
     expect(writeOnly.primaryActionLabel).toBeNull();
+    expect(writeOnly.allConnected).toBe(false);
+    expect(summarizeOAuthAppConnections({ connections: singleSummary.connected }).allConnected).toBe(true);
   });
 
   it("parses and formats batch connect summary banners for success and partial failure with retry", () => {

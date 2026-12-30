@@ -41,7 +41,7 @@ export const OAUTH_PROVIDER_BRANDS: Readonly<Record<OAuthAppProviderKey, OAuthPr
     color: "#4285f4",
     logoUrl: buildCatalogLogoUrl("google", "svg"),
     consoleUrl: httpsUrl("console.cloud.google.com", "/apis/credentials"),
-    hint: "Shared across Gmail, Calendar, Drive, and Google MCP servers",
+    hint: "Share one client across Google services. Choose write access separately.",
   },
   github: {
     key: "github",
@@ -428,6 +428,7 @@ export interface OAuthAppConnectionsSummary {
   readonly defaultTargets: readonly OAuthAppConnectionTarget[];
   readonly connected: readonly OAuthAppConnectionTarget[];
   readonly pending: readonly OAuthAppConnectionTarget[];
+  readonly allConnected: boolean;
   readonly primaryActionLabel: string | null;
 }
 
@@ -442,13 +443,16 @@ export function summarizeOAuthAppConnections(
   if (defaultTargets.length === 1 && defaultTargets[0]) {
     primaryActionLabel = `Connect ${defaultTargets[0].label}`;
   } else if (defaultTargets.length > 1) {
-    primaryActionLabel = all.some((item) => item.access === "write") ? "Connect defaults" : "Connect all";
+    primaryActionLabel = all.some((item) => item.access === "write")
+      ? `Connect ${defaultTargets.length} services`
+      : "Connect all";
   }
   return {
     all,
     defaultTargets,
     connected,
     pending,
+    allConnected: all.length > 0 && connected.length === all.length,
     primaryActionLabel,
   };
 }

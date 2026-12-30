@@ -280,7 +280,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     // Seed: gmail connected with grant, google-calendar pending, gws-mcp discovered MCP server needs_sign_in
     const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
     const gmailGrantEnc = await encryptJsonEnvelope({
-      payload: { accessToken: "ya29.secret-gmail-access-token-12345", refreshToken: "1//secret-refresh-12345", expiresAtMs: Date.now() + 3600_000 },
+      payload: { accessToken: "ya29.secret-gmail-access-token-12345", refreshToken: "1//secret-refresh-12345", expiresAtMs: Date.now() + 3600_000, grantedScopes: ["https://www.googleapis.com/auth/gmail.readonly"] },
       purpose: "oauth-grant",
       accountId: "alice",
       serverName: "gmail",
@@ -292,6 +292,10 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       JSON.stringify(gmailCfg),
       gmailGrantEnc,
       googleApp.id,
+    );
+    sql.exec(`UPDATE servers SET oauth_client_enc = ?, oauth_verified_scope = ? WHERE name = 'gmail'`,
+      await encryptJsonEnvelope({ payload: { clientId: "work-google-cid", clientSecret: googleSecret }, purpose: "oauth-client", accountId: "alice", serverName: "gmail", masterKeyMaterial: MASTER_KEY }),
+      "https://www.googleapis.com/auth/gmail.readonly",
     );
 
     const calCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "google-calendar" });
@@ -391,6 +395,21 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       connected: false,
       connectable: true,
     });
+
+    // A retained legacy grant is not proof of canonical consent. Keep it, but offer reconnect.
+    sql.exec(`UPDATE servers SET oauth_verified_scope = NULL WHERE name = 'gmail'`);
+    const legacyConnections = await readJson<OAuthAppConnectionsResponse>(
+      await apiReq("GET", `/api/oauth-apps/${googleApp.id}/connections`),
+    );
+    expect(legacyConnections.connections.find((c) => c.serverName === "gmail")).toMatchObject({
+      connected: false, status: "needs_sign_in", connectable: true,
+    });
+    const reconnect = await readJson<OAuthAppConnectStartResponse>(
+      await apiReq("POST", `/api/oauth-apps/${googleApp.id}/connect`, {}),
+    );
+    expect(reconnect.targets).toContain("gmail");
+    expect(reconnect.skipped).not.toContain("gmail");
+    expect(readServerRow(sql, "gmail")?.oauth_grant_enc).toBe(gmailGrantEnc);
 
     // App with no targets (GitLab / Custom)
     const createGitlab = await apiReq("POST", "/api/oauth-apps", {
@@ -627,7 +646,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     // Pre-connect Gmail
     const gmailCfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
     const grantEnc = await encryptJsonEnvelope({
-      payload: { accessToken: "existing-gmail-token", refreshToken: null, expiresAtMs: null },
+      payload: { accessToken: "existing-gmail-token", refreshToken: null, expiresAtMs: null, grantedScopes: ["https://www.googleapis.com/auth/gmail.readonly"] },
       purpose: "oauth-grant",
       accountId: "alice",
       serverName: "gmail",
@@ -639,6 +658,10 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       JSON.stringify(gmailCfg),
       grantEnc,
       googleApp.id,
+    );
+    sql.exec(`UPDATE servers SET oauth_client_enc = ?, oauth_verified_scope = ? WHERE name = 'gmail'`,
+      await encryptJsonEnvelope({ payload: { clientId: "g-cid" }, purpose: "oauth-client", accountId: "alice", serverName: "gmail", masterKeyMaterial: MASTER_KEY }),
+      "https://www.googleapis.com/auth/gmail.readonly",
     );
 
     vi.spyOn(globalThis, "fetch").mockResolvedValue(

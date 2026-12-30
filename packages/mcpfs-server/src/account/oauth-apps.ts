@@ -21,6 +21,7 @@ import {
   resolveMasterKeyMaterial,
 } from "../secrets.js";
 import { HttpError, isRecord } from "../types.js";
+import { googleConsentBlock } from "./store.js";
 
 export const OAUTH_APP_ID_PREFIX = "oa_";
 export const OAUTH_APP_ID_RE = /^oa_[A-Za-z0-9_-]{16,64}$/;
@@ -209,6 +210,9 @@ interface ServerUsageRow {
   connector_config_json: string | null;
   oauth_discovery_json: string | null;
   oauth_grant_enc: string | null;
+  oauth_client_enc: string | null;
+  oauth_verified_scope: string | null;
+  last_error: string | null;
   oauth_app_id: string | null;
 }
 
@@ -1001,7 +1005,10 @@ function readServerUsageRows(sql: OAuthAppsSqlLike): ServerUsageRow[] {
   try {
     return sql
       .exec<ServerUsageRow>(
-        `SELECT name, url, kind, status, connector_config_json, oauth_discovery_json, oauth_grant_enc, oauth_app_id
+        `SELECT name, url, kind, status, connector_config_json, oauth_discovery_json,
+                CASE WHEN length(oauth_grant_enc) > 0 THEN 'present' END AS oauth_grant_enc,
+                CASE WHEN length(oauth_client_enc) > 0 THEN 'present' END AS oauth_client_enc,
+                oauth_verified_scope, last_error, oauth_app_id
          FROM servers
          ORDER BY name ASC`,
       )
@@ -1010,12 +1017,13 @@ function readServerUsageRows(sql: OAuthAppsSqlLike): ServerUsageRow[] {
     try {
       return sql
         .exec<ServerUsageRowLegacy>(
-          `SELECT name, url, kind, status, connector_config_json, oauth_discovery_json, oauth_grant_enc
+          `SELECT name, url, kind, status, connector_config_json, oauth_discovery_json,
+                  CASE WHEN length(oauth_grant_enc) > 0 THEN 'present' END AS oauth_grant_enc
            FROM servers
            ORDER BY name ASC`,
         )
         .toArray()
-        .map((row) => ({ ...row, oauth_app_id: null }));
+        .map((row) => ({ ...row, oauth_app_id: null, oauth_client_enc: null, oauth_verified_scope: null, last_error: null }));
     } catch {
       return [];
     }
@@ -1167,6 +1175,7 @@ function computeUsageAndConnectionsByAppId(
     }
 
     const connected =
+      !googleConsentBlock(srv) &&
       srv.status === "ready" &&
       typeof srv.oauth_grant_enc === "string" &&
       srv.oauth_grant_enc.length > 0;

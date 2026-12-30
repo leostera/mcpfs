@@ -1015,7 +1015,7 @@ describe("Built-in REST connector OAuth client precedence & token exchange/refre
         const headers = new Headers(init?.headers);
         expect(headers.get("Authorization")).toBeNull();
         googleRefreshBodies.push(String(init?.body ?? ""));
-        return Response.json({ access_token: "google-access-2", expires_in: 3600 });
+        return Response.json({ access_token: "google-access-2", expires_in: 3600, scope: "https://www.googleapis.com/auth/gmail.readonly" });
       },
     });
     expect(googleRenewed?.accessToken).toBe("google-access-2");
@@ -2122,7 +2122,7 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
       expiresAtMs: Date.now() - 1000,
     };
     const connectorGrantEnc = await encryptJsonEnvelope({
-      payload: expiredGrant,
+      payload: { ...expiredGrant, grantedScopes: ["https://www.googleapis.com/auth/gmail.readonly"] },
       purpose: "oauth-grant",
       accountId: "alice",
       serverName: "gmail",
@@ -2228,5 +2228,6 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
       MASTER_KEY,
     );
     expect(decryptedGmailGrant?.accessToken).toBe("fresh-access-1");
+    expect(decryptedGmailGrant?.grantedScopes).toEqual(["https://www.googleapis.com/auth/gmail.readonly"]);
   });
 });

@@ -245,7 +245,9 @@ function OAuthAppTargetsList({
 }) {
   return (
     <div className="oauth-targets-section">
-      <span className="oauth-usage-label">Used by:</span>
+      <span className="oauth-usage-label">
+        Connections{targets.some((t) => t.access === "write") ? " · Connect write presets individually" : ""}
+      </span>
       <div className="oauth-targets-list">
         {targets.map((target) => {
           const targetKey = `${appId}:${target.serverName}`;
@@ -1247,7 +1249,7 @@ export function OAuthAppsPage({
                               {isConnectingApp ? "Connecting…" : connSummary.primaryActionLabel}
                             </span>
                           </button>
-                        ) : connSummary.all.length > 0 ? (
+                        ) : connSummary.allConnected ? (
                           <span className="status-pill status-ok oauth-all-connected-pill">
                             <CheckCircle2Icon size={12} aria-hidden="true" />
                             <span>All connected</span>
