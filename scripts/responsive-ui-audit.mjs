@@ -354,12 +354,13 @@ try {
         await page.locator(".dialog-content").waitFor();
         record(await page.locator('.dialog-content input[type="password"]').inputValue() === "",
           `${theme}/${width}: stored client secret must not be hydrated into the form`);
+        await measure(page, "oauth-edit-dialog", width, theme);
         if (width <= 1023 || touch) {
+          // measure() settles the dialog's mount transform before measuring its real hitbox.
           const toggle = await page.locator(".oauth-clear-secret-toggle").boundingBox();
           record(toggle && toggle.width >= 43.5 && toggle.height >= 43.5,
-            `${theme}/${width}: native checkbox label needs a 44px hitbox`);
+            `${theme}/${width}: native checkbox label needs a 44px hitbox: ${JSON.stringify(toggle)}`);
         }
-        await measure(page, "oauth-edit-dialog", width, theme);
         await page.keyboard.press("Escape");
         await page.locator(".dialog-content").waitFor({ state: "hidden" });
         await page.locator(".oauth-target-connect-btn").last().focus();
