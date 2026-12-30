@@ -22,6 +22,7 @@ export interface OAuthAppConnectionTarget {
   readonly label: string;
   readonly kind: OAuthAppConnectionKind;
   readonly templateId: string | null;
+  readonly access?: "read" | "write";
   readonly status: OAuthAppConnectionStatus;
   readonly connected: boolean;
   readonly pending: boolean;

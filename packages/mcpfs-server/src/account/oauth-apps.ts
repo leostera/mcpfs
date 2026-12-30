@@ -238,6 +238,7 @@ export interface OAuthAppConnectionTarget {
   readonly label: string;
   readonly kind: OAuthAppConnectionKind;
   readonly templateId: string | null;
+  readonly access?: ConnectorTemplate["access"];
   readonly status: OAuthAppConnectionStatus;
   readonly connected: boolean;
   readonly pending: boolean;
@@ -1050,10 +1051,10 @@ function readActivePendingUsageRows(sql: OAuthAppsSqlLike, nowMs: number): Pendi
   }
 }
 
-function formatConnectorDisplayLabel(
+function describeConnectorTarget(
   serverName: string,
   cfg: StoredConnectorConfig | null,
-): { readonly label: string; readonly logoUrl?: string; readonly color?: string } {
+): Pick<OAuthAppConnectionTarget, "label" | "logoUrl" | "color" | "access"> {
   const tpl = findConnectorTemplate(cfg?.templateId);
   const baseTitle = cfg?.title?.trim() || tpl?.title || serverName;
   const label =
@@ -1062,6 +1063,7 @@ function formatConnectorDisplayLabel(
       : baseTitle;
   return {
     label,
+    ...(tpl?.access ? { access: tpl.access } : {}),
     ...(tpl?.logoUrl ? { logoUrl: tpl.logoUrl } : {}),
     ...(tpl?.color ? { color: tpl.color } : {}),
   };
@@ -1182,7 +1184,7 @@ function computeUsageAndConnectionsByAppId(
 
     const display =
       kind === "oauth_api"
-        ? formatConnectorDisplayLabel(srv.name, cfg)
+        ? describeConnectorTarget(srv.name, cfg)
         : formatMcpDisplayLabel(srv.name, srv.url);
 
     const templateId = kind === "oauth_api" ? (cfg?.templateId ?? null) : null;
@@ -1193,7 +1195,7 @@ function computeUsageAndConnectionsByAppId(
     targetsByApp.get(matchedAppId)?.set(srv.name, {
       id: srv.name,
       serverName: srv.name,
-      label: display.label,
+      ...display,
       kind: kind === "oauth_api" ? "connector" : "mcp",
       templateId,
       status,
@@ -1201,8 +1203,6 @@ function computeUsageAndConnectionsByAppId(
       pending,
       connectable,
       matchSource,
-      ...(display.logoUrl ? { logoUrl: display.logoUrl } : {}),
-      ...(display.color ? { color: display.color } : {}),
     });
   }
 
@@ -1242,7 +1242,7 @@ function computeUsageAndConnectionsByAppId(
 
     const display =
       kind === "oauth_api"
-        ? formatConnectorDisplayLabel(pending.server_name, cfg)
+        ? describeConnectorTarget(pending.server_name, cfg)
         : formatMcpDisplayLabel(pending.server_name, pending.url);
 
     const templateId = kind === "oauth_api" ? (cfg?.templateId ?? null) : null;
@@ -1253,7 +1253,7 @@ function computeUsageAndConnectionsByAppId(
     targetsByApp.get(matchedAppId)?.set(pending.server_name, {
       id: pending.server_name,
       serverName: pending.server_name,
-      label: display.label,
+      ...display,
       kind: kind === "oauth_api" ? "connector" : "mcp",
       templateId,
       status: "pending",
@@ -1264,8 +1264,6 @@ function computeUsageAndConnectionsByAppId(
           ? Boolean(cfg?.authorizeUrl && cfg?.tokenUrl)
           : Boolean(discovery),
       matchSource,
-      ...(display.logoUrl ? { logoUrl: display.logoUrl } : {}),
-      ...(display.color ? { color: display.color } : {}),
     });
   }
 
@@ -1285,6 +1283,7 @@ function computeUsageAndConnectionsByAppId(
         label: tpl.title,
         kind: "connector",
         templateId: tpl.id,
+        ...(tpl.access ? { access: tpl.access } : {}),
         status: "not_connected",
         connected: false,
         pending: false,

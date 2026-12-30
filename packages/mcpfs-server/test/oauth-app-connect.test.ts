@@ -48,6 +48,8 @@ import { AsyncMutex } from "../src/sync-lock";
 
 import { HttpError, isRecord } from "../src/types";
 
+import { GOOGLE_READ_SCOPES, GOOGLE_READ_TARGETS, GOOGLE_TARGETS, GOOGLE_WRITE_TARGETS } from "./oauth/google-connect-fixture";
+
 const MASTER_KEY = "test-master-key-for-oauth-app-connect-suite-0123456789";
 
 async function readJson<T>(res: Response): Promise<T> {
@@ -269,16 +271,9 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     expect(createGoogle.status).toBe(201);
     const createdGoogleJson = await readJson<{ app: OAuthAppView }>(createGoogle);
     const googleApp = createdGoogleJson.app;
-    expect(googleApp.connections.map((c) => c.serverName)).toEqual([
-      "gmail",
-      "google-calendar",
-      "google-drive",
-    ]);
-    expect(googleApp.connections.map((c) => c.label)).toEqual([
-      "Gmail",
-      "Google Calendar",
-      "Google Drive",
-    ]);
+    expect(googleApp.connections.map((c) => c.serverName)).toEqual(GOOGLE_TARGETS);
+    expect(googleApp.connections.filter((c) => c.access === "read").map((c) => c.serverName)).toEqual(GOOGLE_READ_TARGETS);
+    expect(googleApp.connections.filter((c) => c.access === "write").map((c) => c.serverName)).toEqual(GOOGLE_WRITE_TARGETS);
     expect(googleApp.connections.every((c) => c.kind === "connector" && !c.connected && c.connectable)).toBe(true);
     expect(JSON.stringify(createdGoogleJson)).not.toContain(googleSecret);
 
@@ -342,6 +337,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       serverName: "gmail",
       label: "Gmail",
       kind: "connector",
+      access: "read",
       status: "connected",
       connected: true,
       pending: false,
@@ -352,6 +348,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       serverName: "google-calendar",
       label: "Google Calendar",
       kind: "connector",
+      access: "read",
       status: "pending",
       connected: false,
       pending: true,
@@ -374,11 +371,13 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     expect(rawConnText).not.toContain("ya29.secret-gmail-access-token-12345");
     expect(rawConnText).not.toContain("1//secret-refresh-12345");
 
-    // App 2 must NOT claim gmail or google-calendar (explicitly bound to App 1), only unconfigured google-drive
+    // Only unconfigured templates are available to both apps.
     const connRes2 = await apiReq("GET", `/api/oauth-apps/${googleApp2.id}/connections`);
     expect(connRes2.status).toBe(200);
     const connJson2 = await readJson<OAuthAppConnectionsResponse>(connRes2);
-    expect(connJson2.connections.map((c) => c.serverName)).toEqual(["google-drive"]);
+    expect(connJson2.connections.map((c) => c.serverName)).toEqual(
+      GOOGLE_TARGETS.filter((id) => id !== "gmail" && id !== "google-calendar"),
+    );
 
     // Delete App 2 -> App 1 now uniquely auto-matches gws-mcp as well!
     expect((await apiReq("DELETE", `/api/oauth-apps/${googleApp2.id}`)).status).toBe(200);
@@ -490,17 +489,17 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     expect(startRes.status).toBe(200);
     const startJson = await readJson<OAuthAppConnectStartResponse>(startRes);
     expect(startJson.status).toBe("pending_auth");
-    expect(startJson.total).toBe(4);
-    expect(startJson.targets).toEqual(["gmail", "google-calendar", "google-drive", "gws-mcp"]);
+    const targets = [...GOOGLE_READ_TARGETS, "gws-mcp"].sort();
+    expect(startJson.total).toBe(targets.length);
+    expect(startJson.targets).toEqual(targets);
     expect(startJson.skipped).toEqual([]);
     expect(startJson.signInUrl).toContain("/api/auth/connector/start?flow=");
 
-    // Walk through all 4 steps via real HTTP start -> authorize -> callback redirects!
+    // Follow each connector and MCP start -> authorize -> callback redirect.
     let nextStartUrl: string = startJson.signInUrl ?? "";
-    const seenAuthorizeScopes: string[] = [];
     const seenNonces = new Set<string>();
 
-    for (let step = 0; step < 4; step += 1) {
+    for (const [step, target] of targets.entries()) {
       const startHttp = await handleWorkerRequest(
         new Request(nextStartUrl, { method: "GET" }),
         { MCPFS_MASTER_KEY: MASTER_KEY },
@@ -512,7 +511,8 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       expect(authzUrl.origin).toBe("https://accounts.google.com");
       expect(authzUrl.searchParams.get("client_id")).toBe("google-batch-cid");
       expect(authzUrl.searchParams.get("code_challenge_method")).toBe("S256");
-      seenAuthorizeScopes.push(authzUrl.searchParams.get("scope") ?? "");
+      const expectedScope = target === "gws-mcp" ? "openid email" : `https://www.googleapis.com/auth/${GOOGLE_READ_SCOPES[target]}`;
+      expect(authzUrl.searchParams.get("scope")).toBe(expectedScope);
 
       const cookiePair = extractCookiePair(startHttp.headers.get("Set-Cookie"));
       seenNonces.add(cookiePair);
@@ -536,7 +536,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
 
       // Cookieless reload / duplicate delivery of the completed batch callback must
       // replay the exact same redirect URL without advancing twice or mutating state
-      if (step === 0 || step === 3) {
+      if (step === 0 || step === targets.length - 1) {
         const cookielessReplay = await handleWorkerRequest(
           new Request(callbackUrl.toString(), { method: "GET" }),
           { MCPFS_MASTER_KEY: MASTER_KEY },
@@ -546,44 +546,37 @@ describe("OAuth app usage/connections listing & batch connect", () => {
         expect(cookielessReplay.headers.get("Location")).toBe(nextLoc);
       }
 
-      if (step < 2) {
-        expect(nextLoc).toContain("/api/auth/connector/start?flow=");
-        nextStartUrl = nextLoc;
-      } else if (step === 2) {
-        // The fourth target is an MCP server, so this callback chains directly to /auth/mcp/start
-        expect(nextLoc).toContain("/auth/mcp/start?flow=");
+      const nextTarget = targets[step + 1];
+      if (nextTarget) {
+        expect(nextLoc).toContain(nextTarget === "gws-mcp" ? "/auth/mcp/start?flow=" : "/api/auth/connector/start?flow=");
         nextStartUrl = nextLoc;
       } else {
         // Final callback redirects to /oauth_apps with summary
         const finalUrl = new URL(nextLoc, origin);
         expect(finalUrl.pathname).toBe("/oauth_apps");
         expect(finalUrl.searchParams.get("connect_app")).toBe(app.id);
-        expect(finalUrl.searchParams.get("connect_total")).toBe("4");
-        expect(finalUrl.searchParams.get("connect_done")).toBe(
-          "gmail,google-calendar,google-drive,gws-mcp",
-        );
+        expect(finalUrl.searchParams.get("connect_total")).toBe(String(targets.length));
+        expect(finalUrl.searchParams.get("connect_done")).toBe(targets.join(","));
         expect(finalUrl.searchParams.get("connect_failed")).toBeNull();
         expect(finalUrl.searchParams.get("connect_remaining")).toBeNull();
       }
     }
 
-    // Distinct CSRF cookie nonce per step & distinct scopes per provider consent
-    expect(seenNonces.size).toBe(4);
-    expect(seenAuthorizeScopes[0]).toContain("gmail");
-    expect(seenAuthorizeScopes[1]).toContain("calendar");
-    expect(seenAuthorizeScopes[2]).toContain("drive");
-    expect(tokenRequests).toHaveLength(4);
+    expect(seenNonces.size).toBe(targets.length);
+    expect(tokenRequests).toHaveLength(targets.length);
     for (const req of tokenRequests) {
       expect(req.body).toContain("client_id=google-batch-cid");
       expect(req.body).toContain(`client_secret=${encodeURIComponent(googleSecret)}`);
     }
 
-    // All 4 targets are now ready & bound in SQLite
-    for (const name of ["gmail", "google-calendar", "google-drive", "gws-mcp"]) {
+    // Each selected target has its own grant bound to this app; no write server was created.
+    for (const name of targets) {
       const row = readServerRow(sql, name);
       expect(row?.status).toBe("ready");
+      expect(row?.oauth_app_id).toBe(app.id);
       expect(row?.oauth_grant_enc).toBeTruthy();
     }
+    for (const name of GOOGLE_WRITE_TARGETS) expect(readServerRow(sql, name)).toBeNull();
 
     // Re-triggering Connect returns already_connected without starting any flow
     const againRes = await handleWorkerRequest(
@@ -601,15 +594,15 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       status: "already_connected",
       total: 0,
       targets: [],
-      skipped: ["gmail", "google-calendar", "google-drive", "gws-mcp"],
+      skipped: targets,
       signInUrl: null,
     });
   });
 
-  it("skips already-connected targets and supports single-target connect", async () => {
+  it("connects a write preset only when selected and skips already-connected defaults", async () => {
     const origin = "https://alice.mcpfs.xyz";
     const token = generateDeviceToken("alice");
-    const { sql, stub } = createRealAccountHarness({
+    const { sql, stub, storage, env } = createRealAccountHarness({
       userId: "alice",
       selfOrigin: origin,
       validToken: token,
@@ -652,12 +645,12 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       Response.json({ access_token: "fresh-cal-tok", expires_in: 3600, token_type: "Bearer" }),
     );
 
-    // Single-target connect for google-calendar only
+    // Explicit selection stages only this write preset.
     const singleRes = await handleWorkerRequest(
       new Request(`${origin}/api/oauth-apps/${googleApp.id}/connect`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ targets: ["google-calendar"] }),
+        body: JSON.stringify({ targets: ["google-calendar-write"] }),
       }),
       { MCPFS_MASTER_KEY: MASTER_KEY },
       () => stub,
@@ -665,8 +658,14 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     expect(singleRes.status).toBe(200);
     const singleJson = await readJson<OAuthAppConnectStartResponse>(singleRes);
     expect(singleJson.total).toBe(1);
-    expect(singleJson.targets).toEqual(["google-calendar"]);
+    expect(singleJson.targets).toEqual(["google-calendar-write"]);
     expect(singleJson.skipped).toEqual([]);
+
+    // A pending explicit write can still be continued, but Connect All must not take it over.
+    const whilePending = await startOAuthAppConnectBatch({
+      storage, env, armPruneAlarm: async () => undefined, userId: "alice", appId: googleApp.id, selfOrigin: origin,
+    });
+    expect(whilePending.targets).toEqual(GOOGLE_READ_TARGETS.filter((name) => name !== "gmail"));
 
     const startHttp = await handleWorkerRequest(
       new Request(singleJson.signInUrl ?? "", { method: "GET" }),
@@ -674,6 +673,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       () => stub,
     );
     const authzUrl = new URL(startHttp.headers.get("Location") ?? "");
+    expect(authzUrl.searchParams.get("scope")).toBe("https://www.googleapis.com/auth/calendar.events");
     const cookiePair = extractCookiePair(startHttp.headers.get("Set-Cookie"));
     const cbUrl = new URL(authzUrl.searchParams.get("redirect_uri") ?? "");
     cbUrl.searchParams.set("code", "cal-code");
@@ -688,9 +688,10 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     const finalUrl = new URL(cbHttp.headers.get("Location") ?? "", origin);
     expect(finalUrl.pathname).toBe("/oauth_apps");
     expect(finalUrl.searchParams.get("connect_total")).toBe("1");
-    expect(finalUrl.searchParams.get("connect_done")).toBe("google-calendar");
+    expect(finalUrl.searchParams.get("connect_done")).toBe("google-calendar-write");
+    expect(readServerRow(sql, "google-calendar-write")?.oauth_app_id).toBe(googleApp.id);
 
-    // Now calling Connect All skips both gmail and google-calendar and queues ONLY google-drive!
+    // Generic connect ignores the opt-in preset, even after it has been bound.
     const remainingRes = await handleWorkerRequest(
       new Request(`${origin}/api/oauth-apps/${googleApp.id}/connect`, {
         method: "POST",
@@ -702,8 +703,26 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     );
     const remainingJson = await readJson<OAuthAppConnectStartResponse>(remainingRes);
     expect(remainingJson.status).toBe("pending_auth");
-    expect(remainingJson.targets).toEqual(["google-drive"]);
-    expect(remainingJson.skipped).toEqual(["gmail", "google-calendar"]);
+    expect(remainingJson.targets).toEqual(GOOGLE_READ_TARGETS.filter((name) => name !== "gmail"));
+    expect(remainingJson.skipped).toEqual(["gmail"]);
+
+    // If another connection takes a queued name, its write scope must not replace the selected read scope.
+    const docsWrite = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "google-docs-write" });
+    sql.exec(
+      `INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_app_id)
+       VALUES ('google-docs', ?, 'oauth_api', ?, 0, '2026-12-24T00:00:00Z', 'needs_sign_in', ?)`,
+      docsWrite.apiOrigin, JSON.stringify(docsWrite), googleApp.id,
+    );
+    const flow = new URL(remainingJson.signInUrl ?? "").searchParams.get("flow") ?? "";
+    const advanced = await advanceOAuthAppConnectBatch({
+      storage, env, armPruneAlarm: async () => undefined, userId: "alice", selfOrigin: origin,
+      batchId: remainingJson.batchId, flowHash: await sha256Hex(flow),
+      outcome: { ok: true, serverName: "google-calendar" },
+    });
+    const stopped = new URL(advanced.redirectUrl ?? "", origin);
+    expect(stopped.pathname).toBe("/oauth_apps");
+    expect(stopped.searchParams.get("connect_failed")).toBe("google-docs");
+    expect(stopped.searchParams.get("connect_error")).toContain("changed");
   });
 
   it("stops cleanly on mid-batch cancel/failure, returns partial progress + retryable remaining, redacts secrets, and never loops", async () => {
@@ -737,7 +756,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       Response.json({ access_token: "gmail-ok-token", expires_in: 3600, token_type: "Bearer" }),
     );
 
-    // Start 3-target batch
+    // Start with the default read targets.
     const startRes = await handleWorkerRequest(
       new Request(`${origin}/api/oauth-apps/${app.id}/connect`, {
         method: "POST",
@@ -748,7 +767,7 @@ describe("OAuth app usage/connections listing & batch connect", () => {
       () => stub,
     );
     const startJson = await readJson<OAuthAppConnectStartResponse>(startRes);
-    expect(startJson.targets).toEqual(["gmail", "google-calendar", "google-drive"]);
+    expect(startJson.targets).toEqual(GOOGLE_READ_TARGETS);
 
     // First target (gmail) succeeds and redirects to google-calendar start
     const start1 = await handleWorkerRequest(
@@ -790,16 +809,15 @@ describe("OAuth app usage/connections listing & batch connect", () => {
     const stoppedUrl = new URL(cb2.headers.get("Location") ?? "", origin);
     expect(stoppedUrl.pathname).toBe("/oauth_apps");
     expect(stoppedUrl.searchParams.get("connect_app")).toBe(app.id);
-    expect(stoppedUrl.searchParams.get("connect_total")).toBe("3");
+    expect(stoppedUrl.searchParams.get("connect_total")).toBe(String(GOOGLE_READ_TARGETS.length));
     expect(stoppedUrl.searchParams.get("connect_done")).toBe("gmail");
     expect(stoppedUrl.searchParams.get("connect_failed")).toBe("google-calendar");
-    expect(stoppedUrl.searchParams.get("connect_remaining")).toBe("google-drive");
+    expect(stoppedUrl.searchParams.get("connect_remaining")).toBe(GOOGLE_READ_TARGETS.slice(2).join(","));
     expect(stoppedUrl.searchParams.get("connect_cancelled")).toBe("1");
 
-    // Gmail stayed connected; calendar and drive did not
+    // Gmail stayed connected; the failed and remaining targets did not.
     expect(readServerRow(sql, "gmail")?.status).toBe("ready");
-    expect(readServerRow(sql, "google-calendar")).toBeNull();
-    expect(readServerRow(sql, "google-drive")).toBeNull();
+    for (const name of GOOGLE_READ_TARGETS.slice(1)) expect(readServerRow(sql, name)).toBeNull();
 
     // Retry remaining targets; simulate upstream token exchange error that echoes the client secret!
     vi.restoreAllMocks();

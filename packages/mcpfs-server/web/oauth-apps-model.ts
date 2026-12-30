@@ -425,7 +425,7 @@ export function removeOAuthAppFromList(
 
 export interface OAuthAppConnectionsSummary {
   readonly all: readonly OAuthAppConnectionTarget[];
-  readonly connectable: readonly OAuthAppConnectionTarget[];
+  readonly defaultTargets: readonly OAuthAppConnectionTarget[];
   readonly connected: readonly OAuthAppConnectionTarget[];
   readonly pending: readonly OAuthAppConnectionTarget[];
   readonly primaryActionLabel: string | null;
@@ -435,18 +435,18 @@ export function summarizeOAuthAppConnections(
   app: Pick<OAuthAppView, "connections">,
 ): OAuthAppConnectionsSummary {
   const all = app.connections ?? [];
-  const connectable = all.filter((item) => item.connectable && !item.connected);
+  const defaultTargets = all.filter((item) => item.connectable && !item.connected && item.access !== "write");
   const connected = all.filter((item) => item.connected);
   const pending = all.filter((item) => item.pending && !item.connected);
   let primaryActionLabel: string | null = null;
-  if (connectable.length === 1 && connectable[0]) {
-    primaryActionLabel = `Connect ${connectable[0].label}`;
-  } else if (connectable.length > 1) {
-    primaryActionLabel = "Connect all";
+  if (defaultTargets.length === 1 && defaultTargets[0]) {
+    primaryActionLabel = `Connect ${defaultTargets[0].label}`;
+  } else if (defaultTargets.length > 1) {
+    primaryActionLabel = all.some((item) => item.access === "write") ? "Connect defaults" : "Connect all";
   }
   return {
     all,
-    connectable,
+    defaultTargets,
     connected,
     pending,
     primaryActionLabel,

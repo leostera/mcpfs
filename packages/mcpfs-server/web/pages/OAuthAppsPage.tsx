@@ -257,6 +257,7 @@ function OAuthAppTargetsList({
                 aria-hidden="true"
               />
               <span className="oauth-target-label">{target.label}</span>
+              {target.access === "write" ? <span className="oauth-target-kind">Write · opt-in</span> : null}
               {target.kind === "mcp" ? <span className="oauth-target-kind">MCP</span> : null}
               {target.connected ? (
                 <span className="oauth-target-state oauth-target-state-connected">
@@ -820,7 +821,7 @@ export function OAuthAppsPage({
         payload,
       );
       if (res.status === "already_connected") {
-        onNotify(`All services for ${res.appName} are already connected`);
+        onNotify(`No new connections needed for ${res.appName}`);
         void loadData();
         onServersChanged?.();
         return;
@@ -1018,13 +1019,13 @@ export function OAuthAppsPage({
 
       {recentlyAddedApp &&
       recentlyAddedSummary &&
-      recentlyAddedSummary.connectable.length > 0 &&
+      recentlyAddedSummary.defaultTargets.length > 0 &&
       recentlyAddedSummary.primaryActionLabel ? (
         <div className="alert-banner alert-ok oauth-just-added-banner" role="status">
           <div className="oauth-connect-banner-copy">
             <span>
               Saved <strong>{recentlyAddedApp.name}</strong> — ready to connect{" "}
-              {recentlyAddedSummary.connectable.map((t) => t.label).join(", ")}.
+              {recentlyAddedSummary.defaultTargets.map((t) => t.label).join(", ")}.
             </span>
           </div>
           <div className="oauth-alert-actions">

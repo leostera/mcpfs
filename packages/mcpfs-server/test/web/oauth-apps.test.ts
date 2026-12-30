@@ -379,7 +379,7 @@ describe("oauth-apps web model", () => {
       ],
     });
     expect(singleSummary.connected.map((c) => c.serverName)).toEqual(["gmail"]);
-    expect(singleSummary.connectable.map((c) => c.serverName)).toEqual(["google-calendar"]);
+    expect(singleSummary.defaultTargets.map((c) => c.serverName)).toEqual(["google-calendar"]);
     expect(singleSummary.primaryActionLabel).toBe("Connect Google Calendar");
 
     const multiSummary = summarizeOAuthAppConnections({
@@ -412,6 +412,19 @@ describe("oauth-apps web model", () => {
     });
     expect(multiSummary.pending.map((c) => c.serverName)).toEqual(["google-calendar"]);
     expect(multiSummary.primaryActionLabel).toBe("Connect all");
+
+    const writeTarget = {
+      id: "work-mail", serverName: "work-mail", label: "Gmail Send", kind: "connector",
+      templateId: "gmail-send", access: "write", status: "pending", connected: false,
+      pending: true, connectable: true, matchSource: "explicit",
+    } as const;
+    const mixed = summarizeOAuthAppConnections({ connections: [...multiSummary.all, writeTarget] });
+    expect(mixed.primaryActionLabel).toBe("Connect defaults");
+    expect(mixed.defaultTargets).toEqual(multiSummary.defaultTargets);
+    expect(mixed.all).toContain(writeTarget); // The individual Connect/Continue button remains available.
+    const writeOnly = summarizeOAuthAppConnections({ connections: [writeTarget] });
+    expect(writeOnly.defaultTargets).toEqual([]);
+    expect(writeOnly.primaryActionLabel).toBeNull();
   });
 
   it("parses and formats batch connect summary banners for success and partial failure with retry", () => {

@@ -67,6 +67,8 @@ import {
 import { AsyncMutex } from "../src/sync-lock";
 import { isRecord } from "../src/types";
 
+import { GOOGLE_TARGETS } from "./oauth/google-connect-fixture";
+
 const MASTER_KEY = "test-master-key-for-oauth-apps-suite-0123456789";
 
 function requireDefined<T>(value: T | null | undefined, label: string): T {
@@ -239,7 +241,7 @@ describe("OAuth Apps store, encryption, export/delete & secret isolation", () =>
     expect(app.hasClientSecret).toBe(true);
     expect(app.authorizationEndpoint).toBe("https://accounts.google.com/o/oauth2/v2/auth");
     expect(app.tokenEndpoint).toBe("https://oauth2.googleapis.com/token");
-    expect(app.usage.connectors).toEqual(["gmail", "google-calendar", "google-drive"]);
+    expect(app.usage.connectors).toEqual(GOOGLE_TARGETS);
     expect(JSON.stringify(app)).not.toContain(secret);
     expect("clientSecret" in app).toBe(false);
 
@@ -707,14 +709,6 @@ describe("Built-in REST connector OAuth client precedence & token exchange/refre
     };
     const envNoGoogle = { MCPFS_MASTER_KEY: MASTER_KEY };
     const gmailConfig = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
-    const calConfig = buildValidatedConnectorConfig({
-      kind: "oauth_api",
-      templateId: "google-calendar",
-    });
-    const driveConfig = buildValidatedConnectorConfig({
-      kind: "oauth_api",
-      templateId: "google-drive",
-    });
 
     // 1. No account app, no env -> needs_client
     const needsClientStage = await stagePendingConnectorOAuthServer({
@@ -780,11 +774,8 @@ describe("Built-in REST connector OAuth client precedence & token exchange/refre
     if (!("app" in createdGoogle)) throw new Error("Expected created Google app");
     const googleAppId = createdGoogle.app.id;
 
-    for (const [serverName, cfg] of [
-      ["gmail", gmailConfig],
-      ["google-calendar", calConfig],
-      ["google-drive", driveConfig],
-    ] as const) {
+    for (const serverName of GOOGLE_TARGETS) {
+      const cfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: serverName });
       const staged = await stagePendingConnectorOAuthServer({
         storage,
         env: envWithGoogle,
@@ -1067,11 +1058,11 @@ describe("Built-in REST connector OAuth client precedence & token exchange/refre
     if (!isRecord(json) || !Array.isArray(json.templates)) {
       throw new Error("Expected templates");
     }
-    const gmail = json.templates.find((t) => isRecord(t) && t.id === "gmail");
-    const cal = json.templates.find((t) => isRecord(t) && t.id === "google-calendar");
+    for (const id of GOOGLE_TARGETS) {
+      const template = json.templates.find((t) => isRecord(t) && t.id === id);
+      expect(template, id).toMatchObject({ oauth: { hasBuiltInClient: true } });
+    }
     const spotify = json.templates.find((t) => isRecord(t) && t.id === "spotify");
-    expect(isRecord(gmail) && isRecord(gmail.oauth) && gmail.oauth.hasBuiltInClient).toBe(true);
-    expect(isRecord(cal) && isRecord(cal.oauth) && cal.oauth.hasBuiltInClient).toBe(true);
     expect(isRecord(spotify) && isRecord(spotify.oauth) && spotify.oauth.hasBuiltInClient).toBe(false);
   });
 });

@@ -355,6 +355,10 @@ async function stageTargetForOAuthApp(params: {
     let connectorConfig: StoredConnectorConfig | null =
       parseConnectorConfigJson(existingRow?.connector_config_json ?? null) ??
       parseConnectorConfigJson(existingPending?.connector_config_json ?? null);
+    // A name can be reused between consent steps. Don't substitute a different preset's permissions.
+    if (connectorConfig && (connectorConfig.templateId ?? null) !== target.templateId) {
+      throw new HttpError(409, `Connector "${target.serverName}" changed. Select it again before connecting.`);
+    }
     if (!connectorConfig && target.templateId) {
       connectorConfig = buildValidatedConnectorConfig({
         kind: "oauth_api",
@@ -506,7 +510,8 @@ export async function startOAuthAppConnectBatch(params: {
       selectedTargets.push(found);
     }
   } else {
-    selectedTargets = [...connections];
+    // Write presets require an explicit target, even when resuming a pending flow.
+    selectedTargets = connections.filter((item) => item.access !== "write");
   }
 
   const skipped: string[] = [];
