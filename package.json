@@ -13,6 +13,7 @@
     "deploy:admin": "pnpm --dir sites/admin.mcpfs.xyz deploy",
     "typecheck": "pnpm --dir packages/mcpfs-server typecheck",
     "test": "pnpm --dir packages/mcpfs-server test",
+    "test:responsive-ui": "node scripts/responsive-ui-audit.mjs",
     "acceptance:offline": "node scripts/offline-acceptance.mjs",
     "semguard:check": "semguard check --no-server",
     "semguard:test": "node --test scripts/semguard.test.mjs",
@@ -23,6 +24,7 @@
     "smoke:volume": "node scripts/smoke-volume.ts"
   },
   "devDependencies": {
+    "playwright": "1.65.2",
     "semguard": "0.11.0",
     "spock-cli": "0.20.0"
   }

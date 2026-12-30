@@ -7,6 +7,7 @@ import {
   SettingsIcon,
   SparklesIcon,
 } from "lucide-react";
+import { useEffect, useRef } from "react";
 import { McpfsLogo } from "./Logo";
 import { ThemeSegmentedControl } from "./ThemeToggle";
 
@@ -40,6 +41,29 @@ export function Navbar({
   onSyncTools,
   onSignOut,
 }: NavbarProps) {
+  const navRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+
+    // Reveal deep-linked tabs without moving the document or stealing keyboard focus.
+    function revealActiveLink() {
+      if (!nav) return;
+      const active = nav.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!active) return;
+      const viewport = nav.getBoundingClientRect();
+      const link = active.getBoundingClientRect();
+      if (link.left < viewport.left) nav.scrollLeft += link.left - viewport.left - 4;
+      else if (link.right > viewport.right) nav.scrollLeft += link.right - viewport.right + 4;
+    }
+
+    revealActiveLink();
+    const observer = new ResizeObserver(revealActiveLink);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [pathname]);
+
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -56,7 +80,7 @@ export function Navbar({
           <span className="brand-name">mcpfs</span>
         </a>
 
-        <nav className="topbar-nav" aria-label="Primary">
+        <nav ref={navRef} className="topbar-nav" aria-label="Primary">
           {NAV_ITEMS.map((item) => {
             const active =
               pathname === item.path ||
@@ -83,7 +107,13 @@ export function Navbar({
       </div>
 
       <div className="topbar-right">
-        <button type="button" className="onboard-btn" onClick={onOpenOnboard}>
+        <button
+          type="button"
+          className="onboard-btn"
+          aria-label="Onboard your agent"
+          title="Onboard your agent"
+          onClick={onOpenOnboard}
+        >
           <SparklesIcon size={14} aria-hidden="true" />
           <span>Onboard your agent</span>
         </button>
@@ -101,7 +131,11 @@ export function Navbar({
             }
           }}
         >
-          <MenuTrigger className="user-menu-trigger">
+          <MenuTrigger
+            className="user-menu-trigger"
+            aria-label={`Account menu for @${username}`}
+            title={`@${username}`}
+          >
             <span className="user-handle">@{username}</span>
             <ChevronDownIcon size={14} aria-hidden="true" className="user-chevron" />
           </MenuTrigger>
