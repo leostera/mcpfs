@@ -18,7 +18,8 @@ export function reconcilePresetCatalog(storage: DurableObjectStorage): void {
     const tools = listConnectorMcpTools(config);
     const matches = tools.length === cached.length && tools.every(tool => cached.some(c =>
       c.tool_name === tool.name && c.description === (tool.description ?? "") &&
-      c.input_schema_json === JSON.stringify(tool.inputSchema)));
+      c.input_schema_json === JSON.stringify(tool.inputSchema) &&
+      c.output_schema_json === (tool.outputSchema ? JSON.stringify(tool.outputSchema) : null)));
     if (!matches) changes.push({ name: row.name, url: config.apiOrigin, tools });
   }
   upsertServerToolCatalogAtomic(storage, changes, new Date().toISOString());

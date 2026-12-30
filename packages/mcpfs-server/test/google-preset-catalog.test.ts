@@ -40,6 +40,14 @@ describe("cached Google tool catalog reconciliation", () => {
       expect(gmail).not.toContain("send_message");
       expect(gmail).not.toContain("request");
       expect(queryToolCatalogRows(storage.sql, ["custom"]).map(t => t.tool_name)).toEqual(["request"]);
+      // Even with current names and input schemas, describe must not return retired output metadata.
+      const profileOutput = () => queryToolCatalogRows(storage.sql, ["my-inbox"]).find(t => t.tool_name === "get_profile")!.output_schema_json;
+      const currentOutput = profileOutput();
+      storage.sql.exec("UPDATE tool_catalog SET output_schema_json = ? WHERE server_name = ? AND tool_name = ?",
+        '{"type":"array"}', "my-inbox", "get_profile");
+      expect(profileOutput()).not.toBe(currentOutput);
+      reconcilePresetCatalog(storage);
+      expect(profileOutput()).toBe(currentOutput);
       const totalChanges = db.prepare("SELECT total_changes() AS n").get()?.n;
       reconcilePresetCatalog(storage);
       expect(db.prepare("SELECT total_changes() AS n").get()?.n).toBe(totalChanges);
