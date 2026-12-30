@@ -2409,16 +2409,18 @@ export function queryEarliestSessionExpiry(sql: SqlExecLike): number | null {
   return typeof val === "number" ? val : null;
 }
 
+/** Scheduling and execution must agree: retained, unproven Google grants are reconnect-only. */
+export function queryOAuthRefreshCandidates(sql: SqlStorage, dueByMs = Infinity): ServerRow[] {
+  return readServerRows(sql).filter(row =>
+    row.status === "ready" && row.oauth_grant_enc !== null &&
+    row.oauth_expires_at_ms !== null && row.oauth_expires_at_ms <= dueByMs &&
+    resolveEffectiveServerStatus(row) === "ready");
+}
+
 export function queryEarliestOAuthExpiry(sql: SqlStorage): number | null {
-  const rows = sql
-    .exec<MinNumberRow>(
-      `SELECT MIN(oauth_expires_at_ms) AS min_val
-       FROM servers
-       WHERE status = 'ready' AND oauth_grant_enc IS NOT NULL AND oauth_expires_at_ms IS NOT NULL`,
-    )
-    .toArray();
-  const val = rows[0]?.min_val;
-  return typeof val === "number" ? val : null;
+  const rows = queryOAuthRefreshCandidates(sql);
+  return rows.reduce<number | null>((earliest, row) =>
+    earliest === null ? row.oauth_expires_at_ms : Math.min(earliest, row.oauth_expires_at_ms!), null);
 }
 
 export function queryEarliestCallLogAt(sql: SqlExecLike): number | null {

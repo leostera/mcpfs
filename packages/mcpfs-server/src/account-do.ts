@@ -11,6 +11,7 @@ import {
 import {
   healFailedMaintenanceAlarms,
   reconcileAccountDurability,
+  refreshDueOAuthGrants,
   rescheduleAccountAlarms,
   scheduleFollowupSyncOp,
   type MaintenanceAlarmChannel,
@@ -762,31 +763,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "sessions");
           });
         },
-        refreshOAuthGrants: async () => {
-          const meta = readAccountMetaRow(this.ctx.storage.sql);
-          if (!meta || !meta.self_origin) {
-            await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
-            return;
-          }
-          const selfOrigin = meta.self_origin;
-          const dueRows = this.ctx.storage.sql
-            .exec<ServerRow>(
-              `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
-                      oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-                      oauth_generation, oauth_expires_at_ms, oauth_app_id, oauth_verified_scope
-               FROM servers
-               WHERE status = 'ready'
-                 AND oauth_grant_enc IS NOT NULL
-                 AND oauth_expires_at_ms IS NOT NULL
-                 AND oauth_expires_at_ms <= ?`,
-              Date.now() + OAUTH_REFRESH_LEAD_MS,
-            )
-            .toArray();
-          await Promise.all(
-            dueRows.map((row) => this.renewOAuthGrant(meta.user_id, row, selfOrigin, false)),
-          );
-          await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
-        },
+        refreshOAuthGrants: () => refreshDueOAuthGrants(
+          this.ctx.storage.sql,
+          this.runtime.alarms,
+          (userId, row, selfOrigin) => this.renewOAuthGrant(userId, row, selfOrigin, false),
+        ),
         pruneCallLog: async () => {
           this.ctx.storage.sql.exec(
             "DELETE FROM call_log WHERE at_ms <= ?",
@@ -2990,14 +2971,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     selfOrigin: string,
     force: boolean,
   ): Promise<OAuthGrant | null> {
-    if (!row.oauth_grant_enc) return null;
+    if (!row.oauth_grant_enc || googleConsentBlock(row)) return null;
     const masterKey = resolveMasterKeyForEnv(this.env, selfOrigin);
     const isConnector = parseServerKind(row.kind) === "oauth_api";
     const connectorConfig = isConnector ? parseConnectorConfigJson(row.connector_config_json) : null;
     const tpl = connectorConfig ? findConnectorTemplate(connectorConfig.templateId) : null;
     const checkRefreshTarget = tpl?.access ? () => {
       const live = readBoundServerRow(this.ctx.storage.sql, row);
-      if (live.oauth_grant_enc !== row.oauth_grant_enc) {
+      if (googleConsentBlock(live) || live.oauth_grant_enc !== row.oauth_grant_enc) {
         throw new HttpError(401, "OAuth grant changed during refresh; retry", undefined, "credentials_rotated");
       }
     } : undefined;
@@ -3018,6 +2999,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       await rescheduleAccountAlarms(this.ctx.storage.sql, this.runtime.alarms, "oauth");
       return null;
     }
+
+    const requiredScope = requiredGoogleScope(connectorConfig);
+    if (requiredScope && !currentGrant.grantedScopes?.includes(requiredScope)) return null;
 
     const due =
       force ||

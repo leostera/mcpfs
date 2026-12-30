@@ -8,6 +8,7 @@ import {
 import {
   CALL_LOG_RETENTION_MS,
   computeNextOAuthRefreshAlarmTime,
+  OAUTH_REFRESH_LEAD_MS,
   computeNextPruneAlarmTime,
 } from "../sync-lock.js";
 import type { SyncRecord } from "../types.js";
@@ -19,6 +20,8 @@ import {
   pruneExpiredPendingOAuthRows,
   queryEarliestCallLogAt,
   queryEarliestOAuthExpiry,
+  queryOAuthRefreshCandidates,
+  type ServerRow,
   queryEarliestPendingOAuthExpiry,
   queryEarliestSessionExpiry,
   readAccountMetaRow,
@@ -38,6 +41,20 @@ export type MaintenanceAlarmChannel =
   | "pruneCallLog"
   | "prunePendingOAuth"
   | "deliverEventWebhooks";
+
+export async function refreshDueOAuthGrants(
+  sql: SqlStorage,
+  alarms: InstanceType<typeof DurabilityAlarms<MaintenanceAlarmChannel>>,
+  renew: (userId: string, row: ServerRow, selfOrigin: string) => Promise<unknown>,
+): Promise<void> {
+  const meta = readAccountMetaRow(sql);
+  if (meta?.self_origin) {
+    const origin = meta.self_origin;
+    await Promise.all(queryOAuthRefreshCandidates(sql, Date.now() + OAUTH_REFRESH_LEAD_MS)
+      .map(row => renew(meta.user_id, row, origin)));
+  }
+  await rescheduleAccountAlarms(sql, alarms, "oauth");
+}
 
 export async function healFailedMaintenanceAlarms(
   sql: SqlStorage,

@@ -2092,7 +2092,7 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
     ).toEqual({ clientId: "new-google-cid", clientSecret: "new-google-sec" });
   });
 
-  it("falls back to an account OAuth app in Account.renewOAuthGrant when row.oauth_client_enc is null", async () => {
+  it("preserves unproven fixed profiles while retaining account-app fallback for remote MCP renewal", async () => {
     const { storage, sql } = createSqliteStorage();
     const selfOrigin = "https://alice.mcpfs.xyz";
     await ensureAccountMetaRow(sql, "alice", selfOrigin);
@@ -2199,7 +2199,9 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
         selfOrigin,
         false,
       ]);
-      expect(isRecord(gmailRenewed) && gmailRenewed.accessToken).toBe("fresh-access-1");
+      expect(gmailRenewed).toBeNull();
+      expect(seenRefreshBodies).toHaveLength(0);
+      expect(readServerRow(sql, "gmail")).toEqual(gmailRow);
 
       const mcpRow = requireDefined(readServerRow(sql, "google-mcp"), "google-mcp row");
       const mcpRenewed: unknown = await Reflect.apply(renewFn, account, [
@@ -2208,12 +2210,12 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
         selfOrigin,
         false,
       ]);
-      expect(isRecord(mcpRenewed) && mcpRenewed.accessToken).toBe("fresh-access-2");
+      expect(isRecord(mcpRenewed) && mcpRenewed.accessToken).toBe("fresh-access-1");
     } finally {
       fetchSpy.mockRestore();
     }
 
-    expect(seenRefreshBodies).toHaveLength(2);
+    expect(seenRefreshBodies).toHaveLength(1);
     for (const body of seenRefreshBodies) {
       expect(body).toContain("grant_type=refresh_token");
       expect(body).toContain("client_id=acct-refresh-cid");
@@ -2227,7 +2229,9 @@ describe("Remote MCP server OAuth client resolution precedence", () => {
       requireDefined(refreshedGmailRow.oauth_grant_enc, "refreshed grant_enc"),
       MASTER_KEY,
     );
-    expect(decryptedGmailGrant?.accessToken).toBe("fresh-access-1");
+    expect(refreshedGmailRow.oauth_grant_enc).toBe(connectorGrantEnc);
+    expect(refreshedGmailRow.oauth_client_enc).toBeNull();
+    expect(decryptedGmailGrant?.accessToken).toBe("expired-access");
     expect(decryptedGmailGrant?.grantedScopes).toEqual(["https://www.googleapis.com/auth/gmail.readonly"]);
   });
 });

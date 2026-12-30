@@ -43,6 +43,10 @@ vi.mock("../../src/account/repos.js", async () => {
   };
 });
 
+import { refreshDueOAuthGrants, rescheduleAccountAlarms } from "../../src/account/alarms";
+import { queryEarliestOAuthExpiry } from "../../src/account/store";
+import { computeNextOAuthRefreshAlarmTime } from "../../src/sync-lock";
+import type { OAuthGrant } from "../../src/mcp-oauth";
 import { readScope, useSingleScopeFixture } from "./single-scope-fixture";
 import { Account } from "../../src/account-do";
 import {
@@ -541,6 +545,67 @@ describe("Google preset dispatch consistency", () => {
       account.invokeTool("alice", { server: "fixture", tool, arguments: args }, SELF_ORIGIN);
     return { account, sql, cfg, call, grant, grantEnc };
   }
+
+  it.each([false, true])("preserves legacy unproven grants on direct renewal (force=%s) and alarm execution", async force => {
+    const { account, sql, grantEnc } = await prepare();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    sql.exec("UPDATE servers SET oauth_verified_scope = NULL, oauth_expires_at_ms = ? WHERE name = 'fixture'", Date.now() - 60_000);
+    const before = readServerRow(sql, "fixture")!;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      access_token: "must-not-be-promoted", scope: "https://www.googleapis.com/auth/gmail.readonly",
+    }));
+    const renew = Reflect.get(account, "renewOAuthGrant") as
+      (userId: string, row: typeof before, origin: string, force: boolean) => Promise<OAuthGrant | null>;
+    expect(await renew.call(account, "alice", before, SELF_ORIGIN, force)).toBeNull();
+    const alarm = Object.assign(vi.fn(async () => {}), { cancel: vi.fn(async () => {}) });
+    const alarms = Object.assign(Object.create(null), { refreshOAuthGrants: alarm });
+    const callback = vi.fn(async () => {});
+    await refreshDueOAuthGrants(sql, alarms, callback);
+    expect(callback).not.toHaveBeenCalled();
+    expect(queryEarliestOAuthExpiry(sql)).toBeNull();
+    expect(alarm).not.toHaveBeenCalled();
+    expect(alarm.cancel).toHaveBeenCalledOnce();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(readServerRow(sql, "fixture")).toEqual(before);
+    expect(readServerRow(sql, "fixture")?.oauth_grant_enc).toBe(grantEnc);
+  });
+
+  it("excludes earlier unproven expiry from scheduling while renewing an eligible profile", async () => {
+    const { account, sql, cfg, grantEnc } = await prepare();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const past = Date.now() - 60_000;
+    const expiredGrant = await encryptJsonEnvelope({ purpose: "oauth-grant", accountId: "alice", serverName: "fixture",
+      masterKeyMaterial: MASTER_KEY, payload: { accessToken: "initial", refreshToken: "refresh", expiresAtMs: past, grantedScopes: cfg.scopes } });
+    sql.exec("UPDATE servers SET oauth_expires_at_ms = ?, oauth_grant_enc = ? WHERE name = 'fixture'", past, expiredGrant);
+    sql.exec(`INSERT INTO servers (name,url,kind,connector_config_json,has_headers,updated_at,status,oauth_client_enc,oauth_grant_enc,oauth_expires_at_ms)
+      SELECT 'legacy',url,kind,connector_config_json,has_headers,updated_at,status,oauth_client_enc,oauth_grant_enc,?
+      FROM servers WHERE name = 'fixture'`, past - 60_000);
+    const legacy = readServerRow(sql, "legacy");
+    expect(queryEarliestOAuthExpiry(sql)).toBe(past);
+    const future = Date.now() + 3600_000;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      access_token: "renewed", scope: cfg.scopes![0], expires_in: 3600,
+    }));
+    const alarm = Object.assign(vi.fn(async () => {}), { cancel: vi.fn(async () => {}) });
+    const alarms = Object.assign(Object.create(null), { refreshOAuthGrants: alarm });
+    const renew = Reflect.get(account, "renewOAuthGrant") as
+      (userId: string, row: NonNullable<typeof legacy>, origin: string, force: boolean) => Promise<OAuthGrant | null>;
+    const callback = vi.fn((userId: string, row: NonNullable<typeof legacy>, origin: string) =>
+      renew.call(account, userId, row, origin, false));
+    await refreshDueOAuthGrants(sql, alarms, callback);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(callback.mock.calls[0]?.[1].name).toBe("fixture");
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(readServerRow(sql, "legacy")).toEqual(legacy);
+    const renewed = readServerRow(sql, "fixture")!;
+    expect(renewed.oauth_grant_enc).not.toBe(grantEnc);
+    expect(renewed.oauth_expires_at_ms).toBeGreaterThanOrEqual(future);
+    expect(queryEarliestOAuthExpiry(sql)).toBe(renewed.oauth_expires_at_ms);
+    expect(alarm).toHaveBeenLastCalledWith(computeNextOAuthRefreshAlarmTime(renewed.oauth_expires_at_ms, Date.now()));
+    sql.exec("UPDATE servers SET status = 'needs_sign_in' WHERE name = 'fixture'");
+    await rescheduleAccountAlarms(sql, alarms, "oauth");
+    expect(alarm.cancel).toHaveBeenCalledOnce();
+  });
 
   it.each([
     "oauth_generation = oauth_generation + 1",
