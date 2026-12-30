@@ -9,7 +9,7 @@ vi.mock("../../web/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../web/api")>(), apiRequest: request,
 }));
 vi.mock("../../web/use-oauth-apps-sync", () => ({
-  useOAuthAppsPageSync: () => ({ apps: [app], setApps: vi.fn(), providersResponse: null,
+  useOAuthAppsPageSync: () => ({ apps: [pageApp], setApps: vi.fn(), providersResponse: null,
     loading: false, error: null, setError: vi.fn(), connectSummary: null, loadData: vi.fn() }),
 }));
 vi.mock("../../web/components/ServerEventsSection", () => ({ ServerEventsDialog: () => null }));
@@ -27,6 +27,7 @@ const app: OAuthAppView = {
     connection("drive", { status: "pending", pending: true }), connection("send-mail", { access: "write" })],
 };
 
+let pageApp: OAuthAppView = app;
 let root: Root;
 let container: HTMLDivElement;
 const navigate = vi.fn();
@@ -38,6 +39,7 @@ function button(label: string): HTMLButtonElement {
 async function click(node: HTMLElement) { await act(async () => node.click()); }
 
 beforeEach(async () => {
+  pageApp = app;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   request.mockReset().mockResolvedValue({ status: "already_connected", appName: app.name });
   navigate.mockClear();
@@ -59,6 +61,47 @@ describe("OAuth detail actions", () => {
     await click(button("Connect all read services"));
     expect(request).toHaveBeenCalledExactlyOnceWith("POST", "/api/oauth-apps/google-work/connect", {
       targets: ["mail", "calendar", "drive"], returnTo: "/oauth_apps/google-work",
+    });
+  });
+
+  it("does not classify remote MCP/custom services with undefined access as read-only, while preserving batch targets", async () => {
+    pageApp = {
+      ...app,
+      connections: [...app.connections!,
+        connection("unclassified-remote", { kind: "mcp", templateId: null, access: undefined }),
+        connection("unclassified-custom", { templateId: null, access: undefined }),
+      ],
+    };
+    await act(async () => root.render(createElement(OAuthAppsPage, {
+      pathname: "/oauth_apps/google-work", onNavigate: navigate, onSignedOut: vi.fn(), onNotify: vi.fn(),
+    })));
+    const read = container.querySelector('section[aria-label="Read services"]')!;
+    const other = container.querySelector('section[aria-label="Other services"]')!;
+    expect(read.querySelectorAll(".oauth-connection-row")).toHaveLength(3);
+    expect(read.textContent).not.toContain("unclassified-remote");
+    expect(read.textContent).not.toContain("unclassified-custom");
+    expect(other.querySelectorAll(".oauth-connection-row")).toHaveLength(2);
+    expect(other.textContent).toContain("unclassified-remote");
+    expect(other.textContent).toContain("unclassified-custom");
+    expect(container.textContent).not.toContain("Connect all read services");
+    await click(button("Connect available services"));
+    expect(request).toHaveBeenCalledExactlyOnceWith("POST", "/api/oauth-apps/google-work/connect", {
+      targets: ["mail", "calendar", "drive", "unclassified-remote", "unclassified-custom"],
+      returnTo: "/oauth_apps/google-work",
+    });
+  });
+
+  it("uses only a neutral heading and action when every service lacks an access classification", async () => {
+    pageApp = { ...app, connections: [connection("remote-tools", { kind: "mcp", templateId: null, access: undefined })] };
+    await act(async () => root.render(createElement(OAuthAppsPage, {
+      pathname: "/oauth_apps/google-work", onNavigate: navigate, onSignedOut: vi.fn(), onNotify: vi.fn(),
+    })));
+    expect(container.querySelector('section[aria-label="Read services"]')).toBeNull();
+    expect(container.querySelector('section[aria-label="Write services · opt-in"]')).toBeNull();
+    expect(container.querySelector('section[aria-label="Other services"]')?.textContent).toContain("remote-tools");
+    await click(button("Connect available services"));
+    expect(request).toHaveBeenCalledExactlyOnceWith("POST", "/api/oauth-apps/google-work/connect", {
+      targets: ["remote-tools"], returnTo: "/oauth_apps/google-work",
     });
   });
 

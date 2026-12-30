@@ -361,7 +361,9 @@ function OAuthAppConnectionGroups({
     return <p className="muted-sm">{usage ? `Used by: ${usage.summary}` : "No connectors or MCP servers using this app yet."}</p>;
   }
   const groups = [
-    { label: "Read services", targets: connections.filter((target) => target.access !== "write") },
+    { label: "Read services", targets: connections.filter((target) => target.access === "read") },
+    // Missing classification does not establish read-only access for remote MCP/custom services.
+    { label: "Other services", targets: connections.filter((target) => target.access !== "read" && target.access !== "write") },
     { label: "Write services · opt-in", targets: connections.filter((target) => target.access === "write") },
   ];
   return (
@@ -1254,6 +1256,9 @@ export function OAuthAppsPage({
             if (!isDetail) return <OAuthAppListSummary key={app.id} app={app} onNavigate={onNavigate} />;
             const brand = getOAuthProviderBrand(app.provider);
             const connSummary = summarizeOAuthAppConnections(app);
+            const batchActionLabel = connSummary.defaultTargets.every((target) => target.access === "read")
+              ? "Connect all read services"
+              : "Connect available services";
             const isConfirmingDelete = confirmDeleteId === app.id;
             const isDeleting = deletingId === app.id;
             const isConnectingApp = connectingKey === app.id;
@@ -1340,7 +1345,7 @@ export function OAuthAppsPage({
                           >
                             <PlugZapIcon size={12} aria-hidden="true" />
                             <span>
-                              {isConnectingApp ? "Connecting…" : "Connect all read services"}
+                              {isConnectingApp ? "Connecting…" : batchActionLabel}
                             </span>
                           </button>
                         ) : connSummary.allConnected ? (
