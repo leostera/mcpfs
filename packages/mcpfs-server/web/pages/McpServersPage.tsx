@@ -18,14 +18,16 @@ import { catalogPagesSwrCache, connectorTemplatesSwrCache } from "../cache-slots
 import { AppLogo } from "../components/AppLogo";
 import type { AppCardModel } from "../components/ServerDetailDrawer";
 import { formatCardConnectionsBadge } from "../server-status";
+import { findCatalogDetail, navigateServerLink, SERVER_LIST_PATH, serverDetailId, serverDetailPath } from "../server-navigation";
 
-const ServerDetailDrawer = lazy(() =>
-  import("../components/ServerDetailDrawer").then((m) => ({ default: m.ServerDetailDrawer })),
+const ServerDetailPage = lazy(() =>
+  import("../components/ServerDetailDrawer").then((m) => ({ default: m.ServerDetailPage })),
 );
 
 type CategoryFilter = "all" | "connected" | "connectors" | AppCategoryId | "custom";
 
 interface McpServersPageProps {
+  readonly pathname?: string;
   readonly servers: readonly ServerInfo[];
   readonly loading: boolean;
   readonly search: string;
@@ -67,7 +69,7 @@ function hostFromUrl(raw: string): string {
   try {
     return new URL(raw).host;
   } catch {
-    return raw;
+    return "Local endpoint";
   }
 }
 
@@ -211,6 +213,7 @@ async function fetchConnectorTemplates(): Promise<ConnectorTemplatesResponse | n
 }
 
 export function McpServersPage({
+  pathname = SERVER_LIST_PATH,
   servers,
   loading,
   search,
@@ -226,7 +229,12 @@ export function McpServersPage({
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedId = serverDetailId(pathname);
+  const [detailEntry, setDetailEntry] = useState<SerializedCatalogEntry | null>(null);
+  const [detailLookup, setDetailLookup] = useState<{ id: string; error?: string } | null>(null);
+  const [detailRetry, setDetailRetry] = useState(0);
+  const [templatesLoading, setTemplatesLoading] = useState(!initialTemplates);
+  const [templatesFailed, setTemplatesFailed] = useState(false);
   const [templates, setTemplates] = useState<readonly ConnectorTemplateInfo[]>(
     () => initialTemplates?.templates ?? [],
   );
@@ -270,15 +278,19 @@ export function McpServersPage({
 
   useEffect(() => {
     let active = true;
+    setTemplatesLoading(!connectorTemplatesSwrCache.get());
     void fetchConnectorTemplates().then((res) => {
-      if (!active || !res) return;
+      if (!active) return;
+      setTemplatesLoading(false);
+      setTemplatesFailed(!res);
+      if (!res) return;
       setTemplates(res.templates);
       if (res.callbackUrl) setCallbackUrl(res.callbackUrl);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [detailRetry]);
 
   const activeCatalogCategory: "all" | AppCategoryId = isCatalogCategory(category)
     ? category
@@ -349,6 +361,7 @@ export function McpServersPage({
   }, [category, catalogHasMore, loadingMore, handleLoadMore]);
 
   useEffect(() => {
+    if (selectedId !== null) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -365,7 +378,7 @@ export function McpServersPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [selectedId]);
 
   const serverIndex = useMemo(() => {
     const byTemplateId = new Map<string, ServerInfo[]>();
@@ -408,31 +421,21 @@ export function McpServersPage({
 
   const customModels = useMemo<readonly AppCardModel[]>(() => {
     const claimedTemplateIds = new Set(templates.map((t) => t.id));
-    const customGroups = new Map<string, ServerInfo[]>();
+    const out: AppCardModel[] = [];
     for (const srv of servers) {
       if (srv.templateId && claimedTemplateIds.has(srv.templateId)) continue;
       if (isNativeMcpServer(srv) && srv.curated) continue;
-      const key = `${srv.kind ?? "mcp"}:${normalizeMcpUrl(srv.url)}`;
-      const bucket = customGroups.get(key);
-      if (bucket) bucket.push(srv);
-      else customGroups.set(key, [srv]);
-    }
-
-    const out: AppCardModel[] = [];
-    for (const [key, connections] of customGroups.entries()) {
-      const first = connections[0];
-      if (!first) continue;
-      const host = hostFromUrl(first.url);
+      const host = hostFromUrl(srv.url);
       out.push({
-        id: `custom:${key}`,
-        baseName: first.name,
-        title: connections.length === 1 ? first.name : host,
+        id: `server:${srv.name}`,
+        baseName: srv.name,
+        title: srv.name,
         description: host,
-        url: first.url,
-        normalizedUrl: normalizeMcpUrl(first.url),
+        url: srv.url,
+        normalizedUrl: normalizeMcpUrl(srv.url),
         host,
         category: "custom",
-        connections,
+        connections: [srv],
       });
     }
     return out;
@@ -546,10 +549,43 @@ export function McpServersPage({
     for (const m of connectedCuratedModels) map.set(m.id, m);
     for (const m of connectorModels) map.set(m.id, m);
     for (const m of customModels) map.set(m.id, m);
+    // Alias links stay valid even while template metadata loads or changes.
+    for (const srv of servers) {
+      const template = templates.find((item) => item.id === srv.templateId);
+      map.set(`server:${srv.name}`, {
+        id: `server:${srv.name}`, baseName: srv.name, title: srv.name,
+        description: srv.curated?.description ?? template?.description ?? hostFromUrl(srv.url),
+        url: srv.url, normalizedUrl: normalizeMcpUrl(srv.url), host: hostFromUrl(srv.url),
+        category: srv.curated?.category ?? template?.category ?? "custom",
+        curated: srv.curated, connectorTemplate: template, connections: [srv],
+      });
+    }
     return map;
-  }, [loadedCatalogModels, connectedCuratedModels, connectorModels, customModels]);
+  }, [loadedCatalogModels, connectedCuratedModels, connectorModels, customModels, servers, templates]);
 
-  const selectedModel = selectedId ? (knownModelsById.get(selectedId) ?? null) : null;
+  const knownSelectedModel = selectedId ? knownModelsById.get(selectedId) : undefined;
+  useEffect(() => {
+    if (!selectedId || knownSelectedModel || selectedId.startsWith("connector:") ||
+        selectedId.startsWith("server:")) return;
+    const controller = new AbortController();
+    let active = true;
+    setDetailLookup(null);
+    void findCatalogDetail(selectedId, (q, offset) =>
+      fetchCatalogPage("all", q, offset, controller.signal),
+    ).then((entry) => {
+      if (!active) return;
+      setDetailEntry(entry);
+      setDetailLookup({ id: selectedId });
+    }).catch((err) => {
+      if (!active) return;
+      setDetailLookup({ id: selectedId, error: err instanceof Error ? err.message : "Failed to load server" });
+    });
+    return () => { active = false; controller.abort(); };
+  }, [selectedId, knownSelectedModel, detailRetry]);
+
+  const selectedModel = knownSelectedModel ?? (detailEntry?.id === selectedId
+    ? toCatalogModel(detailEntry, (serverIndex.byNormalizedUrl.get(detailEntry.normalizedUrl) ?? []).filter(isNativeMcpServer))
+    : null);
   const allServerNames = useMemo(() => servers.map((s) => s.name), [servers]);
 
   const sidebarCategories: ReadonlyArray<{ readonly id: CategoryFilter; readonly label: string }> = [
@@ -563,6 +599,37 @@ export function McpServersPage({
   const isInitialLoading =
     (loading && servers.length === 0 && catalogItems.length === 0) ||
     (isCatalogCategory(category) && catalogLoading && visibleModels.length === 0);
+
+  if (selectedId !== null) {
+    const detailError = detailLookup?.id === selectedId ? detailLookup.error
+      : selectedId.startsWith("connector:") && templatesFailed ? "Could not load connector information. Try again." : undefined;
+    const pending = loading || templatesLoading || (selectedId !== "" && !selectedModel &&
+      !selectedId.startsWith("connector:") && !selectedId.startsWith("server:") &&
+      detailLookup?.id !== selectedId);
+    return (
+      <section className="server-detail-page" aria-label="Server detail">
+        <a className="btn-ghost-sm" href={SERVER_LIST_PATH}
+          onClick={(e) => navigateServerLink(e, SERVER_LIST_PATH, onNavigate)}>← MCP servers</a>
+        {connectedBanner ? <p className="alert-banner alert-ok" role="status">Connected {connectedBanner}.</p> : null}
+        {errorBanner ? <p className="alert-banner alert-error" role="alert">{errorBanner}</p> : null}
+        {selectedModel ? (
+          <Suspense fallback={<p className="muted-sm" role="status">Loading server…</p>}>
+            <ServerDetailPage key={selectedModel.id} app={selectedModel}
+              allServerNames={allServerNames} callbackUrl={callbackUrl}
+              onClose={() => onNavigate ? onNavigate(SERVER_LIST_PATH) : window.location.assign(SERVER_LIST_PATH)}
+              onRefresh={onRefresh} onNavigate={onNavigate} onSignedOut={onSignedOut} onNotify={onNotify} />
+          </Suspense>
+        ) : pending ? <p className="muted-sm" role="status">Loading server…</p> : (
+          <div className="empty-state">
+            <h1 className="empty-title">{detailError ? "Could not load server" : "Server not found"}</h1>
+            <p className="muted-sm">{detailError ?? "This server may have been removed or is no longer available."}</p>
+            {detailError ? <button type="button" className="btn-secondary"
+              onClick={() => setDetailRetry((value) => value + 1)}>Retry</button> : null}
+          </div>
+        )}
+      </section>
+    );
+  }
 
   return (
     <div className="apps-layout">
@@ -653,9 +720,9 @@ export function McpServersPage({
         ) : null}
 
         {isInitialLoading ? (
-          <div className="apps-grid" aria-busy="true">
+          <div className="server-list" aria-busy="true">
             {Array.from({ length: 12 }, (_, i) => (
-              <div key={i} className="app-card skeleton-card" />
+              <div key={i} className="server-list-row skeleton-card" />
             ))}
           </div>
         ) : visibleModels.length === 0 ? (
@@ -682,7 +749,7 @@ export function McpServersPage({
           </div>
         ) : (
           <>
-            <div className="apps-grid">
+            <ul className="server-list">
               {visibleModels.map((model) => {
                 const totalTools = model.connections.reduce(
                   (sum, c) => sum + (typeof c.toolsCount === "number" ? c.toolsCount : 0),
@@ -695,34 +762,33 @@ export function McpServersPage({
                 const logoUrl = model.curated?.logoUrl ?? model.connectorTemplate?.logoUrl;
 
                 return (
-                  <button
-                    key={model.id}
-                    type="button"
-                    className="app-card"
+                  <li key={model.id}>
+                  <a
+                    href={serverDetailPath(model.id)}
+                    className="server-list-row"
                     data-connected={cardStatus?.allReady ? "true" : undefined}
-                    onClick={() => setSelectedId(model.id)}
+                    onClick={(e) => navigateServerLink(e, serverDetailPath(model.id), onNavigate)}
                   >
-                    <div className="app-card-head">
+                    <div className="server-list-icon">
                       <AppLogo
                         curated={model.curated}
                         logoUrl={logoUrl}
                         fallbackColor={iconColor}
                         title={model.title}
                       />
+                    </div>
 
+                    <div className="server-list-main">
+                      <span className="server-list-title">{model.title}</span>
+                      <span className="server-list-description">{model.description}</span>
+                    </div>
+
+                    <div className="server-list-meta">
                       {cardStatus ? (
                         <span className={`status-pill status-${cardStatus.badge.tone}`}>
                           {cardStatus.badge.text}
                         </span>
                       ) : null}
-                    </div>
-
-                    <div className="app-card-body">
-                      <div className="app-card-title">{model.title}</div>
-                      <p className="app-card-desc">{model.description}</p>
-                    </div>
-
-                    <div className="app-card-foot">
                       <span className="app-card-host mono">{model.host}</span>
                       {connCount > 0 ? (
                         <span className="app-card-tools">
@@ -732,10 +798,11 @@ export function McpServersPage({
                         <span className="app-card-auth">{authBadgeLabel(model)}</span>
                       )}
                     </div>
-                  </button>
+                  </a>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
 
             {isCatalogCategory(category) && catalogTotal > 0 ? (
               <div className="catalog-footer">
@@ -760,21 +827,6 @@ export function McpServersPage({
           </>
         )}
       </section>
-
-      {selectedModel ? (
-        <Suspense fallback={null}>
-          <ServerDetailDrawer
-            app={selectedModel}
-            allServerNames={allServerNames}
-            callbackUrl={callbackUrl}
-            onClose={() => setSelectedId(null)}
-            onRefresh={onRefresh}
-            onNavigate={onNavigate}
-            onSignedOut={onSignedOut}
-            onNotify={onNotify}
-          />
-        </Suspense>
-      ) : null}
     </div>
   );
 }

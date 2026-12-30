@@ -4,13 +4,6 @@ import {
   CollapsibleTrigger,
 } from "@ui-sdk/react/collapsible";
 import {
-  Drawer,
-  DrawerBackdrop,
-  DrawerClose,
-  DrawerContent,
-  DrawerTitle,
-} from "@ui-sdk/react/drawer";
-import {
   BellIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -20,7 +13,6 @@ import {
   RefreshCwIcon,
   Trash2Icon,
   WrenchIcon,
-  XIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
@@ -38,6 +30,7 @@ import {
 } from "../api";
 import { createOAuthNavigationGuard } from "../oauth-navigation";
 import { effectiveServerStatus, formatServerStatusBadge } from "../server-status";
+import { displayServerEndpoint, serverDetailPath } from "../server-navigation";
 import { AppLogo } from "./AppLogo";
 import { OAuthAppsHint } from "./OAuthAppsHint";
 import { ServerEventsPanel } from "./ServerEventsSection";
@@ -56,8 +49,8 @@ export interface AppCardModel {
   readonly connections: readonly ServerInfo[];
 }
 
-interface ServerDetailDrawerProps {
-  readonly app: AppCardModel | null;
+interface ServerDetailPageProps {
+  readonly app: AppCardModel;
   readonly allServerNames: readonly string[];
   readonly callbackUrl: string;
   readonly onClose: () => void;
@@ -116,11 +109,19 @@ function ProfileEventsCollapsible({
   );
 }
 
-function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
+function ProfileToolsCollapsible({ server, refreshKey }: {
+  readonly server: ServerInfo;
+  readonly refreshKey: string;
+}) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [tools, setTools] = useState<readonly ToolSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    setTools(null);
+  }, [refreshKey]);
 
   useEffect(() => {
     if (!open || tools !== null) return;
@@ -143,7 +144,7 @@ function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
     return () => {
       active = false;
     };
-  }, [open, server.name, tools]);
+  }, [open, server.name, tools, retry, refreshKey]);
 
   const count = tools?.length ?? server.toolsCount;
 
@@ -166,7 +167,10 @@ function ProfileToolsCollapsible({ server }: { readonly server: ServerInfo }) {
           {loading ? (
             <p className="muted-sm">Loading tools…</p>
           ) : error ? (
-            <p className="error-sm">{error}</p>
+            <div role="alert">
+              <p className="error-sm">{error}</p>
+              <button type="button" className="btn-secondary-sm" onClick={() => setRetry((value) => value + 1)}>Retry tools</button>
+            </div>
           ) : tools && tools.length > 0 ? (
             <ul className="tools-list">
               {tools.map((t) => (
@@ -221,9 +225,10 @@ function ConnectorTemplateConnectForm({
   onSubmit,
   onCancel,
   onNavigate,
-  onCloseDrawer,
+  returnTo,
 }: {
   readonly template: ConnectorTemplateInfo;
+  readonly returnTo: string;
   readonly alias: string;
   readonly callbackUrl: string;
   readonly busy: boolean;
@@ -231,7 +236,6 @@ function ConnectorTemplateConnectForm({
   readonly onSubmit: (payload: Record<string, unknown>) => Promise<void>;
   readonly onCancel?: () => void;
   readonly onNavigate?: (path: string) => void;
-  readonly onCloseDrawer?: () => void;
 }) {
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
@@ -245,7 +249,7 @@ function ConnectorTemplateConnectForm({
         templateId: template.id,
         apiKey: apiKey.trim(),
         sync: true,
-        returnTo: "/mcp_servers",
+        returnTo,
       });
       return;
     }
@@ -255,7 +259,7 @@ function ConnectorTemplateConnectForm({
       ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
       ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
       sync: true,
-      returnTo: "/mcp_servers",
+      returnTo,
     });
   }
 
@@ -313,7 +317,7 @@ function ConnectorTemplateConnectForm({
 
       {needsManualOAuthClient ? (
         <>
-          <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onCloseDrawer} />
+          <OAuthAppsHint onNavigate={onNavigate} />
           <label className="field-group">
             <div className="headers-section-head">
               <span className="field-label">OAuth Client ID</span>
@@ -371,7 +375,7 @@ function ConnectorTemplateConnectForm({
   );
 }
 
-export function ServerDetailDrawer({
+export function ServerDetailPage({
   app,
   allServerNames,
   callbackUrl,
@@ -380,7 +384,9 @@ export function ServerDetailDrawer({
   onNavigate,
   onSignedOut,
   onNotify,
-}: ServerDetailDrawerProps) {
+}: ServerDetailPageProps) {
+  const returnTo = serverDetailPath(app.id);
+  const [toolsRevision, setToolsRevision] = useState(0);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -391,7 +397,7 @@ export function ServerDetailDrawer({
   const [clientSecret, setClientSecret] = useState("");
   const navGuardRef = useRef(createOAuthNavigationGuard());
 
-  const appId = app?.id ?? null;
+  const appId = app.id;
 
   useEffect(() => {
     navGuardRef.current.reset();
@@ -408,7 +414,7 @@ export function ServerDetailDrawer({
     if (app) {
       setProfileAlias(suggestNextConnectionAlias(app.baseName, allServerNames));
     }
-  }, [app, allServerNames]);
+  }, [appId]);
 
   useEffect(() => {
     function onPageShow(event: PageTransitionEvent) {
@@ -429,7 +435,7 @@ export function ServerDetailDrawer({
       const res = await apiRequest<UpsertServerResponse>(
         "POST",
         `/api/servers/${encodeURIComponent(alias)}`,
-        payload,
+        { ...payload, returnTo },
       );
       if (res.status === "pending_auth" && res.signInUrl) {
         navGuardRef.current.markNavigating();
@@ -475,7 +481,7 @@ export function ServerDetailDrawer({
       authorization = `Bearer ${key}`;
     }
     void submitConnect(alias, {
-      url, sync: true, returnTo: "/mcp_servers",
+      url, sync: true, returnTo,
       ...(authorization ? { headers: { Authorization: authorization } } : {}),
     });
   }
@@ -491,7 +497,7 @@ export function ServerDetailDrawer({
       }>(
         "POST",
         `/api/servers/${encodeURIComponent(serverName)}/sign-in`,
-        { returnTo: "/mcp_servers" },
+        { returnTo },
       );
       if (res.signInUrl) {
         navGuardRef.current.markNavigating();
@@ -526,7 +532,7 @@ export function ServerDetailDrawer({
         {
           clientId: clientId.trim(),
           ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
-          returnTo: "/mcp_servers",
+          returnTo,
         },
       );
       if (res.signInUrl) {
@@ -551,12 +557,14 @@ export function ServerDetailDrawer({
     setBusyAction(`sync:${serverName}`);
     try {
       const res = await apiRequest<{ failedServers?: readonly { server: string; error: string }[] }>("POST", "/api/sync");
-      const targetFailure = res.failedServers?.find((f) => f.server === serverName);
-      if (targetFailure) {
-        setError(targetFailure.error);
+      setToolsRevision((value) => value + 1);
+      const failures = res.failedServers ?? [];
+      const targetFailure = failures.find((f) => f.server === serverName);
+      if (failures.length > 0) {
+        setError(targetFailure?.error ?? `Sync failed for ${failures.length} connection(s): ${failures.map((f) => f.server).join(", ")}`);
         await onRefresh();
       } else {
-        await onRefresh(`Synced tools for ${serverName}`);
+        await onRefresh("Synced all MCP tools");
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sync failed");
@@ -571,7 +579,8 @@ export function ServerDetailDrawer({
     try {
       await apiRequest("DELETE", `/api/servers/${encodeURIComponent(serverName)}`);
       setConfirmDelete(null);
-      await onRefresh(`Disconnected ${serverName}`);
+      await onRefresh(`Removed ${serverName}`);
+      if (app.connections.length === 1) onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to disconnect");
     } finally {
@@ -579,23 +588,13 @@ export function ServerDetailDrawer({
     }
   }
 
-  const iconColor = app?.curated?.color ?? app?.connectorTemplate?.color;
-  const logoUrl = app?.curated?.logoUrl ?? app?.connectorTemplate?.logoUrl;
+  const iconColor = app.curated?.color ?? app.connectorTemplate?.color;
+  const logoUrl = app.curated?.logoUrl ?? app.connectorTemplate?.logoUrl;
 
   return (
-    <Drawer
-      side="right"
-      open={app !== null}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-    >
-      <DrawerBackdrop className="drawer-backdrop" />
-      <DrawerContent className="drawer-content">
-        {app ? (
-          <div className="drawer-inner">
-            <div className="drawer-header">
-              <div className="drawer-title-row">
+    <article className="server-detail-body">
+            <header className="server-detail-header">
+              <div className="server-detail-title-row">
                 <AppLogo
                   curated={app.curated}
                   logoUrl={logoUrl}
@@ -604,16 +603,13 @@ export function ServerDetailDrawer({
                   size="lg"
                 />
                 <div>
-                  <DrawerTitle className="drawer-title">{app.title}</DrawerTitle>
-                  <p className="drawer-url mono">{app.url}</p>
+                  <h1 className="server-detail-title">{app.title}</h1>
+                  <p className="server-detail-url mono">{displayServerEndpoint(app.url)}</p>
                 </div>
               </div>
-              <DrawerClose className="icon-btn" aria-label="Close">
-                <XIcon size={16} aria-hidden="true" />
-              </DrawerClose>
-            </div>
-
-            <div className="drawer-body">
+            </header>
+            <p className="server-detail-description">{app.description}</p>
+            <div className="server-detail-sections">
               {error ? (
                 <div className="alert-banner alert-error" role="alert">
                   {error}
@@ -624,12 +620,12 @@ export function ServerDetailDrawer({
                 app.connectorTemplate ? (
                   <ConnectorTemplateConnectForm
                     template={app.connectorTemplate}
+                    returnTo={returnTo}
                     alias={profileAlias}
                     callbackUrl={callbackUrl}
                     busy={busyAction !== null}
                     onAliasChange={setProfileAlias}
                     onNavigate={onNavigate}
-                    onCloseDrawer={onClose}
                     onSubmit={(payload) =>
                       submitConnect(profileAlias.trim() || app.baseName, payload)
                     }
@@ -660,7 +656,7 @@ export function ServerDetailDrawer({
                         onClick={() =>
                           void submitConnect(
                             suggestNextConnectionAlias(app.baseName, allServerNames),
-                            { url: app.url, sync: true, returnTo: "/mcp_servers" },
+                            { url: app.url, sync: true, returnTo },
                           )
                         }
                       >
@@ -688,8 +684,8 @@ export function ServerDetailDrawer({
                       const isConfirming = confirmDelete === srv.name;
                       const showClientForm =
                         clientCredServer === srv.name || status === "needs_client";
-                      const canReauthOnError =
-                        status === "error" &&
+                      const canReconnect =
+                        status !== "needs_api_key" &&
                         (Boolean(srv.hasOAuth) ||
                           srv.hasOAuthConfig ||
                           srv.curated?.auth === "oauth" ||
@@ -710,7 +706,7 @@ export function ServerDetailDrawer({
                               </span>
                             </div>
                             <div className="profile-actions">
-                              {status === "needs_sign_in" || canReauthOnError ? (
+                              {status === "needs_sign_in" || canReconnect ? (
                                 <button
                                   type="button"
                                   className="btn-primary-sm"
@@ -719,7 +715,7 @@ export function ServerDetailDrawer({
                                 >
                                   <ExternalLinkIcon size={12} aria-hidden="true" />
                                   <span>
-                                    {status === "needs_sign_in" ? "Sign in" : "Re-authenticate"}
+                                    {status === "needs_sign_in" ? "Sign in" : "Reconnect"}
                                   </span>
                                 </button>
                               ) : null}
@@ -734,7 +730,7 @@ export function ServerDetailDrawer({
                                   aria-hidden="true"
                                   className={busyAction === `sync:${srv.name}` ? "spin" : undefined}
                                 />
-                                <span>Sync</span>
+                                <span>{status === "error" && !canReconnect ? "Retry connection" : "Sync all tools"}</span>
                               </button>
                               {isConfirming ? (
                                 <button
@@ -753,13 +749,29 @@ export function ServerDetailDrawer({
                                   onClick={() => setConfirmDelete(srv.name)}
                                 >
                                   <Trash2Icon size={12} aria-hidden="true" />
-                                  <span>Disconnect</span>
+                                  <span>Remove connection</span>
                                 </button>
                               )}
                             </div>
                           </div>
 
-                          {visibleError ? <p className="error-sm">{visibleError}</p> : null}
+                          {isConfirming ? (
+                            <div className="alert-banner alert-error" role="alert">
+                              <span>Remove {srv.name}? Its saved credentials and tools will be removed from mcpfs. Your upstream account is not deleted.</span>
+                              <button type="button" className="btn-secondary-sm" disabled={busyAction !== null}
+                                onClick={() => setConfirmDelete(null)}>Cancel</button>
+                            </div>
+                          ) : null}
+                          <dl className="server-detail-facts">
+                            <div><dt>Endpoint</dt><dd className="mono">{displayServerEndpoint(srv.url)}</dd></div>
+                            <div><dt>Authentication</dt><dd>{srv.hasOAuth ? "OAuth connected" : srv.hasHeaders
+                              ? "API key / headers configured" : srv.hasOAuthConfig ? "OAuth configured"
+                              : app.curated?.auth === "instant" || srv.kind === "local" ? "Not required" : "Not configured"}</dd></div>
+                            <div><dt>Transport</dt><dd>{srv.localConfig?.type ?? (srv.kind === "oauth_api" || srv.kind === "apikey_api" ? "HTTP API" : "MCP")}</dd></div>
+                            {(srv.hosts ?? app.connectorTemplate?.hosts)?.length ? <div><dt>Allowed hosts</dt><dd>{(srv.hosts ?? app.connectorTemplate?.hosts)?.join(", ")}</dd></div> : null}
+                            <div><dt>Updated</dt><dd>{srv.updatedAt}</dd></div>
+                          </dl>
+                          {visibleError ? <p className="error-sm" role="alert">{visibleError}</p> : null}
 
                           {status === "needs_api_key" ? (
                             <form className="form-stack" onSubmit={(e) => submitMcpProfile(e, srv.name, srv.url)}>
@@ -773,7 +785,7 @@ export function ServerDetailDrawer({
                               className="inline-client-form"
                               onSubmit={(e) => void handleSaveClient(e, srv.name)}
                             >
-                              <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onClose} />
+                              <OAuthAppsHint onNavigate={onNavigate} />
                               <input
                                 className="field-input mono"
                                 type="text"
@@ -799,7 +811,7 @@ export function ServerDetailDrawer({
                             </form>
                           ) : null}
 
-                          <ProfileToolsCollapsible server={srv} />
+                          <ProfileToolsCollapsible refreshKey={`${srv.updatedAt}:${toolsRevision}`} server={srv} />
                           {status === "ready" ? (
                             <ProfileEventsCollapsible
                               server={srv}
@@ -823,7 +835,7 @@ export function ServerDetailDrawer({
                   <p className="field-label">
                     OAuth client · <code className="mono">{clientCredServer}</code>
                   </p>
-                  <OAuthAppsHint onNavigate={onNavigate} onBeforeNavigate={onClose} />
+                  <OAuthAppsHint onNavigate={onNavigate} />
                   <input
                     className="field-input mono"
                     type="text"
@@ -851,13 +863,13 @@ export function ServerDetailDrawer({
                     app.connectorTemplate ? (
                       <ConnectorTemplateConnectForm
                         template={app.connectorTemplate}
+                        returnTo={returnTo}
                         alias={profileAlias}
                         callbackUrl={callbackUrl}
                         busy={busyAction !== null}
                         onAliasChange={setProfileAlias}
                         onCancel={() => setAddingProfile(false)}
                         onNavigate={onNavigate}
-                        onCloseDrawer={onClose}
                         onSubmit={(payload) =>
                           submitConnect(profileAlias.trim() || app.baseName, payload)
                         }
@@ -914,9 +926,6 @@ export function ServerDetailDrawer({
                 </div>
               ) : null}
             </div>
-          </div>
-        ) : null}
-      </DrawerContent>
-    </Drawer>
+    </article>
   );
 }
