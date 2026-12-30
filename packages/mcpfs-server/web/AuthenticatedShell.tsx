@@ -224,6 +224,7 @@ export function AuthenticatedShell({
           {workspaceIdeName !== null ? (
             <WorkspaceIdePage
               workspaceName={workspaceIdeName}
+              search={search}
               onNavigate={(to) => onNavigate(to)}
               onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
@@ -246,6 +247,8 @@ export function AuthenticatedShell({
             />
           ) : pathname === "/skills" || pathname.startsWith("/skills/") ? (
             <SkillsPage
+              pathname={pathname}
+              search={search}
               onNavigate={(to) => onNavigate(to)}
               onSignedOut={() => onSignedOut(`${pathname}${search}`)}
               onNotify={showToast}
@@ -290,6 +293,7 @@ export function AuthenticatedShell({
             />
           ) : (
             <McpServersPage
+              pathname={pathname}
               servers={servers}
               loading={serversLoading}
               search={search}
