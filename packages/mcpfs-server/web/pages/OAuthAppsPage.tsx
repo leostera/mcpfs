@@ -12,6 +12,8 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
   BellIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -64,6 +66,7 @@ import {
   buildCreateOAuthAppPayload,
   buildUpdateOAuthAppPayload,
   createInitialOAuthAppForm,
+  countOAuthAppConnections,
   findProviderPreset,
   formatOAuthAppConnectSummary,
   formatOAuthAppUsage,
@@ -78,8 +81,10 @@ import {
   type OAuthAppFormState,
 } from "../oauth-apps-model";
 import { useOAuthAppsPageSync } from "../use-oauth-apps-sync";
+import { entityDetailPath, readEntityDetailId } from "../entity-routes";
 
 interface OAuthAppsPageProps {
+  readonly pathname?: string;
   readonly search?: string;
   readonly onNavigate?: (path: string, opts?: { readonly replace?: boolean }) => void;
   readonly onServersChanged?: () => void;
@@ -115,6 +120,50 @@ function ProviderBadgeIcon({
         size="md"
       />
     </span>
+  );
+}
+
+export function OAuthAppListSummary({
+  app,
+  onNavigate,
+}: {
+  readonly app: OAuthAppView;
+  readonly onNavigate?: OAuthAppsPageProps["onNavigate"];
+}) {
+  const counts = countOAuthAppConnections(app);
+  const href = entityDetailPath("/oauth_apps", app.id);
+  return (
+    <a
+      className="oauth-app-row entity-summary"
+      href={href}
+      onClick={(event) => {
+        if (!onNavigate || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        event.preventDefault();
+        onNavigate(href);
+      }}
+    >
+      <div className="oauth-app-identity">
+        <ProviderBadgeIcon provider={app.provider} />
+        <div className="device-main">
+          <div className="device-title-row">
+            <span className="device-name">{app.name}</span>
+            <span className="kind-badge">{getOAuthProviderBrand(app.provider).label}</span>
+          </div>
+          <div className="device-meta oauth-app-meta">
+            <span className="oauth-client-id-wrap">
+              <span>Client ID:</span>
+              <code className="mono oauth-client-id" title={app.clientId}>{app.clientId}</code>
+            </span>
+          </div>
+          <div className="entity-counts" aria-label="Connection summary">
+            <span className="status-pill status-ok">{counts.connected} connected</span>
+            <span className={counts.needsAttention ? "status-pill status-warn" : "muted-sm"}>{counts.needsAttention} need attention</span>
+            <span className="muted-sm">{counts.notConnected} not connected</span>
+          </div>
+        </div>
+        <ArrowRightIcon size={16} aria-hidden="true" />
+      </div>
+    </a>
   );
 }
 
@@ -230,30 +279,30 @@ function EndpointsCollapsible({
   );
 }
 
-function OAuthAppTargetsList({
+export function OAuthAppTargetsList({
   appId,
   targets,
+  label,
   connectingKey,
   disabled,
   onConnectTarget,
 }: {
   readonly appId: string;
   readonly targets: readonly OAuthAppConnectionTarget[];
+  readonly label: string;
   readonly connectingKey: string | null;
   readonly disabled: boolean;
   readonly onConnectTarget: (appId: string, serverName: string, targetKey: string) => void;
 }) {
   return (
-    <div className="oauth-targets-section">
-      <span className="oauth-usage-label">
-        Connections{targets.some((t) => t.access === "write") ? " · Connect write presets individually" : ""}
-      </span>
-      <div className="oauth-targets-list">
+    <section className="oauth-targets-section detail-section" aria-label={label}>
+      <h2 className="oauth-usage-label">{label}</h2>
+      <div className="oauth-targets-list oauth-connection-rows">
         {targets.map((target) => {
           const targetKey = `${appId}:${target.serverName}`;
           const isConnectingTarget = connectingKey === targetKey;
           return (
-            <div key={target.id} className="oauth-target-chip" data-status={target.status}>
+            <div key={target.id} className="oauth-target-chip oauth-connection-row" data-status={target.status}>
               <span
                 className={`oauth-target-dot oauth-target-dot-${target.status}`}
                 aria-hidden="true"
@@ -261,6 +310,11 @@ function OAuthAppTargetsList({
               <span className="oauth-target-label">{target.label}</span>
               {target.access === "write" ? <span className="oauth-target-kind">Write · opt-in</span> : null}
               {target.kind === "mcp" ? <span className="oauth-target-kind">MCP</span> : null}
+              {!target.connected ? (
+                <span className="oauth-target-state">
+                  {target.pending ? "Pending" : target.status === "needs_sign_in" ? "Needs sign-in" : "Not connected"}
+                </span>
+              ) : null}
               {target.connected ? (
                 <span className="oauth-target-state oauth-target-state-connected">
                   <CheckIcon size={11} aria-hidden="true" />
@@ -281,16 +335,12 @@ function OAuthAppTargetsList({
                         ? "Reconnect"
                         : "Connect"}
                 </button>
-              ) : (
-                <span className="oauth-target-state">
-                  {target.pending ? "Pending" : "Not connected"}
-                </span>
-              )}
+              ) : null}
             </div>
           );
         })}
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -697,12 +747,15 @@ function OAuthAppDialog({
 }
 
 export function OAuthAppsPage({
+  pathname = "/oauth_apps",
   search = "",
   onNavigate,
   onServersChanged,
   onSignedOut,
   onNotify,
 }: OAuthAppsPageProps) {
+  const detailId = readEntityDetailId(pathname, "/oauth_apps");
+  const isDetail = pathname.replace(/\/+$/, "") !== "/oauth_apps";
   const {
     apps,
     setApps,
@@ -815,7 +868,7 @@ export function OAuthAppsPage({
     try {
       const payload: OAuthAppConnectPayload = {
         ...(targets && targets.length > 0 ? { targets } : {}),
-        returnTo: "/oauth_apps",
+        returnTo: detailId ? entityDetailPath("/oauth_apps", detailId) : "/oauth_apps",
       };
       const res = await apiRequest<OAuthAppConnectStartResponse>(
         "POST",
@@ -866,6 +919,7 @@ export function OAuthAppsPage({
       }
       connectorTemplatesSwrCache.clear();
       setConfirmDeleteId(null);
+      onNavigate?.("/oauth_apps", { replace: true });
       onNotify(`Deleted ${app.name}`);
       void loadData();
     } catch (err) {
@@ -926,15 +980,22 @@ export function OAuthAppsPage({
     "custom",
   ];
   const isAnyConnecting = connectingKey !== null;
+  const detailApp = detailId ? apps.find((app) => app.id === detailId) : undefined;
 
   return (
-    <section className="page-container" aria-label="OAuth Apps">
-      <div className="page-head">
+    <section className={`page-container${isDetail ? " detail-page" : ""}`} aria-label="OAuth Apps">
+      {isDetail ? (
+        <a href="/oauth_apps" className="detail-back" onClick={(event) => {
+          if (!onNavigate || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+          event.preventDefault();
+          onNavigate("/oauth_apps");
+        }}><ArrowLeftIcon size={16} aria-hidden="true" /> OAuth Apps</a>
+      ) : null}
+      <div className="page-head detail-header">
         <div>
-          <h1 className="page-title">OAuth Apps</h1>
+          <h1 className="page-title">{isDetail ? detailApp?.name ?? "OAuth app" : "OAuth Apps"}</h1>
           <p className="page-sub">
-            Connect OAuth apps once per provider and reuse them across MCP servers and REST
-            connectors.
+            {isDetail ? "Manage connections, credentials, and events for this app." : "Register once per provider. Open an app to manage its connections."}
           </p>
         </div>
         <div className="page-head-actions">
@@ -951,7 +1012,7 @@ export function OAuthAppsPage({
             />
             <span>Refresh</span>
           </button>
-          <button
+          {!isDetail ? <button
             type="button"
             className="btn-primary"
             disabled={isAnyConnecting}
@@ -959,7 +1020,7 @@ export function OAuthAppsPage({
           >
             <PlusIcon size={14} aria-hidden="true" />
             <span>Add OAuth app</span>
-          </button>
+          </button> : null}
         </div>
       </div>
 
@@ -1011,7 +1072,7 @@ export function OAuthAppsPage({
               type="button"
               className="icon-btn"
               aria-label="Dismiss connect summary"
-              onClick={() => onNavigate?.("/oauth_apps", { replace: true })}
+              onClick={() => onNavigate?.(detailId ? entityDetailPath("/oauth_apps", detailId) : "/oauth_apps", { replace: true })}
             >
               <XIcon size={14} aria-hidden="true" />
             </button>
@@ -1086,7 +1147,12 @@ export function OAuthAppsPage({
         </div>
       ) : null}
 
-      {loading && apps.length === 0 ? (
+      {isDetail && !loading && !detailApp && !error ? (
+        <div className="empty-state list-surface" role="status">
+          <h2 className="empty-title">OAuth app not found</h2>
+          <p className="muted-sm">It may have been deleted. Return to OAuth Apps to choose another app.</p>
+        </div>
+      ) : loading && apps.length === 0 ? (
         <div className="list-surface" aria-busy="true">
           {Array.from({ length: 3 }, (_, i) => (
             <div key={i} className="list-row skeleton-row" />
@@ -1133,8 +1199,9 @@ export function OAuthAppsPage({
           </div>
         </div>
       ) : apps.length > 0 ? (
-        <div className="list-surface">
-          {apps.map((app) => {
+        <div className={isDetail ? "list-surface" : "list-surface entity-list"}>
+          {(isDetail ? (detailApp ? [detailApp] : []) : apps).map((app) => {
+            if (!isDetail) return <OAuthAppListSummary key={app.id} app={app} onNavigate={onNavigate} />;
             const brand = getOAuthProviderBrand(app.provider);
             const connSummary = summarizeOAuthAppConnections(app);
             const legacyUsage = connSummary.all.length === 0 ? formatOAuthAppUsage(app.usage) : null;
@@ -1191,15 +1258,24 @@ export function OAuthAppsPage({
                       </div>
 
                       {connSummary.all.length > 0 ? (
-                        <OAuthAppTargetsList
-                          appId={app.id}
-                          targets={connSummary.all}
-                          connectingKey={connectingKey}
-                          disabled={isAnyConnecting || deletingId !== null}
-                          onConnectTarget={(id, serverName, targetKey) =>
-                            void startConnect(id, [serverName], targetKey)
-                          }
-                        />
+                        <div className="oauth-connection-groups">
+                          {([
+                            { label: "Read services", targets: connSummary.all.filter((target) => target.access !== "write") },
+                            { label: "Write services · opt-in", targets: connSummary.all.filter((target) => target.access === "write") },
+                          ]).filter((group) => group.targets.length > 0).map((group) => (
+                            <OAuthAppTargetsList
+                              key={group.label}
+                              appId={app.id}
+                              label={group.label}
+                              targets={group.targets}
+                              connectingKey={connectingKey}
+                              disabled={isAnyConnecting || deletingId !== null}
+                              onConnectTarget={(id, serverName, targetKey) =>
+                                void startConnect(id, [serverName], targetKey)
+                              }
+                            />
+                          ))}
+                        </div>
                       ) : legacyUsage ? (
                         <div className="oauth-usage-row">
                           <span className="oauth-usage-label">Used by:</span>
@@ -1218,6 +1294,7 @@ export function OAuthAppsPage({
                   <div className="oauth-app-actions">
                     {isConfirmingDelete ? (
                       <div className="repo-delete-confirm">
+                        <p className="muted-sm">Delete {app.name} and its stored OAuth credentials?</p>
                         <button
                           type="button"
                           className="btn-danger-sm"
@@ -1242,11 +1319,11 @@ export function OAuthAppsPage({
                             type="button"
                             className="btn-primary-sm"
                             disabled={deletingId !== null || isAnyConnecting}
-                            onClick={() => void startConnect(app.id, undefined, app.id)}
+                            onClick={() => void startConnect(app.id, connSummary.defaultTargets.map((target) => target.serverName), app.id)}
                           >
                             <PlugZapIcon size={12} aria-hidden="true" />
                             <span>
-                              {isConnectingApp ? "Connecting…" : connSummary.primaryActionLabel}
+                              {isConnectingApp ? "Connecting…" : "Connect all read services"}
                             </span>
                           </button>
                         ) : connSummary.allConnected ? (

@@ -18,6 +18,7 @@
   "include": [
     "web/**/*.ts",
     "web/**/*.tsx",
+    "test/web/**/*.test.tsx",
     "src/account/catalog/types.ts"
   ]
 }

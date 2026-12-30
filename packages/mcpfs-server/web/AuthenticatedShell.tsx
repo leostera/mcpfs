@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   apiRequest,
@@ -87,6 +87,11 @@ export function AuthenticatedShell({
   onNavigate,
   onSignedOut,
 }: AuthenticatedShellProps) {
+  const contentRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    contentRef.current?.focus({ preventScroll: true });
+  }, [pathname]);
+
   const [servers, setServers] = useState<readonly ServerInfo[]>(
     () => serversSwrCache.get() ?? [],
   );
@@ -131,7 +136,7 @@ export function AuthenticatedShell({
   );
 
   useEffect(() => {
-    if (pathname === "/mcp_servers" || pathname === "/") {
+    if (pathname === "/mcp_servers" || pathname.startsWith("/mcp_servers/") || pathname === "/") {
       void loadServers();
     }
   }, [pathname, loadServers]);
@@ -139,7 +144,7 @@ export function AuthenticatedShell({
   useEffect(() => {
     return startAccountEventStream({
       onEvent: (event) => {
-        if (event.topic === "servers" && (pathname === "/mcp_servers" || pathname === "/")) {
+        if (event.topic === "servers" && (pathname === "/mcp_servers" || pathname.startsWith("/mcp_servers/") || pathname === "/")) {
           void loadServers();
         }
       },
@@ -214,7 +219,7 @@ export function AuthenticatedShell({
         onSignOut={handleSignOut}
       />
 
-      <main className={workspaceIdeName ? "app-content app-content-ide" : "app-content"}>
+      <main ref={contentRef} tabIndex={-1} className={workspaceIdeName ? "app-content app-content-ide" : "app-content"}>
         <Suspense fallback={<div className="boot-screen" aria-busy="true" />}>
           {workspaceIdeName !== null ? (
             <WorkspaceIdePage
@@ -225,6 +230,7 @@ export function AuthenticatedShell({
             />
           ) : pathname === "/oauth_apps" || pathname.startsWith("/oauth_apps/") ? (
             <OAuthAppsPage
+              pathname={pathname}
               search={search}
               onNavigate={onNavigate}
               onServersChanged={handleServersChanged}

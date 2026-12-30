@@ -239,6 +239,7 @@ const EXACT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = {
 const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
   [/^\/changelog\/.+$/, ["GET", "HEAD"]],
   [/^\/oauth_apps\/.+$/, ["GET"]],
+  [/^\/mcp_servers\/.+$/, ["GET"]],
   [/^\/agents\/.+$/, ["GET"]],
   [/^\/skills\/.+$/, ["GET"]],
   [/^\/workspaces\/.+$/, ["GET"]],
@@ -600,6 +601,7 @@ function buildHonoApp(
   for (const spaPath of [
     "/mcp_servers",
     "/mcp_servers/",
+    "/mcp_servers/*",
     "/oauth_apps",
     "/oauth_apps/",
     "/oauth_apps/*",

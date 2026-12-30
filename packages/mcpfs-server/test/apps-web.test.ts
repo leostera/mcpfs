@@ -448,7 +448,11 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
           }),
       ),
     };
-    for (const path of ["/mcp_servers", "/access", "/activity"]) {
+    for (const path of [
+      "/mcp_servers", "/mcp_servers/google-calendar", "/mcp_servers/custom%20server",
+      "/oauth_apps/app_google", "/skills/my-skill", "/workspaces/project", "/w/project",
+      "/access", "/activity",
+    ]) {
       const spaRes = await handleWorkerRequest(
         new Request(`https://alice.mcpfs.xyz${path}`),
         {},

@@ -423,6 +423,25 @@ export function removeOAuthAppFromList(
   return list.filter((item) => item.id !== id);
 }
 
+export interface OAuthAppConnectionCounts {
+  readonly connected: number;
+  readonly needsAttention: number;
+  readonly notConnected: number;
+}
+
+/** Disjoint counts keep list summaries bounded, even for apps with hundreds of services. */
+export function countOAuthAppConnections(
+  app: Pick<OAuthAppView, "connections">,
+): OAuthAppConnectionCounts {
+  const counts = { connected: 0, needsAttention: 0, notConnected: 0 };
+  for (const target of app.connections ?? []) {
+    if (target.connected) counts.connected += 1;
+    else if (target.pending || target.status === "needs_sign_in") counts.needsAttention += 1;
+    else counts.notConnected += 1;
+  }
+  return counts;
+}
+
 export interface OAuthAppConnectionsSummary {
   readonly all: readonly OAuthAppConnectionTarget[];
   readonly defaultTargets: readonly OAuthAppConnectionTarget[];

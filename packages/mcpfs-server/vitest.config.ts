@@ -5,6 +5,7 @@ import { spock } from "vitest-spock/node";
 const CLOUDFLARE_WORKERS_VIRTUAL_ID = "\0cloudflare:workers";
 
 export default defineConfig({
+  esbuild: { jsx: "automatic" },
   plugins: [
     spock({
       rootDir: resolve(import.meta.dirname, "../.."),
@@ -31,7 +32,7 @@ export default defineConfig({
     },
   ],
   test: {
-    include: ["test/**/*.test.ts"],
+    include: ["test/**/*.test.ts", "test/**/*.test.tsx"],
     testTimeout: 60_000,
     hookTimeout: 45_000,
     server: {

@@ -675,8 +675,10 @@ export function sanitizeNextPath(raw: string | null): string {
   }
   if (
     trimmed === "/mcp_servers" ||
+    trimmed.startsWith("/mcp_servers/") ||
     trimmed.startsWith("/mcp_servers?") ||
     trimmed === "/oauth_apps" ||
+    trimmed.startsWith("/oauth_apps/") ||
     trimmed.startsWith("/oauth_apps?") ||
     trimmed === "/agents" ||
     trimmed.startsWith("/agents/") ||

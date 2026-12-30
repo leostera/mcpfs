@@ -22,12 +22,15 @@ export function useRoute() {
   }, []);
 
   const navigate = useCallback((to: string, opts?: { replace?: boolean }) => {
+    const previousPath = window.location.pathname;
     if (opts?.replace) {
       window.history.replaceState(null, "", to);
     } else {
       window.history.pushState(null, "", to);
     }
     setLoc(readLocation());
+    // pushState does not scroll like a native page navigation. Query-only updates keep their place.
+    if (window.location.pathname !== previousPath) window.scrollTo(0, 0);
   }, []);
 
   return {
