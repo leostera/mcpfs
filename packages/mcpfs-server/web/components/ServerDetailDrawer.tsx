@@ -396,12 +396,16 @@ export function ServerDetailPage({
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const navGuardRef = useRef(createOAuthNavigationGuard());
+  const actionScopeRef = useRef(0);
 
   const appId = app.id;
 
   useEffect(() => {
+    actionScopeRef.current += 1;
     navGuardRef.current.reset();
     setBusyAction(null);
+    // A fresh instance of the same detail must not revive an abandoned action.
+    return () => { actionScopeRef.current += 1; };
   }, [appId]);
 
   useEffect(() => {
@@ -427,8 +431,15 @@ export function ServerDetailPage({
     return () => window.removeEventListener("pageshow", onPageShow);
   }, []);
 
+  function finishOAuthAction(scope: number) {
+    if (scope !== actionScopeRef.current) return;
+    navGuardRef.current.finish();
+    if (!navGuardRef.current.isLocked()) setBusyAction(null);
+  }
+
   async function submitConnect(alias: string, payload: Record<string, unknown>) {
     if (!navGuardRef.current.tryBegin()) return;
+    const scope = actionScopeRef.current;
     setError(null);
     setBusyAction(`connect:${alias}`);
     try {
@@ -437,6 +448,10 @@ export function ServerDetailPage({
         `/api/servers/${encodeURIComponent(alias)}`,
         { ...payload, returnTo },
       );
+      if (scope !== actionScopeRef.current) {
+        await onRefresh();
+        return;
+      }
       if (res.status === "pending_auth" && res.signInUrl) {
         navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
@@ -458,12 +473,9 @@ export function ServerDetailPage({
           : `Connected ${alias}`;
       await onRefresh(nextToast);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to connect");
+      if (scope === actionScopeRef.current) setError(err instanceof Error ? err.message : "Failed to connect");
     } finally {
-      navGuardRef.current.finish();
-      if (!navGuardRef.current.isLocked()) {
-        setBusyAction(null);
-      }
+      finishOAuthAction(scope);
     }
   }
 
@@ -488,6 +500,7 @@ export function ServerDetailPage({
 
   async function handleSignIn(serverName: string) {
     if (!navGuardRef.current.tryBegin()) return;
+    const scope = actionScopeRef.current;
     setError(null);
     setBusyAction(`signin:${serverName}`);
     try {
@@ -499,6 +512,10 @@ export function ServerDetailPage({
         `/api/servers/${encodeURIComponent(serverName)}/sign-in`,
         { returnTo },
       );
+      if (scope !== actionScopeRef.current) {
+        await onRefresh();
+        return;
+      }
       if (res.signInUrl) {
         navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
@@ -511,18 +528,16 @@ export function ServerDetailPage({
       }
       await onRefresh(`Prepared sign-in for ${serverName}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start sign-in");
+      if (scope === actionScopeRef.current) setError(err instanceof Error ? err.message : "Failed to start sign-in");
     } finally {
-      navGuardRef.current.finish();
-      if (!navGuardRef.current.isLocked()) {
-        setBusyAction(null);
-      }
+      finishOAuthAction(scope);
     }
   }
 
   async function handleSaveClient(e: FormEvent, serverName: string) {
     e.preventDefault();
     if (!navGuardRef.current.tryBegin()) return;
+    const scope = actionScopeRef.current;
     setError(null);
     setBusyAction(`client:${serverName}`);
     try {
@@ -535,6 +550,10 @@ export function ServerDetailPage({
           returnTo,
         },
       );
+      if (scope !== actionScopeRef.current) {
+        await onRefresh();
+        return;
+      }
       if (res.signInUrl) {
         navGuardRef.current.markNavigating();
         window.location.assign(res.signInUrl);
@@ -543,20 +562,22 @@ export function ServerDetailPage({
       setClientCredServer(null);
       await onRefresh(`Updated OAuth client for ${serverName}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save OAuth client");
+      if (scope === actionScopeRef.current) setError(err instanceof Error ? err.message : "Failed to save OAuth client");
     } finally {
-      navGuardRef.current.finish();
-      if (!navGuardRef.current.isLocked()) {
-        setBusyAction(null);
-      }
+      finishOAuthAction(scope);
     }
   }
 
   async function handleSync(serverName: string) {
+    const scope = actionScopeRef.current;
     setError(null);
     setBusyAction(`sync:${serverName}`);
     try {
       const res = await apiRequest<{ failedServers?: readonly { server: string; error: string }[] }>("POST", "/api/sync");
+      if (scope !== actionScopeRef.current) {
+        await onRefresh();
+        return;
+      }
       setToolsRevision((value) => value + 1);
       const failures = res.failedServers ?? [];
       const targetFailure = failures.find((f) => f.server === serverName);
@@ -567,24 +588,30 @@ export function ServerDetailPage({
         await onRefresh("Synced all MCP tools");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Sync failed");
+      if (scope === actionScopeRef.current) setError(err instanceof Error ? err.message : "Sync failed");
     } finally {
-      setBusyAction(null);
+      if (scope === actionScopeRef.current) setBusyAction(null);
     }
   }
 
   async function handleDisconnect(serverName: string) {
+    const scope = actionScopeRef.current;
     setError(null);
     setBusyAction(`delete:${serverName}`);
     try {
       await apiRequest("DELETE", `/api/servers/${encodeURIComponent(serverName)}`);
-      setConfirmDelete(null);
-      await onRefresh(`Removed ${serverName}`);
-      if (app.connections.length === 1) onClose();
+      const isCurrent = scope === actionScopeRef.current;
+      if (isCurrent) {
+        setConfirmDelete(null);
+        // Leave the removed detail before refreshing can unmount it. Never
+        // postpone navigation until a refresh belonging to another page ends.
+        if (app.connections.length === 1) onClose();
+      }
+      await onRefresh(isCurrent ? `Removed ${serverName}` : undefined);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to disconnect");
+      if (scope === actionScopeRef.current) setError(err instanceof Error ? err.message : "Failed to disconnect");
     } finally {
-      setBusyAction(null);
+      if (scope === actionScopeRef.current) setBusyAction(null);
     }
   }
 
