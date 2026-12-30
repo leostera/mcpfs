@@ -697,7 +697,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       ["perplexity", "https://api.perplexity.ai/mcp", "bearer"],
       ["valyu", "https://mcp.valyu.ai/mcp", "oauth"],
     ]) {
-      expect(page.items).toContainEqual(expect.objectContaining({ id, url, auth }));
+      expect(page.items).toContainEqual(expect.objectContaining({ id, url, auth, logoUrl: "" }));
     }
     expect(page.items).not.toContainEqual(expect.objectContaining({ id: "perplexity-docs" }));
   });
@@ -725,7 +725,11 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       expect(entry.description.trim().length, `description for ${entry.id}`).toBeGreaterThan(10);
       expect(entry.description.length, `description length for ${entry.id}`).toBeLessThanOrEqual(120);
       expect(entry.description.includes("\n"), `single-line description for ${entry.id}`).toBe(false);
-      expect(entry.logoUrl).toBe(`https://cdn.mcpfs.xyz/logos/${entry.id}.png`);
+      if (["kagi", "linkup", "perplexity", "valyu"].includes(entry.id)) {
+        expect(entry.logoUrl).toBe("");
+      } else {
+        expect(entry.logoUrl).toBe(`https://cdn.mcpfs.xyz/logos/${entry.id}.png`);
+      }
 
       const url = buildCatalogServerUrl(entry);
       const parsed = new URL(url);

@@ -40,10 +40,11 @@ type RawCatalogTuple = readonly [
   badge: string,
   color: string,
   description: string,
+  logoUrl?: string,
 ];
 
 function toEntry(tuple: RawCatalogTuple): CuratedAppEntry {
-  const [id, title, category, host, path, auth, badge, color, description] = tuple;
+  const [id, title, category, host, path, auth, badge, color, description, logoUrl] = tuple;
   return {
     id,
     name: id,
@@ -54,7 +55,8 @@ function toEntry(tuple: RawCatalogTuple): CuratedAppEntry {
     auth,
     badge,
     color,
-    logoUrl: buildCatalogLogoUrl(id),
+    // Empty string deliberately selects the badge until an asset is published.
+    logoUrl: logoUrl ?? buildCatalogLogoUrl(id),
     description,
   };
 }
@@ -464,7 +466,7 @@ const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["justcall", "JustCall", "comms", "mcp.justcall.host", "/mcp", "oauth", "JC", "#2563eb",
     "Place cloud voice calls, send SMS, and inspect call analytics."],
   ["kagi", "Kagi Search", "ai-data", "mcp.kagi.com", "/mcp", "bearer", "KG", "#d5a425",
-    "Run web search across news, images and other sources, or extract a page as Markdown."],
+    "Run web search across news, images and other sources, or extract a page as Markdown.", ""],
   ["katalon", "Katalon", "developer", "platform.katalon.io", "/mcp", "oauth", "KT", "#15803d",
     "Query TestOps executions, defects, and automated QA test suites."],
   ["kinde", "Kinde", "security", "mcp.kinde.com", "/mcp", "bearer", "KD", "#18181b",
@@ -492,7 +494,7 @@ const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["levels-fyi", "Levels.fyi", "productivity", "mcp.levels.fyi", "/", "oauth", "LF", "#2563eb",
     "Compare tech compensation benchmarks, levels, and company salaries."],
   ["linkup", "Linkup", "ai-data", "mcp.linkup.so", "/mcp", "bearer", "LU", "#166534",
-    "Ground answers with sourced web search, fetch pages, and run longer research queries."],
+    "Ground answers with sourced web search, fetch pages, and run longer research queries.", ""],
   ["listen-notes", "Listen Notes", "design", "mcp.listennotes.com", "/mcp/", "oauth", "LN", "#dc2626",
     "Search millions of podcast shows, episodes, and audio transcripts."],
   ["livekit-docs", "LiveKit Docs", "developer", "docs.livekit.io", "/mcp/", "instant", "LK", "#1d4ed8",
@@ -620,7 +622,7 @@ const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["paypal", "PayPal", "finance", "mcp.paypal.com", "/mcp", "oauth", "PP", "#003087",
     "Manage PayPal invoices, orders, payments, disputes, and subscriptions."],
   ["perplexity", "Perplexity", "ai-data", "api.perplexity.ai", "/mcp", "bearer", "PX", "#1e6e7a",
-    "Run live web search, retrieve page context, and research questions with cited answers."],
+    "Run live web search, retrieve page context, and research questions with cited answers.", ""],
   ["perplexity-docs", "Perplexity Docs", "ai-data", "docs.perplexity.ai", "/mcp", "instant", "PX", "#1e6e7a",
     "Search Perplexity Sonar search API and SDK documentation."],
   ["photoroom", "Photoroom", "design", "mcp.photoroom.com", "/mcp", "oauth", "PR", "#6d28d9",
@@ -840,7 +842,7 @@ const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["val-town", "Val Town", "cloud", "api.val.town", "/v3/mcp", "oauth", "VT", "#2563eb",
     "Create, edit, and run serverless TypeScript vals and HTTP endpoints."],
   ["valyu", "Valyu", "ai-data", "mcp.valyu.ai", "/mcp", "oauth", "VA", "#314c75",
-    "Combine web search with specialist sources, read pages, and build cited research reports."],
+    "Combine web search with specialist sources, read pages, and build cited research reports.", ""],
   ["vanta", "Vanta", "security", "mcp.vanta.com", "/mcp", "oauth", "VN", "#5b21b6",
     "Inspect compliance tests, security frameworks, vulnerabilities, and controls."],
   ["vimeo", "Vimeo", "design", "mcp.vimeo.com", "/mcp", "oauth", "VM", "#1ab7ea",
