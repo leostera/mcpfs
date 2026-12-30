@@ -978,7 +978,12 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(redeemRes.headers.get("Set-Cookie") ?? "").toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
   });
 
-  it("redirects /auth/mcp/callback back to /apps?connected=<name> when returnTo is /apps", async () => {
+  it.each([
+    { returnTo: "/apps", expected: "/mcp_servers?connected=linear", error: false, syncError: false },
+    { returnTo: "/mcp_servers/server%3Alinear", expected: "/mcp_servers/server%3Alinear?connected=linear", error: false, syncError: false },
+    { returnTo: "/mcp_servers/server%3Alinear", expected: "/mcp_servers/server%3Alinear?error=Sync%20failed", error: false, syncError: true },
+    { returnTo: "/mcp_servers/server%3Alinear", expected: "/mcp_servers/server%3Alinear?error=Sign-in%20cancelled", error: true, syncError: false },
+  ])("returns MCP OAuth callbacks to $returnTo (error=$error, syncError=$syncError)", async ({ returnTo, expected, error, syncError }) => {
     const flowToken = generateOAuthFlowToken("alice");
     const flowHash = await sha256Hex(flowToken);
     const cookieNonce = "nonce-apps-callback-test";
@@ -997,13 +1002,16 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     );
 
     const stub = makeStub({
-      completeOAuthFlow: vi.fn(async () => ({
+      completeOAuthFlow: vi.fn(async () => error ? ({
+        ok: false as const, status: 400, error: "Sign-in cancelled", errorCode: "oauth_declined", extra: { returnTo },
+      }) : ({
         ok: true as const,
         value: {
           serverName: "linear",
           generation: 1,
           toolsCount: 7,
-          returnTo: "/apps",
+          returnTo,
+          ...(syncError ? { syncError: "Sync failed" } : {}),
         },
       })),
     });
@@ -1017,7 +1025,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       () => stub,
     );
     expect(cbRes.status).toBe(302);
-    expect(cbRes.headers.get("Location")).toBe("/mcp_servers?connected=linear");
+    expect(cbRes.headers.get("Location")).toBe(expected);
     expect(cbRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
   });
 

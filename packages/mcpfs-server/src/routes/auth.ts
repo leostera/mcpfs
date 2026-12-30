@@ -67,7 +67,7 @@ import {
   type OAuthResultServerLogo,
 } from "../mcp-oauth.js";
 import { isDeviceTokenFormat, resolveMasterKeyMaterial, sha256Hex } from "../secrets.js";
-import { HttpError } from "../types.js";
+import { HttpError, normalizeServerReturnTo } from "../types.js";
 import {
   assertSubdomainMatchesUser,
   assertUnscopedDeviceSession,
@@ -963,13 +963,13 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       }
       const returnTo =
         result.extra && typeof result.extra.returnTo === "string"
-          ? normalizeAppReturnTo(result.extra.returnTo)
-          : null;
-      if (returnTo === DEFAULT_APP_PATH) {
+          ? normalizeServerReturnTo(normalizeAppReturnTo(result.extra.returnTo))
+          : undefined;
+      if (returnTo) {
         return new Response(null, {
           status: 302,
           headers: {
-            Location: `${DEFAULT_APP_PATH}?error=${encodeURIComponent(result.error)}`,
+            Location: `${returnTo}?error=${encodeURIComponent(result.error)}`,
             "Set-Cookie": clearCookie,
             "Cache-Control": "no-store",
           },
@@ -987,14 +987,15 @@ export function createAuthRoutes(): Hono<McpfsAppEnv> {
       );
     }
 
-    if (normalizeAppReturnTo(result.value.returnTo) === DEFAULT_APP_PATH) {
+    const returnTo = normalizeServerReturnTo(normalizeAppReturnTo(result.value.returnTo));
+    if (returnTo) {
       const targetQuery = result.value.syncError
         ? `error=${encodeURIComponent(result.value.syncError)}`
         : `connected=${encodeURIComponent(result.value.serverName)}`;
       return new Response(null, {
         status: 302,
         headers: {
-          Location: `${DEFAULT_APP_PATH}?${targetQuery}`,
+          Location: `${returnTo}?${targetQuery}`,
           "Set-Cookie": clearCookie,
           "Cache-Control": "no-store",
         },

@@ -296,7 +296,7 @@ export function AuthenticatedShell({
               onRefresh={loadServers}
               onOpenAddCustom={() => setCustomOpen(true)}
               onNavigate={(to) => onNavigate(to)}
-              onClearQueryBanner={() => onNavigate("/mcp_servers", { replace: true })}
+              onClearQueryBanner={() => onNavigate(pathname.startsWith("/mcp_servers/") ? pathname : "/mcp_servers", { replace: true })}
               onSignedOut={handleSignedOutCurrentPath}
               onNotify={showToast}
             />

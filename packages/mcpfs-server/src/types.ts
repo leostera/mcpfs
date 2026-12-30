@@ -613,10 +613,7 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
 
   const kind: ServerKind = checked.data.kind ?? "mcp";
   const sync = checked.data.sync ?? true;
-  const returnTo =
-    checked.data.returnTo === "/mcp_servers" || checked.data.returnTo === "/apps"
-      ? "/mcp_servers"
-      : undefined;
+  const returnTo = normalizeServerReturnTo(checked.data.returnTo);
 
   if (kind === "oauth_api" || kind === "apikey_api") {
     return parseConnectorServerUpsertInput(name, kind, checked.data, sync, returnTo);
@@ -662,6 +659,13 @@ export function parseServerUpsertInput(rawName: string, rawBody: unknown): Serve
     sync,
     ...(returnTo ? { returnTo } : {}),
   };
+}
+
+/** Server connection flows return only to the list or one opaque detail identity. */
+export function normalizeServerReturnTo(raw: unknown): string | undefined {
+  if (raw === "/apps" || raw === "/mcp_servers") return "/mcp_servers";
+  if (typeof raw !== "string" || raw.length > 4096) return undefined;
+  return /^\/mcp_servers\/[^/?#\\\u0000-\u0020]+$/.test(raw) ? raw : undefined;
 }
 
 export function parseOptionalOAuthAppId(raw: unknown): string | undefined {
