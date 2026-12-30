@@ -106,6 +106,8 @@ export type ConnectorCategoryId =
   | "security";
 
 export interface ConnectorTemplate {
+  /** Fixed-scope OAuth preset: only its named tools and canonical endpoints are executable. */
+  readonly access?: "read" | "write";
   readonly id: string;
   readonly name: string;
   readonly title: string;
@@ -126,6 +128,7 @@ export interface ConnectorTemplate {
 }
 
 export interface PublicConnectorTemplate {
+  readonly access?: "read" | "write";
   readonly id: string;
   readonly name: string;
   readonly title: string;
