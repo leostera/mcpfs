@@ -37,9 +37,11 @@ import { isMarkdownPath, MarkdownPreview } from "../components/RepoFileEditor";
 import { WorkspaceQuickOpen } from "../components/WorkspaceQuickOpen";
 import { WorkspaceExportDialog } from "../components/git/GitImportExportDialogs";
 import { WorkspaceTree } from "../components/WorkspaceTree";
+import { isPlainLeftClick, parseWorkspaceSearch, workspaceHref } from "../skill-workspace-navigation";
 
 interface WorkspaceIdePageProps {
   readonly workspaceName: string;
+  readonly search?: string;
   readonly onNavigate: (to: string) => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
@@ -57,10 +59,6 @@ interface EditorBuffer {
 
 type CreateModalKind = "file" | "folder";
 
-function isPlainLeftClick(e: React.MouseEvent): boolean {
-  return !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0;
-}
-
 function fileBasename(path: string): string {
   const idx = path.lastIndexOf("/");
   return idx === -1 ? path : path.slice(idx + 1);
@@ -70,27 +68,21 @@ function removeTabPath(tabs: readonly string[], targetPath: string): readonly st
   return tabs.filter((p) => p !== targetPath);
 }
 
-function pickInitialFile(res: WorkspaceTreeResponse): string | null {
-  const candidate = res.files.find(
-    (f) => f.path !== ".gitkeep" && !f.path.endsWith("/.gitkeep"),
-  );
-  return candidate?.path ?? null;
-}
-
-function readBranchFromLocation(): string | undefined {
-  const raw = new URLSearchParams(window.location.search).get("branch")?.trim();
-  return raw ? raw : undefined;
-}
-
 export function WorkspaceIdePage({
   workspaceName,
+  search = "",
   onNavigate,
   onSignedOut,
   onNotify,
 }: WorkspaceIdePageProps) {
-  const [selectedBranch, setSelectedBranch] = useState<string | undefined>(() =>
-    readBranchFromLocation(),
-  );
+  const { branch: selectedBranch, filePath: requestedFile } = parseWorkspaceSearch(search);
+  const callbacksRef = useRef({ onNavigate, onSignedOut });
+  callbacksRef.current = { onNavigate, onSignedOut };
+  const requestedFileRef = useRef(requestedFile);
+  requestedFileRef.current = requestedFile;
+  // Responses from a previous workspace/branch must never update this editor.
+  const scopeRef = useRef(0);
+  const treeSeqRef = useRef(0);
   const [tree, setTree] = useState<WorkspaceTreeResponse | null>(null);
   const treeCommitRef = useRef<string | null>(null);
   treeCommitRef.current = tree?.commit ?? null;
@@ -106,6 +98,9 @@ export function WorkspaceIdePage({
   const [openTabs, setOpenTabs] = useState<readonly string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [buffers, setBuffers] = useState<Readonly<Record<string, EditorBuffer>>>({});
+  const buffersRef = useRef(buffers);
+  buffersRef.current = buffers;
+  const loadingPathsRef = useRef(new Set<string>());
   const [commitMessage, setCommitMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [deletingPath, setDeletingPath] = useState<string | null>(null);
@@ -127,13 +122,12 @@ export function WorkspaceIdePage({
 
   const fetchFileIntoBuffer = useCallback(
     async (relPath: string, forceReload = false) => {
-      let alreadyLoaded = false;
+      const scope = scopeRef.current;
+      if (!forceReload && (buffersRef.current[relPath]?.loaded || loadingPathsRef.current.has(relPath))) return;
+      // React may defer state updaters: dedupe before scheduling, not inside an updater.
+      loadingPathsRef.current.add(relPath);
       setBuffers((prev) => {
         const cur = prev[relPath];
-        if (!forceReload && cur && (cur.loaded || cur.loading)) {
-          alreadyLoaded = true;
-          return prev;
-        }
         return {
           ...prev,
           [relPath]: {
@@ -146,7 +140,6 @@ export function WorkspaceIdePage({
           },
         };
       });
-      if (alreadyLoaded) return;
 
       try {
         const latestCommit = treeCommitRef.current;
@@ -157,6 +150,7 @@ export function WorkspaceIdePage({
           "GET",
           `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}${branchQuery}${commitQuery}`,
         );
+        if (scope !== scopeRef.current) return;
         const text = res.content ?? "";
         setBuffers((prev) => ({
           ...prev,
@@ -171,8 +165,9 @@ export function WorkspaceIdePage({
           },
         }));
       } catch (err) {
+        if (scope !== scopeRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
-          onSignedOut();
+          callbacksRef.current.onSignedOut();
           return;
         }
         setBuffers((prev) => {
@@ -184,25 +179,31 @@ export function WorkspaceIdePage({
           message: err instanceof Error ? err.message : `Failed to load ${relPath}`,
           code: err instanceof ApiError ? err.code : undefined,
         });
+      } finally {
+        if (scope === scopeRef.current) loadingPathsRef.current.delete(relPath);
       }
     },
-    [workspaceName, selectedBranch, onSignedOut],
+    [workspaceName, selectedBranch],
   );
 
   const openFile = useCallback(
-    (relPath: string) => {
+    (relPath: string, updateUrl = true) => {
       setEditorError(null);
       setOpenTabs((prev) => (prev.includes(relPath) ? prev : [...prev, relPath]));
       setActivePath(relPath);
       setMobileExplorerOpen(false);
       if (!isMarkdownPath(relPath)) setPreviewMode(false);
       void fetchFileIntoBuffer(relPath);
+      if (updateUrl && requestedFileRef.current !== relPath) {
+        callbacksRef.current.onNavigate(workspaceHref(workspaceName, relPath, selectedBranch));
+      }
     },
-    [fetchFileIntoBuffer],
+    [fetchFileIntoBuffer, workspaceName, selectedBranch],
   );
 
   const loadTree = useCallback(
-    async (autoOpenFirst = false) => {
+    async (restoreSelection = false) => {
+      const seq = ++treeSeqRef.current;
       setTreeLoading(true);
       setNotFound(false);
       try {
@@ -211,19 +212,21 @@ export function WorkspaceIdePage({
           "GET",
           `/api/workspaces/${encodeURIComponent(workspaceName)}/tree${branchQuery}`,
         );
+        if (seq !== treeSeqRef.current) return;
         setTree(res);
-        if (autoOpenFirst) {
-          const first = pickInitialFile(res);
-          if (first) openFile(first);
+        treeCommitRef.current = res.commit;
+        if (restoreSelection && requestedFileRef.current) {
+          openFile(requestedFileRef.current, false);
         }
       } catch (err) {
+        if (seq !== treeSeqRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
-          onSignedOut();
+          callbacksRef.current.onSignedOut();
           return;
         }
         if (err instanceof ApiError && err.status === 404) {
           if (selectedBranch && err.code === "branch_not_found") {
-            setSelectedBranch(undefined);
+            callbacksRef.current.onNavigate(workspaceHref(workspaceName, requestedFileRef.current));
             setEditorError({
               message: `Branch "${selectedBranch}" was not found; switched to default branch`,
               code: err.code,
@@ -237,25 +240,38 @@ export function WorkspaceIdePage({
           message: err instanceof Error ? err.message : `Failed to load ${workspaceName}`,
         });
       } finally {
-        setTreeLoading(false);
+        if (seq === treeSeqRef.current) setTreeLoading(false);
       }
     },
-    [workspaceName, selectedBranch, onSignedOut, openFile],
+    [workspaceName, selectedBranch, openFile],
   );
 
   useEffect(() => {
-    setSelectedBranch(readBranchFromLocation());
-  }, [workspaceName]);
-
-  useEffect(() => {
+    scopeRef.current += 1;
+    treeCommitRef.current = null;
+    buffersRef.current = {};
+    loadingPathsRef.current.clear();
     setTree(null);
     setOpenTabs([]);
     setActivePath(null);
     setBuffers({});
     setEditorError(null);
     setPreviewMode(false);
+    setSaving(false);
     void loadTree(true);
+    return () => {
+      scopeRef.current += 1;
+      treeSeqRef.current += 1;
+    };
   }, [workspaceName, selectedBranch, loadTree]);
+
+  useEffect(() => {
+    if (tree && !treeLoading) {
+      const path = requestedFile;
+      if (path && path !== activePath) openFile(path, false);
+      else if (!path) setActivePath(null);
+    }
+  }, [requestedFile, tree, treeLoading, openFile]);
 
   const dirtyPaths = useMemo(() => {
     const dirty = new Set<string>();
@@ -281,6 +297,7 @@ export function WorkspaceIdePage({
     }
     setSaving(true);
     setEditorError(null);
+    const scope = scopeRef.current;
     const savedContent = activeBuffer.draft;
     const msg = commitMessage.trim();
     try {
@@ -295,6 +312,7 @@ export function WorkspaceIdePage({
           ...(activeBuffer.sha256 ? { ifMatch: `sha256:${activeBuffer.sha256}` } : {}),
         },
       );
+      if (scope !== scopeRef.current) return;
       setBuffers((prev) => {
         const cur = prev[activePath];
         if (!cur) return prev;
@@ -311,6 +329,7 @@ export function WorkspaceIdePage({
       void loadTree(false);
       onNotify(res.changed ? `Saved ${activePath}` : "No changes");
     } catch (err) {
+      if (scope !== scopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -320,7 +339,7 @@ export function WorkspaceIdePage({
         code: err instanceof ApiError ? err.code : undefined,
       });
     } finally {
-      setSaving(false);
+      if (scope === scopeRef.current) setSaving(false);
     }
   }, [
     activePath,
@@ -351,17 +370,16 @@ export function WorkspaceIdePage({
   }, [handleSaveActive]);
 
   function closeTab(targetPath: string) {
-    setOpenTabs((prev) => {
-      const idx = prev.indexOf(targetPath);
-      if (idx === -1) return prev;
-      const next = removeTabPath(prev, targetPath);
-      if (activePath === targetPath) {
-        const fallback = next[Math.max(0, idx - 1)] ?? null;
-        setActivePath(fallback);
-        if (!fallback || !isMarkdownPath(fallback)) setPreviewMode(false);
-      }
-      return next;
-    });
+    const index = openTabs.indexOf(targetPath);
+    if (index === -1) return;
+    const next = removeTabPath(openTabs, targetPath);
+    setOpenTabs(next);
+    if (activePath === targetPath) {
+      const fallback = next[Math.max(0, index - 1)] ?? null;
+      setActivePath(fallback);
+      if (!fallback || !isMarkdownPath(fallback)) setPreviewMode(false);
+      onNavigate(workspaceHref(workspaceName, fallback, selectedBranch));
+    }
   }
 
   async function handleDeleteFile(relPath: string) {
@@ -534,14 +552,7 @@ export function WorkspaceIdePage({
                 ) {
                   return;
                 }
-                setSelectedBranch(nextBranch);
-                const nextUrl = new URL(window.location.href);
-                if (nextBranch === "main") {
-                  nextUrl.searchParams.delete("branch");
-                } else {
-                  nextUrl.searchParams.set("branch", nextBranch);
-                }
-                window.history.replaceState(null, "", `${nextUrl.pathname}${nextUrl.search}`);
+                onNavigate(workspaceHref(workspaceName, null, nextBranch));
               }}
             >
               {branches.map((br) => (
@@ -605,6 +616,8 @@ export function WorkspaceIdePage({
             data-active={historyOpen ? "true" : undefined}
             onClick={() => setHistoryOpen((v) => !v)}
             title="Commit history"
+            aria-label="Commit history"
+            aria-expanded={historyOpen}
           >
             <GitCommitHorizontalIcon size={14} aria-hidden="true" />
             <span className="ide-tool-label">History</span>
@@ -615,6 +628,7 @@ export function WorkspaceIdePage({
             className="ide-tool-btn"
             onClick={() => setExportOpen(true)}
             title="Export to Git"
+            aria-label="Export to Git"
           >
             <UploadIcon size={13} aria-hidden="true" />
             <span className="ide-tool-label">Export</span>
@@ -655,7 +669,7 @@ export function WorkspaceIdePage({
               activePath={activePath}
               dirtyPaths={dirtyPaths}
               deletingPath={deletingPath}
-              onSelectFile={openFile}
+              onSelectFile={(path) => openFile(path)}
               onNewFile={(prefix) => {
                 setCreateError(null);
                 setCreateModal({ kind: "file", value: prefix ?? "" });
@@ -683,7 +697,7 @@ export function WorkspaceIdePage({
                 activePath={activePath}
                 dirtyPaths={dirtyPaths}
                 deletingPath={deletingPath}
-                onSelectFile={openFile}
+                onSelectFile={(path) => openFile(path)}
                 onNewFile={(prefix) => {
                   setMobileExplorerOpen(false);
                   setCreateError(null);
@@ -718,10 +732,7 @@ export function WorkspaceIdePage({
                       type="button"
                       className="ide-tab-select"
                       title={tabPath}
-                      onClick={() => {
-                        setActivePath(tabPath);
-                        if (!isMarkdownPath(tabPath)) setPreviewMode(false);
-                      }}
+                      onClick={() => openFile(tabPath)}
                     >
                       <span className="ide-tab-name">{fileBasename(tabPath)}</span>
                       {isDirty ? (
@@ -864,7 +875,7 @@ export function WorkspaceIdePage({
         open={quickOpen}
         files={tree?.files ?? []}
         onClose={() => setQuickOpen(false)}
-        onSelect={openFile}
+        onSelect={(path) => openFile(path)}
       />
 
       <Dialog open={createModal !== null} onOpenChange={(next) => !next && setCreateModal(null)}>

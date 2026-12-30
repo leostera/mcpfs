@@ -7,6 +7,7 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import {
+  ArrowLeftIcon,
   BookOpenIcon,
   ChevronRightIcon,
   DownloadIcon,
@@ -32,8 +33,11 @@ import {
   type SkillSummary,
 } from "../api";
 import { RepoFileEditor } from "../components/RepoFileEditor";
+import { isPlainLeftClick, parseSkillLocation, skillHref } from "../skill-workspace-navigation";
 
 interface SkillsPageProps {
+  readonly pathname?: string;
+  readonly search?: string;
   readonly onNavigate: (to: string) => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
@@ -70,16 +74,6 @@ function slugifySkillName(raw: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function resolveInitialSkillPath(
-  res: SkillsListResponse,
-  current: string | null,
-  selectIfEmpty?: string,
-): string | null {
-  if (selectIfEmpty) return selectIfEmpty;
-  if (current && res.files.some((f) => f.path === current)) return current;
-  return res.skills[0]?.entryPath ?? res.files[0]?.path ?? null;
-}
-
 function skillMatchesQuery(skill: SkillSummary, q: string): boolean {
   return (
     skill.name.toLowerCase().includes(q) ||
@@ -89,110 +83,44 @@ function skillMatchesQuery(skill: SkillSummary, q: string): boolean {
   );
 }
 
-interface SkillTreeGroupProps {
-  readonly skill: SkillSummary;
-  readonly isExpanded: boolean;
-  readonly selectedPath: string | null;
-  readonly deleting: boolean;
-  readonly onToggle: (skill: SkillSummary) => void;
-  readonly onSelectSkill: (skill: SkillSummary) => void;
-  readonly onSelectFile: (path: string) => void;
-  readonly onAddFile: (dir: string) => void;
-  readonly onDeleteSkill: (skill: SkillSummary) => void;
-}
-
-function SkillTreeGroup({
-  skill,
-  isExpanded,
-  selectedPath,
-  deleting,
-  onToggle,
-  onSelectSkill,
-  onSelectFile,
-  onAddFile,
-  onDeleteSkill,
-}: SkillTreeGroupProps) {
-  const isSkillActive = !isExpanded && selectedPath === skill.entryPath;
+export function SkillsListRows({ skills, onNavigate }: {
+  readonly skills: readonly SkillSummary[];
+  readonly onNavigate: (to: string) => void;
+}) {
   return (
-    <div className="repo-skill-group">
-      <div className="repo-skill-row" data-active={isSkillActive ? "true" : undefined}>
-        <button
-          type="button"
-          className="repo-chevron-btn"
-          aria-label={isExpanded ? `Collapse ${skill.name}` : `Expand ${skill.name}`}
-          aria-expanded={isExpanded}
-          onClick={() => onToggle(skill)}
-        >
-          <ChevronRightIcon
-            size={13}
-            aria-hidden="true"
-            className={isExpanded ? "repo-chevron-open" : undefined}
-          />
-        </button>
-        <button
-          type="button"
-          className="repo-skill-select"
-          onClick={() => onSelectSkill(skill)}
-        >
-          <span className="repo-skill-name">
-            <BookOpenIcon size={13} aria-hidden="true" />
-            <span>{skill.name}</span>
-          </span>
-          {skill.description ? <span className="repo-skill-desc">{skill.description}</span> : null}
-        </button>
-      </div>
-
-      {isExpanded ? (
-        <div className="repo-skill-files">
-          {skill.files.map((f) => {
-            const relLabel = skill.dir ? f.path.slice(skill.dir.length + 1) : f.path;
-            return (
-              <button
-                key={f.path}
-                type="button"
-                className="repo-file-btn"
-                data-active={selectedPath === f.path ? "true" : undefined}
-                onClick={() => onSelectFile(f.path)}
-              >
-                <FileTextIcon size={12} aria-hidden="true" />
-                <span className="repo-file-label">{relLabel}</span>
-              </button>
-            );
-          })}
-          <div className="repo-skill-footer-actions">
-            <button
-              type="button"
-              className="repo-inline-action"
-              onClick={() => onAddFile(skill.dir)}
-            >
-              <FilePlus2Icon size={12} aria-hidden="true" />
-              <span>Add file</span>
-            </button>
-            {skill.dir ? (
-              <button
-                type="button"
-                className="repo-inline-action repo-inline-danger"
-                disabled={deleting}
-                onClick={() => onDeleteSkill(skill)}
-              >
-                <Trash2Icon size={12} aria-hidden="true" />
-                <span>Delete skill</span>
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+    <div className="list-surface entity-list">
+      {skills.map((skill) => {
+        const href = skillHref(skill.entryPath);
+        return (
+          <a key={skill.id} href={href} className="entity-row" onClick={(event) => {
+            if (!isPlainLeftClick(event)) return;
+            event.preventDefault();
+            onNavigate(href);
+          }}>
+            <BookOpenIcon size={16} aria-hidden="true" />
+            <span className="entity-row-main">
+              <span className="entity-row-name">{skill.name}</span>
+              <span className="entity-row-description">{skill.description || skill.entryPath}</span>
+            </span>
+            <span className="entity-row-meta">{skill.files.length} {skill.files.length === 1 ? "file" : "files"}</span>
+            <ChevronRightIcon size={14} aria-hidden="true" />
+          </a>
+        );
+      })}
     </div>
   );
 }
 
-export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProps) {
+export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSignedOut, onNotify }: SkillsPageProps) {
+  const location = useMemo(() => parseSkillLocation(pathname, search), [pathname, search]);
+  const detailOpen = pathname !== "/skills" && pathname !== "/skills/";
+  const selectedPath = location?.filePath ?? null;
+  const selectedCommitOid = location?.commitOid ?? null;
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [data, setData] = useState<SkillsListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
-  const [expandedSkills, setExpandedSkills] = useState<Readonly<Record<string, boolean>>>({});
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [selectedCommitOid, setSelectedCommitOid] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<RepoFileReadResponse | null>(null);
   const [latestFile, setLatestFile] = useState<RepoFileReadResponse | null>(null);
   const [fileCommits, setFileCommits] = useState<readonly RepoCommitEntry[]>([]);
@@ -213,15 +141,18 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [newFilePath, setNewFilePath] = useState("");
   const [creatingFile, setCreatingFile] = useState(false);
+  const skillsLoadSeqRef = useRef(0);
 
   const loadSkills = useCallback(
-    async (selectIfEmpty?: string) => {
+    async () => {
+      const seq = ++skillsLoadSeqRef.current;
       setLoading(true);
       try {
         const res = await apiRequest<SkillsListResponse>("GET", "/api/skills");
+        if (seq !== skillsLoadSeqRef.current) return;
         setData(res);
-        setSelectedPath((current) => resolveInitialSkillPath(res, current, selectIfEmpty));
       } catch (err) {
+        if (seq !== skillsLoadSeqRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
           onSignedOut();
           return;
@@ -230,7 +161,7 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
           message: err instanceof Error ? err.message : "Failed to load skills",
         });
       } finally {
-        setLoading(false);
+        if (seq === skillsLoadSeqRef.current) setLoading(false);
       }
     },
     [onSignedOut],
@@ -238,6 +169,7 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
 
   useEffect(() => {
     void loadSkills();
+    return () => { skillsLoadSeqRef.current += 1; };
   }, [loadSkills]);
 
   const skillsCommitRef = useRef<string | null>(null);
@@ -277,7 +209,13 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
   const viewingCommit = useMemo<RepoCommitEntry | null>(() => {
     if (!selectedCommitOid) return null;
     if (latestFileCommitOid && selectedCommitOid === latestFileCommitOid) return null;
-    return commits.find((c) => c.oid === selectedCommitOid) ?? null;
+    return commits.find((c) => c.oid === selectedCommitOid) ?? {
+      oid: selectedCommitOid,
+      shortOid: selectedCommitOid.slice(0, 7),
+      message: "Historical version",
+      author: "",
+      timestamp: 0,
+    };
   }, [commits, latestFileCommitOid, selectedCommitOid]);
 
   const loadFile = useCallback(
@@ -292,12 +230,17 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
           : `path=${encodeURIComponent(path)}${
               skillsCommitRef.current ? `&commit=${encodeURIComponent(skillsCommitRef.current)}` : ""
             }`;
-        const res = await apiRequest<RepoFileReadResponse>("GET", `/api/skills/file?${query}`);
+        // A historical deep link must still capture HEAD for conditional restores.
+        const latestQuery = `path=${encodeURIComponent(path)}${
+          skillsCommitRef.current ? `&commit=${encodeURIComponent(skillsCommitRef.current)}` : ""
+        }`;
+        const [res, latest] = await Promise.all([
+          apiRequest<RepoFileReadResponse>("GET", `/api/skills/file?${query}`),
+          atCommitOid ? apiRequest<RepoFileReadResponse>("GET", `/api/skills/file?${latestQuery}`) : Promise.resolve(null),
+        ]);
         if (seq !== loadSeqRef.current) return;
         setActiveFile(res);
-        if (!atCommitOid) {
-          setLatestFile(res);
-        }
+        setLatestFile(latest ?? res);
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
@@ -350,28 +293,55 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
     [onSignedOut],
   );
 
+  const setSelectedCommitOid = (oid: string | null) => {
+    if (location && selectedPath && oid !== selectedCommitOid) {
+      onNavigate(skillHref(location.entryPath, selectedPath, oid));
+    }
+  };
+
+  const selectFile = (path: string) => {
+    const owner = data?.skills.find((skill) => skill.entryPath === location?.entryPath &&
+      (skill.files.some((file) => file.path === path) || (skill.dir && path.startsWith(`${skill.dir}/`)))) ??
+      data?.skills.find((skill) => skill.files.some((file) => file.path === path));
+    onNavigate(skillHref(owner?.entryPath ?? path, path));
+    setFilesOpen(false);
+  };
+
+  const currentSkill = data?.skills.find((skill) => skill.entryPath === location?.entryPath);
+  const detailFiles = currentSkill?.files ?? data?.files.filter((file) => file.path === location?.entryPath) ?? [];
+  const validSelection = detailFiles.some((file) => file.path === selectedPath);
+  const missingDetail = detailOpen && !loading && (!location || !validSelection);
+
   useEffect(() => {
-    setSelectedCommitOid(null);
+    setFilesOpen(false);
+    setHistoryOpen(false);
+  }, [pathname]);
+
+  useEffect(() => () => {
+    loadSeqRef.current += 1;
+    historySeqRef.current += 1;
   }, [selectedPath]);
 
   useEffect(() => {
-    if (!selectedPath) {
+    if (!selectedPath || !validSelection) {
+      historySeqRef.current += 1;
       setFileCommits([]);
       setHistoryLoading(false);
       return;
     }
     void loadFileHistory(selectedPath, data?.commit ?? null);
-  }, [selectedPath, data?.commit, loadFileHistory]);
+  }, [selectedPath, validSelection, data?.commit, loadFileHistory]);
 
   useEffect(() => {
-    if (!selectedPath) {
+    if (!selectedPath || !validSelection) {
+      loadSeqRef.current += 1;
       setActiveFile(null);
       setLatestFile(null);
       setNotFoundAtCommit(false);
       return;
     }
     void loadFile(selectedPath, viewingCommit?.oid ?? null);
-  }, [selectedPath, viewingCommit?.oid, loadFile]);
+  }, [selectedPath, validSelection, viewingCommit?.oid, loadFile]);
 
   const filteredSkills = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -404,7 +374,7 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
         ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
       });
       setSelectedCommitOid(null);
-      await loadSkills(path);
+      await loadSkills();
       await loadFile(path, null);
       onNotify(res.changed ? `Saved ${path}` : "No changes");
     } catch (err) {
@@ -430,7 +400,7 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
         `/api/skills/file?path=${encodeURIComponent(path)}`,
       );
       if (selectedPath === path || selectedPath?.startsWith(`${path}/`)) {
-        setSelectedPath(null);
+        onNavigate("/skills");
       }
       await loadSkills();
       onNotify(
@@ -471,8 +441,8 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
       setNewSkillOpen(false);
       setNewSkillName("");
       setNewSkillDesc("");
-      setExpandedSkills((prev) => ({ ...prev, [slug]: true }));
-      await loadSkills(entryPath);
+      await loadSkills();
+      onNavigate(skillHref(entryPath));
       onNotify(`Created skill ${slug}`);
     } catch (err) {
       setModalError(err instanceof Error ? err.message : "Failed to create skill");
@@ -498,22 +468,14 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
       });
       setNewFileOpen(false);
       setNewFilePath("");
-      await loadSkills(cleaned);
+      await loadSkills();
+      selectFile(cleaned);
       onNotify(`Created ${cleaned}`);
     } catch (err) {
       setModalError(err instanceof Error ? err.message : "Failed to create file");
     } finally {
       setCreatingFile(false);
     }
-  };
-
-  const toggleSkillExpanded = (skill: SkillSummary) => {
-    setExpandedSkills((prev) => ({ ...prev, [skill.id]: !prev[skill.id] }));
-  };
-
-  const handleSelectSkill = (skill: SkillSummary) => {
-    setSelectedPath(skill.entryPath);
-    setExpandedSkills((prev) => ({ ...prev, [skill.id]: true }));
   };
 
   const handleOpenAddFileInDir = (dir: string) => {
@@ -533,7 +495,8 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
       setSelectedCommitOid(null);
       return;
     }
-    setSelectedCommitOid((prev) => (prev === commit.oid ? null : commit.oid));
+    setSelectedCommitOid(selectedCommitOid === commit.oid ? null : commit.oid);
+    setHistoryOpen(false);
   };
 
   const handleRestoreCommit = async () => {
@@ -552,7 +515,7 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
         ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
       });
       setSelectedCommitOid(null);
-      await loadSkills(targetPath);
+      await loadSkills();
       await loadFile(targetPath, null);
       onNotify(`Restored ${targetPath} from ${viewingCommit.shortOid}`);
     } catch (err) {
@@ -570,136 +533,123 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
   };
 
   return (
-    <div className="apps-layout repo-layout-with-history">
-      <aside className="apps-sidebar repo-sidebar" aria-label="Skills explorer">
-        <div className="repo-rail-head">
-          <div>
-            <h1 className="repo-rail-title">Skills</h1>
-            <p className="repo-rail-sub">
-              {data
-                ? `${data.skills.length} ${data.skills.length === 1 ? "skill" : "skills"} · ${data.files.length} ${data.files.length === 1 ? "file" : "files"}`
-                : "Loading…"}
-            </p>
-          </div>
-          <div className="repo-rail-actions">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => onNavigate("/skills/import")}
-            >
-              <DownloadIcon size={13} aria-hidden="true" />
-              <span>Import</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => {
+    <>
+      {!detailOpen ? (
+        <section className="page-container skills-index" aria-label="Skills">
+          <div className="page-head">
+            <h1 className="page-title">Skills</h1>
+            <div className="repo-rail-actions">
+              <a href="/skills/import" className="btn-secondary" onClick={(event) => {
+                if (!isPlainLeftClick(event)) return;
+                event.preventDefault();
+                onNavigate("/skills/import");
+              }}><DownloadIcon size={14} aria-hidden="true" />Import</a>
+              <button type="button" className="btn-primary" onClick={() => {
                 setModalError(null);
                 setNewSkillOpen(true);
-              }}
-            >
-              <PlusIcon size={13} aria-hidden="true" />
-              <span>New skill</span>
-            </button>
+              }}><PlusIcon size={14} aria-hidden="true" />New skill</button>
+              <button type="button" className="btn-secondary" onClick={() => handleOpenAddFileInDir("")}>
+                <FilePlus2Icon size={14} aria-hidden="true" />New file
+              </button>
+            </div>
           </div>
-        </div>
-
-        <div className="search-wrap">
-          <SearchIcon size={14} className="search-icon" aria-hidden="true" />
-          <input
-            type="search"
-            className="search-input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter skills & files…"
-            aria-label="Filter skills and files"
-          />
-        </div>
-
-        <div className="repo-tree-scroll">
+          <div className="search-wrap">
+            <SearchIcon size={14} className="search-icon" aria-hidden="true" />
+            <input type="search" className="search-input" value={query}
+              onChange={(event) => setQuery(event.target.value)} placeholder="Filter skills & files…"
+              aria-label="Filter skills and files" />
+          </div>
+          {editorError ? <div className="alert-banner alert-error" role="alert">{editorError.message}</div> : null}
           {loading && !data ? (
-            <div className="repo-tree-skeleton" aria-busy="true">
-              <div className="skeleton-line skeleton-title" />
-              <div className="skeleton-line skeleton-desc" />
-              <div className="skeleton-line skeleton-title" />
+            <div className="list-surface" aria-busy="true" aria-label="Loading skills">
+              {Array.from({ length: 4 }, (_, index) => <div key={index} className="list-row skeleton-row" />)}
             </div>
           ) : filteredSkills.length === 0 && otherFiles.length === 0 ? (
-            <div className="repo-tree-empty">
-              <p>No skills yet</p>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  setModalError(null);
-                  setNewSkillOpen(true);
-                }}
-              >
-                New skill
-              </button>
+            <div className="empty-state">
+              <h2 className="empty-title">{query.trim() ? "No matching skills or files" : "No skills yet"}</h2>
+              {query.trim() ? <button type="button" className="btn-secondary" onClick={() => setQuery("")}>Clear filter</button> : null}
             </div>
           ) : (
             <>
-              {filteredSkills.length > 0 ? (
-                <div className="repo-section">
-                  <div className="repo-section-label">SKILLS</div>
-                  <div className="repo-list">
-                    {filteredSkills.map((skill) => (
-                      <SkillTreeGroup
-                        key={skill.id}
-                        skill={skill}
-                        isExpanded={Boolean(expandedSkills[skill.id])}
-                        selectedPath={selectedPath}
-                        deleting={deleting}
-                        onToggle={toggleSkillExpanded}
-                        onSelectSkill={handleSelectSkill}
-                        onSelectFile={setSelectedPath}
-                        onAddFile={handleOpenAddFileInDir}
-                        onDeleteSkill={handleConfirmDeleteSkill}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
+              {filteredSkills.length > 0 ? <SkillsListRows skills={filteredSkills} onNavigate={onNavigate} /> : null}
               {otherFiles.length > 0 ? (
-                <div className="repo-section">
-                  <div className="repo-section-head">
-                    <span className="repo-section-label">OTHER FILES</span>
-                    <button
-                      type="button"
-                      className="repo-inline-action"
-                      onClick={() => {
-                        setModalError(null);
-                        setNewFilePath("");
-                        setNewFileOpen(true);
-                      }}
-                    >
-                      <FilePlus2Icon size={12} aria-hidden="true" />
-                      <span>New file</span>
-                    </button>
-                  </div>
-                  <div className="repo-list">
-                    {otherFiles.map((f) => (
-                      <button
-                        key={f.path}
-                        type="button"
-                        className="repo-file-btn"
-                        data-active={selectedPath === f.path ? "true" : undefined}
-                        onClick={() => setSelectedPath(f.path)}
-                      >
-                        <FileTextIcon size={12} aria-hidden="true" />
-                        <span className="repo-file-label">{f.path}</span>
-                      </button>
+                <section aria-label="Other files">
+                  <h2 className="repo-section-label">Other files</h2>
+                  <div className="list-surface entity-list">
+                    {otherFiles.map((file) => (
+                      <a key={file.path} href={skillHref(file.path)} className="entity-row" onClick={(event) => {
+                        if (!isPlainLeftClick(event)) return;
+                        event.preventDefault();
+                        selectFile(file.path);
+                      }}>
+                        <FileTextIcon size={14} aria-hidden="true" />
+                        <span className="entity-row-main entity-row-name">{file.path}</span>
+                        <ChevronRightIcon size={14} aria-hidden="true" />
+                      </a>
                     ))}
                   </div>
-                </div>
+                </section>
               ) : null}
             </>
           )}
-        </div>
-      </aside>
-
-      <section className="apps-main repo-main">
+        </section>
+      ) : (
+        <section className="skill-detail" aria-label={currentSkill?.name ?? location?.entryPath ?? "Skill"}>
+          <header className="skill-detail-head">
+            <a href="/skills" className="btn-secondary" onClick={(event) => {
+              if (!isPlainLeftClick(event)) return;
+              event.preventDefault();
+              onNavigate("/skills");
+            }}><ArrowLeftIcon size={14} aria-hidden="true" />Skills</a>
+            <h1 className="page-title">{currentSkill?.name ?? location?.entryPath ?? "Skill not found"}</h1>
+            <div className="repo-rail-actions">
+              <button type="button" className="btn-secondary" aria-expanded={filesOpen} onClick={() => {
+                setFilesOpen((open) => !open);
+                setHistoryOpen(false);
+              }}>Files</button>
+              <button type="button" className="btn-secondary" aria-expanded={historyOpen} onClick={() => {
+                setHistoryOpen((open) => !open);
+                setFilesOpen(false);
+              }}><GitCommitHorizontalIcon size={14} aria-hidden="true" />History</button>
+              <button type="button" className="btn-secondary" onClick={() => handleOpenAddFileInDir(currentSkill?.dir ?? "")}>
+                <FilePlus2Icon size={14} aria-hidden="true" />Add file
+              </button>
+              {currentSkill?.dir ? <button type="button" className="btn-ghost-danger-sm" disabled={deleting}
+                onClick={() => handleConfirmDeleteSkill(currentSkill)}><Trash2Icon size={14} aria-hidden="true" />Delete skill</button> : null}
+            </div>
+          </header>
+          {missingDetail && editorError ? <div className="alert-banner alert-error" role="alert">{editorError.message}</div> : null}
+          {missingDetail ? (
+            <div className="empty-state" role="status">
+              <h2 className="empty-title">Skill or file not found</h2>
+              <p className="muted-sm">It may have been moved or deleted. Choose a skill from the list.</p>
+            </div>
+          ) : (
+            <div className="skill-detail-body apps-layout repo-layout-with-history"
+              data-files-open={filesOpen ? "true" : undefined} data-history-open={historyOpen ? "true" : undefined}>
+              <aside className="apps-sidebar repo-sidebar" aria-label="Skill files">
+                <div className="repo-rail-head"><h2 className="repo-rail-title">Files</h2>
+                  <button type="button" className="icon-btn" aria-label="Close files" onClick={() => setFilesOpen(false)}>
+                    <XIcon size={14} aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="repo-tree-scroll">
+                  {detailFiles.map((file) => (
+                    <a key={file.path} href={skillHref(location?.entryPath ?? file.path, file.path)} className="repo-file-btn"
+                      aria-current={selectedPath === file.path ? "page" : undefined}
+                      data-active={selectedPath === file.path ? "true" : undefined}
+                      onClick={(event) => {
+                        if (!isPlainLeftClick(event)) return;
+                        event.preventDefault();
+                        selectFile(file.path);
+                      }}>
+                      <FileTextIcon size={12} aria-hidden="true" />
+                      <span className="repo-file-label">{currentSkill?.dir ? file.path.slice(currentSkill.dir.length + 1) : file.path}</span>
+                    </a>
+                  ))}
+                </div>
+              </aside>
+              <section className="apps-main repo-main">
         <RepoFileEditor
           file={activeFile}
           selectedPath={selectedPath}
@@ -717,8 +667,8 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
           onBackToLatest={() => setSelectedCommitOid(null)}
           onRestoreCommit={handleRestoreCommit}
         />
-      </section>
 
+              </section>
       <aside className="repo-history-rail" aria-label="History">
         <div className="repo-history-rail-head">
           <div className="repo-history-rail-title">
@@ -771,6 +721,10 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
           )}
         </div>
       </aside>
+            </div>
+          )}
+        </section>
+      )}
 
       <Dialog open={newSkillOpen} onOpenChange={setNewSkillOpen}>
         <DialogBackdrop className="backdrop" />
@@ -853,8 +807,6 @@ export function SkillsPage({ onNavigate, onSignedOut, onNotify }: SkillsPageProp
           </form>
         </DialogContent>
       </Dialog>
-
-
-    </div>
+    </>
   );
 }

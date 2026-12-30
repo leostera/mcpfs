@@ -7,7 +7,7 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog";
 import {
-  ArrowUpRightIcon,
+  ChevronRightIcon,
   DownloadIcon,
   FolderGit2Icon,
   PlusIcon,
@@ -27,19 +27,12 @@ import {
 import { workspacesSwrCache } from "../cache-slots";
 import { WorkspaceExportDialog } from "../components/git/GitImportExportDialogs";
 import { subscribeAccountEvents } from "../events-client";
+import { isPlainLeftClick, workspaceHref } from "../skill-workspace-navigation";
 
 interface WorkspacesPageProps {
   readonly onNavigate: (to: string) => void;
   readonly onSignedOut: () => void;
   readonly onNotify: (message: string) => void;
-}
-
-function isPlainLeftClick(e: React.MouseEvent): boolean {
-  return !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0;
-}
-
-function workspaceHref(name: string): string {
-  return `/w/${encodeURIComponent(name)}`;
 }
 
 function excludeWorkspaceByName(
@@ -228,7 +221,7 @@ export function WorkspacesPage({
     <section className="page-container" aria-label="Workspaces">
       <div className="page-head">
         <h1 className="page-title">Workspaces</h1>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <div className="repo-rail-actions">
           <button
             type="button"
             className="btn-secondary"
@@ -323,137 +316,53 @@ export function WorkspacesPage({
           )}
         </div>
       ) : (
-        <div className="list-surface ws-table-wrap">
-          <table className="ws-table">
-            <thead>
-              <tr>
-                <th scope="col">Name</th>
-                <th scope="col" className="ws-col-commit">Last change</th>
-                <th scope="col" className="ws-col-files">Files</th>
-                <th scope="col" className="ws-col-actions">
-                  <span className="sr-only">Actions</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((ws) => {
-                const href = workspaceHref(ws.name);
-                const confirming = confirmDelete === ws.name;
-                const deleting = deletingName === ws.name;
-                const commit = ws.lastCommit ?? null;
-                const fileCount = ws.fileCount ?? 0;
-
-                return (
-                  <tr
-                    key={ws.name}
-                    className="ws-row"
-                    onClick={() => onNavigate(href)}
-                  >
-                    <td className="ws-cell-name">
-                      <a
-                        href={href}
-                        className="ws-name-link"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!isPlainLeftClick(e)) return;
-                          e.preventDefault();
-                          onNavigate(href);
-                        }}
-                      >
-                        <FolderGit2Icon size={15} aria-hidden="true" className="ws-row-icon" />
-                        <span className="ws-name-text">{ws.name}</span>
-                      </a>
-                      {commit ? (
-                        <div className="ws-mobile-commit">
-                          <code className="mono ws-commit-sha">{commit.oid.slice(0, 7)}</code>
-                          <span aria-hidden="true">·</span>
-                          <span className="ws-commit-msg">{commit.message}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{formatRelativeTime(new Date(commit.timestamp).toISOString())}</span>
-                        </div>
-                      ) : null}
-                    </td>
-
-                    <td className="ws-col-commit">
-                      {commit ? (
-                        <div className="ws-commit-line">
-                          <code className="mono ws-commit-sha">{commit.oid.slice(0, 7)}</code>
-                          <span aria-hidden="true" className="ws-dot">·</span>
-                          <span className="ws-commit-msg">{commit.message}</span>
-                          <span aria-hidden="true" className="ws-dot">·</span>
-                          <span className="ws-commit-time">
-                            {formatRelativeTime(new Date(commit.timestamp).toISOString())}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="muted-sm">—</span>
-                      )}
-                    </td>
-
-                    <td className="ws-col-files mono">{fileCount}</td>
-
-                    <td
-                      className="ws-col-actions"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {confirming ? (
-                        <div className="repo-delete-confirm">
-                          <button
-                            type="button"
-                            className="btn-danger-sm"
-                            disabled={deleting}
-                            onClick={() => void handleDeleteWorkspace(ws.name)}
-                          >
-                            {deleting ? "Deleting…" : "Confirm"}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost-sm"
-                            disabled={deleting}
-                            onClick={() => setConfirmDelete(null)}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="ws-row-actions">
-                          <button
-                            type="button"
-                            className="btn-ghost-sm"
-                            aria-label={`Export ${ws.name}`}
-                            onClick={() => setExportWorkspace(ws.name)}
-                          >
-                            <UploadIcon size={12} aria-hidden="true" />
-                            <span>Export</span>
-                          </button>
-                          <a
-                            href={href}
-                            className="btn-ghost-sm ws-open-btn"
-                            onClick={(e) => {
-                              if (!isPlainLeftClick(e)) return;
-                              e.preventDefault();
-                              onNavigate(href);
-                            }}
-                          >
-                            <span>Open</span>
-                            <ArrowUpRightIcon size={12} aria-hidden="true" />
-                          </a>
-                          <button
-                            type="button"
-                            className="btn-ghost-danger-sm"
-                            aria-label={`Delete ${ws.name}`}
-                            onClick={() => setConfirmDelete(ws.name)}
-                          >
-                            <Trash2Icon size={13} aria-hidden="true" />
-                          </button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="list-surface entity-list">
+          {filtered.map((ws) => {
+            const href = workspaceHref(ws.name);
+            const confirming = confirmDelete === ws.name;
+            const deleting = deletingName === ws.name;
+            const commit = ws.lastCommit ?? null;
+            return (
+              <div key={ws.name} className="entity-row-with-actions">
+                <a href={href} className="entity-row" onClick={(event) => {
+                  if (!isPlainLeftClick(event)) return;
+                  event.preventDefault();
+                  onNavigate(href);
+                }}>
+                  <FolderGit2Icon size={16} aria-hidden="true" />
+                  <span className="entity-row-main">
+                    <span className="entity-row-name">{ws.name}</span>
+                    <span className="entity-row-description">{commit?.message ?? "No changes yet"}</span>
+                  </span>
+                  <span className="entity-row-meta">
+                    {ws.fileCount ?? 0} {(ws.fileCount ?? 0) === 1 ? "file" : "files"}
+                    {commit ? <> · {formatRelativeTime(new Date(commit.timestamp).toISOString())}</> : null}
+                  </span>
+                  <ChevronRightIcon size={14} aria-hidden="true" />
+                </a>
+                {confirming ? (
+                  <div className="repo-delete-confirm" role="group" aria-label={`Delete ${ws.name} and all its files?`}>
+                    <span className="muted-sm">Delete all files?</span>
+                    <button type="button" className="btn-danger-sm" disabled={deleting}
+                      onClick={() => void handleDeleteWorkspace(ws.name)}>{deleting ? "Deleting…" : "Delete"}</button>
+                    <button type="button" className="btn-ghost-sm" disabled={deleting}
+                      onClick={() => setConfirmDelete(null)}>Cancel</button>
+                  </div>
+                ) : (
+                  <div className="ws-row-actions">
+                    <button type="button" className="btn-ghost-sm" aria-label={`Export ${ws.name}`}
+                      onClick={() => setExportWorkspace(ws.name)}>
+                      <UploadIcon size={12} aria-hidden="true" /><span>Export</span>
+                    </button>
+                    <button type="button" className="btn-ghost-danger-sm" aria-label={`Delete ${ws.name}`}
+                      onClick={() => setConfirmDelete(ws.name)}>
+                      <Trash2Icon size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

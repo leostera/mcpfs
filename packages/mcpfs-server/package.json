@@ -58,6 +58,7 @@
     "@ui-sdk/react": "0.1.0-beta.24",
     "@vitejs/plugin-react": "^5.2.0",
     "cf": "^1.0.0",
+    "happy-dom": "^21.0.4",
     "lucide-react": "^1.88.0",
     "monaco-editor": "^0.58.0",
     "react": "^19.3.1",
