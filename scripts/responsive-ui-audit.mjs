@@ -41,6 +41,8 @@ const keyboardFocus = [];
 let browser;
 let completedContexts = 0;
 const server = await createServer({
+  // Keep simultaneous audit shards from replacing one another's optimized dependencies.
+  cacheDir: resolve(output, "vite-cache"),
   root: webRoot, configFile: resolve(webRoot, "vite.web.config.ts"),
   server: { host: "127.0.0.1", port: 5173, strictPort: false, open: false, hmr: false },
 });
