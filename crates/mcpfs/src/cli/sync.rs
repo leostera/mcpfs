@@ -36,8 +36,13 @@ fn spinner_style() -> ProgressStyle {
 }
 
 fn short_sync_error(raw: &str, error_code: Option<&str>) -> String {
+    // API-key profiles share the auth-required wire code with OAuth profiles.
     if error_code == Some("needs_sign_in") {
-        return "sign-in required".to_string();
+        return if raw.trim().eq_ignore_ascii_case("API key required") {
+            "API key required".to_string()
+        } else {
+            "sign-in required".to_string()
+        };
     }
     if error_code == Some("cloudflare_access_required") {
         return "protected by Cloudflare Access".to_string();
@@ -135,6 +140,16 @@ fn format_server_outcome_line(outcome: &SyncServerOutcome, name_width: usize, co
 
 fn format_failure_hint(failure: &SyncServerFailure) -> Option<String> {
     let safe_url = redact_url_credentials(&failure.url);
+    if failure
+        .error
+        .trim()
+        .eq_ignore_ascii_case("API key required")
+    {
+        return Some(format!(
+            "Set the API key for {} in MCP servers, then run mcpfs sync",
+            failure.server
+        ));
+    }
     if failure.error_code.as_deref() == Some("cloudflare_access_required") {
         Some(format!(
             "mcpfs add {} {} --cf-access",
@@ -383,6 +398,50 @@ fn summarize_ok_counts(res: &SyncRecord, colored: bool) -> Option<String> {
     Some(format!(
         "{ok_servers} {srv_noun}, {total_tools} {tool_noun}{delta}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_failure_hint, short_sync_error};
+    use mcpfs::client::SyncServerFailure;
+
+    #[test]
+    fn api_key_recovery_does_not_recommend_keyless_add_or_oauth() {
+        let failure = SyncServerFailure {
+            server: "research".into(),
+            url: "https://mcp.linkup.so/mcp".into(),
+            error: "API key required".into(),
+            error_code: Some("needs_sign_in".into()),
+            status: Some("needs_sign_in".into()),
+        };
+        assert_eq!(
+            short_sync_error(&failure.error, failure.error_code.as_deref()),
+            "API key required"
+        );
+        assert_eq!(
+            format_failure_hint(&failure).as_deref(),
+            Some("Set the API key for research in MCP servers, then run mcpfs sync")
+        );
+    }
+
+    #[test]
+    fn oauth_recovery_retains_the_existing_sign_in_hint() {
+        let failure = SyncServerFailure {
+            server: "tasks".into(),
+            url: "https://mcp.linear.app/mcp".into(),
+            error: "OAuth grant missing".into(),
+            error_code: Some("needs_sign_in".into()),
+            status: Some("needs_sign_in".into()),
+        };
+        assert_eq!(
+            short_sync_error(&failure.error, failure.error_code.as_deref()),
+            "sign-in required"
+        );
+        assert_eq!(
+            format_failure_hint(&failure).as_deref(),
+            Some("mcpfs add tasks https://mcp.linear.app/mcp")
+        );
+    }
 }
 
 pub async fn cmd_sync(async_mode: bool) -> Result<()> {
