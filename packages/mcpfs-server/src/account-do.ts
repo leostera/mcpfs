@@ -112,6 +112,7 @@ import {
   type OAuthAppAction,
   type OAuthAppActionResult,
 } from "./account/oauth-apps.js";
+import { reconcilePresetCatalog } from "./account/preset-catalog.js";
 import { executeAccountOAuthAppsOrConnectAction } from "./account/oauth-app-connect.js";
 import {
   armPendingOAuthPruneAlarm,
@@ -2901,6 +2902,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     return captureDoResult(async () => {
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
 
+      reconcilePresetCatalog(this.ctx.storage);
       if (query.mode === "describe") {
         if (allowedServers !== undefined && !allowedServers.includes(query.server)) {
           throw new HttpError(

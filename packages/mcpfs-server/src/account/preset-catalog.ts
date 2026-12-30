@@ -1,0 +1,21 @@
+import { parseConnectorConfigJson } from "../connectors/config.js";
+import { listConnectorMcpTools } from "../connectors/registry.js";
+import { findConnectorTemplate } from "../connectors/templates.js";
+import { queryToolCatalogRows, readServerRows, resolveEffectiveServerStatus, upsertServerToolCatalogAtomic } from "./store.js";
+
+/** Prune cached operations removed from a fixed preset before exposing search or describe. */
+export function reconcilePresetCatalog(storage: DurableObjectStorage): void {
+  const changes = [];
+  for (const row of readServerRows(storage.sql)) {
+    if (row.kind !== "oauth_api" || resolveEffectiveServerStatus(row) !== "ready") continue;
+    const config = parseConnectorConfigJson(row.connector_config_json);
+    if (!config || !findConnectorTemplate(config.templateId)?.access) continue;
+    const tools = listConnectorMcpTools(config);
+    const cached = queryToolCatalogRows(storage.sql, [row.name]);
+    const matches = tools.length === cached.length && tools.every(tool => cached.some(c =>
+      c.tool_name === tool.name && c.description === (tool.description ?? "") &&
+      c.input_schema_json === JSON.stringify(tool.inputSchema)));
+    if (!matches) changes.push({ name: row.name, url: config.apiOrigin, tools });
+  }
+  upsertServerToolCatalogAtomic(storage, changes, new Date().toISOString());
+}
