@@ -28,8 +28,8 @@ describe("cached Google tool catalog reconciliation", () => {
     try {
       ensureAccountSchema(storage.sql);
       const config = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: "gmail" });
-      storage.sql.exec(`INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_grant_enc)
-        VALUES ('my-inbox', ?, 'oauth_api', ?, 0, '2026-12-30', 'ready', 'encrypted-fixture')`, config.apiOrigin, JSON.stringify(config));
+      storage.sql.exec(`INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_client_enc, oauth_grant_enc, oauth_verified_scope)
+        VALUES ('my-inbox', ?, 'oauth_api', ?, 0, '2026-12-30', 'ready', 'fixture-client', 'fixture-grant', ?)`, config.apiOrigin, JSON.stringify(config), config.scopes![0]!);
       upsertServerToolCatalogAtomic(storage, [
         { name: "my-inbox", url: config.apiOrigin, tools: [{ name: "send_message", inputSchema: {} }, { name: "request", inputSchema: {} }] },
         { name: "custom", url: "https://example.org", tools: [{ name: "request", inputSchema: {} }] },
