@@ -18,6 +18,9 @@ import {
 
 interface RepoFileEditorProps {
   readonly file: RepoFileReadResponse | null;
+  readonly draft: string;
+  readonly savedContent: string;
+  readonly onDraftChange: (content: string) => void;
   readonly selectedPath?: string | null;
   readonly loading: boolean;
   readonly syncHint: string;
@@ -432,6 +435,9 @@ export function MarkdownPreview({ content }: { readonly content: string }) {
 
 export function RepoFileEditor({
   file,
+  draft,
+  savedContent,
+  onDraftChange,
   selectedPath,
   loading,
   syncHint,
@@ -447,19 +453,17 @@ export function RepoFileEditor({
   onBackToLatest,
   onRestoreCommit,
 }: RepoFileEditorProps) {
-  const [draft, setDraft] = useState("");
   const [commitMessage, setCommitMessage] = useState("");
   const [mode, setMode] = useState<"preview" | "edit">("preview");
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const isHistorical = viewingCommit !== null;
   const filePath = file?.path ?? selectedPath ?? null;
-  const originalContent = file?.content ?? "";
+  const originalContent = savedContent;
   const isDirty = !isHistorical && file !== null && !file.isBinary && draft !== originalContent;
   const canPreview = file !== null && !file.isBinary && isMarkdownPath(file.path);
 
   useEffect(() => {
-    setDraft(file?.content ?? "");
     setCommitMessage("");
     setConfirmDelete(false);
     if (file) {
@@ -681,7 +685,7 @@ export function RepoFileEditor({
                 readOnly={isHistorical}
                 onChange={(e) => {
                   if (isHistorical) return;
-                  setDraft(e.target.value);
+                  onDraftChange(e.target.value);
                   if (error) onClearError();
                 }}
                 onKeyDown={(e) => {

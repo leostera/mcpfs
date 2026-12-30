@@ -33,6 +33,7 @@ import {
   type SkillSummary,
 } from "../api";
 import { RepoFileEditor } from "../components/RepoFileEditor";
+import { completeSkillWrite, receiveSkillHead, type SkillEditorBuffers } from "../skill-editor-buffers";
 import { isPlainLeftClick, parseSkillLocation, skillHref } from "../skill-workspace-navigation";
 
 interface SkillsPageProps {
@@ -122,6 +123,8 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [activeFile, setActiveFile] = useState<RepoFileReadResponse | null>(null);
+  const [buffers, setBuffers] = useState<SkillEditorBuffers>({});
+  const mutationScopeRef = useRef(0);
   const [latestFile, setLatestFile] = useState<RepoFileReadResponse | null>(null);
   const [fileCommits, setFileCommits] = useState<readonly RepoCommitEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -144,15 +147,18 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
   const skillsLoadSeqRef = useRef(0);
 
   const loadSkills = useCallback(
-    async () => {
+    async (mutationScope?: number) => {
       const seq = ++skillsLoadSeqRef.current;
+      const isCurrent = () => seq === skillsLoadSeqRef.current &&
+        (mutationScope === undefined || mutationScope === mutationScopeRef.current);
       setLoading(true);
       try {
         const res = await apiRequest<SkillsListResponse>("GET", "/api/skills");
-        if (seq !== skillsLoadSeqRef.current) return;
+        if (!isCurrent()) return;
+        skillsCommitRef.current = res.commit;
         setData(res);
       } catch (err) {
-        if (seq !== skillsLoadSeqRef.current) return;
+        if (!isCurrent()) return;
         if (err instanceof ApiError && err.status === 401) {
           onSignedOut();
           return;
@@ -241,6 +247,7 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         if (seq !== loadSeqRef.current) return;
         setActiveFile(res);
         setLatestFile(latest ?? res);
+        setBuffers((current) => receiveSkillHead(current, latest ?? res));
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         if (err instanceof ApiError && err.status === 401) {
@@ -317,6 +324,18 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
     setHistoryOpen(false);
   }, [pathname]);
 
+  useEffect(() => {
+    setSaving(false);
+    setRestoring(false);
+    setDeleting(false);
+    setCreatingSkill(false);
+    setCreatingFile(false);
+    setNewSkillOpen(false);
+    setNewFileOpen(false);
+    setModalError(null);
+    return () => { mutationScopeRef.current += 1; };
+  }, [pathname, search]);
+
   useEffect(() => () => {
     loadSeqRef.current += 1;
     historySeqRef.current += 1;
@@ -363,21 +382,28 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
   }, [data, query]);
 
   const handleSaveFile = async (path: string, content: string, message?: string) => {
+    const scope = mutationScopeRef.current;
     setSaving(true);
     setEditorError(null);
     try {
-      const expectedSha = latestFile?.path === path ? latestFile.sha256 : activeFile?.path === path ? activeFile.sha256 : undefined;
+      const expectedSha = buffers[path]?.sha256 ??
+        (latestFile?.path === path ? latestFile.sha256 : activeFile?.path === path ? activeFile.sha256 : undefined);
       const res = await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
         path,
         content,
         ...(message ? { message } : {}),
         ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
       });
-      setSelectedCommitOid(null);
-      await loadSkills();
+      if (scope !== mutationScopeRef.current) return;
+      setBuffers((current) => completeSkillWrite(current, path, content, res.sha256));
+      await loadSkills(scope);
+      if (scope !== mutationScopeRef.current) return;
       await loadFile(path, null);
+      if (scope !== mutationScopeRef.current) return;
+      setSelectedCommitOid(null);
       onNotify(res.changed ? `Saved ${path}` : "No changes");
     } catch (err) {
+      if (scope !== mutationScopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -387,11 +413,12 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         code: err instanceof ApiError ? err.code : undefined,
       });
     } finally {
-      setSaving(false);
+      if (scope === mutationScopeRef.current) setSaving(false);
     }
   };
 
   const handleDeletePath = async (path: string) => {
+    const scope = mutationScopeRef.current;
     setDeleting(true);
     setEditorError(null);
     try {
@@ -399,16 +426,20 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         "DELETE",
         `/api/skills/file?path=${encodeURIComponent(path)}`,
       );
+      if (scope !== mutationScopeRef.current) return;
+      await loadSkills(scope);
+      if (scope !== mutationScopeRef.current) return;
+      setBuffers((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== path && !key.startsWith(`${path}/`))));
       if (selectedPath === path || selectedPath?.startsWith(`${path}/`)) {
         onNavigate("/skills");
       }
-      await loadSkills();
       onNotify(
         res.deletedFiles.length > 1
           ? `Deleted ${path} (${res.deletedFiles.length} files)`
           : `Deleted ${path}`,
       );
     } catch (err) {
+      if (scope !== mutationScopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -418,7 +449,7 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         code: err instanceof ApiError ? err.code : undefined,
       });
     } finally {
-      setDeleting(false);
+      if (scope === mutationScopeRef.current) setDeleting(false);
     }
   };
 
@@ -429,6 +460,7 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
       setModalError("Enter a valid skill name (letters, numbers, hyphens).");
       return;
     }
+    const scope = mutationScopeRef.current;
     setCreatingSkill(true);
     setModalError(null);
     const entryPath = `${slug}/SKILL.md`;
@@ -438,16 +470,19 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         content: buildSkillTemplate(slug, newSkillDesc),
         message: `Add skill ${slug}`,
       });
+      if (scope !== mutationScopeRef.current) return;
       setNewSkillOpen(false);
       setNewSkillName("");
       setNewSkillDesc("");
-      await loadSkills();
+      await loadSkills(scope);
+      if (scope !== mutationScopeRef.current) return;
       onNavigate(skillHref(entryPath));
       onNotify(`Created skill ${slug}`);
     } catch (err) {
+      if (scope !== mutationScopeRef.current) return;
       setModalError(err instanceof Error ? err.message : "Failed to create skill");
     } finally {
-      setCreatingSkill(false);
+      if (scope === mutationScopeRef.current) setCreatingSkill(false);
     }
   };
 
@@ -458,6 +493,7 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
       setModalError("Enter a relative file path (e.g. my-skill/notes.md).");
       return;
     }
+    const scope = mutationScopeRef.current;
     setCreatingFile(true);
     setModalError(null);
     try {
@@ -466,15 +502,18 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         content: cleaned.endsWith(".md") ? `# ${cleaned.split("/").pop()?.replace(/\.md$/i, "") ?? "Note"}\n\n` : "",
         message: `Create ${cleaned}`,
       });
+      if (scope !== mutationScopeRef.current) return;
       setNewFileOpen(false);
       setNewFilePath("");
-      await loadSkills();
+      await loadSkills(scope);
+      if (scope !== mutationScopeRef.current) return;
       selectFile(cleaned);
       onNotify(`Created ${cleaned}`);
     } catch (err) {
+      if (scope !== mutationScopeRef.current) return;
       setModalError(err instanceof Error ? err.message : "Failed to create file");
     } finally {
-      setCreatingFile(false);
+      if (scope === mutationScopeRef.current) setCreatingFile(false);
     }
   };
 
@@ -503,22 +542,29 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
     if (!viewingCommit || !activeFile || activeFile.isBinary || activeFile.content === null || restoring) {
       return;
     }
+    const scope = mutationScopeRef.current;
+    const targetPath = activeFile.path;
+    const content = activeFile.content;
+    const shortOid = viewingCommit.shortOid;
     setRestoring(true);
     setEditorError(null);
     try {
-      const targetPath = activeFile.path;
       const expectedSha = latestFile?.path === targetPath ? latestFile.sha256 : undefined;
-      await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
+      const res = await apiRequest<RepoFileWriteResponse>("PUT", "/api/skills/file", {
         path: targetPath,
-        content: activeFile.content,
-        message: `Restore ${targetPath} from ${viewingCommit.shortOid}`,
+        content,
+        message: `Restore ${targetPath} from ${shortOid}`,
         ...(expectedSha ? { ifMatch: `sha256:${expectedSha}` } : {}),
       });
+      if (scope !== mutationScopeRef.current) return;
+      setBuffers((current) => completeSkillWrite(current, targetPath, content, res.sha256));
+      await loadSkills(scope);
+      if (scope !== mutationScopeRef.current) return;
+      // Returning to latest intentionally changes the route; do it only after refreshing HEAD.
       setSelectedCommitOid(null);
-      await loadSkills();
-      await loadFile(targetPath, null);
-      onNotify(`Restored ${targetPath} from ${viewingCommit.shortOid}`);
+      onNotify(`Restored ${targetPath} from ${shortOid}`);
     } catch (err) {
+      if (scope !== mutationScopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -528,7 +574,7 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
         code: err instanceof ApiError ? err.code : undefined,
       });
     } finally {
-      setRestoring(false);
+      if (scope === mutationScopeRef.current) setRestoring(false);
     }
   };
 
@@ -651,7 +697,17 @@ export function SkillsPage({ pathname = "/skills", search = "", onNavigate, onSi
               </aside>
               <section className="apps-main repo-main">
         <RepoFileEditor
-          file={activeFile}
+          key={`${selectedPath ?? ""}@${viewingCommit?.oid ?? "HEAD"}`}
+          file={activeFile?.path === selectedPath ? activeFile : null}
+          draft={viewingCommit ? activeFile?.content ?? "" : (selectedPath ? buffers[selectedPath]?.draft : undefined) ?? activeFile?.content ?? ""}
+          savedContent={(selectedPath ? buffers[selectedPath]?.saved : undefined) ?? activeFile?.content ?? ""}
+          onDraftChange={(draft) => {
+            if (!selectedPath || viewingCommit) return;
+            setBuffers((current) => {
+              const buffer = current[selectedPath];
+              return buffer ? { ...current, [selectedPath]: { ...buffer, draft } } : current;
+            });
+          }}
           selectedPath={selectedPath}
           loading={fileLoading}
           syncHint="/Users/Shared/mcpfs/skills/"

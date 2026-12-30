@@ -2,7 +2,7 @@
 import { act, createElement as h } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiRequest, type SkillsListResponse } from "../../web/api";
+import { ApiError, apiRequest, type SkillsListResponse } from "../../web/api";
 import { workspacesSwrCache } from "../../web/cache-slots";
 import { SkillsPage } from "../../web/pages/SkillsPage";
 import { WorkspaceIdePage } from "../../web/pages/WorkspaceIdePage";
@@ -221,5 +221,218 @@ describe("linked skill and workspace pages", () => {
     expect(vi.mocked(apiRequest).mock.calls.some(([method]) => method === "DELETE")).toBe(false);
     await click(button("Cancel"));
     expect(container.querySelector('[aria-label="Delete demo and all its files?"]')).toBeNull();
+  });
+});
+
+async function changeText(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  await act(async () => {
+    const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+function pendingRequest() {
+  let resolve!: (value: unknown) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+async function beginWorkspaceMutation(operation: "create" | "delete") {
+  if (operation === "delete") {
+    await click(button("Delete one.txt"));
+    await click(button("Del"));
+    return;
+  }
+  await click(button("New file"));
+  await changeText(document.querySelector<HTMLInputElement>('[role="dialog"] input')!, "new.txt");
+  await act(async () => {
+    document.querySelector('[role="dialog"] form')!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+}
+
+describe("route-scoped mutation and draft regressions", () => {
+  it("preserves skill drafts through list/back, file switches, and history inspection", async () => {
+    const notes = skillHref("review/SKILL.md", "review/notes.txt");
+    await mount(notes);
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')!, "Unsaved skill draft");
+    expect(button("Save").disabled).toBe(false);
+    for (const route of ["/skills", skillHref("review/SKILL.md"), skillHref("review/SKILL.md", "review/notes.txt", commits[1]!.oid)]) {
+      await popTo(route);
+      await popTo(notes);
+      expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')?.value).toBe("Unsaved skill draft");
+      expect(button("Save").disabled).toBe(false);
+    }
+  });
+
+  const workspaceDestinations = [
+    workspaceHref("demo", "one.txt", "feature/test"),
+    workspaceHref("other", "one.txt"),
+    workspaceHref("demo", "two.txt"),
+  ];
+  for (const operation of ["create", "delete"] as const) {
+    for (const outcome of ["resolve", "reject"] as const) {
+      it.each(workspaceDestinations)(`ignores stale workspace ${operation} ${outcome} after selecting %s`, async (destination) => {
+        const normal = vi.mocked(apiRequest).getMockImplementation()!;
+        const old = pendingRequest();
+        vi.mocked(apiRequest).mockImplementation(async (...args) => {
+          if (args[0] === (operation === "create" ? "PUT" : "DELETE")) return old.promise;
+          return normal(...args);
+        });
+        await mount(workspaceHref("demo", "one.txt"));
+        await beginWorkspaceMutation(operation);
+        await popTo(destination);
+        await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Code editor"]')!, "Current dirty editor");
+        await act(async () => {
+          if (outcome === "resolve") old.resolve({ changed: true, deletedFiles: ["one.txt"] });
+          else old.reject(new ApiError(401, "Abandoned workspace mutation"));
+        });
+        await flush();
+        expect(window.location.pathname + window.location.search).toBe(destination);
+        expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Code editor"]')?.value).toBe("Current dirty editor");
+        expect(container.textContent).not.toContain("Abandoned workspace mutation");
+        expect(button("Save").disabled).toBe(false);
+        expect(onSignedOut).not.toHaveBeenCalled();
+      });
+    }
+  }
+
+  for (const operation of ["save", "restore"] as const) {
+    for (const outcome of ["resolve", "reject"] as const) {
+      it(`ignores stale skill ${operation} ${outcome} after selecting another dirty file`, async () => {
+        const normal = vi.mocked(apiRequest).getMockImplementation()!;
+        const old = pendingRequest();
+        vi.mocked(apiRequest).mockImplementation(async (...args) => args[0] === "PUT" ? old.promise : normal(...args));
+        if (operation === "restore") {
+          await mount(skillHref("review/SKILL.md", "review/SKILL.md", commits[1]!.oid));
+          await click(button("Restore this version"));
+        } else {
+          await mount(skillHref("review/SKILL.md"));
+          await click(button("Edit"));
+          await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/SKILL.md"]')!, "Saving original draft");
+          await click(button("Save"));
+        }
+        const destination = skillHref("review/SKILL.md", "review/notes.txt");
+        await popTo(destination);
+        await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')!, "Keep this new draft");
+        await act(async () => {
+          if (outcome === "resolve") old.resolve({ changed: true });
+          else old.reject(new ApiError(401, "Abandoned skill mutation"));
+        });
+        await flush();
+        expect(window.location.pathname + window.location.search).toBe(destination);
+        expect(container.querySelector(".repo-file-path")?.textContent).toBe("review/notes.txt");
+        expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')?.value).toBe("Keep this new draft");
+        expect(container.textContent).not.toContain("Abandoned skill mutation");
+        expect(button("Save").disabled).toBe(false);
+        expect(onSignedOut).not.toHaveBeenCalled();
+      });
+    }
+  }
+
+  it("does not clear a new skill save spinner when an older file save settles", async () => {
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const first = pendingRequest(), second = pendingRequest();
+    let writes = 0;
+    vi.mocked(apiRequest).mockImplementation(async (...args) => {
+      if (args[0] === "PUT") return ++writes === 1 ? first.promise : second.promise;
+      return normal(...args);
+    });
+    await mount(skillHref("review/SKILL.md", "review/notes.txt"));
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')!, "First save");
+    await click(button("Save"));
+    await popTo(skillHref("review/SKILL.md"));
+    await click(button("Edit"));
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/SKILL.md"]')!, "Second save");
+    await click(button("Save"));
+    await act(async () => first.resolve({ changed: true }));
+    await flush();
+    expect(button("Saving…").disabled).toBe(true);
+    await act(async () => second.reject(new Error("Current save failed")));
+    await flush();
+    expect(container.textContent).toContain("Current save failed");
+    expect(button("Save").disabled).toBe(false);
+  });
+
+  it("does not clear the new workspace create state when an older create settles", async () => {
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const first = pendingRequest(), second = pendingRequest();
+    let writes = 0;
+    vi.mocked(apiRequest).mockImplementation(async (...args) => {
+      if (args[0] === "PUT") return ++writes === 1 ? first.promise : second.promise;
+      return normal(...args);
+    });
+    await mount(workspaceHref("demo", "one.txt"));
+    await beginWorkspaceMutation("create");
+    await popTo(workspaceHref("demo", "two.txt"));
+    await beginWorkspaceMutation("create");
+    await act(async () => first.resolve({ changed: true }));
+    await flush();
+    const submit = document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]');
+    expect(submit?.textContent).toBe("Creating…");
+    expect(submit?.disabled).toBe(true);
+    await act(async () => second.reject(new Error("Current create failed")));
+    await flush();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Current create failed");
+  });
+});
+
+describe("skill write baselines and in-flight editor state", () => {
+  it("keeps a dirty draft's original conflict baseline when HEAD changes during navigation", async () => {
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const notes = skillHref("review/SKILL.md", "review/notes.txt");
+    await mount(notes);
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')!, "Local draft");
+    await popTo("/skills");
+    vi.mocked(apiRequest).mockImplementation(async (...args) => {
+      if (args[0] === "PUT") return { changed: true };
+      const result = await normal(...args);
+      return args[1].startsWith("/api/skills/file") && typeof result === "object" && result !== null
+        ? { ...result, sha256: "new-server-sha", content: "Someone else's changes" } : result;
+    });
+    await popTo(notes);
+    expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')?.value).toBe("Local draft");
+    await click(button("Save"));
+    expect(vi.mocked(apiRequest).mock.calls.find(([method]) => method === "PUT")?.[2])
+      .toMatchObject({ content: "Local draft", ifMatch: "sha256:test-sha" });
+  });
+
+  it("does not reload the old file or clear the new change note after delayed save completion", async () => {
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const old = pendingRequest();
+    vi.mocked(apiRequest).mockImplementation(async (...args) => args[0] === "PUT" ? old.promise : normal(...args));
+    await mount(skillHref("review/SKILL.md"));
+    await click(button("Edit"));
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/SKILL.md"]')!, "First file draft");
+    await click(button("Save"));
+    await popTo(skillHref("review/SKILL.md", "review/notes.txt"));
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')!, "New editor draft");
+    await changeText(container.querySelector<HTMLInputElement>('[aria-label="Change note"]')!, "Keep this note");
+    const before = vi.mocked(apiRequest).mock.calls.length;
+    await act(async () => old.resolve({ changed: true }));
+    await flush();
+    expect(container.querySelector<HTMLInputElement>('[aria-label="Change note"]')?.value).toBe("Keep this note");
+    expect(vi.mocked(apiRequest).mock.calls.slice(before).some(([, path]) => path.startsWith("/api/skills/file"))).toBe(false);
+  });
+
+  it("ignores an abandoned save's metadata refresh error after the user chooses a different file", async () => {
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const refresh = pendingRequest();
+    let written = false;
+    vi.mocked(apiRequest).mockImplementation(async (...args) => {
+      if (args[0] === "PUT") { written = true; return { changed: true }; }
+      if (written && args[1] === "/api/skills") return refresh.promise;
+      return normal(...args);
+    });
+    await mount(skillHref("review/SKILL.md", "review/notes.txt"));
+    await changeText(container.querySelector<HTMLTextAreaElement>('[aria-label="Edit review/notes.txt"]')!, "Save me");
+    await click(button("Save"));
+    await popTo(skillHref("review/SKILL.md"));
+    await act(async () => refresh.reject(new ApiError(401, "Old metadata request")));
+    await flush();
+    expect(window.location.pathname + window.location.search).toBe(skillHref("review/SKILL.md"));
+    expect(container.textContent).toContain("Content of review/SKILL.md");
+    expect(onSignedOut).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain("Old metadata request");
   });
 });

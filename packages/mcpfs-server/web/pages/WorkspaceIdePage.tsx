@@ -82,6 +82,7 @@ export function WorkspaceIdePage({
   requestedFileRef.current = requestedFile;
   // Responses from a previous workspace/branch must never update this editor.
   const scopeRef = useRef(0);
+  const selectionScopeRef = useRef(0);
   const treeSeqRef = useRef(0);
   const [tree, setTree] = useState<WorkspaceTreeResponse | null>(null);
   const treeCommitRef = useRef<string | null>(null);
@@ -257,7 +258,6 @@ export function WorkspaceIdePage({
     setBuffers({});
     setEditorError(null);
     setPreviewMode(false);
-    setSaving(false);
     void loadTree(true);
     return () => {
       scopeRef.current += 1;
@@ -272,6 +272,16 @@ export function WorkspaceIdePage({
       else if (!path) setActivePath(null);
     }
   }, [requestedFile, tree, treeLoading, openFile]);
+
+  // Mutations belong to the file selection that launched them, not just its branch.
+  useEffect(() => {
+    setSaving(false);
+    setDeletingPath(null);
+    setCreatingItem(false);
+    setCreateModal(null);
+    setCreateError(null);
+    return () => { selectionScopeRef.current += 1; };
+  }, [workspaceName, selectedBranch, requestedFile]);
 
   const dirtyPaths = useMemo(() => {
     const dirty = new Set<string>();
@@ -297,7 +307,7 @@ export function WorkspaceIdePage({
     }
     setSaving(true);
     setEditorError(null);
-    const scope = scopeRef.current;
+    const scope = selectionScopeRef.current;
     const savedContent = activeBuffer.draft;
     const msg = commitMessage.trim();
     try {
@@ -312,7 +322,7 @@ export function WorkspaceIdePage({
           ...(activeBuffer.sha256 ? { ifMatch: `sha256:${activeBuffer.sha256}` } : {}),
         },
       );
-      if (scope !== scopeRef.current) return;
+      if (scope !== selectionScopeRef.current) return;
       setBuffers((prev) => {
         const cur = prev[activePath];
         if (!cur) return prev;
@@ -329,7 +339,7 @@ export function WorkspaceIdePage({
       void loadTree(false);
       onNotify(res.changed ? `Saved ${activePath}` : "No changes");
     } catch (err) {
-      if (scope !== scopeRef.current) return;
+      if (scope !== selectionScopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -339,7 +349,7 @@ export function WorkspaceIdePage({
         code: err instanceof ApiError ? err.code : undefined,
       });
     } finally {
-      if (scope === scopeRef.current) setSaving(false);
+      if (scope === selectionScopeRef.current) setSaving(false);
     }
   }, [
     activePath,
@@ -383,6 +393,7 @@ export function WorkspaceIdePage({
   }
 
   async function handleDeleteFile(relPath: string) {
+    const scope = selectionScopeRef.current;
     setDeletingPath(relPath);
     setEditorError(null);
     try {
@@ -391,6 +402,7 @@ export function WorkspaceIdePage({
         "DELETE",
         `/api/workspaces/${encodeURIComponent(workspaceName)}/file?path=${encodeURIComponent(relPath)}${branchQuery}`,
       );
+      if (scope !== selectionScopeRef.current) return;
       setBuffers((prev) => {
         const next = { ...prev };
         delete next[relPath];
@@ -398,8 +410,10 @@ export function WorkspaceIdePage({
       });
       closeTab(relPath);
       await loadTree(false);
+      if (scope !== selectionScopeRef.current) return;
       onNotify(`Deleted ${relPath}`);
     } catch (err) {
+      if (scope !== selectionScopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -409,7 +423,7 @@ export function WorkspaceIdePage({
         code: err instanceof ApiError ? err.code : undefined,
       });
     } finally {
-      setDeletingPath(null);
+      if (scope === selectionScopeRef.current) setDeletingPath(null);
     }
   }
 
@@ -422,6 +436,7 @@ export function WorkspaceIdePage({
       return;
     }
     const targetPath = createModal.kind === "folder" ? `${raw}/.gitkeep` : raw;
+    const scope = selectionScopeRef.current;
     setCreatingItem(true);
     setCreateError(null);
     try {
@@ -438,8 +453,10 @@ export function WorkspaceIdePage({
               : `Create ${targetPath}`,
         },
       );
+      if (scope !== selectionScopeRef.current) return;
       setCreateModal(null);
       await loadTree(false);
+      if (scope !== selectionScopeRef.current) return;
       if (createModal.kind === "file") {
         setBuffers((prev) => ({
           ...prev,
@@ -458,13 +475,14 @@ export function WorkspaceIdePage({
         onNotify(`Created folder ${raw}`);
       }
     } catch (err) {
+      if (scope !== selectionScopeRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
       }
       setCreateError(err instanceof Error ? err.message : "Failed to create");
     } finally {
-      setCreatingItem(false);
+      if (scope === selectionScopeRef.current) setCreatingItem(false);
     }
   }
 
