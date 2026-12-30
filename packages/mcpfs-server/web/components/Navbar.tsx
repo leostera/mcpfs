@@ -7,7 +7,7 @@ import {
   SettingsIcon,
   SparklesIcon,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { McpfsLogo } from "./Logo";
 import { ThemeSegmentedControl } from "./ThemeToggle";
 
@@ -15,6 +15,7 @@ interface NavbarProps {
   readonly pathname: string;
   readonly username: string;
   readonly syncing: boolean;
+  readonly notification?: string | null;
   readonly onNavigate: (path: string) => void;
   readonly onOpenOnboard: () => void;
   readonly onOpenAddCustom: () => void;
@@ -35,6 +36,7 @@ export function Navbar({
   pathname,
   username,
   syncing,
+  notification,
   onNavigate,
   onOpenOnboard,
   onOpenAddCustom,
@@ -42,6 +44,24 @@ export function Navbar({
   onSignOut,
 }: NavbarProps) {
   const navRef = useRef<HTMLElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    const root = document.documentElement;
+    const measureHeader = () => {
+      root.style.setProperty("--topbar-height", `${header.getBoundingClientRect().height}px`);
+    };
+    // Status feedback gets a real row; IDE/sidebar offsets follow its actual height.
+    measureHeader();
+    const observer = new ResizeObserver(measureHeader);
+    observer.observe(header);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--topbar-height");
+    };
+  }, []);
 
   useEffect(() => {
     const nav = navRef.current;
@@ -65,7 +85,7 @@ export function Navbar({
   }, [pathname]);
 
   return (
-    <header className="topbar">
+    <header ref={headerRef} className="topbar">
       <div className="topbar-left">
         <a
           href="/mcp_servers"
@@ -168,6 +188,7 @@ export function Navbar({
           </MenuContent>
         </Menu>
       </div>
+      {notification ? <div className="toast" role="status" aria-live="polite">{notification}</div> : null}
     </header>
   );
 }
