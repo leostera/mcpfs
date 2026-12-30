@@ -623,6 +623,28 @@ describe("Google preset dispatch consistency", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("rejects an old prepared grant after replacement by a different valid grant with the same scope", async () => {
+    const { account, sql, call, grant, cfg } = await prepare();
+    const replacementGrant = { ...grant, accessToken: "replacement-account-access" };
+    const replacementEnvelope = await encryptJsonEnvelope({
+      purpose: "oauth-grant", payload: replacementGrant, accountId: "alice",
+      serverName: "fixture", masterKeyMaterial: MASTER_KEY,
+    });
+    const originalGeneration = readServerRow(sql, "fixture")!.oauth_generation;
+    Object.assign(account, { renewOAuthGrant: async () => {
+      sql.exec(`UPDATE servers SET oauth_grant_enc = ?, oauth_generation = oauth_generation + 1,
+        oauth_verified_scope = ? WHERE name = 'fixture'`, replacementEnvelope, cfg.scopes![0]);
+      return grant;
+    } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network"));
+    expect(await call()).toMatchObject({ ok: false, status: 401, errorCode: "credentials_rotated" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(readServerRow(sql, "fixture")).toMatchObject({
+      oauth_grant_enc: replacementEnvelope, oauth_generation: originalGeneration + 1,
+      oauth_verified_scope: cfg.scopes![0], status: "ready",
+    });
+  });
+
   it("does not commit or replay a refresh for a changed same-generation target", async () => {
     const { sql, cfg, grantEnc, call } = await prepare();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
