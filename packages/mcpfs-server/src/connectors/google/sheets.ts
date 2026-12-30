@@ -6,15 +6,38 @@ import { googlePreset, resourceId } from "./preset.js";
 const range = z.string().min(1).max(512).regex(/^(?!\.{1,2}$)[^\u0000-\u001f]+$/);
 
 const cell = z.union([z.string().max(50_000), z.number(), z.boolean(), z.null()]);
+const MAX_VALUE_RANGE_BYTES = 128 * 1024;
+
+interface ValueRangeInput {
+  majorDimension?: "ROWS" | "COLUMNS";
+  values: z.infer<typeof cell>[][];
+}
+
+function valueRangeBody({ majorDimension = "ROWS", values }: ValueRangeInput) {
+  return { majorDimension, values };
+}
+
+function fitsValueRangeBudget(input: ValueRangeInput): boolean {
+  // Reject obviously oversized input before allocating a potentially huge JSON string.
+  let stringUnits = 0;
+  for (const row of input.values) {
+    for (const value of row) {
+      if (typeof value === "string") stringUnits += value.length;
+      if (stringUnits > MAX_VALUE_RANGE_BYTES) return false;
+    }
+  }
+  return new TextEncoder().encode(JSON.stringify(valueRangeBody(input))).byteLength <= MAX_VALUE_RANGE_BYTES;
+}
+
 const writeValues = z.object({
   spreadsheetId: resourceId,
   range: range.describe("A1 notation; for append, the range in which to find the existing table."),
   majorDimension: z.enum(["ROWS", "COLUMNS"]).optional().describe("Default ROWS."),
   values: z.array(z.array(cell).min(1).max(100)).min(1).max(100)
-    .describe("One array per row or column; null skips a cell, an empty string clears it."),
+    .describe("One array per row or column; null skips a cell, an empty string clears it. Maximum serialized ValueRange body: 128 KiB."),
   valueInputOption: z.enum(["RAW", "USER_ENTERED"])
     .describe("RAW stores strings literally. USER_ENTERED lets Sheets parse formulas, numbers and dates."),
-}).strict();
+}).strict().refine(fitsValueRangeBudget, "Serialized ValueRange body exceeds 128 KiB; split the write");
 
 function valuesPath(spreadsheetId: string, range: string) {
   return `/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}`;
@@ -75,10 +98,10 @@ export const sheetsWrite = googlePreset(service, {
       description: "Append values after the last row of the table found in the supplied range.",
       schema: writeValues,
       idempotent: false,
-      run: (api, { spreadsheetId, range, values, majorDimension = "ROWS", valueInputOption }) =>
-        api.request("POST", `${valuesPath(spreadsheetId, range)}:append`, {
-          query: { valueInputOption },
-          body: { majorDimension, values },
+      run: (api, input) =>
+        api.request("POST", `${valuesPath(input.spreadsheetId, input.range)}:append`, {
+          query: { valueInputOption: input.valueInputOption },
+          body: valueRangeBody(input),
         }),
     }),
     defineConnectorTool({
@@ -86,10 +109,10 @@ export const sheetsWrite = googlePreset(service, {
       description: "Set values in a range of an app-accessible spreadsheet, replacing existing cell contents.",
       schema: writeValues,
       idempotent: true,
-      run: (api, { spreadsheetId, range, values, majorDimension = "ROWS", valueInputOption }) =>
-        api.request("PUT", valuesPath(spreadsheetId, range), {
-          query: { valueInputOption },
-          body: { majorDimension, values },
+      run: (api, input) =>
+        api.request("PUT", valuesPath(input.spreadsheetId, input.range), {
+          query: { valueInputOption: input.valueInputOption },
+          body: valueRangeBody(input),
         }),
     }),
   ],

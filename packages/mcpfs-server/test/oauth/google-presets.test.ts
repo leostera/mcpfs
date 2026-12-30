@@ -153,12 +153,30 @@ describe("first-party Google presets", () => {
   ] as const)("writes a typed cell matrix via %s", async (tool, method, suffix, options) => {
     const values = [[0, false, "", null], ["=1+1"]];
     const r = await request("google-sheets-write", tool, {
-      spreadsheetId: "id", range: "'Q1/2'!A1:B6", values, ...options,
+      spreadsheetId: "id", range: "'Q1/2'!A1:D6", values, ...options,
     });
     expect(r.method).toBe(method);
-    expect(r.path).toBe("/v4/spreadsheets/id/values/'Q1%2F2'!A1%3AB6" + suffix);
+    expect(r.path).toBe("/v4/spreadsheets/id/values/'Q1%2F2'!A1%3AD6" + suffix);
     expect(Object.fromEntries(r.query)).toEqual({ valueInputOption: options.valueInputOption });
     expect(r.body).toEqual({ majorDimension: "majorDimension" in options ? options.majorDimension : "ROWS", values });
+  });
+
+  it.each(["update_values", "append_values"])("%s enforces a 128 KiB serialized body budget", async name => {
+    const byteLimit = 128 * 1024;
+    const mixedText = '漢"'.repeat(10_000);
+    const values = [[mixedText, mixedText, ""]];
+    const majorDimension = "ROWS";
+    const padding = byteLimit - Buffer.byteLength(JSON.stringify({ majorDimension, values }));
+    values[0]![2] = "x".repeat(padding);
+    const args = { spreadsheetId: "id", range: "A1:C1", values, valueInputOption: "RAW" };
+    const r = await request("google-sheets-write", name, args);
+    expect(Buffer.byteLength(JSON.stringify(r.body))).toBe(byteLimit);
+
+    values[0]![2] += "x";
+    const tool = template("google-sheets-write").tools.find(tool => tool.name === name)!;
+    const api = { request: vi.fn(), requestRaw: vi.fn() };
+    expect(() => tool.run(api, args)).toThrow(/128 KiB/);
+    expect(api.request).not.toHaveBeenCalled();
   });
 
   it.each([
