@@ -151,6 +151,13 @@ export async function refreshConnectorOAuthToken(params: {
   });
 }
 
+// RFC 6749 §3.3: one ASCII space between nonempty printable tokens; no quote or backslash.
+function parseGrantedScopes(value: unknown): string[] {
+  if (typeof value !== "string") return [];
+  const scopes = value.split(" ");
+  return scopes.every(scope => scope.length > 0 && !/[^\x21\x23-\x5b\x5d-\x7e]/.test(scope)) ? scopes : [];
+}
+
 async function requestConnectorTokenEndpoint(params: {
   readonly tokenUrl: string;
   readonly client: OAuthClient;
@@ -220,7 +227,7 @@ async function requestConnectorTokenEndpoint(params: {
 
   // RFC 6749: omission means unchanged; an explicit empty or malformed value proves nothing.
   const grantedScopes = parsed.scope === undefined ? params.impliedScopes
-    : typeof parsed.scope === "string" ? parsed.scope.trim().split(/\s+/).filter(Boolean) : [];
+    : parseGrantedScopes(parsed.scope);
   return {
     ...(grantedScopes ? { grantedScopes } : {}),
     accessToken: parsed.access_token,

@@ -399,6 +399,8 @@ describe("OAuth callback idempotency, race safety, and replay security", () => {
     { scope: "openid email", legacyFlow: false, accepted: false },
     { scope: "", legacyFlow: false, accepted: false },
     { scope: [readScope], legacyFlow: false, accepted: false },
+    { scope: `openid\t${readScope}`, legacyFlow: false, accepted: false },
+    { scope: `bad"token ${readScope}`, legacyFlow: false, accepted: false },
   ])("only commits evidenced Google preset consent: %j", async ({ scope, legacyFlow, accepted }) => {
     const fixture = useSingleScopeFixture();
     const { account, storage, sql, stub } = createTestAccountHarness();
