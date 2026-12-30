@@ -7563,7 +7563,8 @@ a > svg,
   :is(button, [role="button"], [role="tab"], [role="menuitem"],
     .btn, .btn-primary, .btn-secondary, .btn-primary-sm, .btn-secondary-sm,
     .btn-danger-sm, .btn-ghost-sm, .btn-ghost-danger-sm, .activity-back-link,
-    .activity-inline-link, .git-import-back, .ide-back-link, .repo-skill-footer-link, .repo-file-btn) {
+    .activity-inline-link, .git-import-back, .ide-back-link, .repo-skill-footer-link, .repo-file-btn,
+    .oauth-clear-secret-toggle) {
     min-height: 44px;
     min-width: 44px;
   }
