@@ -211,6 +211,24 @@
           "https://www.googleapis.com/auth/drive.file",
           "https://www.googleapis.com/auth/spreadsheets"
         ]
+      },
+      "google-sheets-write.append_values": {
+        "method": "POST",
+        "path": "/v4/spreadsheets/{spreadsheetId}/values/{range}:append",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/spreadsheets"
+        ]
+      },
+      "google-sheets-write.update_values": {
+        "method": "PUT",
+        "path": "/v4/spreadsheets/{spreadsheetId}/values/{range}",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/spreadsheets"
+        ]
       }
     }
   },

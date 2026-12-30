@@ -12,7 +12,7 @@ const discovery = z.record(z.string(), z.object({
   source: z.url(),
   revision: z.string(),
   tools: z.record(z.string(), z.object({
-    method: z.enum(["GET", "POST"]),
+    method: z.enum(["GET", "POST", "PUT"]),
     path: z.string(),
     scopes: z.array(z.string()),
   })),
@@ -32,7 +32,7 @@ const presets = [
   ["google-calendar-write", "www.googleapis.com", "calendar.events", "create_event"],
   ["google-drive-write", "www.googleapis.com", "drive.file", "create_folder"],
   ["google-docs-write", "docs.googleapis.com", "drive.file", "create_document"],
-  ["google-sheets-write", "sheets.googleapis.com", "drive.file", "create_spreadsheet"],
+  ["google-sheets-write", "sheets.googleapis.com", "drive.file", "create_spreadsheet append_values update_values"],
   ["google-people-write", "people.googleapis.com", "contacts", "create_contact"],
   ["google-tasks-write", "tasks.googleapis.com", "tasks", "create_task"],
 ] as const;
@@ -79,7 +79,7 @@ describe("first-party Google presets", () => {
     expect(t.tools.map(tool => tool.name).sort()).toEqual(names.split(" ").sort());
     for (const tool of t.tools) {
       expect(methodContracts[`${id}.${tool.name}`]?.scopes).toContain(t.oauth?.scopes[0]);
-      expect(tool.idempotent).toBe(scope.endsWith(".readonly"));
+      expect(tool.idempotent).toBe(methodContracts[`${id}.${tool.name}`]?.method !== "POST");
       expect(connectorToolToMcpTool(tool).inputSchema).toMatchObject({ type: "object", additionalProperties: false });
     }
   });
@@ -145,6 +145,38 @@ describe("first-party Google presets", () => {
     ["google-tasks", "list_tasks", { tasklistId: "base64+id/==" }, "/tasks/v1/lists/base64%2Bid%2F%3D%3D/tasks"],
   ] as const)("encodes opaque %s resource IDs once", async (preset, name, args, path) => {
     expect((await request(preset, name, args)).path).toBe(path);
+  });
+
+  it.each([
+    ["append_values", "POST", ":append", { majorDimension: "COLUMNS", valueInputOption: "USER_ENTERED" }],
+    ["update_values", "PUT", "", { valueInputOption: "RAW" }],
+  ] as const)("writes a typed cell matrix via %s", async (tool, method, suffix, options) => {
+    const values = [[0, false, "", null], ["=1+1"]];
+    const r = await request("google-sheets-write", tool, {
+      spreadsheetId: "id", range: "'Q1/2'!A1:B6", values, ...options,
+    });
+    expect(r.method).toBe(method);
+    expect(r.path).toBe("/v4/spreadsheets/id/values/'Q1%2F2'!A1%3AB6" + suffix);
+    expect(Object.fromEntries(r.query)).toEqual({ valueInputOption: options.valueInputOption });
+    expect(r.body).toEqual({ majorDimension: "majorDimension" in options ? options.majorDimension : "ROWS", values });
+  });
+
+  it.each([
+    { valueInputOption: undefined },
+    { valueInputOption: "INPUT_VALUE_OPTION_UNSPECIFIED" },
+    { majorDimension: "ROW" },
+    { values: [1, 2] },
+    { values: [[{ formula: "=1" }]] },
+    { values: [[Infinity]] },
+    { values: [] },
+  ])("rejects invalid Sheets write arguments before making a request", (invalid) => {
+    const args = { spreadsheetId: "id", range: "A1", valueInputOption: "RAW", values: [[1]], ...invalid };
+    const t = template("google-sheets-write");
+    for (const tool of t.tools.filter(tool => tool.name.endsWith("_values"))) {
+      const api = { request: vi.fn(), requestRaw: vi.fn() };
+      expect(() => tool.run(api, args)).toThrow();
+      expect(api.request).not.toHaveBeenCalled();
+    }
   });
 
   it("creates all-day events with an exclusive end date and no timezone conversion", async () => {
