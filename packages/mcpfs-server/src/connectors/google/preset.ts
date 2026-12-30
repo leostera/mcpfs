@@ -35,7 +35,8 @@ export function googlePreset(service: GoogleService, preset: GooglePreset): Conn
     reference: `https://developers.google.com${service.reference}`,
     badge: service.badge,
     color: service.color,
-    logoUrl: service.logo ? `https://cdn.mcpfs.xyz/logos/${service.logo}` : "",
+    // Despite its filename, this existing catalog asset is the shared Google Cloud mark.
+    logoUrl: `https://cdn.mcpfs.xyz/logos/${service.logo ?? "google-bigquery.png"}`,
     oauth: {
       authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
       tokenUrl: "https://oauth2.googleapis.com/token",
