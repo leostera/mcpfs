@@ -387,6 +387,7 @@ body,
 }
 
 .apps-sidebar {
+  min-width: 0;
   position: sticky;
   top: var(--topbar-height);
   align-self: start;
@@ -7379,6 +7380,7 @@ a > svg,
 }
 
 .detail-page .oauth-app-top {
+  flex-direction: row;
   flex-wrap: wrap;
 }
 
