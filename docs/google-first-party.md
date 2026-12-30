@@ -27,17 +27,21 @@ These are the eight read presets in the proposed increment, not the scope sets o
 
 The previous `gmail`, `google-calendar` and `google-drive` templates (`522f0f6`) requested broader scopes under the same IDs. For example, `gmail` requested `gmail.modify` and exposed `send_message`. In this design `gmail` reads; `gmail-send` sends. Existing stored tokens are **not** narrowed at Google by a code update. Don't delete or rewrite old grants automatically. Owners who need to withdraw earlier access should review the impact on other connections for the app before revoking at Google and reconnecting with the read preset. Deleting the mcpfs OAuth app alone is not revocation.
 
-Each write preset requires an explicit selection and its own consent flow. **Connect All** excludes these opt-in write presets. It is not a bulk rollout or an upgrade of existing grants. The method sources in the read table also enumerate these POST operations; each path below is relative to the corresponding service's HTTPS origin.
+Each write preset requires an explicit selection and its own consent flow. **Connect All** excludes these opt-in write presets. It is not a bulk rollout or an upgrade of existing grants. The method sources in the read table also enumerate these write operations; each path below is relative to the corresponding service's HTTPS origin.
 
-| Write preset ID | Scope | Named tool → POST path |
+| Write preset ID | Scope | Named tool → HTTP method and path |
 | --- | --- | --- |
-| `gmail-send` | `gmail.send` | `send_message` → `/gmail/v1/users/me/messages/send` |
-| `google-calendar-write` | `calendar.events` | `create_event` → `/calendar/v3/calendars/{calendarId}/events` |
-| `google-drive-write` | `drive.file` | `create_folder` → `/drive/v3/files` |
-| `google-docs-write` | `drive.file` | `create_document` → `/v1/documents` |
-| `google-sheets-write` | `drive.file` | `create_spreadsheet` → `/v4/spreadsheets` |
-| `google-people-write` | `contacts` | `create_contact` → `/v1/people:createContact` |
-| `google-tasks-write` | `tasks` | `create_task` → `/tasks/v1/lists/{tasklist}/tasks` |
+| `gmail-send` | `gmail.send` | `send_message` → `POST /gmail/v1/users/me/messages/send` |
+| `google-calendar-write` | `calendar.events` | `create_event` → `POST /calendar/v3/calendars/{calendarId}/events` |
+| `google-drive-write` | `drive.file` | `create_folder` → `POST /drive/v3/files` |
+| `google-docs-write` | `drive.file` | `create_document` → `POST /v1/documents` |
+| `google-sheets-write` | `drive.file` | `create_spreadsheet` → `POST /v4/spreadsheets`; `append_values` → `POST /v4/spreadsheets/{spreadsheetId}/values/{range}:append`; `update_values` → `PUT /v4/spreadsheets/{spreadsheetId}/values/{range}` |
+| `google-people-write` | `contacts` | `create_contact` → `POST /v1/people:createContact` |
+| `google-tasks-write` | `tasks` | `create_task` → `POST /tasks/v1/lists/{tasklist}/tasks` |
+
+- **Sheets:** Append or update values only in spreadsheets created by the app or specifically selected for it. Knowing a spreadsheet ID does not grant access. Use `valueInputOption: "RAW"` for literal values so Sheets doesn't interpret strings as formulas. Append adds rows after the table found in the range; update replaces values in the specified cells.
+- **Calendar:** For an all-day event, pass dates in both `startIso` and `endIso`. The end is exclusive: July 4 alone is `2027-07-04` to `2027-07-05`. For a timed event, use two RFC 3339 timestamps with seconds and a time zone offset.
+- **Gmail:** Use `gmail-send` for standalone messages. It does not expose inbox reads, drafts, or a dedicated reply tool.
 
 There is **no YouTube write preset**. `drive.file` is per-file authority, not full Drive access. Other scopes (e.g. `contacts`) can authorize more than the one named tool; the tool boundary matters even with valid OAuth. Preview recipients, invitees and content and obtain user approval before an externally visible write. Don't retry a mutation after an ambiguous response. Don't add a broader scope or a generic request tool to a read preset.
 
