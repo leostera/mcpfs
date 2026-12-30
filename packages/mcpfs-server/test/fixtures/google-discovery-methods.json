@@ -1,0 +1,321 @@
+{
+  "gmail": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/gmail/v1/rest",
+    "revision": "20261214",
+    "tools": {
+      "gmail.get_profile": {
+        "method": "GET",
+        "path": "/gmail/v1/users/{userId}/profile",
+        "scopes": [
+          "https://mail.google.com/",
+          "https://www.googleapis.com/auth/gmail.compose",
+          "https://www.googleapis.com/auth/gmail.metadata",
+          "https://www.googleapis.com/auth/gmail.modify",
+          "https://www.googleapis.com/auth/gmail.readonly"
+        ]
+      },
+      "gmail.list_messages": {
+        "method": "GET",
+        "path": "/gmail/v1/users/{userId}/messages",
+        "scopes": [
+          "https://mail.google.com/",
+          "https://www.googleapis.com/auth/gmail.messages",
+          "https://www.googleapis.com/auth/gmail.messages.readonly",
+          "https://www.googleapis.com/auth/gmail.metadata",
+          "https://www.googleapis.com/auth/gmail.modify",
+          "https://www.googleapis.com/auth/gmail.readonly"
+        ]
+      },
+      "gmail.get_message": {
+        "method": "GET",
+        "path": "/gmail/v1/users/{userId}/messages/{id}",
+        "scopes": [
+          "https://mail.google.com/",
+          "https://www.googleapis.com/auth/gmail.addons.current.message.action",
+          "https://www.googleapis.com/auth/gmail.addons.current.message.metadata",
+          "https://www.googleapis.com/auth/gmail.addons.current.message.readonly",
+          "https://www.googleapis.com/auth/gmail.messages",
+          "https://www.googleapis.com/auth/gmail.messages.readonly",
+          "https://www.googleapis.com/auth/gmail.metadata",
+          "https://www.googleapis.com/auth/gmail.modify",
+          "https://www.googleapis.com/auth/gmail.readonly"
+        ]
+      },
+      "gmail.list_labels": {
+        "method": "GET",
+        "path": "/gmail/v1/users/{userId}/labels",
+        "scopes": [
+          "https://mail.google.com/",
+          "https://www.googleapis.com/auth/gmail.labels",
+          "https://www.googleapis.com/auth/gmail.labels.readonly",
+          "https://www.googleapis.com/auth/gmail.metadata",
+          "https://www.googleapis.com/auth/gmail.modify",
+          "https://www.googleapis.com/auth/gmail.readonly"
+        ]
+      },
+      "gmail-send.send_message": {
+        "method": "POST",
+        "path": "/gmail/v1/users/{userId}/messages/send",
+        "scopes": [
+          "https://mail.google.com/",
+          "https://www.googleapis.com/auth/gmail.addons.current.action.compose",
+          "https://www.googleapis.com/auth/gmail.compose",
+          "https://www.googleapis.com/auth/gmail.modify",
+          "https://www.googleapis.com/auth/gmail.send",
+          "https://www.googleapis.com/auth/gmail.send.self"
+        ]
+      }
+    }
+  },
+  "calendar": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/calendar/v3/rest",
+    "revision": "20261216",
+    "tools": {
+      "google-calendar.list_calendars": {
+        "method": "GET",
+        "path": "/calendar/v3/users/me/calendarList",
+        "scopes": [
+          "https://www.googleapis.com/auth/calendar",
+          "https://www.googleapis.com/auth/calendar.calendarlist",
+          "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+          "https://www.googleapis.com/auth/calendar.readonly"
+        ]
+      },
+      "google-calendar.list_events": {
+        "method": "GET",
+        "path": "/calendar/v3/calendars/{calendarId}/events",
+        "scopes": [
+          "https://www.googleapis.com/auth/calendar",
+          "https://www.googleapis.com/auth/calendar.app.created",
+          "https://www.googleapis.com/auth/calendar.events",
+          "https://www.googleapis.com/auth/calendar.events.freebusy",
+          "https://www.googleapis.com/auth/calendar.events.owned",
+          "https://www.googleapis.com/auth/calendar.events.owned.readonly",
+          "https://www.googleapis.com/auth/calendar.events.public.readonly",
+          "https://www.googleapis.com/auth/calendar.events.readonly",
+          "https://www.googleapis.com/auth/calendar.readonly"
+        ]
+      },
+      "google-calendar-write.create_event": {
+        "method": "POST",
+        "path": "/calendar/v3/calendars/{calendarId}/events",
+        "scopes": [
+          "https://www.googleapis.com/auth/calendar",
+          "https://www.googleapis.com/auth/calendar.app.created",
+          "https://www.googleapis.com/auth/calendar.events",
+          "https://www.googleapis.com/auth/calendar.events.owned"
+        ]
+      }
+    }
+  },
+  "drive": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/drive/v3/rest",
+    "revision": "20261215",
+    "tools": {
+      "google-drive.list_files": {
+        "method": "GET",
+        "path": "/drive/v3/files",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.appdata",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/drive.meet.readonly",
+          "https://www.googleapis.com/auth/drive.metadata",
+          "https://www.googleapis.com/auth/drive.metadata.readonly",
+          "https://www.googleapis.com/auth/drive.photos.readonly",
+          "https://www.googleapis.com/auth/drive.readonly"
+        ]
+      },
+      "google-drive.get_file_metadata": {
+        "method": "GET",
+        "path": "/drive/v3/files/{fileId}",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.appdata",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/drive.meet.readonly",
+          "https://www.googleapis.com/auth/drive.metadata",
+          "https://www.googleapis.com/auth/drive.metadata.readonly",
+          "https://www.googleapis.com/auth/drive.photos.readonly",
+          "https://www.googleapis.com/auth/drive.readonly"
+        ]
+      },
+      "google-drive-write.create_folder": {
+        "method": "POST",
+        "path": "/drive/v3/files",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.appdata",
+          "https://www.googleapis.com/auth/drive.file"
+        ]
+      }
+    }
+  },
+  "docs": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/docs/v1/rest",
+    "revision": "20261217",
+    "tools": {
+      "google-docs.get_document": {
+        "method": "GET",
+        "path": "/v1/documents/{documentId}",
+        "scopes": [
+          "https://www.googleapis.com/auth/documents",
+          "https://www.googleapis.com/auth/documents.readonly",
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/drive.readonly"
+        ]
+      },
+      "google-docs-write.create_document": {
+        "method": "POST",
+        "path": "/v1/documents",
+        "scopes": [
+          "https://www.googleapis.com/auth/documents",
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file"
+        ]
+      }
+    }
+  },
+  "sheets": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/sheets/v4/rest",
+    "revision": "20261216",
+    "tools": {
+      "google-sheets.get_spreadsheet": {
+        "method": "GET",
+        "path": "/v4/spreadsheets/{spreadsheetId}",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/drive.readonly",
+          "https://www.googleapis.com/auth/spreadsheets",
+          "https://www.googleapis.com/auth/spreadsheets.readonly"
+        ]
+      },
+      "google-sheets.get_values": {
+        "method": "GET",
+        "path": "/v4/spreadsheets/{spreadsheetId}/values/{range}",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/drive.readonly",
+          "https://www.googleapis.com/auth/spreadsheets",
+          "https://www.googleapis.com/auth/spreadsheets.readonly"
+        ]
+      },
+      "google-sheets-write.create_spreadsheet": {
+        "method": "POST",
+        "path": "/v4/spreadsheets",
+        "scopes": [
+          "https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/spreadsheets"
+        ]
+      }
+    }
+  },
+  "people": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/people/v1/rest",
+    "revision": "20261220",
+    "tools": {
+      "google-people.list_contacts": {
+        "method": "GET",
+        "path": "/v1/{+resourceName}/connections",
+        "scopes": [
+          "https://www.googleapis.com/auth/contacts",
+          "https://www.googleapis.com/auth/contacts.readonly"
+        ]
+      },
+      "google-people.get_contact": {
+        "method": "GET",
+        "path": "/v1/{+resourceName}",
+        "scopes": [
+          "https://www.googleapis.com/auth/contacts",
+          "https://www.googleapis.com/auth/contacts.other.readonly",
+          "https://www.googleapis.com/auth/contacts.readonly",
+          "https://www.googleapis.com/auth/directory.readonly",
+          "https://www.googleapis.com/auth/user.addresses.read",
+          "https://www.googleapis.com/auth/user.birthday.read",
+          "https://www.googleapis.com/auth/user.emails.read",
+          "https://www.googleapis.com/auth/user.gender.read",
+          "https://www.googleapis.com/auth/user.organization.read",
+          "https://www.googleapis.com/auth/user.phonenumbers.read",
+          "https://www.googleapis.com/auth/userinfo.email",
+          "https://www.googleapis.com/auth/userinfo.profile"
+        ]
+      },
+      "google-people-write.create_contact": {
+        "method": "POST",
+        "path": "/v1/people:createContact",
+        "scopes": [
+          "https://www.googleapis.com/auth/contacts"
+        ]
+      }
+    }
+  },
+  "tasks": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/tasks/v1/rest",
+    "revision": "20261220",
+    "tools": {
+      "google-tasks.list_task_lists": {
+        "method": "GET",
+        "path": "/tasks/v1/users/@me/lists",
+        "scopes": [
+          "https://www.googleapis.com/auth/tasks",
+          "https://www.googleapis.com/auth/tasks.readonly"
+        ]
+      },
+      "google-tasks.list_tasks": {
+        "method": "GET",
+        "path": "/tasks/v1/lists/{tasklist}/tasks",
+        "scopes": [
+          "https://www.googleapis.com/auth/tasks",
+          "https://www.googleapis.com/auth/tasks.readonly"
+        ]
+      },
+      "google-tasks-write.create_task": {
+        "method": "POST",
+        "path": "/tasks/v1/lists/{tasklist}/tasks",
+        "scopes": [
+          "https://www.googleapis.com/auth/tasks"
+        ]
+      }
+    }
+  },
+  "youtube": {
+    "source": "https://www.googleapis.com/discovery/v1/apis/youtube/v3/rest",
+    "revision": "20261222",
+    "tools": {
+      "youtube.list_playlists": {
+        "method": "GET",
+        "path": "/youtube/v3/playlists",
+        "scopes": [
+          "https://www.googleapis.com/auth/youtube",
+          "https://www.googleapis.com/auth/youtube.force-ssl",
+          "https://www.googleapis.com/auth/youtube.readonly",
+          "https://www.googleapis.com/auth/youtubepartner"
+        ]
+      },
+      "youtube.list_playlist_items": {
+        "method": "GET",
+        "path": "/youtube/v3/playlistItems",
+        "scopes": [
+          "https://www.googleapis.com/auth/youtube",
+          "https://www.googleapis.com/auth/youtube.force-ssl",
+          "https://www.googleapis.com/auth/youtube.readonly",
+          "https://www.googleapis.com/auth/youtubepartner"
+        ]
+      },
+      "youtube.search_videos": {
+        "method": "GET",
+        "path": "/youtube/v3/search",
+        "scopes": [
+          "https://www.googleapis.com/auth/youtube",
+          "https://www.googleapis.com/auth/youtube.force-ssl",
+          "https://www.googleapis.com/auth/youtube.readonly",
+          "https://www.googleapis.com/auth/youtubepartner"
+        ]
+      }
+    }
+  }
+}
