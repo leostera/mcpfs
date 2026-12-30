@@ -344,6 +344,36 @@ export function OAuthAppTargetsList({
   );
 }
 
+function OAuthAppConnectionGroups({
+  app,
+  connectingKey,
+  disabled,
+  onConnectTarget,
+}: {
+  readonly app: OAuthAppView;
+  readonly connectingKey: string | null;
+  readonly disabled: boolean;
+  readonly onConnectTarget: (appId: string, serverName: string, targetKey: string) => void;
+}) {
+  const connections = app.connections ?? [];
+  if (connections.length === 0) {
+    const usage = formatOAuthAppUsage(app.usage);
+    return <p className="muted-sm">{usage ? `Used by: ${usage.summary}` : "No connectors or MCP servers using this app yet."}</p>;
+  }
+  const groups = [
+    { label: "Read services", targets: connections.filter((target) => target.access !== "write") },
+    { label: "Write services · opt-in", targets: connections.filter((target) => target.access === "write") },
+  ];
+  return (
+    <div className="oauth-connection-groups">
+      {groups.filter((group) => group.targets.length > 0).map((group) => (
+        <OAuthAppTargetsList key={group.label} appId={app.id} label={group.label} targets={group.targets}
+          connectingKey={connectingKey} disabled={disabled} onConnectTarget={onConnectTarget} />
+      ))}
+    </div>
+  );
+}
+
 interface OAuthAppDialogProps {
   readonly open: boolean;
   readonly editingApp: OAuthAppView | null;
@@ -1204,7 +1234,6 @@ export function OAuthAppsPage({
             if (!isDetail) return <OAuthAppListSummary key={app.id} app={app} onNavigate={onNavigate} />;
             const brand = getOAuthProviderBrand(app.provider);
             const connSummary = summarizeOAuthAppConnections(app);
-            const legacyUsage = connSummary.all.length === 0 ? formatOAuthAppUsage(app.usage) : null;
             const isConfirmingDelete = confirmDeleteId === app.id;
             const isDeleting = deletingId === app.id;
             const isConnectingApp = connectingKey === app.id;
@@ -1257,37 +1286,6 @@ export function OAuthAppsPage({
                         </span>
                       </div>
 
-                      {connSummary.all.length > 0 ? (
-                        <div className="oauth-connection-groups">
-                          {([
-                            { label: "Read services", targets: connSummary.all.filter((target) => target.access !== "write") },
-                            { label: "Write services · opt-in", targets: connSummary.all.filter((target) => target.access === "write") },
-                          ]).filter((group) => group.targets.length > 0).map((group) => (
-                            <OAuthAppTargetsList
-                              key={group.label}
-                              appId={app.id}
-                              label={group.label}
-                              targets={group.targets}
-                              connectingKey={connectingKey}
-                              disabled={isAnyConnecting || deletingId !== null}
-                              onConnectTarget={(id, serverName, targetKey) =>
-                                void startConnect(id, [serverName], targetKey)
-                              }
-                            />
-                          ))}
-                        </div>
-                      ) : legacyUsage ? (
-                        <div className="oauth-usage-row">
-                          <span className="oauth-usage-label">Used by:</span>
-                          <span className="oauth-usage-list">{legacyUsage.summary}</span>
-                        </div>
-                      ) : (
-                        <div className="oauth-usage-row">
-                          <span className="oauth-usage-label">
-                            No connectors or MCP servers using this app yet.
-                          </span>
-                        </div>
-                      )}
                     </div>
                   </div>
 
@@ -1365,6 +1363,10 @@ export function OAuthAppsPage({
                     )}
                   </div>
                 </div>
+
+                <OAuthAppConnectionGroups app={app} connectingKey={connectingKey}
+                  disabled={isAnyConnecting || deletingId !== null}
+                  onConnectTarget={(id, serverName, targetKey) => void startConnect(id, [serverName], targetKey)} />
 
                 <EndpointsCollapsible
                   authorizationEndpoint={app.authorizationEndpoint}
