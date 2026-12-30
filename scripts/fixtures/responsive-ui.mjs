@@ -38,7 +38,7 @@ export const googleTargets = ["gmail", "google-drive", "google-calendar", "googl
   }));
 export const app = {
   id: "fixture-app", provider: "google", name: longName, clientId: `public-fixture-${longName}`,
-  hasClientSecret: false, authorizationEndpoint: "https://fixture.invalid/authorize",
+  hasClientSecret: true, authorizationEndpoint: "https://fixture.invalid/authorize",
   tokenEndpoint: "https://fixture.invalid/exchange", createdAt: at, updatedAt: at,
   usage: { connectors: googleTargets.map((target) => target.serverName), servers: [] }, connections: googleTargets,
 };

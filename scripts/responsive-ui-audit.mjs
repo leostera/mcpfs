@@ -68,15 +68,17 @@ async function measure(page, label, width, theme) {
       const box = element.getBoundingClientRect();
       return { x: box.x, y: box.y, width: box.width, height: box.height, right: box.right, bottom: box.bottom };
     };
-    const smallTargets = [...document.querySelectorAll("button, [role=menuitem], [role=tab], .nav-link, .detail-back, .entity-summary, .entity-row, .server-list-row, .repo-file-btn")]
+    const smallTargets = [...document.querySelectorAll("button, [role=menuitem], [role=tab], .nav-link, .detail-back, .entity-summary, .entity-row, .server-list-row, .repo-file-btn, .oauth-clear-secret-toggle")]
       .filter((element) => visible(element) && !element.closest("[aria-hidden=true], [inert]"))
       .filter((element) => { const r = rect(element); return r.right > 0 && r.x < innerWidth && r.bottom > 0 && r.y < innerHeight; })
       .map((element) => ({ tag: element.tagName, class: element.className, text: element.textContent?.trim().slice(0, 50), ...rect(element) }))
       .filter((box) => box.width < 43.5 || box.height < 43.5);
     const overlay = document.querySelector(".dialog-content, .drawer-content, .menu-content");
-    const sidebar = document.querySelector(".apps-sidebar");
-    const catalog = document.querySelector(".apps-main");
-    const mobileCategoryGap = innerWidth <= 780 && sidebar && catalog
+    const sidebar = document.querySelector(".apps-layout > .apps-sidebar");
+    const catalog = document.querySelector(".apps-layout > .apps-main");
+    const categoryRail = sidebar?.querySelector(".cat-list");
+    const mobileCategoryGap = innerWidth <= 780 && sidebar && catalog && categoryRail &&
+      visible(sidebar) && visible(catalog) && visible(categoryRail)
       ? rect(catalog).y - rect(sidebar).bottom : null;
     const toolbar = document.querySelector(".ide-toolbar-left");
     const back = document.querySelector(".ide-back-link");
@@ -348,6 +350,18 @@ try {
         await settle(page);
         await page.locator(".oauth-connection-row").last().waitFor();
         record(await page.locator(".oauth-connection-row").count() === 15, `${theme}/${width}: expected fifteen OAuth targets`);
+        await page.getByRole("button", { name: "Edit", exact: true }).click();
+        await page.locator(".dialog-content").waitFor();
+        record(await page.locator('.dialog-content input[type="password"]').inputValue() === "",
+          `${theme}/${width}: stored client secret must not be hydrated into the form`);
+        if (width <= 1023 || touch) {
+          const toggle = await page.locator(".oauth-clear-secret-toggle").boundingBox();
+          record(toggle && toggle.width >= 43.5 && toggle.height >= 43.5,
+            `${theme}/${width}: native checkbox label needs a 44px hitbox`);
+        }
+        await measure(page, "oauth-edit-dialog", width, theme);
+        await page.keyboard.press("Escape");
+        await page.locator(".dialog-content").waitFor({ state: "hidden" });
         await page.locator(".oauth-target-connect-btn").last().focus();
         const buttonCount = await page.locator("main button").count();
         for (let step = 0; step < buttonCount; step += 1) {
