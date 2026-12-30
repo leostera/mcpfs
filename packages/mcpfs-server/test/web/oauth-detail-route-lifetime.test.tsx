@@ -84,14 +84,31 @@ it("shows the saved-app connect banner only on the list or that same app detail"
   expect(request).toHaveBeenLastCalledWith("POST", "/api/oauth-apps/new/connect", expect.objectContaining({ returnTo: "/oauth_apps/new" }));
 });
 
-it("does not launch an old OAuth handoff after navigating to another app", async () => {
+it.each([false, true])("does not revive an old OAuth handoff after leaving (revisit=%s)", async (revisit) => {
   let finish!: (value: unknown) => void;
   request.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});
   await mount("/oauth_apps/a"); await click(button("Connect all read services"));
   await click(document.querySelector("a.detail-back")!);
   await click(document.querySelector('a[href="/oauth_apps/b"]')!);
+  if (revisit) {
+    await click(document.querySelector("a.detail-back")!);
+    await click(document.querySelector('a[href="/oauth_apps/a"]')!);
+  }
   await act(async () => finish({ status: "pending_auth", signInUrl: "https://fixture.invalid/sign-in" }));
   expect(assign).not.toHaveBeenCalled();
+  expect(window.location.pathname).toBe(revisit ? "/oauth_apps/a" : "/oauth_apps/b");
+});
+
+it.each(["connect", "delete"])("does not show a stale %s error on another app", async (operation) => {
+  let fail!: (reason: unknown) => void;
+  request.mockImplementation(() => new Promise((_resolve, reject) => { fail = reject; }));
+  await mount("/oauth_apps/a");
+  if (operation === "connect") await click(button("Connect all read services"));
+  else { await click(button("Delete")); await click(button("Confirm delete")); }
+  await click(document.querySelector("a.detail-back")!);
+  await click(document.querySelector('a[href="/oauth_apps/b"]')!);
+  await act(async () => fail(new Error("Old app A operation failed")));
+  expect(document.body.textContent).not.toContain("Old app A operation failed");
   expect(window.location.pathname).toBe("/oauth_apps/b");
 });

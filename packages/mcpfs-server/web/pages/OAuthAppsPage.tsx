@@ -785,7 +785,11 @@ export function OAuthAppsPage({
   onNotify,
 }: OAuthAppsPageProps) {
   const pathnameRef = useRef(pathname);
-  pathnameRef.current = pathname;
+  const routeGenerationRef = useRef(0);
+  if (pathnameRef.current !== pathname) {
+    pathnameRef.current = pathname;
+    routeGenerationRef.current += 1;
+  }
   const activeRef = useRef(true);
   useEffect(() => {
     activeRef.current = true;
@@ -902,7 +906,8 @@ export function OAuthAppsPage({
     const activeKey = keyOverride ?? (targets && targets.length === 1 ? `${appId}:${targets[0]}` : appId);
     setConnectingKey(activeKey);
     setError(null);
-    const initiatingPath = pathnameRef.current;
+    const generation = routeGenerationRef.current;
+    const isCurrentRoute = () => activeRef.current && routeGenerationRef.current === generation;
     try {
       const payload: OAuthAppConnectPayload = {
         ...(targets && targets.length > 0 ? { targets } : {}),
@@ -914,7 +919,7 @@ export function OAuthAppsPage({
         payload,
       );
       // Navigating away cancels the UI handoff, not the pending server-side flow.
-      if (!activeRef.current || pathnameRef.current !== initiatingPath) return;
+      if (!isCurrentRoute()) return;
       if (res.status === "already_connected") {
         onNotify(`No new connections needed for ${res.appName}`);
         void loadData();
@@ -928,6 +933,7 @@ export function OAuthAppsPage({
       }
       setError("Could not start OAuth sign-in flow for this app.");
     } catch (err) {
+      if (!isCurrentRoute()) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
@@ -944,6 +950,7 @@ export function OAuthAppsPage({
   async function handleDelete(app: OAuthAppView) {
     setDeletingId(app.id);
     setError(null);
+    const generation = routeGenerationRef.current;
     try {
       await apiRequest<OAuthAppDeleteResponse>(
         "DELETE",
@@ -965,6 +972,7 @@ export function OAuthAppsPage({
       onNotify(`Deleted ${app.name}`);
       void loadData();
     } catch (err) {
+      if (!activeRef.current || routeGenerationRef.current !== generation) return;
       if (err instanceof ApiError && err.status === 401) {
         onSignedOut();
         return;
