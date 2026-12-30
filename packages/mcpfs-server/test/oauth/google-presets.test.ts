@@ -221,6 +221,30 @@ describe("first-party Google presets", () => {
     expect(Buffer.from(body!, "base64").toString("utf8")).toBe("一\r\n二");
   });
 
+  it.each([1, 67, 68, 69, 70, 900])("keeps a %d-character ASCII subject within 76 columns", async length => {
+    const subject = "a".repeat(length);
+    const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject, text: "" });
+    const mime = Buffer.from(r.body.raw, "base64url").toString("ascii");
+    const header = mime.match(/Subject: ([^\r\n]*(?:\r\n [^\r\n]*)*)/)![1]!;
+    for (const line of `Subject: ${header}`.split("\r\n")) expect(line.length).toBeLessThanOrEqual(76);
+    if (length <= 67) expect(header).toBe(subject);
+    else {
+      const words = Array.from(header.matchAll(/=\?UTF-8\?B\?([^?]+)\?=/g));
+      expect(words.map(([, word]) => Buffer.from(word!, "base64").toString("utf8")).join("")).toBe(subject);
+    }
+  });
+
+  it("includes the full prefix when budgeting a maximally filled first encoded word", async () => {
+    const subject = "a".repeat(42) + "é";
+    const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject, text: "" });
+    const mime = Buffer.from(r.body.raw, "base64url").toString("ascii");
+    for (const line of mime.split("\r\n").filter(line => line.includes("=?UTF-8?B?"))) {
+      expect(line.length).toBeLessThanOrEqual(76);
+    }
+    const words = Array.from(mime.matchAll(/=\?UTF-8\?B\?([^?]+)\?=/g));
+    expect(words.map(([, word]) => Buffer.from(word!, "base64").toString("utf8")).join("")).toBe(subject);
+  });
+
   it("folds a long UTF-8 subject into valid encoded words without losing characters", async () => {
     const subject = "資料🦆 ".repeat(60);
     const r = await request("gmail-send", "send_message", { to: "reader@example.test", subject, text: "" });

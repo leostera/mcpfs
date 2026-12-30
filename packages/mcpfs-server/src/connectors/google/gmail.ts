@@ -14,18 +14,18 @@ function base64Utf8(value: string): string {
   return btoa(binary);
 }
 
-// RFC 2047 limits each header line containing encoded words to 76 characters.
-// Allow 8 for "Subject: " and 12 for the encoded-word wrapper: the first
-// word can carry 56 base64 characters (42 bytes). Continuations allow 45 bytes.
+// Keep subject lines within 76 columns, including the 9-character "Subject: ".
+// Encoded words need a 12-character wrapper and whole 4-character base64 groups:
+// the first word can carry 52 base64 characters (39 bytes). Continuations allow 45 bytes.
 function subjectHeader(value: string): string {
-  if (/^[\x20-\x7e]{1,69}$/.test(value) && !value.includes("=?")) return value;
+  if (/^[\x20-\x7e]{1,67}$/.test(value) && !value.includes("=?")) return value;
   const chunks: string[] = [];
   let chunk = "";
   let size = 0;
   const encoder = new TextEncoder();
   for (const char of value) {
     const bytes = encoder.encode(char).length;
-    const byteBudget = chunks.length === 0 ? 42 : 45;
+    const byteBudget = chunks.length === 0 ? 39 : 45;
     if (size + bytes > byteBudget) {
       chunks.push(chunk);
       chunk = "";
