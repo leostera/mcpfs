@@ -436,3 +436,156 @@ describe("skill write baselines and in-flight editor state", () => {
     expect(container.textContent).not.toContain("Old metadata request");
   });
 });
+
+describe("branch-scoped workspace draft preservation", () => {
+  function branchAwareApi(defaultBranch = "main") {
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    vi.mocked(apiRequest).mockImplementation(async (...args) => {
+      const url = new URL(args[1], "https://example.test");
+      const workspace = url.pathname.split("/")[3] ?? "demo";
+      const branch = url.searchParams.get("branch") ?? defaultBranch;
+      if (args[0] === "PUT") return { changed: true, sha256: "saved-sha" };
+      if (url.pathname.endsWith("/tree")) {
+        return { workspace, repo: workspace, branch, branches: [defaultBranch, "feature/test"], commit: commits[0]!.oid,
+          files: [{ path: "one.txt", size: 20 }, { path: "two.txt", size: 20 }], commits };
+      }
+      if (url.pathname.includes("/api/workspaces/") && url.pathname.endsWith("/file")) {
+        const path = url.searchParams.get("path")!;
+        return { path, content: `${workspace}:${branch}:${path}`, isBinary: false, size: 20,
+          commit: commits[0]!.oid, sha256: `${workspace}:${branch}:sha` };
+      }
+      return normal(...args);
+    });
+  }
+  function editor() {
+    return container.querySelector<HTMLTextAreaElement>('[aria-label="Code editor"]')!;
+  }
+
+  it("keeps a feature draft and SHA across branch Back/Forward, then saves only to that branch", async () => {
+    branchAwareApi();
+    const main = workspaceHref("demo", "one.txt");
+    const feature = workspaceHref("demo", "one.txt", "feature/test");
+    await mount(main);
+    await popTo(feature);
+    await changeText(editor(), "Unsaved feature draft");
+    await popTo(main);
+    expect(editor().value).toBe("demo:main:one.txt");
+    expect(button("Save").disabled).toBe(true);
+    await popTo(feature);
+    expect(editor().value).toBe("Unsaved feature draft");
+    expect(button("Save").disabled).toBe(false);
+    await click(button("Save"));
+    const writes = vi.mocked(apiRequest).mock.calls.filter(([method]) => method === "PUT");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.[1]).toBe("/api/workspaces/demo/file?branch=feature%2Ftest");
+    expect(writes[0]?.[2]).toMatchObject({ path: "one.txt", content: "Unsaved feature draft", ifMatch: "sha256:demo:feature/test:sha" });
+  });
+
+  it("isolates drafts for the same path across both workspaces and branches", async () => {
+    branchAwareApi();
+    const destinations = [
+      { route: workspaceHref("demo", "one.txt"), draft: "Demo main draft" },
+      { route: workspaceHref("demo", "one.txt", "feature/test"), draft: "Demo feature draft" },
+      { route: workspaceHref("other", "one.txt", "feature/test"), draft: "Other workspace draft" },
+    ];
+    await mount(destinations[0]!.route);
+    for (const destination of destinations) {
+      await popTo(destination.route);
+      await changeText(editor(), destination.draft);
+    }
+    for (const destination of [...destinations].reverse()) {
+      await popTo(destination.route);
+      expect(editor().value).toBe(destination.draft);
+      expect(button("Save").disabled).toBe(false);
+    }
+  });
+
+  it("recognizes the default branch and its explicit URL as the same draft scope", async () => {
+    branchAwareApi("trunk");
+    await mount(workspaceHref("demo", "one.txt"));
+    await changeText(editor(), "Default trunk draft");
+    await popTo(workspaceHref("demo", "one.txt", "feature/test"));
+    expect(editor().value).toBe("demo:feature/test:one.txt");
+    await popTo(workspaceHref("demo", "one.txt", "trunk"));
+    expect(editor().value).toBe("Default trunk draft");
+    await popTo(workspaceHref("demo", "one.txt"));
+    expect(editor().value).toBe("Default trunk draft");
+  });
+
+  it("does not apply the old default branch draft after the workspace default changes", async () => {
+    branchAwareApi("main");
+    await mount(workspaceHref("demo", "one.txt"));
+    await changeText(editor(), "Main branch only draft");
+    await popTo(workspaceHref("demo", "one.txt", "feature/test"));
+    branchAwareApi("trunk");
+    await popTo(workspaceHref("demo", "one.txt"));
+    expect(editor().value).toBe("demo:trunk:one.txt");
+    expect(button("Save").disabled).toBe(true);
+    await popTo(workspaceHref("demo", "one.txt", "main"));
+    expect(editor().value).toBe("Main branch only draft");
+    expect(button("Save").disabled).toBe(false);
+  });
+
+  it("does not restore an abandoned file read as permanently loading", async () => {
+    branchAwareApi();
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const abandoned = pendingRequest();
+    let reads = 0;
+    vi.mocked(apiRequest).mockImplementation(async (...args) => {
+      if (args[1].includes("/file?path=two.txt&branch=feature%2Ftest") && ++reads === 1) return abandoned.promise;
+      return normal(...args);
+    });
+    const feature = workspaceHref("demo", "one.txt", "feature/test");
+    const secondFile = workspaceHref("demo", "two.txt", "feature/test");
+    await mount(feature);
+    await changeText(editor(), "Keep first file draft");
+    await popTo(secondFile);
+    await popTo(workspaceHref("demo", "one.txt"));
+    await act(async () => abandoned.resolve({ path: "two.txt", content: "Abandoned read", isBinary: false, size: 10 }));
+    await popTo(feature);
+    expect(editor().value).toBe("Keep first file draft");
+    await popTo(secondFile);
+    expect(editor().value).toBe("demo:feature/test:two.txt");
+    expect(reads).toBe(2);
+  });
+
+  it("does not revive an abandoned save when returning to a dirty branch", async () => {
+    branchAwareApi();
+    const normal = vi.mocked(apiRequest).getMockImplementation()!;
+    const save = pendingRequest();
+    vi.mocked(apiRequest).mockImplementation(async (...args) => args[0] === "PUT" ? save.promise : normal(...args));
+    const feature = workspaceHref("demo", "one.txt", "feature/test");
+    await mount(feature);
+    await changeText(editor(), "First feature draft");
+    await click(button("Save"));
+    await changeText(editor(), "Newer edits while saving");
+    await popTo(workspaceHref("demo", "one.txt"));
+    await popTo(feature);
+    await act(async () => save.resolve({ changed: true, sha256: "old-save-sha" }));
+    await flush();
+    expect(editor().value).toBe("Newer edits while saving");
+    expect(button("Save").disabled).toBe(false);
+    expect(window.location.pathname + window.location.search).toBe(feature);
+  });
+});
+
+describe("workspace information", () => {
+  it("makes full names and repository facts inspectable without minting export tokens", async () => {
+    const name = "a-workspace-name-long-enough-to-be-truncated-in-a-mobile-toolbar";
+    await mount(workspaceHref(name, "one.txt", "feature/test"));
+    const requestsBeforeInfo = vi.mocked(apiRequest).mock.calls.length;
+    await click(button("Workspace info"));
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.querySelector(".dialog-title")?.textContent).toBe("Workspace info");
+    const fields = Array.from(dialog?.querySelectorAll("dl > div") ?? []).map((row) => [
+      row.querySelector("dt")?.textContent, row.querySelector("dd")?.textContent,
+    ]);
+    expect(Object.fromEntries(fields)).toEqual({
+      Name: name, Repository: "demo", Branch: "feature/test", Files: "2", "HEAD commit": commits[0]!.oid,
+    });
+    expect(vi.mocked(apiRequest).mock.calls).toHaveLength(requestsBeforeInfo);
+    expect(document.querySelector('[aria-label="Close workspace info"]')).not.toBeNull();
+    await click(document.querySelector('[aria-label="Close workspace info"]')!);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+});

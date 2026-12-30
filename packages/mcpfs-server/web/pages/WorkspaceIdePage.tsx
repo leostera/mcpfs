@@ -15,6 +15,7 @@ import {
   FolderGit2Icon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
+  InfoIcon,
   PanelLeftIcon,
   SaveIcon,
   SearchIcon,
@@ -55,6 +56,16 @@ interface EditorBuffer {
   readonly isBinary: boolean;
   readonly size: number;
   readonly sha256?: string;
+}
+
+interface BranchEditorSnapshot {
+  readonly buffers: Readonly<Record<string, EditorBuffer>>;
+  readonly openTabs: readonly string[];
+  readonly commitMessage: string;
+}
+
+function branchEditorKey(workspace: string, branch: string): string {
+  return JSON.stringify({ workspace, branch });
 }
 
 type CreateModalKind = "file" | "folder";
@@ -103,6 +114,11 @@ export function WorkspaceIdePage({
   buffersRef.current = buffers;
   const loadingPathsRef = useRef(new Set<string>());
   const [commitMessage, setCommitMessage] = useState("");
+  // Keep unsaved work in this editor instance; never persist it or mix branch baselines.
+  const branchDraftsRef = useRef(new Map<string, BranchEditorSnapshot>());
+  const activeBranchKeyRef = useRef<string | null>(null);
+  const branchSnapshotRef = useRef({ buffers, openTabs, commitMessage });
+  branchSnapshotRef.current = { buffers, openTabs, commitMessage };
   const [saving, setSaving] = useState(false);
   const [deletingPath, setDeletingPath] = useState<string | null>(null);
   const [editorError, setEditorError] = useState<{ message: string; code?: string } | null>(null);
@@ -111,6 +127,7 @@ export function WorkspaceIdePage({
   const [mobileExplorerOpen, setMobileExplorerOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
 
@@ -216,8 +233,16 @@ export function WorkspaceIdePage({
         if (seq !== treeSeqRef.current) return;
         setTree(res);
         treeCommitRef.current = res.commit;
-        if (restoreSelection && requestedFileRef.current) {
-          openFile(requestedFileRef.current, false);
+        if (restoreSelection) {
+          // Resolve the actual branch before restoring: a workspace's default can change.
+          const key = branchEditorKey(workspaceName, res.branch ?? selectedBranch ?? "main");
+          const cached = branchDraftsRef.current.get(key);
+          activeBranchKeyRef.current = key;
+          buffersRef.current = cached?.buffers ?? {};
+          setBuffers(buffersRef.current);
+          setOpenTabs(cached?.openTabs ?? []);
+          setCommitMessage(cached?.commitMessage ?? "");
+          if (requestedFileRef.current) openFile(requestedFileRef.current, false);
         }
       } catch (err) {
         if (seq !== treeSeqRef.current) return;
@@ -250,16 +275,26 @@ export function WorkspaceIdePage({
   useEffect(() => {
     scopeRef.current += 1;
     treeCommitRef.current = null;
+    activeBranchKeyRef.current = null;
     buffersRef.current = {};
     loadingPathsRef.current.clear();
     setTree(null);
     setOpenTabs([]);
     setActivePath(null);
     setBuffers({});
+    setCommitMessage("");
     setEditorError(null);
     setPreviewMode(false);
     void loadTree(true);
     return () => {
+      const snapshot = branchSnapshotRef.current;
+      // Only dirty, fully loaded buffers survive a branch change. Clean files revalidate,
+      // and abandoned in-flight reads must never be restored as permanently loading.
+      const dirtyBuffers = Object.fromEntries(Object.entries(snapshot.buffers).filter(
+        ([, buffer]) => buffer.loaded && !buffer.isBinary && buffer.draft !== buffer.saved,
+      ));
+      const key = activeBranchKeyRef.current;
+      if (key !== null) branchDraftsRef.current.set(key, { ...snapshot, buffers: dirtyBuffers });
       scopeRef.current += 1;
       treeSeqRef.current += 1;
     };
@@ -564,12 +599,6 @@ export function WorkspaceIdePage({
               onChange={(e) => {
                 const nextBranch = e.target.value;
                 if (nextBranch === activeBranch) return;
-                if (
-                  dirtyPaths.size > 0 &&
-                  !window.confirm("You have unsaved changes. Switch branches anyway?")
-                ) {
-                  return;
-                }
                 onNavigate(workspaceHref(workspaceName, null, nextBranch));
               }}
             >
@@ -596,6 +625,11 @@ export function WorkspaceIdePage({
         </div>
 
         <div className="ide-toolbar-right">
+          <button type="button" className="ide-tool-btn" aria-label="Workspace info"
+            onClick={() => setInfoOpen(true)}>
+            <InfoIcon size={14} aria-hidden="true" />
+            <span className="ide-tool-label">Info</span>
+          </button>
           <button
             type="button"
             className="ide-tool-btn"
@@ -946,6 +980,35 @@ export function WorkspaceIdePage({
               </form>
             </>
           ) : null}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
+        <DialogBackdrop className="dialog-backdrop" />
+        <DialogContent className="dialog-content">
+          <div className="dialog-header">
+            <div>
+              <DialogTitle className="dialog-title">Workspace info</DialogTitle>
+              <DialogDescription className="sr-only">Details for {workspaceName}</DialogDescription>
+            </div>
+            <DialogClose className="icon-btn" aria-label="Close workspace info">
+              <XIcon size={16} aria-hidden="true" />
+            </DialogClose>
+          </div>
+          <dl className="form-stack">
+            {[
+              { label: "Name", value: workspaceName },
+              { label: "Repository", value: tree?.repo ?? "Loading…" },
+              { label: "Branch", value: tree ? activeBranch : selectedBranch ?? "Loading…" },
+              { label: "Files", value: tree ? String(tree.files.length) : "Loading…" },
+              { label: "HEAD commit", value: tree ? tree.commit ?? "No commits yet" : "Loading…" },
+            ].map(({ label, value }) => (
+              <div key={label} className="field">
+                <dt className="field-label">{label}</dt>
+                <dd className="mono" style={{ margin: 0, overflowWrap: "anywhere", whiteSpace: "normal" }}>{value}</dd>
+              </div>
+            ))}
+          </dl>
         </DialogContent>
       </Dialog>
 
