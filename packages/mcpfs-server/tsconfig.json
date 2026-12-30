@@ -17,7 +17,6 @@
       "node"
     ]
   },
-  "exclude": ["test/web-ui/**/*.ts"],
   "include": [
     "src/**/*.ts",
     "test/**/*.ts",

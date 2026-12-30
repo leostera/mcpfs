@@ -19,7 +19,6 @@
     "web/**/*.ts",
     "web/**/*.tsx",
     "test/web/**/*.test.tsx",
-    "test/web-ui/**/*.ts",
     "src/account/catalog/types.ts"
   ]
 }

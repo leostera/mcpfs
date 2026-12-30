@@ -1,5 +1,4 @@
 // @vitest-environment happy-dom
-import * as React from "react";
 import { act, createElement as h } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -69,8 +68,6 @@ async function popTo(path: string) {
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  // The server test config uses the classic JSX transform; Vite's web build uses automatic JSX.
-  vi.stubGlobal("React", React);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
