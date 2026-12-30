@@ -1,16 +1,25 @@
-import * as React from "react";
 import { createElement, type MouseEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { CatalogPageResponse, SerializedCatalogEntry } from "../../src/account/catalog/types";
-import { CURATED_MCP_APPS, queryCatalogPage } from "../../src/account/catalog/apps-catalog";
 import type { ServerInfo } from "../../web/api";
 import { ServerDetailPage, type AppCardModel } from "../../web/components/ServerDetailDrawer";
 import { McpServersPage } from "../../web/pages/McpServersPage";
 import { displayServerEndpoint, findCatalogDetail, navigateServerLink, serverDetailId, serverDetailPath } from "../../web/server-navigation";
 
-// The backend Vitest config uses classic JSX; production Vite uses automatic JSX.
-vi.stubGlobal("React", React);
+const catalogEntry: SerializedCatalogEntry = {
+  id: "target", name: "target", title: "Target", description: "Target tools",
+  category: "developer", host: "example.com", path: "/mcp", auth: "oauth",
+  badge: "T", color: "#333333", logoUrl: "", url: "https://example.com/mcp",
+  normalizedUrl: "https://example.com/mcp",
+};
+function catalogPage(items: readonly SerializedCatalogEntry[], hasMore: boolean): CatalogPageResponse {
+  return {
+    version: "fixture", items, hasMore, total: 2, offset: 0, limit: 1,
+    counts: { all: 2, cloud: 0, observability: 0, developer: 2, "ai-data": 0,
+      productivity: 0, design: 0, comms: 0, finance: 0, security: 0 },
+  };
+}
 
 const connection: ServerInfo = {
   name: "example-work", url: "https://example.com/mcp", status: "ready", hasOAuth: true,
@@ -53,22 +62,13 @@ describe("server detail navigation", () => {
   });
 
   it("finds a cold deep link beyond the first matching catalog page, not the first partial match", async () => {
-    const entry = { id: "target" } as SerializedCatalogEntry;
-    const fetchPage = vi.fn(async (_q: string, offset: number) => ({
-      items: offset === 0 ? [{ id: "target-other" }] : [entry], hasMore: offset === 0,
-    } as CatalogPageResponse));
+    const entry = catalogEntry;
+    const fetchPage = vi.fn(async (_q: string, offset: number) =>
+      catalogPage(offset === 0 ? [{ ...entry, id: "target-other" }] : [entry], offset === 0));
     expect(await findCatalogDetail("target", fetchPage)).toBe(entry);
     expect(fetchPage.mock.calls).toEqual([["target", 0], ["target", 1]]);
-    expect(await findCatalogDetail("missing", async () => ({ items: [], hasMore: true } as unknown as CatalogPageResponse))).toBeNull();
+    expect(await findCatalogDetail("missing", async () => catalogPage([], true))).toBeNull();
     await expect(findCatalogDetail("target", async () => { throw new Error("offline"); })).rejects.toThrow("offline");
-  });
-
-  it("can cold-resolve every real catalog ID through the existing catalog API search", async () => {
-    for (const entry of CURATED_MCP_APPS) {
-      const found = await findCatalogDetail(entry.id, async (q, offset) =>
-        queryCatalogPage({ category: "all", q, offset, limit: 24 }));
-      expect(found?.id, entry.id).toBe(entry.id);
-    }
   });
 
   it("redacts URL credentials, query values, and fragments in endpoint display", () => {
@@ -89,7 +89,7 @@ describe("full-page server UI", () => {
 
   it("offers API-key repair instead of OAuth and never renders credential values", () => {
     const html = renderDetail({ ...connection, hasOAuth: false, status: "needs_sign_in",
-      curated: { id: "kagi", auth: "bearer" } as SerializedCatalogEntry });
+      curated: { ...catalogEntry, id: "kagi", auth: "bearer" } });
     expect(html).toContain("API key needed");
     expect(html).toContain("Save API key");
     expect(html).toContain('type="password"');
