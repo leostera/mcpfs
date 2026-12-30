@@ -43,6 +43,7 @@ vi.mock("../../src/account/repos.js", async () => {
   };
 });
 
+import { readScope, useSingleScopeFixture } from "./single-scope-fixture";
 import { Account } from "../../src/account-do";
 import {
   reconcileSyncDiscoveryOutcomes,
@@ -522,6 +523,75 @@ describe("curated bearer MCP credentials", () => {
     expect(await account.upsertServer("alice", {
       name: "search", url: BEARER_URL, headers: { Authorization: "Bearer repaired" }, sync: true,
     }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { server: { status: "ready", toolsCount: 1 } } });
+  });
+});
+
+describe("Google preset readiness", () => {
+  it.each([
+    { tokenScope: undefined, permitted: true },
+    { tokenScope: `openid ${readScope}`, permitted: true },
+    { tokenScope: "email openid", permitted: false },
+    { tokenScope: "", permitted: false },
+  ])("rechecks consent before dispatch after a 401 refresh: %j", async ({ tokenScope, permitted }) => {
+    const fixture = useSingleScopeFixture();
+    const { account, sql } = createTestAccount();
+    const cfg = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: fixture.id });
+    const envelope = (purpose: "oauth-client" | "oauth-grant", payload: unknown) =>
+      encryptJsonEnvelope({ purpose, payload, accountId: "alice", serverName: "mail", masterKeyMaterial: MASTER_KEY });
+    const client = await envelope("oauth-client", { clientId: "fixture" });
+    const grant = await envelope("oauth-grant", { accessToken: "initial", refreshToken: "refresh", grantedScopes: [readScope] });
+    sql.exec(`INSERT INTO servers (name,url,kind,connector_config_json,has_headers,updated_at,status,oauth_client_enc,oauth_grant_enc,oauth_verified_scope)
+      VALUES ('mail',?,'oauth_api',?,0,'now','ready',?,?,?)`, cfg.apiOrigin, JSON.stringify(cfg), client, grant, readScope);
+    let calls = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === cfg.tokenUrl) return Response.json({ access_token: "refreshed", scope: tokenScope });
+      expect(new URL(String(input)).origin).toBe(cfg.apiOrigin);
+      calls++;
+      expect(new Headers(init?.headers).get("Authorization")).toBe(calls === 1 ? "Bearer initial" : "Bearer refreshed");
+      return calls === 1 ? new Response(null, { status: 401 }) : Response.json({ messages: [] });
+    });
+    const query = { mode: "describe", server: "mail", tool: "list_messages" } as const;
+    expect(await account.queryToolCatalog("alice", query, SELF_ORIGIN)).toMatchObject({ ok: true });
+    const result = await account.invokeTool("alice", { server: "mail", tool: query.tool, arguments: {} }, SELF_ORIGIN);
+    if (permitted) {
+      expect(result).toMatchObject({ ok: true });
+      expect(calls).toBe(2);
+    } else {
+      expect(result).toMatchObject({ ok: false, status: 401, errorCode: "oauth_missing_scope" });
+      expect(calls).toBe(1);
+      expect(await account.queryToolCatalog("alice", query, SELF_ORIGIN)).toMatchObject({ ok: false, status: 404 });
+      expect(readServerRow(sql, "mail")).toMatchObject({ oauth_grant_enc: null, status: "needs_sign_in" });
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(calls + 1);
+  });
+
+  it.each([
+    { client: null, grant: null, code: "needs_client", status: "needs_client" },
+    { client: "fixture-client", grant: null, code: "needs_sign_in", status: "needs_sign_in" },
+    { client: "fixture-client", grant: "legacy", code: "oauth_missing_scope", status: "needs_sign_in" },
+  ])("hides stale cached tools and blocks calls without $code", async ({ client, grant, code, status }) => {
+    const fixture = useSingleScopeFixture();
+    const { account, sql } = createTestAccount();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network"));
+    const config = JSON.stringify({ kind: "oauth_api", templateId: fixture.id, apiOrigin: fixture.apiOrigin, hosts: fixture.hosts,
+      // Requested config scopes, even exact matches, do not constitute a grant.
+      scopes: [readScope] });
+    sql.exec(`INSERT INTO servers (name, url, kind, connector_config_json, has_headers, updated_at, status, oauth_client_enc, oauth_grant_enc)
+      VALUES ('mail', ?, 'oauth_api', ?, 1, 'now', 'error', ?, ?)`, fixture.apiOrigin, config, client, grant);
+    sql.exec(`INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, updated_at)
+      VALUES ('mail','list_messages','stale','{}','now')`);
+    expect((await account.listServers()).servers).toMatchObject([{ status, toolsCount: 0 }]);
+    expect(await account.queryToolCatalog("alice", { mode: "search", query: "", limit: 10 }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { tools: [] } });
+    expect(await account.queryToolCatalog("alice", { mode: "describe", server: "mail", tool: "list_messages" }, SELF_ORIGIN))
+      .toMatchObject({ ok: false, status: 404 });
+    expect(await account.invokeTool("alice", { server: "mail", tool: "list_messages", arguments: {} }, SELF_ORIGIN))
+      .toMatchObject({ ok: false, status: 401, errorCode: code });
+    expect(await account.syncNow("alice", SELF_ORIGIN)).toMatchObject({
+      ok: true, value: { failedServers: [{ server: "mail", status, errorCode: code }] },
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(readServerRow(sql, "mail")?.oauth_grant_enc).toBe(grant);
   });
 });
 

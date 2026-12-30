@@ -91,7 +91,7 @@ function makeInMemoryOAuthSql(params: {
         };
       }
       if (q.startsWith("UPDATE oauth_flows") && q.includes("SET opened = 1, cookie_nonce_hash = ?")) {
-        const [nonceHash, fh, now] = bindings;
+        const [nonceHash, , fh, now] = bindings;
         if (fh === flowRow.flow_hash && flowRow.redeemed === 0 && flowRow.expires_at_ms > Number(now)) {
           flowRow.opened = 1;
           flowRow.cookie_nonce_hash = String(nonceHash);

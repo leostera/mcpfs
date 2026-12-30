@@ -1,5 +1,6 @@
 import { isFixtureEnabled, type ControlPlaneAuthEnv } from "../auth.js";
 import { parseLocalMcpConfigJson } from "../connectors/local-mcp.js";
+import { requiredGoogleScope } from "../connectors/google-consent.js";
 import { listConnectorMcpTools } from "../connectors/registry.js";
 import { parseConnectorConfigJson } from "../connectors/config.js";
 import { handleFixtureMcp, handleFixtureOAuth } from "./mcp/fixture-mcp.js";
@@ -13,6 +14,7 @@ import {
 } from "../mcp-client.js";
 import { redactError } from "../secrets.js";
 import {
+  googleConsentBlock,
   markServerNeedsSignInRow,
   parseCatalogRowToTool,
   parseServerStatus,
@@ -89,6 +91,10 @@ export async function discoverOneServer(
   }
   if (srv.kind === "oauth_api" || srv.kind === "apikey_api") {
     const config = parseConnectorConfigJson(srv.connectorConfigJson ?? null);
+    const required = requiredGoogleScope(config);
+    if (required && srv.verifiedGoogleScope !== required) {
+      throw new McpAuthRequiredError(null, "insufficient_scope");
+    }
     return {
       name: srv.name,
       url: srv.url,
@@ -253,6 +259,12 @@ export function reconcileSyncDiscoveryOutcomes(params: {
     // grant cleared during decryptServerRowsWithOAuth) are never masked by a
     // stale pre-renewal snapshot.
     const row = readServerRow(params.sql, outcome.server.name) ?? params.rowsByName.get(outcome.server.name);
+    const googleBlock = row ? googleConsentBlock(row) : null;
+    if (row && googleBlock) {
+      updateServerSyncStatusRow(params.sql, row.name, googleBlock.status, googleBlock.error);
+      failedServers.push({ server: row.name, url: row.url, ...googleBlock });
+      continue;
+    }
     if (row && serverRowLacksApiKey(row)) {
       const status = "needs_sign_in";
       const error = "API key required";

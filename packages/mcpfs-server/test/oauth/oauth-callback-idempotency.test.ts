@@ -14,6 +14,7 @@ vi.mock("cloudflare:workers", () => ({
   WorkerEntrypoint: class WorkerEntrypoint {},
 }));
 
+import { readScope, useSingleScopeFixture } from "./single-scope-fixture";
 import { Account } from "../../src/account-do";
 import {
   stagePendingConnectorOAuthServer,
@@ -264,7 +265,7 @@ async function openConnectorFlowViaRoute(params: {
   readonly storage: DurableObjectStorage;
   readonly sql: SqlStorage;
   readonly serverName: string;
-  readonly templateId: "google-calendar" | "gmail";
+  readonly templateId: string;
   readonly returnTo?: string;
 }): Promise<{
   readonly flowToken: string;
@@ -389,6 +390,33 @@ async function openMcpFlowViaRoute(params: {
 describe("OAuth callback idempotency, race safety, and replay security", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    { scope: undefined, legacyFlow: false, accepted: true },
+    { scope: undefined, legacyFlow: true, accepted: false },
+    { scope: `openid ${readScope}`, legacyFlow: false, accepted: true },
+    { scope: "openid email", legacyFlow: false, accepted: false },
+    { scope: "", legacyFlow: false, accepted: false },
+    { scope: [readScope], legacyFlow: false, accepted: false },
+  ])("only commits evidenced Google preset consent: %j", async ({ scope, legacyFlow, accepted }) => {
+    const fixture = useSingleScopeFixture();
+    const { account, storage, sql, stub } = createTestAccountHarness();
+    const flow = await openConnectorFlowViaRoute({ stub, storage, sql, serverName: "mail", templateId: fixture.id });
+    expect(readOAuthFlowRow(sql, flow.flowHash)?.requested_google_scope).toBe(readScope);
+    if (legacyFlow) sql.exec("UPDATE oauth_flows SET requested_google_scope = NULL WHERE flow_hash = ?", flow.flowHash);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: "fixture", scope }));
+    const result = await account.completeOAuthFlow("alice", {
+      flowHash: flow.flowHash, cookieNonceHash: await sha256Hex(flow.cookieNonce),
+      code: "fixture-code", selfOrigin: SELF_ORIGIN,
+    });
+    if (accepted) {
+      expect(result).toMatchObject({ ok: true });
+      expect(readServerRow(sql, "mail")).toMatchObject({ status: "ready", oauth_verified_scope: readScope });
+    } else {
+      expect(result).toMatchObject({ ok: false, errorCode: "oauth_missing_scope", error: expect.stringContaining(readScope) });
+      expect(readServerRow(sql, "mail")).toBeNull();
+    }
   });
 
   it("handles concurrent duplicate connector callbacks with one token exchange, one grant commit, and identical success redirects", async () => {

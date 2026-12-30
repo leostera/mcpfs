@@ -147,6 +147,7 @@ describe("local MCP replication validation & discovery", () => {
       oauth_discovery_json: null,
       oauth_client_enc: null,
       oauth_grant_enc: null,
+      oauth_verified_scope: null,
       oauth_generation: 0,
       oauth_expires_at_ms: null,
       oauth_app_id: null,

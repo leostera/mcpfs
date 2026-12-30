@@ -233,6 +233,8 @@ export interface UpstreamServerConfig {
   readonly url: string;
   readonly kind?: ServerKind;
   readonly connectorConfigJson?: string | null;
+  /** Derived from the decrypted grant for local REST connector discovery. */
+  readonly verifiedGoogleScope?: string;
   readonly headers?: Record<string, string>;
 }
 

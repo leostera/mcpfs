@@ -4,6 +4,7 @@ import {
   refreshConnectorOAuthToken,
   resolveEnvOAuthClient,
 } from "../connectors/oauth.js";
+import { requiredGoogleScope, missingGoogleScopeMessage } from "../connectors/google-consent.js";
 import { findConnectorTemplate } from "../connectors/templates.js";
 import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
@@ -52,6 +53,7 @@ import {
   insertPendingOAuthServerRow,
   isSearchApiKeyMcp,
   markPendingOAuthServerTerminal,
+  googleConsentBlock,
   markServerNeedsSignInRow,
   pruneExpiredPendingOAuthRows,
   queryEarliestPendingOAuthExpiry,
@@ -750,6 +752,7 @@ export async function decryptServerRowsWithOAuth(params: {
   const servers = await Promise.all(
     rows.map(async (row): Promise<UpstreamServerConfig> => {
       const mergedHeaders: Record<string, string> = {};
+      let verifiedScope: string | undefined;
       if (row.headers_enc) {
         const decrypted = await decryptHeaders({
           envelopeJson: row.headers_enc,
@@ -764,7 +767,9 @@ export async function decryptServerRowsWithOAuth(params: {
         const grant = isTargeted
           ? await renewGrant(row, false)
           : await decryptStoredOAuthGrant(userId, row.name, row.oauth_grant_enc, masterKey);
-        if (grant) {
+        const required = row.kind === "oauth_api" ? requiredGoogleScope(parseConnectorConfigJson(row.connector_config_json)) : null;
+        if (grant && (!required || (row.oauth_client_enc && grant.grantedScopes?.includes(required)))) {
+          verifiedScope = required ?? undefined;
           mergedHeaders.Authorization = `Bearer ${grant.accessToken}`;
           extraSecrets.push(grant.accessToken);
           if (grant.refreshToken) {
@@ -780,6 +785,7 @@ export async function decryptServerRowsWithOAuth(params: {
         url: row.url,
         kind,
         ...(row.connector_config_json ? { connectorConfigJson: row.connector_config_json } : {}),
+        ...(verifiedScope ? { verifiedGoogleScope: verifiedScope } : {}),
         ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
       };
     }),
@@ -797,6 +803,7 @@ export async function executeSingleOAuthRefresh(params: {
   readonly generation: number;
   readonly discovery: OAuthDiscovery | null;
   readonly connectorConfig?: StoredConnectorConfig | null;
+  readonly previousScopes?: readonly string[];
   readonly adaptTokenResponse?: (response: Response) => Promise<Response>;
   readonly client: OAuthClient;
   readonly refreshToken: string;
@@ -812,6 +819,7 @@ export async function executeSingleOAuthRefresh(params: {
         config: params.connectorConfig,
         client: params.client,
         refreshToken: params.refreshToken,
+        ...(params.previousScopes ? { previousScopes: params.previousScopes } : {}),
         ...(params.adaptTokenResponse ? { adaptTokenResponse: params.adaptTokenResponse } : {}),
         fetchImpl,
       });
@@ -843,6 +851,13 @@ export async function executeSingleOAuthRefresh(params: {
     throw err;
   }
 
+  const requiredScope = requiredGoogleScope(params.connectorConfig ?? null);
+  if (requiredScope && !renewed.grantedScopes?.includes(requiredScope)) {
+    markServerNeedsSignInRow(params.sql, params.serverName, params.generation, missingGoogleScopeMessage(requiredScope));
+    await params.rescheduleOAuthAlarm();
+    return null;
+  }
+
   const grantEnc = await encryptJsonEnvelope({
     payload: renewed,
     purpose: "oauth-grant",
@@ -854,10 +869,11 @@ export async function executeSingleOAuthRefresh(params: {
   const landed = params.sql
     .exec<{ [key: string]: SqlStorageValue; name: string }>(
       `UPDATE servers
-       SET oauth_grant_enc = ?, oauth_expires_at_ms = ?, status = 'ready', last_error = NULL, updated_at = ?
+       SET oauth_grant_enc = ?, oauth_verified_scope = ?, oauth_expires_at_ms = ?, status = 'ready', last_error = NULL, updated_at = ?
        WHERE name = ? AND oauth_generation = ?
        RETURNING name`,
       grantEnc,
+      requiredScope,
       renewed.expiresAtMs,
       new Date().toISOString(),
       params.serverName,
@@ -878,7 +894,8 @@ export async function assertServerAuthReady(params: {
   readonly previousGeneration?: number;
 }): Promise<void> {
   const { sql, armPrunePendingOAuth, userId, targetRow, selfOrigin } = params;
-  const status = resolveEffectiveServerStatus(targetRow);
+  const googleBlock = googleConsentBlock(targetRow);
+  const status = googleBlock?.status ?? resolveEffectiveServerStatus(targetRow);
   if (status === "needs_sign_in" || status === "needs_client") {
     if (isSearchApiKeyMcp(targetRow) && !targetRow.oauth_grant_enc &&
         !targetRow.oauth_discovery_json && !targetRow.oauth_client_enc) {
@@ -901,11 +918,11 @@ export async function assertServerAuthReady(params: {
       : null;
     throw new HttpError(
       401,
-      status === "needs_client"
+      googleBlock?.error ?? (status === "needs_client"
         ? `Server "${targetRow.name}" requires an OAuth client ID before signing in`
-        : `Server "${targetRow.name}" requires sign-in`,
+        : `Server "${targetRow.name}" requires sign-in`),
       undefined,
-      status,
+      googleBlock?.errorCode ?? status,
       { server: targetRow.name, ...(signInUrl ? { signInUrl } : {}) },
     );
   }

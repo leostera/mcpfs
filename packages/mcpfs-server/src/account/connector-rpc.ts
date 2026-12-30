@@ -1,5 +1,5 @@
 import { createUpstreamClient } from "./discover.js";
-import { extractAuthEnv, prepareOAuthForServerRow } from "./oauth-flow.js";
+import { assertServerAuthReady, extractAuthEnv, prepareOAuthForServerRow } from "./oauth-flow.js";
 import {
   markServerNeedsSignInRow,
   readServerRow,
@@ -19,6 +19,7 @@ import {
   type ServerConnectionStatus,
   type UpstreamServerConfig,
 } from "../types.js";
+import { requiredGoogleScope, missingGoogleScopeMessage } from "../connectors/google-consent.js";
 import { invokeConnectorTool } from "../connectors/registry.js";
 import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
@@ -53,6 +54,11 @@ export async function executeConnectorRpc(
   const connectorConfig = parseConnectorConfigJson(targetRow.connector_config_json);
   if (!connectorConfig) {
     throw new HttpError(500, `Connector "${targetRow.name}" has malformed configuration`);
+  }
+
+  const required = requiredGoogleScope(connectorConfig);
+  if (required && targetServer.verifiedGoogleScope !== required) {
+    throw new HttpError(401, missingGoogleScopeMessage(required), undefined, "oauth_missing_scope", { server: targetRow.name });
   }
 
   try {
@@ -99,6 +105,12 @@ async function retryConnectorAfterUnauthorized(
 
   if (latestRow.oauth_grant_enc) {
     const renewed = await params.renewGrant(latestRow, true);
+    if (!renewed && requiredGoogleScope(connectorConfig)) {
+      // A refresh can narrow consent. Preserve its recovery reason instead of replacing it with a generic 401.
+      const row = readServerRow(storage.sql, targetRow.name);
+      if (row) await assertServerAuthReady({ sql: storage.sql, armPrunePendingOAuth, userId, targetRow: row, selfOrigin,
+        missingOAuthGrant: true, previousGeneration: latestRow.oauth_generation });
+    }
     if (renewed) {
       const retryHeaders = { Authorization: `Bearer ${renewed.accessToken}` };
       const retryPatterns = collectRedactionPatterns(

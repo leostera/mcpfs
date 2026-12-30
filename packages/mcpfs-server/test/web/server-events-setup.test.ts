@@ -78,6 +78,7 @@ function createTestDb(): {
       oauth_discovery_json TEXT,
       oauth_client_enc TEXT,
       oauth_grant_enc TEXT,
+      oauth_verified_scope TEXT,
       oauth_generation INTEGER NOT NULL DEFAULT 0,
       oauth_expires_at_ms INTEGER,
       oauth_app_id TEXT

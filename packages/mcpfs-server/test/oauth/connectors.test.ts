@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
+import { readScope, useSingleScopeFixture } from "./single-scope-fixture";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
   DurableObject: class DurableObject {},
@@ -71,7 +72,63 @@ import {
 } from "../../src/secrets";
 import { HttpError, isRecord, parseServerUpsertInput } from "../../src/types";
 
+afterEach(() => vi.restoreAllMocks());
+
 const MASTER_KEY = "test-master-key-for-connectors-suite-0123456789";
+
+describe("Google single-scope consent boundary", () => {
+  it("pins authorization to the preset even for an old broad config and authorizeParams override", () => {
+    const fixture = useSingleScopeFixture();
+    const config = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: fixture.id });
+    const url = new URL(buildConnectorAuthorizationUrl({
+      config: { ...config, scopes: ["broad"], authorizeParams: { scope: "broader" } },
+      client: { clientId: "fixture", clientSecret: null },
+      callbackUrl: "https://alice.mcpfs.xyz/callback", codeChallenge: "fixture", state: "fixture",
+    }));
+    expect(url.searchParams.get("scope")).toBe(readScope);
+  });
+
+  it("never discovers static preset tools from headers or requested scopes alone", async () => {
+    const fixture = useSingleScopeFixture();
+    const config = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: fixture.id });
+    const server = { name: "mail", url: config.apiOrigin, kind: "oauth_api", connectorConfigJson: JSON.stringify(config),
+      headers: { Authorization: "Bearer fixture" } } as const;
+    await expect(discoverAllServers([server], "https://alice.mcpfs.xyz")).rejects.toMatchObject({ reason: "insufficient_scope" });
+    expect((await discoverAllServers([{ ...server, verifiedGoogleScope: readScope }], "https://alice.mcpfs.xyz"))[0]?.tools.length)
+      .toBeGreaterThan(0);
+  });
+
+  it.each([
+    { scope: undefined, previousScopes: [readScope], allowed: true },
+    { scope: undefined, previousScopes: undefined, allowed: false },
+    { scope: readScope, previousScopes: undefined, allowed: true },
+    { scope: "openid", previousScopes: [readScope], allowed: false },
+    { scope: "", previousScopes: [readScope], allowed: false },
+  ])("keeps refresh consent lossless and fails closed: %j", async ({ scope, previousScopes, allowed }) => {
+    const fixture = useSingleScopeFixture();
+    const config = buildValidatedConnectorConfig({ kind: "oauth_api", templateId: fixture.id });
+    const storage = createSqliteStorage();
+    storage.sql.exec(`INSERT INTO servers (name,url,kind,connector_config_json,has_headers,updated_at,status,oauth_generation,oauth_grant_enc)
+      VALUES ('mail',?,'oauth_api',?,0,'now','ready',2,'old')`, config.apiOrigin, JSON.stringify(config));
+    const refresh = (generation: number) => executeSingleOAuthRefresh({
+      sql: storage.sql, rescheduleOAuthAlarm: async () => {}, env: {}, userId: "alice", serverName: "mail",
+      generation, discovery: null, connectorConfig: config, client: { clientId: "fixture", clientSecret: null },
+      refreshToken: "fixture", previousScopes, masterKey: MASTER_KEY, selfOrigin: "https://alice.mcpfs.xyz",
+      fetchImpl: async () => Response.json({ access_token: "fixture", scope }),
+    });
+    // An old in-flight refresh must never alter a newer sign-in, even on consent loss.
+    expect(await refresh(1)).toBeNull();
+    expect(readServerRow(storage.sql, "mail")).toMatchObject({ status: "ready", oauth_grant_enc: "old" });
+    const result = await refresh(2);
+    if (allowed) {
+      expect(result?.grantedScopes).toEqual([readScope]);
+      expect(readServerRow(storage.sql, "mail")).toMatchObject({ status: "ready", oauth_verified_scope: readScope });
+    } else {
+      expect(result).toBeNull();
+      expect(readServerRow(storage.sql, "mail")).toMatchObject({ status: "needs_sign_in", oauth_grant_enc: null, oauth_verified_scope: null });
+    }
+  });
+});
 
 function requirePresent<T>(val: T | null | undefined, label: string): T {
   if (val === null || val === undefined) {

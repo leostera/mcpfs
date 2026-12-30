@@ -84,6 +84,7 @@ import {
   SERVER_EVENTS_USER_ID_HEADER,
   handleInternalServerEventsRequest,
 } from "./account/server-events-setup.js";
+import { requiredGoogleScope, missingGoogleScopeMessage } from "./connectors/google-consent.js";
 import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
@@ -209,6 +210,7 @@ import {
   revokeAllSessionsAndPauseAgentsAtomic,
   revokeSessionAndPauseAgentAtomic,
   searchToolCatalogFts,
+  googleConsentBlock,
   serverRowLacksApiKey,
   serverRowLacksRequiredOAuthGrant,
   touchDeviceSessionLastSeen,
@@ -1996,10 +1998,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       const updated = this.ctx.storage.sql
         .exec<{ [key: string]: SqlStorageValue; flow_hash: string }>(
           `UPDATE oauth_flows
-           SET opened = 1, cookie_nonce_hash = ?
+           SET opened = 1, cookie_nonce_hash = ?, requested_google_scope = ?
            WHERE flow_hash = ? AND redeemed = 0 AND expires_at_ms > ?
            RETURNING flow_hash`,
           nonceHash,
+          requiredGoogleScope(connectorConfig),
           flowHash,
           now,
         )
@@ -2303,6 +2306,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           if (isConnector && connectorConfig) {
             const tpl = findConnectorTemplate(connectorConfig.templateId);
             grant = await exchangeConnectorOAuthCode({
+              requestedScope: flow.requested_google_scope,
               config: connectorConfig,
               client,
               code: params.code,
@@ -2343,33 +2347,35 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         }
         resolvedGrant = grant;
 
-        if (!isConnector && discovery && discovery.scopes.length > 0) {
-          const missingScopes = findMissingOAuthScopesForDiscovery(discovery, grant.grantedScopes);
-          if (missingScopes.length > 0) {
-            const msg = formatMissingScopeError(oauthConfig.url, missingScopes);
-            if (existingRow) {
-              markServerNeedsSignInRow(
-                this.ctx.storage.sql,
-                flow.server_name,
-                existingRow.oauth_generation,
-                msg,
-              );
-            }
-            if (flowId) {
-              await recordTerminalPendingStatus(
-                this.ctx.storage.sql,
-                (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-                { flowId, status: "failed", error: msg, nowMs: now },
-              );
-            }
-            throw new HttpError(
-              400,
-              msg,
-              undefined,
-              "oauth_missing_scope",
-              returnTo ? { returnTo } : undefined,
+        const requiredScope = requiredGoogleScope(connectorConfig);
+        const missingScopes = discovery?.scopes.length
+          ? findMissingOAuthScopesForDiscovery(discovery, grant.grantedScopes) : [];
+        const scopeError = requiredScope && !grant.grantedScopes?.includes(requiredScope)
+          ? missingGoogleScopeMessage(requiredScope)
+          : missingScopes.length ? formatMissingScopeError(oauthConfig.url, missingScopes) : null;
+        if (scopeError) {
+          if (existingRow) {
+            markServerNeedsSignInRow(
+              this.ctx.storage.sql,
+              flow.server_name,
+              existingRow.oauth_generation,
+              scopeError,
             );
           }
+          if (flowId) {
+            await recordTerminalPendingStatus(
+              this.ctx.storage.sql,
+              (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+              { flowId, status: "failed", error: scopeError, nowMs: now },
+            );
+          }
+          throw new HttpError(
+            400,
+            scopeError,
+            undefined,
+            "oauth_missing_scope",
+            returnTo ? { returnTo } : undefined,
+          );
         }
 
         const grantEnc = await encryptJsonEnvelope({
@@ -2436,6 +2442,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                    oauth_client_enc = COALESCE(?, oauth_client_enc),
                    oauth_app_id = ?,
                    oauth_grant_enc = ?,
+                   oauth_verified_scope = ?,
                    oauth_expires_at_ms = ?,
                    oauth_generation = ?,
                    status = 'ready',
@@ -2447,6 +2454,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
               oauthConfig.oauth_client_enc,
               nextOAuthAppId,
               grantEnc,
+              requiredScope,
               grant.expiresAtMs,
               nextGen,
               updatedAt,
@@ -2465,6 +2473,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           generation = promotePendingOAuthServerAtomic(this.ctx.storage, {
             pending,
             grantEnc,
+            verifiedScope: requiredScope,
             expiresAtMs: grant.expiresAtMs,
             updatedAt,
             onCommitted: (nextGen) => {
@@ -3062,6 +3071,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
       ...(tpl?.oauth?.adaptTokenResponse ? { adaptTokenResponse: tpl.oauth.adaptTokenResponse } : {}),
       client,
       refreshToken: currentGrant.refreshToken,
+      ...(currentGrant.grantedScopes ? { previousScopes: currentGrant.grantedScopes } : {}),
       masterKey,
       selfOrigin,
     });
@@ -3090,6 +3100,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     const syncableRows: ServerRow[] = [];
     for (const row of allRows) {
       const status = parseServerStatus(row.status);
+      const googleBlock = googleConsentBlock(row);
+      if (googleBlock) {
+        if (status !== googleBlock.status || row.last_error !== googleBlock.error) {
+          updateServerSyncStatusRow(this.ctx.storage.sql, row.name, googleBlock.status, googleBlock.error);
+        }
+        staleAuthFailures.push({ server: row.name, url: row.url, ...googleBlock });
+        continue;
+      }
       const missingKey = serverRowLacksApiKey(row);
       if (missingKey || serverRowLacksRequiredOAuthGrant(row)) {
         if (status === "ready" || missingKey) {
@@ -3177,7 +3195,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         liveStatus === "needs_client"
       ) {
         const failureStatus = liveStatus === "needs_client" ? "needs_client" : "needs_sign_in";
-        const reason = serverRowLacksApiKey(liveRow) ? "API key required" : liveRow.last_error ?? "Sign-in required (OAuth grant missing)";
+        const googleBlock = googleConsentBlock(liveRow);
+        const reason = googleBlock?.error ?? (serverRowLacksApiKey(liveRow) ? "API key required" : liveRow.last_error ?? "Sign-in required (OAuth grant missing)");
         if (parseServerStatus(liveRow.status) === "ready") {
           updateServerSyncStatusRow(this.ctx.storage.sql, liveRow.name, failureStatus, reason);
         }
@@ -3185,7 +3204,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           server: liveRow.name,
           url: liveRow.url,
           error: reason,
-          errorCode: failureStatus,
+          errorCode: googleBlock?.errorCode ?? failureStatus,
           status: failureStatus,
         });
         continue;

@@ -1,3 +1,4 @@
+import { requiredGoogleScope, missingGoogleScopeMessage } from "../connectors/google-consent.js";
 import { parseLocalMcpConfigJson } from "../connectors/local-mcp.js";
 import { parseConnectorConfigJson } from "../connectors/config.js";
 import {
@@ -64,6 +65,7 @@ export interface ServerRow {
   oauth_discovery_json: string | null;
   oauth_client_enc: string | null;
   oauth_grant_enc: string | null;
+  oauth_verified_scope: string | null;
   oauth_generation: number;
   oauth_expires_at_ms: number | null;
   oauth_app_id: string | null;
@@ -103,6 +105,7 @@ export interface OAuthFlowRow {
   server_name: string;
   code_verifier: string;
   cookie_nonce_hash: string | null;
+  requested_google_scope: string | null;
   opened: number;
   redeemed: number;
   created_at_ms: number;
@@ -250,6 +253,7 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       oauth_discovery_json TEXT,
       oauth_client_enc TEXT,
       oauth_grant_enc TEXT,
+      oauth_verified_scope TEXT,
       oauth_generation INTEGER NOT NULL DEFAULT 0,
       oauth_expires_at_ms INTEGER,
       oauth_app_id TEXT
@@ -296,6 +300,7 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
       server_name TEXT NOT NULL,
       code_verifier TEXT NOT NULL,
       cookie_nonce_hash TEXT,
+      requested_google_scope TEXT,
       opened INTEGER NOT NULL DEFAULT 0,
       redeemed INTEGER NOT NULL DEFAULT 0,
       created_at_ms INTEGER NOT NULL,
@@ -464,6 +469,8 @@ export function ensureAccountSchema(sql: SqlExecLike): void {
     "ALTER TABLE servers ADD COLUMN oauth_discovery_json TEXT",
     "ALTER TABLE servers ADD COLUMN oauth_client_enc TEXT",
     "ALTER TABLE servers ADD COLUMN oauth_grant_enc TEXT",
+    "ALTER TABLE servers ADD COLUMN oauth_verified_scope TEXT",
+    "ALTER TABLE oauth_flows ADD COLUMN requested_google_scope TEXT",
     "ALTER TABLE servers ADD COLUMN oauth_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE servers ADD COLUMN oauth_expires_at_ms INTEGER",
     "ALTER TABLE device_sessions ADD COLUMN allowed_servers_json TEXT",
@@ -549,7 +556,7 @@ export function readServerRows(sql: SqlExecLike): ServerRow[] {
       .exec<ServerRow>(
         `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
                 oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-                oauth_generation, oauth_expires_at_ms, oauth_app_id
+                oauth_generation, oauth_expires_at_ms, oauth_app_id, oauth_verified_scope
          FROM servers ORDER BY name ASC`,
       )
       .toArray();
@@ -608,6 +615,7 @@ export function upsertServerRowAtomic(
            oauth_discovery_json = NULL,
            oauth_client_enc = NULL,
            oauth_grant_enc = NULL,
+           oauth_verified_scope = NULL,
            oauth_generation = excluded.oauth_generation,
            oauth_expires_at_ms = NULL,
            oauth_app_id = NULL`,
@@ -678,7 +686,7 @@ export function readServerRow(sql: SqlExecLike, name: string): ServerRow | null 
       .exec<ServerRow>(
         `SELECT name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
                 oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-                oauth_generation, oauth_expires_at_ms, oauth_app_id
+                oauth_generation, oauth_expires_at_ms, oauth_app_id, oauth_verified_scope
          FROM servers WHERE name = ?`,
         name,
       )
@@ -704,7 +712,7 @@ export function readServerRow(sql: SqlExecLike, name: string): ServerRow | null 
 export function readOAuthFlowRow(sql: SqlStorage, flowHash: string): OAuthFlowRow | null {
   const rows = sql
     .exec<OAuthFlowRow>(
-      `SELECT flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash,
+      `SELECT flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, requested_google_scope,
               opened, redeemed, created_at_ms, expires_at_ms, return_to,
               completed_result_json, completed_error_json, completed_at_ms
        FROM oauth_flows WHERE flow_hash = ?`,
@@ -1447,6 +1455,7 @@ export function promotePendingOAuthServerAtomic(
   params: {
     readonly pending: PendingOAuthServerRow;
     readonly grantEnc: string;
+    readonly verifiedScope?: string | null;
     readonly expiresAtMs: number | null;
     readonly updatedAt: string;
     readonly onCommitted?: (generation: number) => void;
@@ -1459,9 +1468,9 @@ export function promotePendingOAuthServerAtomic(
       `INSERT INTO servers (
          name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error,
          oauth_discovery_json, oauth_client_enc, oauth_grant_enc,
-         oauth_generation, oauth_expires_at_ms, oauth_app_id
+         oauth_generation, oauth_expires_at_ms, oauth_app_id, oauth_verified_scope
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(name) DO UPDATE SET
          url = excluded.url,
          kind = excluded.kind,
@@ -1474,6 +1483,7 @@ export function promotePendingOAuthServerAtomic(
          oauth_discovery_json = excluded.oauth_discovery_json,
          oauth_client_enc = excluded.oauth_client_enc,
          oauth_grant_enc = excluded.oauth_grant_enc,
+         oauth_verified_scope = excluded.oauth_verified_scope,
          oauth_generation = excluded.oauth_generation,
          oauth_expires_at_ms = excluded.oauth_expires_at_ms,
          oauth_app_id = excluded.oauth_app_id`,
@@ -1490,6 +1500,7 @@ export function promotePendingOAuthServerAtomic(
       nextGen,
       params.expiresAtMs,
       params.pending.oauth_app_id ?? null,
+      params.verifiedScope ?? null,
     );
     bumpAccountConfigVersion(sql);
     params.onCommitted?.(nextGen);
@@ -2477,17 +2488,36 @@ export function serverRowLacksRequiredOAuthGrant(
   );
 }
 
-/**
- * Derive the effective connection status for a persisted server row without
- * mutating storage. Never reports `ready` for an OAuth-required server that
- * has no stored OAuth grant.
- */
+/** Projection and cached search cannot decrypt grants. The scope marker is written atomically
+ * with each verified grant; legacy rows have NULL, never inferred from requested scopes. */
+export function googleConsentBlock(row: Pick<ServerRow,
+  "kind" | "connector_config_json" | "oauth_client_enc" | "oauth_grant_enc" | "oauth_verified_scope" | "last_error"
+>) {
+  if (row.kind !== "oauth_api") return null;
+  const required = requiredGoogleScope(parseConnectorConfigJson(row.connector_config_json));
+  if (!required) return null;
+  if (!row.oauth_client_enc) {
+    return { status: "needs_client", errorCode: "needs_client", error: "Configure a Google OAuth client before signing in." } as const;
+  }
+  const missingScope = missingGoogleScopeMessage(required);
+  if (!row.oauth_grant_enc && row.last_error !== missingScope) {
+    return { status: "needs_sign_in", errorCode: "needs_sign_in", error: "Google sign-in required." } as const;
+  }
+  if (!row.oauth_grant_enc || row.oauth_verified_scope !== required) {
+    return { status: "needs_sign_in", errorCode: "oauth_missing_scope", error: missingScope } as const;
+  }
+  return null;
+}
+
 export function resolveEffectiveServerStatus(
   row: Pick<
     ServerRow,
-    "status" | "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc" | "oauth_client_enc"
+    "status" | "kind" | "url" | "has_headers" | "oauth_discovery_json" | "oauth_grant_enc" | "oauth_client_enc" |
+    "connector_config_json" | "oauth_verified_scope" | "last_error"
   >,
 ): ServerConnectionStatus {
+  const googleBlock = googleConsentBlock(row);
+  if (googleBlock) return googleBlock.status;
   if (serverRowLacksApiKey(row)) return "needs_sign_in";
   const stored = parseServerStatus(row.status);
   if (stored === "ready" && serverRowLacksRequiredOAuthGrant(row)) {
@@ -2504,6 +2534,7 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
       : null;
   const localCfg = kind === "local" ? parseLocalMcpConfigJson(row.connector_config_json) : null;
   const effectiveStatus = resolveEffectiveServerStatus(row);
+  const lastError = googleConsentBlock(row)?.error ?? row.last_error;
   const exposedToolsCount =
     toolsCount === undefined
       ? undefined
@@ -2525,7 +2556,7 @@ export function toPublicServerInfo(row: ServerRow, toolsCount?: number): PublicS
     hasOAuth: Boolean(row.oauth_grant_enc),
     ...(row.oauth_discovery_json || row.oauth_client_enc ? { hasOAuthConfig: true } : {}),
     ...(exposedToolsCount !== undefined ? { toolsCount: exposedToolsCount } : {}),
-    ...(row.last_error !== null ? { lastError: row.last_error } : {}),
+    ...(lastError !== null ? { lastError } : {}),
   };
 }
 
@@ -2585,6 +2616,7 @@ export function markServerNeedsSignInRow(
   sql.exec(
     `UPDATE servers
      SET oauth_grant_enc = NULL,
+         oauth_verified_scope = NULL,
          oauth_expires_at_ms = NULL,
          status = 'needs_sign_in',
          last_error = ?,

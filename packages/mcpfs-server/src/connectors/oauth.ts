@@ -7,6 +7,7 @@ import {
   type OAuthGrant,
 } from "../mcp-oauth.js";
 import { isRecord } from "../types.js";
+import { requiredGoogleScope } from "./google-consent.js";
 import { validatePublicHttpsUrl } from "./http.js";
 import type { ConnectorOAuthTemplateConfig, StoredConnectorConfig } from "./types.js";
 
@@ -74,6 +75,9 @@ export function buildConnectorAuthorizationUrl(params: {
       url.searchParams.set(k, v);
     }
   }
+  // Old configurations and generic authorizeParams must not broaden preset consent.
+  const requiredScope = requiredGoogleScope(params.config);
+  if (requiredScope) url.searchParams.set("scope", requiredScope);
   if (params.config.pkce !== false) {
     url.searchParams.set("code_challenge", params.codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
@@ -85,6 +89,7 @@ export async function exchangeConnectorOAuthCode(params: {
   readonly config: StoredConnectorConfig;
   readonly client: OAuthClient;
   readonly code: string;
+  readonly requestedScope?: string | null;
   readonly codeVerifier: string;
   readonly callbackUrl: string;
   readonly adaptTokenResponse?: (response: Response) => Promise<Response>;
@@ -109,6 +114,7 @@ export async function exchangeConnectorOAuthCode(params: {
     tokenAuth: params.config.tokenAuth ?? "body",
     form,
     previousRefreshToken: null,
+    impliedScopes: params.requestedScope ? [params.requestedScope] : undefined,
     ...(params.adaptTokenResponse ? { adaptTokenResponse: params.adaptTokenResponse } : {}),
     ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
     ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
@@ -119,6 +125,7 @@ export async function refreshConnectorOAuthToken(params: {
   readonly config: StoredConnectorConfig;
   readonly client: OAuthClient;
   readonly refreshToken: string;
+  readonly previousScopes?: readonly string[];
   readonly adaptTokenResponse?: (response: Response) => Promise<Response>;
   readonly fetchImpl?: FetchLike;
   readonly nowMs?: number;
@@ -137,6 +144,7 @@ export async function refreshConnectorOAuthToken(params: {
     tokenAuth: params.config.tokenAuth ?? "body",
     form,
     previousRefreshToken: params.refreshToken,
+    impliedScopes: params.previousScopes,
     ...(params.adaptTokenResponse ? { adaptTokenResponse: params.adaptTokenResponse } : {}),
     ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
     ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
@@ -149,6 +157,7 @@ async function requestConnectorTokenEndpoint(params: {
   readonly tokenAuth: "body" | "basic";
   readonly form: URLSearchParams;
   readonly previousRefreshToken: string | null;
+  readonly impliedScopes: readonly string[] | undefined;
   readonly adaptTokenResponse?: (response: Response) => Promise<Response>;
   readonly fetchImpl?: FetchLike;
   readonly nowMs?: number;
@@ -209,7 +218,11 @@ async function requestConnectorTokenEndpoint(params: {
       ? nowMs + Math.floor(parsed.expires_in * 1000)
       : null;
 
+  // RFC 6749: omission means unchanged; an explicit empty or malformed value proves nothing.
+  const grantedScopes = parsed.scope === undefined ? params.impliedScopes
+    : typeof parsed.scope === "string" ? parsed.scope.trim().split(/\s+/).filter(Boolean) : [];
   return {
+    ...(grantedScopes ? { grantedScopes } : {}),
     accessToken: parsed.access_token,
     refreshToken,
     expiresAtMs,

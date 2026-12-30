@@ -133,6 +133,9 @@ interface ServerExportRow {
   has_headers: number;
   updated_at: string;
   oauth_discovery_json: string | null;
+  connector_config_json: string | null;
+  oauth_verified_scope: string | null;
+  last_error: string | null;
   oauth_client_enc: string | null;
   oauth_grant_enc: string | null;
 }
@@ -215,6 +218,7 @@ export function exportAccountDataFromSql(
   const serverRows = sql
     .exec<ServerExportRow>(
       `SELECT name, url, kind, status, has_headers, updated_at, oauth_discovery_json,
+              connector_config_json, oauth_verified_scope, last_error,
               CASE WHEN oauth_client_enc IS NOT NULL THEN '1' ELSE NULL END AS oauth_client_enc,
               CASE WHEN oauth_grant_enc IS NOT NULL THEN '1' ELSE NULL END AS oauth_grant_enc
        FROM servers ORDER BY name ASC`,
