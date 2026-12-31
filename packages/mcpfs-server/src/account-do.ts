@@ -172,7 +172,6 @@ import {
   markServerNeedsSignInRow,
   hasSearchApiKeyHeader,
   isSearchApiKeyMcp,
-  isCuratedBearerMcp,
   mcpServerRequiresOAuth,
   normalizeAllowedServers,
   parseCatalogRowToTool,
@@ -1483,7 +1482,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         existing !== null && (existing.url !== effectiveUrl || parseServerKind(existing.kind) !== requestedKind);
       const target = { kind: requestedKind, url: effectiveUrl };
       const searchApiKey = isSearchApiKeyMcp(target);
-      const preserveHeaders = isCuratedBearerMcp(target) && !urlChanged && input.headers === undefined && existing !== null;
+      // Omitting headers is not a credential-removal request. An explicit empty
+      // map selects OAuth; a new target must never inherit another target's key.
+      const preserveHeaders = requestedKind === "mcp" && !urlChanged && input.headers === undefined && existing !== null;
       let hasHeaders = searchApiKey
         ? hasSearchApiKeyHeader(effectiveHeaders)
         : Boolean(effectiveHeaders && Object.keys(effectiveHeaders).length > 0);
@@ -1541,7 +1542,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
       const armPrunePendingOAuth = (atMs: number) => this.runtime.alarms.prunePendingOAuth(atMs);
       const initiateMcpOAuth = async (wwwAuthenticate: string | null): Promise<ServerUpsertResult> => {
-        if (existing === null || urlChanged) {
+        if (existing === null || urlChanged || (existing.has_headers === 1 && !hasHeaders)) {
+          // Static-key -> OAuth is a replacement even at the same URL. Stage the
+          // header-free candidate; retain the active key/status until OAuth commits.
           return stagePendingOAuthServer({
             storage: this.ctx.storage,
             env: this.env,
@@ -1556,19 +1559,6 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             returnTo: input.returnTo ?? null,
             ...(input.oauthAppId ? { oauthAppId: input.oauthAppId } : {}),
           });
-        }
-        if (existing.has_headers === 1 && !hasHeaders) {
-          // User explicitly switched an existing static-header server back to OAuth:
-          // drop stale static headers before preparing the OAuth flow so old API keys/PATs
-          // do not leak into pending OAuth rows or subsequent OAuth-authenticated requests.
-          this.ctx.storage.sql.exec(
-            `UPDATE servers
-             SET headers_enc = NULL, has_headers = 0, updated_at = ?
-             WHERE name = ? AND oauth_generation = ?`,
-            updatedAt,
-            name,
-            existing.oauth_generation,
-          );
         }
         const prep = await prepareOAuthForServerRow(
           this.ctx.storage,

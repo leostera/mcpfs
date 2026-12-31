@@ -62,6 +62,7 @@ import {
   ensureAccountSchema,
   queryToolCatalogRows,
   readLatestPendingOAuthServerByName,
+  promotePendingOAuthServerAtomic,
   readServerRow,
   type ServerRow,
   type SqlExecLike,
@@ -873,6 +874,106 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
     expect(methods).toContain("initialize");
     expect(methods).toContain("tools/list");
     expect(fetchMock.mock.calls.every(([, init]) => init?.method === "POST")).toBe(true);
+  });
+
+  it("retains a same-URL static key on omitted-header re-adds even when OAuth metadata is blocked", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    expect(await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true });
+    const before = readServerRow(sql, "research")!;
+    const methods: string[] = [];
+    const fetchMock = mockMcpAndOAuthFetch({ exaMetadataBlocked: true, onMcpRequest: (_url, method, _auth, headers) => {
+      expect(headers?.get("x-api-key")).toBe("fixture-existing-key");
+      methods.push(method);
+    } });
+    for (const sync of [false, true]) {
+      expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, sync }, SELF_ORIGIN))
+        .toMatchObject({ ok: true, value: { server: { status: "ready", hasHeaders: true } } });
+      expect(readServerRow(sql, "research")).toMatchObject({
+        headers_enc: before.headers_enc, has_headers: 1, oauth_grant_enc: before.oauth_grant_enc,
+        oauth_discovery_json: before.oauth_discovery_json, oauth_client_enc: before.oauth_client_enc,
+        oauth_generation: before.oauth_generation,
+      });
+      expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())).toBeNull();
+    }
+    expect(methods).toContain("tools/list");
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method === "POST")).toBe(true);
+  });
+
+  it("does not change a same-URL key profile when explicit key-to-OAuth preparation fails", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
+    }, SELF_ORIGIN);
+    sql.exec(`INSERT INTO tool_catalog (server_name,tool_name,description,input_schema_json,updated_at)
+      VALUES ('research','cached_tool','Preserved metadata','{}','prior')`);
+    const before = readServerRow(sql, "research");
+    const cached = queryToolCatalogRows(sql, ["research"]);
+    const fetchMock = mockMcpAndOAuthFetch({ exaMetadataBlocked: true });
+    expect(await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: {}, sync: true, returnTo: "/mcp_servers?server=research",
+    }, SELF_ORIGIN)).toMatchObject({ ok: false, error: expect.stringContaining("metadata") });
+    expect(readServerRow(sql, "research")).toEqual(before);
+    expect(queryToolCatalogRows(sql, ["research"])).toEqual(cached);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())).toBeNull();
+    expect(sql.exec("SELECT * FROM oauth_flows WHERE server_name = 'research'").toArray()).toEqual([]);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
+    // The preserved credentials remain usable, not merely present in SQLite.
+    expect(await account.invokeTool("alice", {
+      server: "research", tool: "cached_tool", arguments: {},
+    }, SELF_ORIGIN)).toMatchObject({ ok: true });
+  });
+
+  it("stages a header-free same-URL OAuth candidate and replaces the active key only on successful commit", async () => {
+    const { account, storage, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
+    }, SELF_ORIGIN);
+    const before = readServerRow(sql, "research");
+    const returnTo = "/mcp_servers?server=research";
+    const fetchMock = mockMcpAndOAuthFetch();
+    expect(await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: {}, sync: true, returnTo,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { status: "pending_auth" } });
+    expect(readServerRow(sql, "research")).toEqual(before);
+    const pending = readLatestPendingOAuthServerByName(sql, "research", Date.now())!;
+    expect(pending).toMatchObject({ url: EXA_URL, has_headers: 0, headers_enc: null, return_to: returnTo });
+    expect(sql.exec("SELECT return_to FROM oauth_flows WHERE server_name = 'research'").toArray()).toEqual([{ return_to: returnTo }]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // This is the same atomic promotion used after the callback verifies a grant.
+    const grantEnc = await encryptJsonEnvelope({
+      payload: { accessToken: "fixture-new-oauth-token", refreshToken: null, expiresAtMs: null },
+      purpose: "oauth-grant", accountId: "alice", serverName: "research", masterKeyMaterial: MASTER_KEY,
+    });
+    promotePendingOAuthServerAtomic(storage, { pending, grantEnc, expiresAtMs: null, updatedAt: "committed" });
+    expect(readServerRow(sql, "research")).toMatchObject({
+      status: "ready", has_headers: 0, headers_enc: null, oauth_grant_enc: grantEnc, url: EXA_URL,
+    });
+  });
+
+  it("keeps a same-URL static key active when staged OAuth still needs a client", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
+    }, SELF_ORIGIN);
+    const before = readServerRow(sql, "research");
+    const fetchMock = mockMcpAndOAuthFetch();
+    const normalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => input === exaOAuthMetadata.authorizationServerUrl
+      ? Response.json({ ...exaOAuthMetadata.authorizationServer, registration_endpoint: undefined, client_id_metadata_document_supported: false })
+      : normalFetch(input, init));
+    expect(await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: {}, sync: true,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { status: "needs_client", signInUrl: null } });
+    expect(readServerRow(sql, "research")).toEqual(before);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now()))
+      .toMatchObject({ has_headers: 0, headers_enc: null, oauth_client_enc: null });
   });
 
   it("fails closed with actionable metadata errors, without changing an existing connection", async () => {
@@ -2026,7 +2127,7 @@ describe("OAuth-required MCP server status, add, and sync invariants", () => {
     }
   });
 
-  it("audit(C): switching a server BACK from static headers to OAuth clears stale static headers and starts OAuth cleanly", async () => {
+  it("audit(C): explicitly switching static headers to OAuth stages a header-free candidate without clearing the active key", async () => {
     const { account, sql } = createTestAccount();
     await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
 
@@ -2061,10 +2162,11 @@ describe("OAuth-required MCP server status, add, and sync invariants", () => {
     expect(initial.ok).toBe(true);
     expect(readServerRow(sql, "google-maps")?.has_headers).toBe(1);
 
-    // Switch back to OAuth by omitting headers with sync: true
+    const initialRow = readServerRow(sql, "google-maps");
+    // An explicit empty map starts OAuth. Omission retains existing credentials.
     const switched = await account.upsertServer(
       "alice",
-      { name: "google-maps", url: GOOGLE_MAPS_URL, sync: true },
+      { name: "google-maps", url: GOOGLE_MAPS_URL, headers: {}, sync: true },
       SELF_ORIGIN,
     );
     expect(switched.ok).toBe(true);
@@ -2078,9 +2180,9 @@ describe("OAuth-required MCP server status, add, and sync invariants", () => {
     );
 
     const row = readServerRow(sql, "google-maps");
-    expect(row?.status).toBe("needs_sign_in");
-    expect(row?.has_headers).toBe(0);
-    expect(row?.headers_enc).toBeNull();
+    expect(row).toEqual(initialRow);
+    expect(row?.status).toBe("ready");
+    expect(row?.has_headers).toBe(1);
     expect(row?.oauth_grant_enc).toBeNull();
     const pending = readLatestPendingOAuthServerByName(sql, "google-maps", Date.now());
     expect(pending?.has_headers).toBe(0);
