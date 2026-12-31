@@ -632,6 +632,8 @@ export function upsertServerRowAtomic(
       sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.name);
       sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ? AND status = 'pending'", params.name);
     } else {
+      const previous = readServerRow(sql, params.name);
+      const headersChanged = previous !== null && (previous.headers_enc !== params.headersEnc || previous.has_headers !== (params.hasHeaders ? 1 : 0));
       sql.exec(
         `INSERT INTO servers (name, url, kind, connector_config_json, headers_enc, has_headers, updated_at, status, last_error)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
@@ -653,6 +655,14 @@ export function upsertServerRowAtomic(
         params.updatedAt,
         params.nextStatus,
       );
+      if (headersChanged) {
+        // An explicit credential update supersedes staged sign-ins, even when the
+        // URL is unchanged. An older callback must not erase the newer key.
+        const nextGen = allocateNextOAuthGeneration(sql);
+        sql.exec("UPDATE servers SET oauth_generation = ? WHERE name = ?", nextGen, params.name);
+        sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.name);
+        sql.exec("DELETE FROM pending_oauth_servers WHERE server_name = ? AND status = 'pending'", params.name);
+      }
     }
     bumpAccountConfigVersion(sql);
   });
@@ -717,6 +727,7 @@ export function readBoundServerRow(sql: SqlExecLike, expected: ServerRow): Serve
   if (live.oauth_generation !== expected.oauth_generation || live.kind !== expected.kind ||
       live.url !== expected.url || live.connector_config_json !== expected.connector_config_json ||
       live.oauth_client_enc !== expected.oauth_client_enc || live.headers_enc !== expected.headers_enc ||
+      live.has_headers !== expected.has_headers ||
       live.oauth_app_id !== expected.oauth_app_id) {
     throw new HttpError(401, `Server "${expected.name}" credentials rotated during request; retry`,
       undefined, "credentials_rotated", { server: expected.name });
@@ -1402,6 +1413,21 @@ export function readPendingOAuthServerByFlowHash(
   return rows[0] ?? null;
 }
 
+/** Awaited OAuth work must still belong to the same live candidate before commit. */
+export function readBoundPendingOAuthServer(
+  sql: SqlStorage,
+  expected: PendingOAuthServerRow,
+): PendingOAuthServerRow {
+  const live = readPendingOAuthServerByFlowId(sql, expected.flow_id);
+  const fields = ["flow_hash", "server_name", "url", "kind", "connector_config_json", "headers_enc", "has_headers",
+    "oauth_discovery_json", "oauth_client_enc", "oauth_app_id"] as const;
+  if (!live || live.status !== "pending" || live.expires_at_ms <= Date.now() ||
+      fields.some(field => live[field] !== expected[field])) {
+    throw new HttpError(409, "OAuth candidate changed or expired; start sign-in again");
+  }
+  return live;
+}
+
 export function readLatestPendingOAuthServerByName(
   sql: SqlStorage,
   serverName: string,
@@ -1429,16 +1455,21 @@ export function updatePendingOAuthServerClient(
     readonly flowId: string;
     readonly flowHash: string;
     readonly clientEnc: string;
+    readonly oauthAppId?: string | null;
+    readonly returnTo?: string | null;
     readonly expiresAtMs: number;
   },
 ): void {
   sql.exec(
     `UPDATE pending_oauth_servers
-     SET oauth_client_enc = ?, oauth_app_id = NULL, flow_hash = ?, status = 'pending', error = NULL, expires_at_ms = ?
+     SET oauth_client_enc = ?, oauth_app_id = ?, flow_hash = ?, status = 'pending', error = NULL,
+         expires_at_ms = ?, return_to = COALESCE(?, return_to)
      WHERE flow_id = ?`,
     params.clientEnc,
+    params.oauthAppId ?? null,
     params.flowHash,
     params.expiresAtMs,
+    params.returnTo ?? null,
     params.flowId,
   );
 }
@@ -1473,11 +1504,13 @@ export function promotePendingOAuthServerAtomic(
     readonly verifiedScope?: string | null;
     readonly expiresAtMs: number | null;
     readonly updatedAt: string;
+    readonly beforeCommit?: () => void;
     readonly onCommitted?: (generation: number) => void;
   },
 ): number {
   const sql = storage.sql;
   return storage.transactionSync(() => {
+    params.beforeCommit?.();
     const nextGen = allocateNextOAuthGeneration(sql);
     sql.exec(
       `INSERT INTO servers (

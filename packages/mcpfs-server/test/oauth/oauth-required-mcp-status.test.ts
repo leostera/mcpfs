@@ -50,6 +50,7 @@ import type { OAuthGrant } from "../../src/mcp-oauth";
 import { readScope, useSingleScopeFixture } from "./single-scope-fixture";
 import { exaOAuthMetadata } from "../fixtures/exa-oauth-metadata";
 import { Account } from "../../src/account-do";
+import { handleWorkerRequest } from "../../src/index";
 import {
   reconcileSyncDiscoveryOutcomes,
   type SettledServerDiscovery,
@@ -62,14 +63,13 @@ import {
   ensureAccountSchema,
   queryToolCatalogRows,
   readLatestPendingOAuthServerByName,
-  promotePendingOAuthServerAtomic,
   readServerRow,
   type ServerRow,
   type SqlExecLike,
 } from "../../src/account/store";
 import { buildValidatedConnectorConfig } from "../../src/connectors/registry";
 import { serializeConnectorConfig } from "../../src/connectors/types";
-import { encryptHeaders, encryptJsonEnvelope } from "../../src/secrets";
+import { encryptHeaders, encryptJsonEnvelope, sha256Hex } from "../../src/secrets";
 import { AsyncMutex, DeviceConcurrencyLimiter } from "../../src/sync-lock";
 import { isRecord, parseServerUpsertInput } from "../../src/types";
 
@@ -202,10 +202,11 @@ function jsonRpcOk(id: unknown, result: unknown): Response {
 
 function mockMcpAndOAuthFetch(options?: {
   readonly onMcpRequest?: (url: string, method: string, authHeader: string | null, headers?: Headers) => void;
-  readonly onTokenRefresh?: (url: string) => Response;
+  readonly onTokenRefresh?: (url: string, init?: RequestInit) => Response;
   readonly customOAuthSupportsDcr?: boolean;
   readonly unauthenticatedExaStatus?: 401 | 403;
   readonly exaMetadataBlocked?: boolean;
+  readonly exaManualClientOnly?: boolean;
 }) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -213,10 +214,11 @@ function mockMcpAndOAuthFetch(options?: {
     if (
       url === "https://oauth2.googleapis.com/token" ||
       url === "https://accounts.spotify.com/api/token" ||
-      url === "https://auth.custom-oauth.example/token"
+      url === "https://auth.custom-oauth.example/token" ||
+      url === exaOAuthMetadata.authorizationServer.token_endpoint
     ) {
       if (options?.onTokenRefresh) {
-        return options.onTokenRefresh(url);
+        return options.onTokenRefresh(url, init);
       }
       return Response.json(
         { error: "invalid_grant", error_description: "Token has been revoked" },
@@ -231,7 +233,9 @@ function mockMcpAndOAuthFetch(options?: {
         });
       }
       if (url === exaOAuthMetadata.protectedResourceUrl) return Response.json(exaOAuthMetadata.protectedResource);
-      if (url === exaOAuthMetadata.authorizationServerUrl) return Response.json(exaOAuthMetadata.authorizationServer);
+      if (url === exaOAuthMetadata.authorizationServerUrl) return Response.json(options?.exaManualClientOnly
+        ? { ...exaOAuthMetadata.authorizationServer, registration_endpoint: undefined, client_id_metadata_document_supported: false }
+        : exaOAuthMetadata.authorizationServer);
       return new Response(null, { status: 404 });
     }
 
@@ -341,6 +345,30 @@ function mockMcpAndOAuthFetch(options?: {
 
     return new Response(`Unexpected URL in test: ${url}`, { status: 404 });
   });
+}
+
+async function completeMcpSignIn(account: Account, signInUrl: string, oauthError?: string) {
+  const flowToken = new URL(signInUrl).searchParams.get("flow");
+  if (!flowToken) throw new Error("Expected an OAuth flow token");
+  const env = { MCPFS_MASTER_KEY: MASTER_KEY };
+  const start = await handleWorkerRequest(new Request(signInUrl), env, () => account);
+  expect(start.status).toBe(302);
+  const authorizeUrl = new URL(start.headers.get("Location")!);
+  expect(authorizeUrl.origin).toBe("https://auth.exa.ai");
+  const cookiePair = start.headers.get("Set-Cookie")!.split(";")[0]!;
+  const cookieNonce = cookiePair.slice(cookiePair.indexOf("=") + 1);
+  const callbackUrl = new URL(authorizeUrl.searchParams.get("redirect_uri")!);
+  callbackUrl.searchParams.set("state", authorizeUrl.searchParams.get("state")!);
+  callbackUrl.searchParams.set(oauthError ? "error" : "code", oauthError ?? "fixture-exa-auth-code");
+  const callback = await handleWorkerRequest(new Request(callbackUrl, { headers: { Cookie: cookiePair } }), env, () => account);
+  const outcome = await account.getCompletedOAuthFlowOutcome({
+    flowHash: await sha256Hex(flowToken), expectedNonceHash: await sha256Hex(cookieNonce),
+  });
+  if (!outcome.ok || !outcome.value) throw new Error("Expected durable HTTP callback outcome");
+  if (outcome.value.ok) expect(callback.status).toBe(outcome.value.value.returnTo ? 302 : 200);
+  else if (callback.status === 302) expect(callback.headers.get("Location")).toBeTruthy();
+  else expect(callback.status).toBe(outcome.value.status);
+  return outcome.value;
 }
 
 afterEach(() => {
@@ -929,33 +957,51 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
     }, SELF_ORIGIN)).toMatchObject({ ok: true });
   });
 
-  it("stages a header-free same-URL OAuth candidate and replaces the active key only on successful commit", async () => {
-    const { account, storage, sql } = createTestAccount();
+  it("replaces a same-URL static key through the real OAuth callback and dispatches only the new grant", async () => {
+    const { account, sql } = createTestAccount();
     await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
     await account.upsertServer("alice", {
       name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
     }, SELF_ORIGIN);
+    sql.exec(`INSERT INTO tool_catalog (server_name,tool_name,description,input_schema_json,updated_at)
+      VALUES ('research','cached_tool','Preserved metadata','{}','prior')`);
     const before = readServerRow(sql, "research");
+    const cached = queryToolCatalogRows(sql, ["research"]);
     const returnTo = "/mcp_servers/research";
-    const fetchMock = mockMcpAndOAuthFetch();
-    expect(await account.upsertServer("alice", {
+    const seen: Headers[] = [];
+    let tokenRequests = 0;
+    mockMcpAndOAuthFetch({
+      onMcpRequest: (_url, _method, _auth, headers) => { seen.push(headers!); },
+      onTokenRefresh: () => {
+        tokenRequests++;
+        expect(readServerRow(sql, "research")).toEqual(before);
+        return Response.json({ access_token: "fixture-new-oauth-token", refresh_token: "fixture-new-refresh", scope: "mcp:tools", expires_in: 3600 });
+      },
+    });
+    const staged = await account.upsertServer("alice", {
       name: "research", url: EXA_URL, headers: {}, sync: true, returnTo,
-    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { status: "pending_auth" } });
+    }, SELF_ORIGIN);
+    expect(staged).toMatchObject({ ok: true, value: { status: "pending_auth" } });
+    if (!staged.ok || !("signInUrl" in staged.value) || !staged.value.signInUrl) throw new Error("Expected sign-in URL");
     expect(readServerRow(sql, "research")).toEqual(before);
-    const pending = readLatestPendingOAuthServerByName(sql, "research", Date.now())!;
-    expect(pending).toMatchObject({ url: EXA_URL, has_headers: 0, headers_enc: null, return_to: returnTo });
-    expect(sql.exec("SELECT return_to FROM oauth_flows WHERE server_name = 'research'").toArray()).toEqual([{ return_to: returnTo }]);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(queryToolCatalogRows(sql, ["research"])).toEqual(cached);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now()))
+      .toMatchObject({ url: EXA_URL, has_headers: 0, headers_enc: null, return_to: returnTo });
+    expect(await account.invokeTool("alice", { server: "research", tool: "cached_tool", arguments: {} }, SELF_ORIGIN))
+      .toMatchObject({ ok: true });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(h => h.get("x-api-key") === "fixture-existing-key" && h.get("Authorization") === null)).toBe(true);
+    seen.length = 0;
 
-    // This is the same atomic promotion used after the callback verifies a grant.
-    const grantEnc = await encryptJsonEnvelope({
-      payload: { accessToken: "fixture-new-oauth-token", refreshToken: null, expiresAtMs: null },
-      purpose: "oauth-grant", accountId: "alice", serverName: "research", masterKeyMaterial: MASTER_KEY,
-    });
-    promotePendingOAuthServerAtomic(storage, { pending, grantEnc, expiresAtMs: null, updatedAt: "committed" });
-    expect(readServerRow(sql, "research")).toMatchObject({
-      status: "ready", has_headers: 0, headers_enc: null, oauth_grant_enc: grantEnc, url: EXA_URL,
-    });
+    expect(await completeMcpSignIn(account, staged.value.signInUrl))
+      .toMatchObject({ ok: true, value: { returnTo } });
+    expect(readServerRow(sql, "research")).toMatchObject({ status: "ready", has_headers: 0, headers_enc: null, url: EXA_URL });
+    expect(readServerRow(sql, "research")?.oauth_grant_enc).toBeTruthy();
+    expect(await account.invokeTool("alice", { server: "research", tool: "ping", arguments: {} }, SELF_ORIGIN))
+      .toMatchObject({ ok: true });
+    expect(tokenRequests).toBe(1);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(h => h.get("Authorization") === "Bearer fixture-new-oauth-token" && h.get("x-api-key") === null)).toBe(true);
   });
 
   it("keeps a same-URL static key active when staged OAuth still needs a client", async () => {
@@ -976,6 +1022,186 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
     expect(readServerRow(sql, "research")).toEqual(before);
     expect(readLatestPendingOAuthServerByName(sql, "research", Date.now()))
       .toMatchObject({ has_headers: 0, headers_enc: null, oauth_client_enc: null });
+  });
+
+  it.each(["complete", "decline", "token-failure", "abandon"] as const)("configures a pending manual client without changing the active key: %s", async outcome => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
+    }, SELF_ORIGIN);
+    sql.exec(`INSERT INTO tool_catalog (server_name,tool_name,description,input_schema_json,updated_at)
+      VALUES ('research','cached_tool','Preserved metadata','{}','prior')`);
+    const before = readServerRow(sql, "research");
+    const cached = queryToolCatalogRows(sql, ["research"]);
+    const seen: Headers[] = [];
+    mockMcpAndOAuthFetch({ exaManualClientOnly: true,
+      onMcpRequest: (_url, _method, _auth, headers) => { seen.push(headers!); },
+      onTokenRefresh: (_url, init) => {
+        expect(readServerRow(sql, "research")).toEqual(before);
+        expect(new URLSearchParams(String(init?.body)).get("client_id")).toBe("fixture-manual-client");
+        expect(new Headers(init?.headers).has("x-api-key")).toBe(false);
+        return outcome === "token-failure"
+          ? Response.json({ error: "invalid_grant" }, { status: 400 })
+          : Response.json({ access_token: "fixture-manual-oauth-token", scope: "mcp:tools", expires_in: 3600 });
+      },
+    });
+    expect(await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: {}, sync: true, returnTo: "/mcp_servers/research",
+    }, SELF_ORIGIN)).toMatchObject({ ok: true, value: { status: "needs_client" } });
+    expect(await account.prepareServerSignIn("alice", "research", SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { status: "needs_client", signInUrl: null } });
+    const configured = await account.setServerOAuthClient("alice", "research", { clientId: "fixture-manual-client" }, SELF_ORIGIN);
+    expect(configured).toMatchObject({ ok: true, value: { status: "pending_auth", server: "research" } });
+    if (!configured.ok || !configured.value.signInUrl) throw new Error("Expected configured candidate sign-in URL");
+    expect(readServerRow(sql, "research")).toEqual(before);
+    expect(queryToolCatalogRows(sql, ["research"])).toEqual(cached);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now()))
+      .toMatchObject({ has_headers: 0, headers_enc: null, return_to: "/mcp_servers/research" });
+    expect(await account.invokeTool("alice", { server: "research", tool: "cached_tool", arguments: {} }, SELF_ORIGIN))
+      .toMatchObject({ ok: true });
+    expect(seen.every(h => h.get("x-api-key") === "fixture-existing-key")).toBe(true);
+    seen.length = 0;
+    if (outcome === "abandon") return;
+
+    const completed = await completeMcpSignIn(account, configured.value.signInUrl, outcome === "decline" ? "access_denied" : undefined);
+    if (outcome === "complete") {
+      expect(completed).toMatchObject({ ok: true, value: { returnTo: "/mcp_servers/research" } });
+      expect(readServerRow(sql, "research")).toMatchObject({ has_headers: 0, headers_enc: null, status: "ready" });
+      expect(await account.invokeTool("alice", { server: "research", tool: "ping", arguments: {} }, SELF_ORIGIN))
+        .toMatchObject({ ok: true });
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.every(h => h.get("Authorization") === "Bearer fixture-manual-oauth-token" && !h.has("x-api-key"))).toBe(true);
+    } else {
+      expect(completed.ok).toBe(false);
+      expect(readServerRow(sql, "research")).toEqual(before);
+      expect(queryToolCatalogRows(sql, ["research"])).toEqual(cached);
+      expect(await account.invokeTool("alice", { server: "research", tool: "cached_tool", arguments: {} }, SELF_ORIGIN))
+        .toMatchObject({ ok: true });
+      expect(seen.every(h => h.get("x-api-key") === "fixture-existing-key")).toBe(true);
+    }
+  });
+
+  it("reopens only the pending replacement and rejects superseded links rather than using the active profile", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false }, SELF_ORIGIN);
+    const before = readServerRow(sql, "research");
+    mockMcpAndOAuthFetch({ onTokenRefresh: () => Response.json({ access_token: "fixture-renewed-link-token", scope: "mcp:tools" }) });
+    const staged = await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: {}, sync: true }, SELF_ORIGIN);
+    if (!staged.ok || !("signInUrl" in staged.value) || !staged.value.signInUrl) throw new Error("Expected sign-in URL");
+    const oldToken = new URL(staged.value.signInUrl).searchParams.get("flow")!;
+    const reopened = await account.prepareServerSignIn("alice", "research", SELF_ORIGIN, "/mcp_servers/research");
+    expect(reopened).toMatchObject({ ok: true, value: { status: "needs_sign_in" } });
+    if (!reopened.ok || !reopened.value.signInUrl) throw new Error("Expected renewed candidate link");
+    expect(readServerRow(sql, "research")).toEqual(before);
+    expect(await account.openOAuthFlow("alice", oldToken, SELF_ORIGIN)).toMatchObject({ ok: false });
+    expect(await completeMcpSignIn(account, reopened.value.signInUrl)).toMatchObject({ ok: true });
+    expect(readServerRow(sql, "research")).toMatchObject({ has_headers: 0, headers_enc: null, status: "ready" });
+  });
+
+  it("preserves auxiliary headers during ordinary active OAuth reauthorization", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "X-Tenant": "fixture-tenant" }, sync: false }, SELF_ORIGIN);
+    const before = readServerRow(sql, "research")!;
+    const clientEnc = await encryptJsonEnvelope({ payload: { clientId: "fixture-reauth-client", clientSecret: null },
+      purpose: "oauth-client", accountId: "alice", serverName: "research", masterKeyMaterial: MASTER_KEY });
+    const grantEnc = await encryptJsonEnvelope({ payload: { accessToken: "fixture-old-token", refreshToken: null, expiresAtMs: null },
+      purpose: "oauth-grant", accountId: "alice", serverName: "research", masterKeyMaterial: MASTER_KEY });
+    sql.exec("UPDATE servers SET oauth_client_enc = ?, oauth_grant_enc = ?, oauth_discovery_json = ? WHERE name = 'research'", clientEnc, grantEnc,
+      JSON.stringify({ resource: EXA_URL, issuer: "https://auth.exa.ai", authorizationEndpoint: "https://auth.exa.ai/oauth/authorize",
+        tokenEndpoint: "https://auth.exa.ai/api/oauth/token", registrationEndpoint: null, scopes: ["mcp:tools"] }));
+    const seen: Headers[] = [];
+    mockMcpAndOAuthFetch({ onTokenRefresh: () => Response.json({ access_token: "fixture-reauth-token", scope: "mcp:tools" }),
+      onMcpRequest: (_url, _method, _auth, headers) => { seen.push(headers!); } });
+    const prepared = await account.prepareServerSignIn("alice", "research", SELF_ORIGIN);
+    if (!prepared.ok || !prepared.value.signInUrl) throw new Error("Expected ordinary reauth sign-in URL");
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())?.headers_enc).toBe(before.headers_enc);
+    expect(await completeMcpSignIn(account, prepared.value.signInUrl)).toMatchObject({ ok: true });
+    expect(readServerRow(sql, "research")).toMatchObject({ headers_enc: before.headers_enc, has_headers: 1, status: "ready" });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(h => h.get("Authorization") === "Bearer fixture-reauth-token" && h.get("X-Tenant") === "fixture-tenant")).toBe(true);
+  });
+
+  it("rejects staging if the active key changes while OAuth metadata is being fetched", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false }, SELF_ORIGIN);
+    const fetchMock = mockMcpAndOAuthFetch();
+    const normalFetch = fetchMock.getMockImplementation()!;
+    let newer = readServerRow(sql, "research");
+    fetchMock.mockImplementation(async (input, init) => {
+      if (input === exaOAuthMetadata.authorizationServerUrl) {
+        await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-newer-key" }, sync: false }, SELF_ORIGIN);
+        newer = readServerRow(sql, "research");
+      }
+      return normalFetch(input, init);
+    });
+    expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: {}, sync: true }, SELF_ORIGIN))
+      .toMatchObject({ ok: false, status: 401, errorCode: "credentials_rotated" });
+    expect(readServerRow(sql, "research")).toEqual(newer);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())).toBeNull();
+  });
+
+  it("does not overwrite a newly occupied alias when a fresh-profile callback commits", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const concurrentKey = await encryptHeaders({ headers: { "x-api-key": "fixture-concurrent-key" },
+      accountId: "alice", serverName: "research", masterKeyMaterial: MASTER_KEY });
+    let concurrentRow: ServerRow | null = null;
+    mockMcpAndOAuthFetch({ onTokenRefresh: () => {
+      sql.exec(`INSERT INTO servers (name,url,kind,headers_enc,has_headers,updated_at,status,oauth_generation)
+        VALUES ('research',?,'mcp',?,1,'concurrent','ready',7)`, EXA_URL, concurrentKey);
+      concurrentRow = readServerRow(sql, "research");
+      return Response.json({ access_token: "fixture-stale-token", scope: "mcp:tools" });
+    } });
+    const staged = await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true }, SELF_ORIGIN);
+    if (!staged.ok || !("signInUrl" in staged.value) || !staged.value.signInUrl) throw new Error("Expected sign-in URL");
+    expect(await completeMcpSignIn(account, staged.value.signInUrl)).toMatchObject({ ok: false, status: 409 });
+    expect(readServerRow(sql, "research")).toEqual(concurrentRow);
+  });
+
+  it("retires an uncompleted candidate when the owner installs a newer same-URL key", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false }, SELF_ORIGIN);
+    mockMcpAndOAuthFetch();
+    const staged = await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: {}, sync: true }, SELF_ORIGIN);
+    if (!staged.ok || !("signInUrl" in staged.value) || !staged.value.signInUrl) throw new Error("Expected sign-in URL");
+    const oldGeneration = readServerRow(sql, "research")!.oauth_generation;
+    expect(await account.upsertServer("alice", {
+      name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-newer-key" }, sync: false,
+    }, SELF_ORIGIN)).toMatchObject({ ok: true });
+    const newer = readServerRow(sql, "research")!;
+    expect(newer.oauth_generation).toBeGreaterThan(oldGeneration);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())).toBeNull();
+    expect(await account.openOAuthFlow("alice", new URL(staged.value.signInUrl).searchParams.get("flow")!, SELF_ORIGIN))
+      .toMatchObject({ ok: false });
+    expect(readServerRow(sql, "research")).toEqual(newer);
+  });
+
+  it.each(["generation", "target", "headers", "candidate"] as const)("rejects a stale callback when %s changes during token exchange", async changed => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false }, SELF_ORIGIN);
+    let concurrentRow = readServerRow(sql, "research");
+    const requests: string[] = [];
+    mockMcpAndOAuthFetch({ onMcpRequest: (_url, method) => { requests.push(method); }, onTokenRefresh: () => {
+      if (changed === "generation") sql.exec("UPDATE servers SET oauth_generation = oauth_generation + 1 WHERE name = 'research'");
+      if (changed === "target") sql.exec("UPDATE servers SET url = 'https://changed.example/mcp' WHERE name = 'research'");
+      if (changed === "headers") sql.exec("UPDATE servers SET headers_enc = 'concurrent-encrypted-value' WHERE name = 'research'");
+      if (changed === "candidate") sql.exec("UPDATE pending_oauth_servers SET oauth_client_enc = 'concurrent-client' WHERE server_name = 'research'");
+      concurrentRow = readServerRow(sql, "research");
+      return Response.json({ access_token: "fixture-stale-token", scope: "mcp:tools" });
+    } });
+    const staged = await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: {}, sync: true }, SELF_ORIGIN);
+    if (!staged.ok || !("signInUrl" in staged.value) || !staged.value.signInUrl) throw new Error("Expected sign-in URL");
+    const completed = await completeMcpSignIn(account, staged.value.signInUrl);
+    expect(completed).toMatchObject({ ok: false, status: changed === "candidate" ? 409 : 401 });
+    expect(readServerRow(sql, "research")).toEqual(concurrentRow);
+    expect(readServerRow(sql, "research")?.oauth_grant_enc).toBeNull();
+    expect(requests).toEqual([]);
   });
 
   it("fails closed with actionable metadata errors, without changing an existing connection", async () => {

@@ -59,6 +59,10 @@ import {
   queryEarliestPendingOAuthExpiry,
   readServerRow,
   readServerRows,
+  readBoundServerRow,
+  readBoundPendingOAuthServer,
+  updatePendingOAuthServerClient,
+  type PendingOAuthServerRow,
   resolveEffectiveServerStatus,
   upsertServerToolCatalogAtomic,
   type ServerRow,
@@ -430,12 +434,15 @@ export async function stagePendingOAuthServer(params: {
   readonly returnTo?: string | null;
   readonly oauthAppId?: string | null;
   readonly fetchImpl?: typeof fetch;
+  readonly expectedExisting?: ServerRow | null;
 }): Promise<{
   readonly status: "pending_auth" | "needs_client";
   readonly server: string;
   readonly signInUrl: string | null;
   readonly flowId: string;
 }> {
+  const expectedExisting = params.expectedExisting === undefined
+    ? readServerRow(params.storage.sql, params.serverName) : params.expectedExisting;
   const oauthFetch = params.fetchImpl ?? createOAuthFetch(params.selfOrigin, extractAuthEnv(params.env));
   const discovery = await discoverOAuthMetadata(params.url, params.wwwAuthenticate, oauthFetch);
   const masterKey = resolveMasterKeyForEnv(params.env, params.selfOrigin);
@@ -481,6 +488,10 @@ export async function stagePendingOAuthServer(params: {
   await armPendingOAuthPruneAlarm(params.storage.sql, params.armPruneAlarm, expiresAtMs, now);
 
   params.storage.transactionSync(() => {
+    if (expectedExisting) readBoundServerRow(params.storage.sql, expectedExisting);
+    else if (readServerRow(params.storage.sql, params.serverName)) {
+      throw new HttpError(409, "Server changed while preparing OAuth; retry");
+    }
     pruneExpiredPendingOAuthRows(params.storage.sql, now);
     params.storage.sql.exec("DELETE FROM oauth_flows WHERE server_name = ?", params.serverName);
     params.storage.sql.exec(
@@ -521,6 +532,49 @@ export async function stagePendingOAuthServer(params: {
     server: params.serverName,
     signInUrl,
     flowId,
+  };
+}
+
+/** Prepare only the staged replacement, never the active same-name profile. */
+export async function preparePendingOAuthSignIn(params: {
+  readonly storage: DurableObjectStorage;
+  readonly pending: PendingOAuthServerRow;
+  readonly userId: string;
+  readonly selfOrigin: string;
+  readonly armPruneAlarm: (atMs: number) => Promise<unknown>;
+  readonly returnTo?: string | null;
+  readonly client?: { readonly encrypted: string; readonly oauthAppId: string | null };
+}): Promise<{ status: "needs_sign_in" | "needs_client"; signInUrl: string | null; flowId: string }> {
+  const { storage, pending } = params;
+  const clientEnc = params.client?.encrypted ?? pending.oauth_client_enc;
+  if (!clientEnc) return { status: "needs_client", signInUrl: null, flowId: pending.flow_id };
+  const now = Date.now();
+  const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
+  const flowToken = generateOAuthFlowToken(params.userId);
+  const flowHash = await sha256Hex(flowToken);
+  const codeVerifier = generatePkceVerifier();
+  const returnTo = params.returnTo ?? pending.return_to ?? null;
+  await armPendingOAuthPruneAlarm(storage.sql, params.armPruneAlarm, expiresAtMs, now);
+  storage.transactionSync(() => {
+    readBoundPendingOAuthServer(storage.sql, pending);
+    // A new client/link supersedes old links for this candidate. They must not
+    // fall back to the active profile's client or credentials.
+    storage.sql.exec("DELETE FROM oauth_flows WHERE flow_id = ?", pending.flow_id);
+    storage.sql.exec(
+      `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms, return_to)
+       VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
+      flowHash, pending.flow_id, pending.server_name, codeVerifier, now, expiresAtMs, returnTo,
+    );
+    updatePendingOAuthServerClient(storage.sql, {
+      flowId: pending.flow_id, flowHash, clientEnc, expiresAtMs, returnTo,
+      oauthAppId: params.client ? params.client.oauthAppId : pending.oauth_app_id,
+    });
+  });
+  return {
+    status: "needs_sign_in", flowId: pending.flow_id,
+    signInUrl: parseServerKind(pending.kind) === "oauth_api"
+      ? buildConnectorOAuthStartUrl(params.selfOrigin, flowToken)
+      : buildOAuthStartUrl(params.selfOrigin, flowToken),
   };
 }
 

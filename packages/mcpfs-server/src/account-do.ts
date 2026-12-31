@@ -89,7 +89,6 @@ import { requiredGoogleScope, missingGoogleScopeMessage } from "./connectors/goo
 import {
   buildConnectorAuthorizationUrl,
   buildConnectorOAuthCallbackUrl,
-  buildConnectorOAuthStartUrl,
   exchangeConnectorOAuthCode,
   resolveEnvOAuthClient,
 } from "./connectors/oauth.js";
@@ -124,6 +123,7 @@ import {
   extractAuthEnv,
   findServerToolCount,
   prepareOAuthForServerRow,
+  preparePendingOAuthSignIn,
   recordTerminalPendingStatus,
   executeSingleOAuthRefresh,
   resolveMasterKeyForEnv,
@@ -197,6 +197,7 @@ import {
   readPublicServers,
   readPublicSessions,
   readBoundServerRow,
+  readBoundPendingOAuthServer,
   readServerRow,
   readServerRows,
   readSingleToolCatalogRow,
@@ -215,7 +216,6 @@ import {
   serverRowLacksApiKey,
   serverRowLacksRequiredOAuthGrant,
   touchDeviceSessionLastSeen,
-  updatePendingOAuthServerClient,
   updateServerSyncStatusRow,
   upsertServerRowAtomic,
   upsertServerToolCatalogAtomic,
@@ -264,16 +264,12 @@ import {
 import {
   buildOAuthAuthorizationUrl,
   buildOAuthCallbackUrl,
-  buildOAuthStartUrl,
   computePkceChallenge,
   discoverOAuthMetadata,
   exchangeOAuthCode,
   findMissingOAuthScopesForDiscovery,
   formatMissingScopeError,
   generateFlowCookieNonce,
-  generateOAuthFlowToken,
-  generatePkceVerifier,
-  OAUTH_FLOW_TTL_MS,
   OAuthError,
   parseStoredDiscovery,
   probeProtectedResourceMetadata,
@@ -1547,6 +1543,7 @@ export class Account extends DurableObject<McpfsDurableEnv> {
           // header-free candidate; retain the active key/status until OAuth commits.
           return stagePendingOAuthServer({
             storage: this.ctx.storage,
+            expectedExisting: existing,
             env: this.env,
             armPruneAlarm: armPrunePendingOAuth,
             userId,
@@ -1784,8 +1781,9 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         masterKeyMaterial: resolveMasterKeyForEnv(this.env, selfOrigin),
       });
 
+      const pending = readLatestPendingOAuthServerByName(this.ctx.storage.sql, name, Date.now());
       const row = readServerRow(this.ctx.storage.sql, name);
-      if (row) {
+      if (row && !pending) {
         const nextStatus: ServerConnectionStatus = row.oauth_grant_enc ? "ready" : "needs_sign_in";
         this.ctx.storage.sql.exec(
           `UPDATE servers
@@ -1818,53 +1816,14 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         };
       }
 
-      // Attach manual client to a pending OAuth registration without committing to servers yet.
-      const now = Date.now();
-      const pending = readLatestPendingOAuthServerByName(this.ctx.storage.sql, name, now);
-      if (!pending) {
-        throw new HttpError(404, `Unknown MCP server "${name}"`);
-      }
-
-      const expiresAtMs = now + OAUTH_FLOW_TTL_MS;
-      const flowToken = generateOAuthFlowToken(userId);
-      const flowHash = await sha256Hex(flowToken);
-      const codeVerifier = generatePkceVerifier();
-      await armPendingOAuthPruneAlarm(
-        this.ctx.storage.sql,
-        (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
-        expiresAtMs,
-        now,
-      );
-      const effectiveReturnTo = returnTo ?? pending.return_to ?? null;
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO oauth_flows (flow_hash, flow_id, server_name, code_verifier, cookie_nonce_hash, opened, redeemed, created_at_ms, expires_at_ms, return_to)
-           VALUES (?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
-          flowHash,
-          pending.flow_id,
-          name,
-          codeVerifier,
-          now,
-          expiresAtMs,
-          effectiveReturnTo,
-        );
-        updatePendingOAuthServerClient(this.ctx.storage.sql, {
-          flowId: pending.flow_id,
-          flowHash,
-          clientEnc,
-          expiresAtMs,
-        });
+      if (!pending) throw new HttpError(404, `Unknown MCP server "${name}"`);
+      const prep = await preparePendingOAuthSignIn({
+        storage: this.ctx.storage, pending, userId, selfOrigin, returnTo,
+        armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+        client: { encrypted: clientEnc, oauthAppId: null },
       });
-
-      return {
-        status: "pending_auth" as const,
-        server: name,
-        signInUrl:
-          parseServerKind(pending.kind) === "oauth_api"
-            ? buildConnectorOAuthStartUrl(selfOrigin, flowToken)
-            : buildOAuthStartUrl(selfOrigin, flowToken),
-        flowId: pending.flow_id,
-      };
+      if (!prep.signInUrl) throw new HttpError(502, `Failed to prepare OAuth sign-in URL for server "${name}"`);
+      return { status: "pending_auth" as const, server: name, signInUrl: prep.signInUrl, flowId: prep.flowId };
     });
   }
 
@@ -1878,6 +1837,16 @@ export class Account extends DurableObject<McpfsDurableEnv> {
     return captureDoResult(async () => {
       const name = parseValidName(rawName, "server name");
       await ensureAccountMetaRow(this.ctx.storage.sql, userId, selfOrigin);
+      const pending = readLatestPendingOAuthServerByName(this.ctx.storage.sql, name, Date.now());
+      if (pending) {
+        if (oauthAppId && oauthAppId !== pending.oauth_app_id) {
+          throw new HttpError(409, "OAuth candidate is bound to a different app; restart the connection");
+        }
+        return preparePendingOAuthSignIn({
+          storage: this.ctx.storage, pending, userId, selfOrigin, returnTo,
+          armPruneAlarm: (atMs) => this.runtime.alarms.prunePendingOAuth(atMs),
+        });
+      }
       if (!readServerRow(this.ctx.storage.sql, name)) {
         throw new HttpError(404, `Unknown MCP server "${name}"`);
       }
@@ -1940,8 +1909,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
 
       const pending = readPendingOAuthServerByFlowHash(this.ctx.storage.sql, flowHash);
       const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
-      const oauthConfig =
-        pending && pending.expires_at_ms > now ? pending : existingRow;
+      const activePending = pending && pending.status === "pending" && pending.expires_at_ms > now ? pending : null;
+      if (flow.flow_id && !activePending) {
+        throw new HttpError(400, "OAuth candidate is no longer pending; start sign-in again");
+      }
+      const oauthConfig = activePending ?? existingRow;
       const isConnector = parseServerKind(oauthConfig?.kind) === "oauth_api";
       const connectorConfig = isConnector
         ? parseConnectorConfigJson(oauthConfig?.connector_config_json ?? null)
@@ -2243,8 +2215,11 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         }
 
         const existingRow = readServerRow(this.ctx.storage.sql, flow.server_name);
-        const activePending = pending && pending.expires_at_ms > now ? pending : null;
-        if (existingRow && activePending && activePending.url !== existingRow.url) {
+        const activePending = pending && pending.status === "pending" && pending.expires_at_ms > now ? pending : null;
+        if (flow.flow_id && !activePending) {
+          throw new HttpError(400, "OAuth candidate is no longer pending; start sign-in again");
+        }
+        if (existingRow && activePending && (activePending.url !== existingRow.url || activePending.kind !== existingRow.kind)) {
           throw new HttpError(
             409,
             `Server "${flow.server_name}" URL changed while sign-in was in progress; start sign-in again`,
@@ -2400,10 +2375,15 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             ? (activePending.oauth_app_id ?? null)
             : (existingRow.oauth_app_id ?? null);
           generation = this.ctx.storage.transactionSync(() => {
+            // Token exchange/alarm scheduling awaited external work. Do not install
+            // that grant over a newer target, credential generation or candidate.
+            readBoundServerRow(this.ctx.storage.sql, existingRow);
+            if (activePending) readBoundPendingOAuthServer(this.ctx.storage.sql, activePending);
             const nextGen = allocateNextOAuthGeneration(this.ctx.storage.sql);
             this.ctx.storage.sql.exec(
               `UPDATE servers
-               SET connector_config_json = COALESCE(?, connector_config_json),
+               SET headers_enc = ?, has_headers = ?,
+                   connector_config_json = COALESCE(?, connector_config_json),
                    oauth_discovery_json = COALESCE(?, oauth_discovery_json),
                    oauth_client_enc = COALESCE(?, oauth_client_enc),
                    oauth_app_id = ?,
@@ -2415,6 +2395,8 @@ export class Account extends DurableObject<McpfsDurableEnv> {
                    last_error = NULL,
                    updated_at = ?
                WHERE name = ?`,
+              oauthConfig.headers_enc,
+              oauthConfig.has_headers,
               oauthConfig.connector_config_json,
               oauthConfig.oauth_discovery_json,
               oauthConfig.oauth_client_enc,
@@ -2435,13 +2417,19 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             );
             return nextGen;
           });
-        } else if (pending) {
+        } else if (activePending) {
           generation = promotePendingOAuthServerAtomic(this.ctx.storage, {
-            pending,
+            pending: activePending,
             grantEnc,
             verifiedScope: requiredScope,
             expiresAtMs: grant.expiresAtMs,
             updatedAt,
+            beforeCommit: () => {
+              readBoundPendingOAuthServer(this.ctx.storage.sql, activePending);
+              if (readServerRow(this.ctx.storage.sql, flow.server_name)) {
+                throw new HttpError(409, "Server changed while sign-in was in progress; start sign-in again");
+              }
+            },
             onCommitted: (nextGen) => {
               recordOAuthFlowTerminalResult(
                 this.ctx.storage.sql,
