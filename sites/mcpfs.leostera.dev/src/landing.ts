@@ -121,7 +121,7 @@ export function landing(): string {
       </ui-segmented-control>
     </div>
     <div class="runtime-panel" data-runtime-panel="local">
-      <p>Install <code>mcpfs</code> globally (<code>npm install -g mcpfs-cli</code> or <code>cargo install mcpfs</code>) so it stays on your <code>$PATH</code>. Then run <code>mcpfs setup</code> to sign in by email, install the agent skill, mount <code>/Users/Shared/mcpfs/</code>, auto-detect existing <code>mcp.json</code> configs to migrate, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 895+ verified MCP servers or OAuth 2.0 &amp; API-key REST connectors:</p>
+      <p>Install <code>mcpfs</code> globally (<code>npm install -g mcpfs-cli</code> or <code>cargo install mcpfs</code>) so it stays on your <code>$PATH</code>. Then run <code>mcpfs setup</code> to sign in by email, install the agent skill, mount <code>/Users/Shared/mcpfs/</code>, auto-detect existing <code>mcp.json</code> configs to migrate, and open <code>https://&lt;username&gt;.mcpfs.xyz/mcp_servers</code> to connect any of 895 verified MCP servers or OAuth 2.0 &amp; API-key REST connectors:</p>
       ${renderCopyBlock(renderQuickstartCommands(), QUICKSTART_COMMANDS.join('\n'), 'Copy setup commands')}
       <p>Then any coding agent executes typed modules straight from <code>/Users/Shared/mcpfs/servers/</code> via <code>codemode</code>:</p>
       ${renderCopyBlock(renderQuickstartTs(), QUICKSTART_TS, 'Copy TypeScript example')}
@@ -153,7 +153,7 @@ ${renderFolders()}
   </section>
   <section class="section" aria-labelledby="runtimes">
     <h2 id="runtimes">Works with every agent runtime</h2>
-    <p>895+ verified MCP servers, OAuth 2.0 &amp; API-key REST connectors, Cloud Code Mode, cloud agents, and an embedded workspace IDE.</p>
+    <p>895 verified MCP servers, OAuth 2.0 &amp; API-key REST connectors, Cloud Code Mode, cloud agents, and an embedded workspace IDE.</p>
 ${renderRuntimes()}
   </section>
   <section class="section" aria-labelledby="safety">

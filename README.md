@@ -4,7 +4,7 @@
 
 Use `mcpfs` to give your agents `mcpfs` tools, skills, and workspaces versioned and synced across machines, and all your secrets safe on the cloud.
 
-Mount 895+ verified remote MCP servers and OAuth 2.0 / API-key REST connectors as typed TypeScript files under `/Users/Shared/mcpfs/` for local coding agents — or plug one personal MCP URL (`https://<username>.mcpfs.xyz/mcp`) with **Cloud Code Mode (`run_code`)** into hosted and cloud agents.
+Mount 895 verified remote MCP servers and OAuth 2.0 / API-key REST connectors as typed TypeScript files under `/Users/Shared/mcpfs/` for local coding agents — or plug one personal MCP URL (`https://<username>.mcpfs.xyz/mcp`) with **Cloud Code Mode (`run_code`)** into hosted and cloud agents.
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ mcpfs setup
 During setup:
 1. Enter your email and confirm via the 1-click link or 6-digit code.
 2. Claim your username (`https://<username>.mcpfs.xyz`) on first sign-in.
-3. `mcpfs` installs its bundled agent skill (`mcpfs skill --install`), mounts `/Users/Shared/mcpfs/`, **auto-detects existing `mcp.json` / MCP client configs** so you can pick which remote MCP servers to migrate and re-auth, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect any of **895+ live-verified remote MCP servers** or **OAuth 2.0 & API-key REST connectors** in one click.
+3. `mcpfs` installs its bundled agent skill (`mcpfs skill --install`), mounts `/Users/Shared/mcpfs/`, **auto-detects existing `mcp.json` / MCP client configs** so you can pick which remote MCP servers to migrate and re-auth, and opens **`https://<username>.mcpfs.xyz/mcp_servers`** so you can connect any of **895 live-verified remote MCP servers** or **OAuth 2.0 & API-key REST connectors** in one click.
 
 ### Migrate existing MCP configs
 
@@ -52,7 +52,7 @@ const urgent = (await linear.listIssues({ team: "ENG" }))
 return urgent.slice(0, 5);
 ```
 
-## 895+ Verified MCP Servers & REST Connectors
+## 895 Verified MCP Servers & REST Connectors
 
 - **Curated MCP catalog:** Browse `/mcp_servers` by provider or category. For [web search and research](docs/web-search.md), look under **AI, Search & Data**. Adding a catalog entry does not connect an account or grant access to its tools.
 - **OAuth 2.0 & API-Key REST Connectors:** Connect [first-party Google services](docs/google-first-party.md) through named tools and per-service consent. Read presets never expose a generic `request` tool; write actions require a separate preset. Other REST connectors, including Spotify, Strava and custom APIs, retain the host-allowlisted `request` tool.
@@ -83,7 +83,7 @@ return { count: urgent.length };
 
 ## Web Dashboard (`https://<username>.mcpfs.xyz`)
 
-- **`/mcp_servers`** — 895+ verified remote MCP servers (paginated search, categories, multi-account) and OAuth 2.0 / API-key REST connectors.
+- **`/mcp_servers`** — 895 verified remote MCP servers (paginated search, categories, multi-account) and OAuth 2.0 / API-key REST connectors.
 - **`/agents` & `/agents/new`** — 4-step wizard to create scoped cloud agents for **Cloudflare**, **Claude**, and **OpenAI / Codex**. Connect provider keys once in **Settings → Providers** (encrypted in your account vault, never pasted per agent).
 - **`/skills`** — browse and edit shared `SKILL.md` guides and scripts synced across every machine.
 - **`/workspaces` & `/w/<name>`** — scalable workspaces table (name, last commit, file count) and a full-bleed embedded **Monaco IDE** (nested folder tree, multi-tab editing, `⌘P` Quick Open, `⌘S` save with secret scanning, Markdown preview, and commit history).

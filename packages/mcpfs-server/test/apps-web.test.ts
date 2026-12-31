@@ -102,6 +102,74 @@ function makeDirectoryStub(overrides: Partial<DirectoryStub>): DirectoryStub {
   };
 }
 
+const WAVE3_IDS: ReadonlySet<string> = new Set([
+  "100hires", "1099policy", "15five", "actionstep", "activecampaign", "affinity", "agorapulse",
+  "airbyte", "aircall", "akiflow", "aleph", "amie", "amperity", "anrok", "apaleo", "apicontext",
+  "appcircle", "appsignal", "appsmith", "argos", "arize-ax", "articulate", "ashby", "askmyev",
+  "astronomer-astro", "attest", "attom", "avoma", "aws-mcp", "bamboohr", "baseten", "baz",
+  "beamery", "beeceptor", "bettermode", "bideasy-india-tenders", "bigcommerce", "binary",
+  "bitrix24", "blacksmith", "bling", "bloomreach-loomi", "bonsai", "brandfetch", "breeze",
+  "breezy-hr", "brevo", "brex", "bright-data", "brightlocal", "browser-use", "btree-beekeeping",
+  "bubble", "buildpulse", "bullmarket", "candid", "carta", "cast-ai", "causevox", "cayzu",
+  "censys-platform", "channel3", "checkly", "checkoutpage", "churnkey", "clari", "clay",
+  "cleartrip", "clevertap", "clinical-trials", "commercetools-knowledge", "commonroom",
+  "confident-ai", "connecteam", "consensus", "constructable", "constructor", "cooperbuild",
+  "coralogix", "coreweave-mission-control", "coveralls", "crazyegg", "crelate", "criminalip",
+  "crisp", "crossbeam", "crunchbase", "crunched-energy", "crypto-com", "ctms-container-tracking",
+  "cube", "currents", "dagster-cloud", "daloopa", "dana", "dappier", "dash0", "databox", "datahub",
+  "datarails", "decodo", "deepsource", "deployhq", "depot", "detectify", "dialpad", "diffbot",
+  "digits", "directcase", "dockoptimizer", "document360", "domo-ai", "double", "draftbit",
+  "dremio", "dropcontact", "drugbank", "dust", "easygenerator", "electricitymaps",
+  "elfsight-chatbot", "ellipsis", "employmenthero", "encord-merlin", "escape", "escavador",
+  "eselt", "esri-developer-docs", "estuary-flow", "expensify", "factorial", "fellow", "fergus",
+  "fieldproxy", "finalpos", "financial-datasets", "finout", "fleetsight", "flexpa", "flexport",
+  "flint-pay", "float", "fly-io", "folk", "freee", "freightright", "freshservice", "front",
+  "fundraiseup", "g2", "gem", "gemfury-docs", "gitguardian", "givebutter", "globalcell",
+  "globalping", "gmass", "go1", "gocardless", "gondola", "gorgias", "grain", "greynoise",
+  "gridbert", "gridstatus", "groundcover", "groww", "gumloop", "gusto", "harvest", "hedra",
+  "help-scout", "hex", "hey", "hibob", "higgsfield", "hive", "holded", "homesage", "hookdeck",
+  "hootsuite-perch", "hosttools", "hotelumo", "housedata", "hubstaff", "humaans", "huntress",
+  "hyperbrowser", "hyperping", "icd10-codes", "icypeas", "ifttt", "ilert", "infisical", "insided",
+  "insightly", "inspectmind", "instacart", "instantly", "instrumentl", "invertironline", "iqvia",
+  "irisagent", "jasper", "jibble", "julius-ai", "jumpseat", "justum", "kaggle", "kajabi",
+  "kameleoon", "kapa-docs", "kapwing", "katana", "keboola", "kernel", "kinsta", "kiwi",
+  "kloudmate", "komodor", "koreaaitel", "kustomer", "langwatch", "lark", "leadiq", "leandata",
+  "leantime", "leapsome", "learnworlds", "lemonade-insurance", "leonardo", "lexgraph", "lightdash",
+  "lightrun", "limacharlie", "listrak", "lottiefiles", "loxo", "loyaltylion", "lumahealth",
+  "lyssna", "magalu", "magnific", "mailerlite", "mailshake", "manatal", "mapre", "marginedge",
+  "medplum", "medusa-cloud", "meetgeek", "mem0", "memgraph-docs", "mend", "mermaid", "meshy",
+  "meterload", "metriport", "mews", "mezmo", "middleware", "missive", "mixmax", "modernmes",
+  "momentic", "monitask", "monte-carlo", "moomoo", "morgen", "motifyme", "motive", "motivosity",
+  "mubert", "myob", "namespace", "navan", "nebius-ai-cloud", "nem-explorer-aemo", "netlify-hosted",
+  "nexhealth", "nfe", "nifty", "northflank", "nowistay", "npi-registry", "nubank", "numeric",
+  "omnisend", "oneuptime", "openparldata", "openstatus", "openstax", "orca", "orderful", "outline",
+  "ovhcloud", "pampaia", "pantheon", "payhawk", "paymob", "peek", "pendo", "pennylane",
+  "pentest-tools", "personio", "pharmeasy", "pipe17", "pipedrive", "placid", "plain-insurance",
+  "plane", "planradar", "pleo", "pluralsight", "polar", "porter", "postscript", "productive-io",
+  "protocols-io", "pubmed", "pulumi", "pumble", "puzzle", "pydantic-logfire", "pylon", "qawolf",
+  "qdrant-cloud", "qonto", "qovery", "quriobot", "razorpay", "readme-docs", "recharge-analytics",
+  "reclaim", "recordedfuture", "redox", "reducto", "rentmachine", "replay-mcp", "replit-mcp",
+  "reponly", "retool", "revolution-re", "rho", "richpanel", "rillet", "rime", "rippit", "roam",
+  "roboflow", "rydoo", "salesflare", "salesforce", "saleslayer", "savvycal", "scalar", "scalr",
+  "schooldigger", "scite", "scrapfly", "seamless-ai", "secureframe", "seges-ai", "sellerfile",
+  "semaphore", "semrush", "sendcloud", "serpstat", "servicem8", "sezzle", "sg-parking-live",
+  "shenton-brokers", "ship24", "shiphero", "siemens", "sift", "signoz-cloud", "signwell",
+  "silentpush", "sisense", "skilljar", "skio", "slab", "slicktrip", "smartsupp", "snowmachine",
+  "snowplow-console", "snyk-evo", "socialpilot", "socket", "soda-cloud", "softr",
+  "sonarqube-cloud", "sourcery", "spam-i-am", "spekit", "spock-cloud", "sprinto", "sproutsocial",
+  "spycloud", "steel", "stockbit", "sumologic", "sumup", "sunsama", "supermemory", "supermetrics",
+  "superthread", "supovia", "survicate", "swimlane", "synq", "tabela-fipe", "taskade", "tavus",
+  "terraform-remote", "teslemetry", "tesorio", "testgrid", "testingbot", "testlio", "there-there",
+  "thinkific", "thousandeyes", "ticktick", "timecamp", "timelog", "timequip", "tipalti", "toggl",
+  "tomtom-maps", "trackingtime", "traversal", "trello", "trengo", "trint", "tripletex",
+  "tripworks", "trivago", "trmlabs", "truelayer", "trunk", "turquoise-health", "udacity", "udemy",
+  "unitq", "upstox", "upwind", "uservane", "vantage", "vapi", "veed", "voiceflow", "vultr",
+  "warpbuild", "wasabil", "wealthsimple", "weatherwrx", "webex", "wego", "windsor-ai",
+  "wireless-choices", "wiza", "wodby", "wrike", "writer", "xano-docs", "xero-developer-remote-mcp",
+  "xweather", "yardstick", "yoco", "yoho-mobile-esim", "yugabyte-aeon", "zapiet-eats",
+  "zeffy-nonprofits", "zenml", "zenrows", "zinc", "zomato", "zuora", "zuper", "zyte",
+]);
+
 describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /apps UI", () => {
   it("mints a single-use web handoff token and redeems it into an HttpOnly Secure cookie", async () => {
     const deviceToken = generateDeviceToken("alice");
@@ -475,7 +543,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(loginSpaRes.headers.get("Content-Type")).toContain("text/html");
     expect(loginSpaRes.headers.get("Cache-Control")).toBe("no-store");
 
-    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(890);
+    expect(CURATED_MCP_APPS.length).toBe(895);
   });
 
   it("serves catalog logos from cdn.mcpfs.xyz backed by R2 with ETag/304 and path validation", async () => {
@@ -738,7 +806,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       expect(entry.description.trim().length, `description for ${entry.id}`).toBeGreaterThan(10);
       expect(entry.description.length, `description length for ${entry.id}`).toBeLessThanOrEqual(120);
       expect(entry.description.includes("\n"), `single-line description for ${entry.id}`).toBe(false);
-      if (["kagi", "linkup", "perplexity", "valyu"].includes(entry.id)) {
+      if (["kagi", "linkup", "perplexity", "valyu"].includes(entry.id) || WAVE3_IDS.has(entry.id)) {
         expect(entry.logoUrl).toBe("");
       } else {
         expect(entry.logoUrl).toBe(`https://cdn.mcpfs.xyz/logos/${entry.id}.png`);

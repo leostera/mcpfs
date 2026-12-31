@@ -49,7 +49,7 @@ mcpfs setup --email <email> --username <username>
    - No \`sudo\` is required — \`/Users/Shared/mcpfs\` is created automatically with user-private \`0700\` permissions (pass \`--mountpoint ~/.mcpfs\` to mount elsewhere).
    - Only if the user is on a headless/remote machine where clicking the email link on another device cannot reach localhost, fall back to the 2-step code flow: \`mcpfs setup --email <email> --send-code\` then \`mcpfs setup --email <email> --code <CODE> --username <username>\`.
 4. Once mounted, share \`https://<username>.mcpfs.xyz/mcp_servers\` where the user can connect any of
-   895+ live-verified remote MCP servers or OAuth 2.0 & API-key REST connectors (Gmail, Google
+   895 live-verified remote MCP servers or OAuth 2.0 & API-key REST connectors (Gmail, Google
    Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom REST
    APIs).
 5. Point out the rest of the web dashboard:

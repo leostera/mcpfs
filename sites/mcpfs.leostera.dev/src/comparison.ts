@@ -261,9 +261,9 @@ export const FOLDERS: readonly FolderSpec[] = [
 
 export const RUNTIMES: readonly RuntimeSpec[] = [
   {
-    title: '895+ MCP servers & REST connectors',
+    title: '895 MCP servers & REST connectors',
     detail:
-      'Search 895+ live-verified remote MCP servers by category with multi-account support on /mcp_servers, or connect OAuth 2.0 & API-key REST APIs (Gmail, Google Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom APIs) as typed MCP tools with strict host allowlisting.',
+      'Search 895 live-verified remote MCP servers by category with multi-account support on /mcp_servers, or connect OAuth 2.0 & API-key REST APIs (Gmail, Google Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom APIs) as typed MCP tools with strict host allowlisting.',
   },
   {
     title: 'Local coding agents',
@@ -314,7 +314,7 @@ export const SAFETY_ITEMS: readonly SafetyItem[] = [
 export const CAPABILITIES: readonly CapabilityRow[] = [
   { capability: 'Execute MCP & REST tools as typed TypeScript via codemode', mounted: 'yes', hosted: 'no', direct: 'no' },
   { capability: 'Run multi-tool JS in an isolated cloud sandbox (run_code)', mounted: 'yes', hosted: 'yes', direct: 'no' },
-  { capability: '895+ verified MCPs + OAuth 2.0 & API-key REST connectors', mounted: 'yes', hosted: 'yes', direct: 'no' },
+  { capability: '895 verified MCPs + OAuth 2.0 & API-key REST connectors', mounted: 'yes', hosted: 'yes', direct: 'no' },
   { capability: 'Keep OAuth, connector & provider keys encrypted in the cloud', mounted: 'yes', hosted: 'yes', direct: 'no' },
   { capability: 'Share skills/, isolated workspace/ repos & /w/<name> IDE', mounted: 'yes', hosted: 'yes', direct: 'no' },
   { capability: 'Searchable act_… /activity log & 1-click device revocation', mounted: 'yes', hosted: 'yes', direct: 'no' },

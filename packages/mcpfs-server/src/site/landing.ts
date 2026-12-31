@@ -73,7 +73,7 @@ export function renderSiteFooter(): string {
 export function renderLandingHtml(): string {
   const title = "mcpfs — a filesystem for every agent, tool, skill, and event";
   const description =
-    "Mount 895+ MCP servers as typed TypeScript, sync versioned skills and Git workspaces across every machine, keep zero secrets on disk, and wake agents with SEP-3415 MCP Events.";
+    "Mount 895 MCP servers as typed TypeScript, sync versioned skills and Git workspaces across every machine, keep zero secrets on disk, and wake agents with SEP-3415 MCP Events.";
 
   return `<!doctype html>
 <html lang="en">
@@ -103,9 +103,9 @@ ${renderSiteHeader("home")}
   <section class="hero">
     <div class="container hero-grid">
       <div class="hero-copy">
-        <a class="hero-eyebrow" href="/changelog/v0.18">v0.18 · 895+ verified MCP servers →</a>
+        <a class="hero-eyebrow" href="/changelog/v0.18">v0.18 · 895 verified MCP servers →</a>
         <h1>mcpfs is a <em class="hero-accent">filesystem</em> for every agent, tool, skill, and event.</h1>
-        <p class="hero-lede">Mount 895+ MCP servers as typed TypeScript, sync versioned skills and Git workspaces across machines, keep every secret encrypted in the cloud, and wake agents automatically with real-time events.</p>
+        <p class="hero-lede">Mount 895 MCP servers as typed TypeScript, sync versioned skills and Git workspaces across machines, keep every secret encrypted in the cloud, and wake agents automatically with real-time events.</p>
         <div class="hero-actions">
           <button
             class="onboard-btn"
@@ -145,7 +145,7 @@ ${renderSiteHeader("home")}
         </div>
 
         <pre class="stage-panel" data-stage-panel="fs"><span class="d">/Users/Shared/mcpfs/</span>
-├── <span class="dir">servers/</span>                  <span class="c"># 895+ MCP servers as typed TS</span>
+├── <span class="dir">servers/</span>                  <span class="c"># 895 MCP servers as typed TS</span>
 │   ├── <span class="fn">index.ts</span>              <span class="c"># lazy loader + FTS5 searchTools()</span>
 │   ├── <span class="dir">linear/</span>               <span class="c"># 152 typed tools + OAuth in cloud</span>
 │   ├── <span class="dir">clankmail/</span>            <span class="c"># 42 tools + live SEP-3415 events</span>
@@ -208,14 +208,14 @@ ${renderSiteHeader("home")}
         <article class="guide-step">
           <div class="guide-copy">
             <div class="guide-kicker"><span class="guide-num">01</span><span class="guide-tag">Connect</span></div>
-            <h3>Connect 895+ MCP servers once — zero secrets on disk</h3>
+            <h3>Connect 895 MCP servers once — zero secrets on disk</h3>
             <p>Add any remote MCP server, built-in REST connector (Gmail, Calendar, Drive, Spotify, Wise, Slack), or replicated local MCP server. mcpfs handles OAuth 2.1, OAuth Client ID Metadata Documents (CIMD), token refresh, and encrypted storage automatically.</p>
             <ul class="guide-points">
               <li><strong>No local credentials:</strong> OAuth tokens and API keys never land in <code>.env</code> or <code>mcp.json</code> files.</li>
               <li><strong>Multi-account profiles:</strong> Connect personal and work Linear, GitHub, or Cloudflare accounts side by side.</li>
               <li><strong>Scoped sessions:</strong> Restrict any laptop or cloud agent to specific servers, skills, and workspaces.</li>
             </ul>
-            <a class="guide-link" href="/auth/login">Browse the 895+ server catalog →</a>
+            <a class="guide-link" href="/auth/login">Browse the 895 server catalog →</a>
           </div>
           <div class="guide-art">
             <figure class="panel is-tilted-left">
