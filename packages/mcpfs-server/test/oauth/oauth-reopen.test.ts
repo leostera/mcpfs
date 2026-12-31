@@ -27,7 +27,8 @@ function makeInMemoryOAuthSql(params: {
 }) {
   const flowRow = {
     flow_hash: params.flowHash,
-    flow_id: "flow-1",
+    // Active-only/legacy links have no pending-candidate binding.
+    flow_id: null as string | null,
     server_name: params.serverName,
     code_verifier: params.codeVerifier,
     cookie_nonce_hash: null as string | null,
@@ -160,6 +161,12 @@ describe("OAuth sign-in link re-opening across browsers", () => {
 
     const account = Object.create(Account.prototype) as Account;
     Object.assign(account, { ctx, env });
+
+    // A missing candidate must not silently fall back to the active profile.
+    flowRow.flow_id = "missing-candidate";
+    expect(await account.openOAuthFlow("alice", fullFlowToken, origin)).toMatchObject({ ok: false, status: 400 });
+    expect(flowRow.opened).toBe(0);
+    flowRow.flow_id = null;
 
     // 1. Wrong browser opens link first -> succeeds and binds cookieNonceA.
     const first = await account.openOAuthFlow("alice", fullFlowToken, origin);
