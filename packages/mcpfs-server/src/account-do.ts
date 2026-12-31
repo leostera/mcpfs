@@ -1590,6 +1590,13 @@ export class Account extends DurableObject<McpfsDurableEnv> {
         };
       };
 
+      // Known OAuth targets may block anonymous MCP requests before issuing a
+      // challenge (e.g. Exa's shared-cloud egress policy). Start discovery directly;
+      // never let an unauthenticated initialize prevent the required sign-in.
+      if (requestedKind === "mcp" && input.sync && lacksRequiredOAuthGrant) {
+        return initiateMcpOAuth(null);
+      }
+
       // Probe the target MCP server BEFORE committing so an unauthorized OAuth or
       // Cloudflare Access server never pollutes GET /api/servers, and errors are
       // always attributed to the target server rather than an unrelated sibling.
@@ -1616,12 +1623,6 @@ export class Account extends DurableObject<McpfsDurableEnv> {
             return initiateMcpOAuth(err.wwwAuthenticate);
           }
           throw redactError(err, probePatterns);
-        }
-        // Some OAuth-required MCP servers (e.g. Google Maps) allow unauthenticated
-        // tools/list and only reject unauthenticated tools/call. Never mark them ready
-        // without an OAuth grant — initiate OAuth using the same contract as the 401 path.
-        if (lacksRequiredOAuthGrant) {
-          return initiateMcpOAuth(null);
         }
         // Also check RFC 9728 Protected Resource Metadata for non-curated OAuth MCP
         // servers whose initialize/tools/list return HTTP 200 unauthenticated.

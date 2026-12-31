@@ -130,6 +130,12 @@ export function isCloudflareAccessBody(body: string): boolean {
 
 function formatForbiddenError(response: Response, body: string): string {
   const server = response.headers.get("server")?.trim();
+  const lower = body.toLowerCase();
+  if (server?.toLowerCase() === "cloudflare" && (
+    lower.includes("attention required! | cloudflare") || lower.includes("sorry, you have been blocked")
+  )) {
+    return "Upstream Cloudflare firewall blocked this cloud request (HTTP 403). Try signing in with OAuth or adding the provider's API key. If it persists, contact the provider.";
+  }
   const serverNote = server ? ` (server: ${server.slice(0, 60)})` : "";
   const plain = body
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")

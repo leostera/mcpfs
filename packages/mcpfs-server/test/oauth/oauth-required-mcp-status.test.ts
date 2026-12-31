@@ -48,6 +48,7 @@ import { queryEarliestOAuthExpiry } from "../../src/account/store";
 import { computeNextOAuthRefreshAlarmTime } from "../../src/sync-lock";
 import type { OAuthGrant } from "../../src/mcp-oauth";
 import { readScope, useSingleScopeFixture } from "./single-scope-fixture";
+import { exaOAuthMetadata } from "../fixtures/exa-oauth-metadata";
 import { Account } from "../../src/account-do";
 import {
   reconcileSyncDiscoveryOutcomes,
@@ -74,6 +75,7 @@ import { isRecord } from "../../src/types";
 const MASTER_KEY = "test-master-key-for-oauth-required-mcp-status-0123456789";
 const SELF_ORIGIN = "https://alice.mcpfs.xyz";
 const GOOGLE_MAPS_URL = "https://mapstools.googleapis.com/mcp";
+const EXA_URL = "https://mcp.exa.ai/mcp";
 const CLOUDFLARE_DOCS_URL = "https://docs.mcp.cloudflare.com/mcp";
 const BEARER_URL = "https://mcp.kagi.com/mcp";
 const SEARCH_BEARER_URLS = [BEARER_URL, "https://mcp.linkup.so/mcp", "https://api.perplexity.ai/mcp"];
@@ -201,6 +203,8 @@ function mockMcpAndOAuthFetch(options?: {
   readonly onMcpRequest?: (url: string, method: string, authHeader: string | null, headers?: Headers) => void;
   readonly onTokenRefresh?: (url: string) => Response;
   readonly customOAuthSupportsDcr?: boolean;
+  readonly unauthenticatedExaStatus?: 401 | 403;
+  readonly exaMetadataBlocked?: boolean;
 }) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -217,6 +221,17 @@ function mockMcpAndOAuthFetch(options?: {
         { error: "invalid_grant", error_description: "Token has been revoked" },
         { status: 400 },
       );
+    }
+
+    if (url.startsWith("https://mcp.exa.ai/.well-known/") || url.startsWith("https://auth.exa.ai/.well-known/")) {
+      if (options?.exaMetadataBlocked) {
+        return new Response("<title>Attention Required! | Cloudflare</title><p>Sorry, you have been blocked</p>", {
+          status: 403, headers: { Server: "cloudflare", "Content-Type": "text/html" },
+        });
+      }
+      if (url === exaOAuthMetadata.protectedResourceUrl) return Response.json(exaOAuthMetadata.protectedResource);
+      if (url === exaOAuthMetadata.authorizationServerUrl) return Response.json(exaOAuthMetadata.authorizationServer);
+      return new Response(null, { status: 404 });
     }
 
     // Google Maps OAuth metadata (RFC 9728 + OIDC discovery)
@@ -270,7 +285,7 @@ function mockMcpAndOAuthFetch(options?: {
 
     // MCP JSON-RPC endpoints (unauthenticated tools/list succeeds with 200!)
     if (
-      url === GOOGLE_MAPS_URL ||
+      url === GOOGLE_MAPS_URL || url === EXA_URL ||
       url === CLOUDFLARE_DOCS_URL ||
       SEARCH_BEARER_URLS.includes(url) || url === "https://mcp.serpapi.com/mcp" ||
       url === CUSTOM_PUBLIC_URL ||
@@ -282,6 +297,12 @@ function mockMcpAndOAuthFetch(options?: {
       const reqHeaders = new Headers(init?.headers);
       const authHeader = reqHeaders.get("Authorization");
       options?.onMcpRequest?.(url, method, authHeader, reqHeaders);
+      if (url === EXA_URL && !authHeader && !reqHeaders.has("x-api-key")) {
+        return new Response("<title>Attention Required! | Cloudflare</title><p>Sorry, you have been blocked</p>", {
+          status: options?.unauthenticatedExaStatus ?? 403,
+          headers: { Server: "cloudflare", "Content-Type": "text/html" },
+        });
+      }
 
       if (method === "initialize") {
         return jsonRpcOk(body.id, {
@@ -748,6 +769,127 @@ describe("Google preset readiness", () => {
     });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(readServerRow(sql, "mail")?.oauth_grant_enc).toBe(grant);
+  });
+});
+
+describe("Exa OAuth connection without anonymous MCP probes", () => {
+  it.each([401, 403] as const)("enters OAuth directly when anonymous initialize would return %s, preserving URL and returnTo", async unauthenticatedExaStatus => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    const mcpRequests: string[] = [];
+    const fetchMock = mockMcpAndOAuthFetch({ unauthenticatedExaStatus, onMcpRequest: url => { mcpRequests.push(url); } });
+    const returnTo = "/mcp_servers?server=research";
+    const result = await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true, returnTo }, SELF_ORIGIN);
+    expect(result).toMatchObject({ ok: true, value: { status: "pending_auth", server: "research", signInUrl: expect.stringContaining("/auth/mcp/start?flow=") } });
+    expect(mcpRequests).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledWith(exaOAuthMetadata.protectedResourceUrl, expect.objectContaining({ method: "GET" }));
+    expect(fetchMock).toHaveBeenCalledWith(exaOAuthMetadata.authorizationServerUrl, expect.objectContaining({ method: "GET" }));
+    expect(readServerRow(sql, "research")).toBeNull();
+    const pending = readLatestPendingOAuthServerByName(sql, "research", Date.now());
+    expect(pending).toMatchObject({ url: EXA_URL, return_to: returnTo, has_headers: 0, headers_enc: null });
+    const discovery = JSON.parse(pending!.oauth_discovery_json!);
+    expect(discovery).toMatchObject({ resource: EXA_URL, issuer: "https://auth.exa.ai", scopes: ["mcp:tools"], clientIdMetadataDocumentSupported: true });
+    expect(discovery.authorizationEndpoint).toBe("https://auth.exa.ai/oauth/authorize");
+    expect(sql.exec("SELECT return_to FROM oauth_flows WHERE server_name = 'research'").toArray()).toEqual([{ return_to: returnTo }]);
+    expect((await account.listServers()).servers).toHaveLength(0);
+  });
+
+  it("preserves the old connection until a replacement target completes OAuth", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    sql.exec(`INSERT INTO servers (name,url,kind,has_headers,updated_at,status,oauth_grant_enc,oauth_generation)
+      VALUES ('research',?,'mcp',0,'prior','ready','preserved-grant',3)`, CUSTOM_PUBLIC_URL);
+    const before = readServerRow(sql, "research");
+    const mcpRequests: string[] = [];
+    mockMcpAndOAuthFetch({ onMcpRequest: url => { mcpRequests.push(url); } });
+    expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { status: "pending_auth" } });
+    expect(readServerRow(sql, "research")).toEqual(before);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())?.url).toBe(EXA_URL);
+    expect(mcpRequests).toEqual([]);
+  });
+
+  it("re-adds a legacy keyless Exa profile into OAuth without discarding cached metadata", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    sql.exec(`INSERT INTO servers (name,url,kind,has_headers,updated_at,status,oauth_generation)
+      VALUES ('research',?,'mcp',0,'prior','error',2)`, EXA_URL);
+    sql.exec(`INSERT INTO tool_catalog (server_name, tool_name, description, input_schema_json, updated_at)
+      VALUES ('research','cached_tool','Preserved metadata','{}','prior')`);
+    const mcpRequests: string[] = [];
+    mockMcpAndOAuthFetch({ onMcpRequest: url => { mcpRequests.push(url); } });
+    const returnTo = "/mcp_servers?server=research";
+    expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true, returnTo }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { status: "pending_auth" } });
+    expect(readServerRow(sql, "research")).toMatchObject({ name: "research", url: EXA_URL, oauth_grant_enc: null, status: "needs_sign_in" });
+    expect(sql.exec("SELECT tool_name, description FROM tool_catalog WHERE server_name = 'research'").toArray())
+      .toEqual([{ tool_name: "cached_tool", description: "Preserved metadata" }]);
+    expect(sql.exec("SELECT return_to FROM oauth_flows WHERE server_name = 'research'").toArray()).toEqual([{ return_to: returnTo }]);
+    expect(mcpRequests).toEqual([]);
+  });
+
+  it("keeps sync=false keyless profiles disconnected without fetching OAuth or MCP", async () => {
+    const { account, sql } = createTestAccount();
+    const fetchMock = mockMcpAndOAuthFetch();
+    expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: false }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { server: { status: "needs_sign_in", hasOAuth: false } } });
+    expect(readServerRow(sql, "research")?.oauth_grant_enc).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves an existing valid Exa OAuth grant and syncs with its token instead of reauthorizing", async () => {
+    const { account, sql } = createTestAccount();
+    const expiresAtMs = Date.now() + 3_600_000;
+    const grantEnc = await encryptJsonEnvelope({
+      payload: { accessToken: "fixture-exa-token", refreshToken: "fixture-exa-refresh", expiresAtMs, grantedScopes: ["mcp:tools"] },
+      purpose: "oauth-grant", accountId: "alice", serverName: "research", masterKeyMaterial: MASTER_KEY,
+    });
+    sql.exec(`INSERT INTO servers (name,url,kind,has_headers,updated_at,status,oauth_grant_enc,oauth_generation,oauth_expires_at_ms)
+      VALUES ('research',?,'mcp',0,'prior','ready',?,3,?)`, EXA_URL, grantEnc, expiresAtMs);
+    const methods: string[] = [];
+    mockMcpAndOAuthFetch({ onMcpRequest: (url, method, auth) => {
+      expect(url).toBe(EXA_URL);
+      expect(auth).toBe("Bearer fixture-exa-token");
+      methods.push(method);
+    } });
+    expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { server: { status: "ready", hasOAuth: true } } });
+    expect(readServerRow(sql, "research")?.oauth_grant_enc).toBe(grantEnc);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())).toBeNull();
+    expect(methods).toContain("tools/list");
+  });
+
+  it("continues to validate explicit Exa API-key headers through MCP rather than starting OAuth", async () => {
+    const { account } = createTestAccount();
+    const methods: string[] = [];
+    const fetchMock = mockMcpAndOAuthFetch({ onMcpRequest: (url, method, _auth, headers) => {
+      expect(url).toBe(EXA_URL);
+      expect(headers?.get("x-api-key")).toBe("fixture-exa-key");
+      methods.push(method);
+    } });
+    expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-exa-key" }, sync: true }, SELF_ORIGIN))
+      .toMatchObject({ ok: true, value: { server: { status: "ready", hasHeaders: true } } });
+    expect(methods).toContain("initialize");
+    expect(methods).toContain("tools/list");
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method === "POST")).toBe(true);
+  });
+
+  it("fails closed with actionable metadata errors, without changing an existing connection", async () => {
+    const { account, sql } = createTestAccount();
+    await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
+    sql.exec(`INSERT INTO servers (name,url,kind,has_headers,updated_at,status,oauth_generation)
+      VALUES ('research',?,'mcp',0,'prior','ready',2)`, CUSTOM_PUBLIC_URL);
+    const before = readServerRow(sql, "research");
+    const mcpRequests: string[] = [];
+    mockMcpAndOAuthFetch({ exaMetadataBlocked: true, onMcpRequest: url => { mcpRequests.push(url); } });
+    const result = await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true }, SELF_ORIGIN);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("API key") });
+    expect(JSON.stringify(result)).not.toContain("<title>");
+    expect(JSON.stringify(result)).not.toContain("Sorry, you have been blocked");
+    expect(readServerRow(sql, "research")).toEqual(before);
+    expect(readLatestPendingOAuthServerByName(sql, "research", Date.now())).toBeNull();
+    expect(mcpRequests).toEqual([]);
   });
 });
 

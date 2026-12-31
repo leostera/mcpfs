@@ -707,6 +707,14 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(page.items).not.toContainEqual(expect.objectContaining({ id: "perplexity-docs" }));
   });
 
+  it("requires OAuth for Exa while preserving its existing MCP URL and profile matching", () => {
+    const entry = findCuratedAppByUrl("https://mcp.exa.ai/mcp");
+    expect(entry).toMatchObject({ id: "exa", auth: "oauth", host: "mcp.exa.ai", path: "/mcp" });
+    expect(buildCatalogServerUrl(entry!)).toBe("https://mcp.exa.ai/mcp");
+    expect(findCuratedAppByUrl("https://mcp.exa.ai/mcp/")?.id).toBe("exa");
+    expect(serializeCatalogForClient()).toContainEqual(expect.objectContaining({ id: "exa", auth: "oauth", url: "https://mcp.exa.ai/mcp" }));
+  });
+
   it("maintains a deduplicated, well-formed remote MCP catalog across all categories", () => {
     const validCategories = new Set(APP_CATEGORIES.map((c) => c.id));
     const categoryCounts = new Map<string, number>();

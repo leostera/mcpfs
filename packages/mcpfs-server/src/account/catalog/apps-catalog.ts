@@ -102,7 +102,7 @@ const FEATURED_ENTRIES: readonly RawCatalogTuple[] = [
     "Fetch version-accurate documentation and code examples for libraries."],
   ["deepwiki", "DeepWiki", "developer", "mcp.deepwiki.com", "/mcp", "instant", "DW", "#3b5bfd",
     "Query generated architecture docs and wikis for public GitHub repos."],
-  ["exa", "Exa", "ai-data", "mcp.exa.ai", "/mcp", "instant", "EX", "#1f40ed",
+  ["exa", "Exa", "ai-data", "mcp.exa.ai", "/mcp", "oauth", "EX", "#1f40ed",
     "Run neural web search, code search, and live page crawling."],
 ];
 

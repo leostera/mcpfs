@@ -921,7 +921,7 @@ async function fetchAuthServerMetadata(
     fetchImpl,
   );
   if (!doc) {
-    throw new OAuthError("Upstream MCP server publishes no usable OAuth authorization server metadata");
+    throw new OAuthError("Upstream MCP server publishes no usable OAuth authorization server metadata. Check the provider's OAuth setup or use its API key if supported. An upstream firewall may block cloud-hosted metadata requests.");
   }
   return doc;
 }

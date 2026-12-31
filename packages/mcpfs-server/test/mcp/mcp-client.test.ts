@@ -209,6 +209,36 @@ describe("McpHttpClient", () => {
     await expect(client2.listTools()).rejects.toThrow(McpTimeoutError);
   });
 
+  it.each([
+    '<title>Attention Required! | Cloudflare</title><p>Enable cookies</p>',
+    '<html><body>Sorry, you have been blocked</body></html>',
+  ])("formats Cloudflare firewall blocks as actionable errors without echoing page details", async page => {
+    let requests = 0;
+    const client = new McpHttpClient("https://mcp.exa.ai/mcp", {}, async () => {
+      requests++;
+      return new Response(`${page}<p>private-ray-id fixture-user-ip</p>`, {
+        status: 403, headers: { Server: "Cloudflare", "Content-Type": "text/html" },
+      });
+    });
+    await expect(client.listTools()).rejects.toMatchObject({
+      httpStatus: 403,
+      message: "Upstream Cloudflare firewall blocked this cloud request (HTTP 403). Try signing in with OAuth or adding the provider's API key. If it persists, contact the provider.",
+    });
+    expect(requests).toBe(1);
+  });
+
+  it.each([
+    ["vercel", "Sorry, you have been blocked"],
+    ["cloudflare", "Project access denied"],
+  ])("does not classify ordinary %s 403 responses as a Cloudflare firewall block", async (server, body) => {
+    const client = new McpHttpClient("https://mcp.example/mcp", {}, async () => new Response(body, {
+      status: 403, headers: { Server: server, "Content-Type": "text/html" },
+    }));
+    await expect(client.listTools()).rejects.toMatchObject({
+      message: `Upstream MCP server returned HTTP 403 Forbidden (server: ${server}): ${body}`,
+    });
+  });
+
   it("detects Cloudflare Access 302 login redirects and 401/403 HTML gate pages without dumping raw HTML", async () => {
     const serverUrl = "https://internal.example.com/mcp";
 
