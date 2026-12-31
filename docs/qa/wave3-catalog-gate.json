@@ -2,7 +2,7 @@
   "wave": 3,
   "generatedAt": "2026-12-31",
   "source": "wave-3 discovery consolidation (546 candidates) screened against the product's runtime OAuth discovery code",
-  "runtime": "packages/mcpfs-server/src/account/oauth/metadata.ts discoverOAuthMetadata (no redirects, origin-based AS candidates)",
+  "runtime": "packages/mcpfs-server/src/mcp-oauth.ts discoverOAuthMetadata (:397) \u2014 no redirects, origin-based authorization-server candidates",
   "totals": {
     "candidates": 546,
     "accepted": 482,

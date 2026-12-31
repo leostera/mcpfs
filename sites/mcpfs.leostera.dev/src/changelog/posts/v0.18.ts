@@ -53,7 +53,7 @@ export const V0_18: ReleasePost = {
           items: [
             '**Credential reuse:** Register an OAuth app once, then reuse it across every server that accepts the same client.',
             '**Connect-all flow:** OAuth Apps tracks app connection targets and walks you through connecting each one, with compact summaries and linked connection detail sections.',
-            '**One-step events and webhooks:** `mcpfs events setup|status|test <server>` — or "Set up events" in OAuth Apps, server detail pages, and Settings — auto-subscribes SEP-3415 upstream MCP events when available, or idempotently provisions a signed webhook with a one-time encrypted secret and a live test event.',
+            '**One-step events and webhooks:** `mcpfs events setup|status|test <server>` — or "Set up events" in OAuth Apps and server detail pages — auto-subscribes SEP-3415 upstream MCP events when available, or idempotently provisions a signed webhook with a one-time encrypted secret. Delivering a test event is a separate trigger (`mcpfs events test <server>`, the UI test action, or `POST /api/servers/:name/events/test`).',
           ],
         },
       ],
@@ -81,14 +81,14 @@ export const V0_18: ReleasePost = {
       blocks: [
         {
           kind: 'p',
-          text: 'The MCP surface itself grew: skills and workspace files are now exposed as native tools, deletions support `ifMatch` preconditions, and `skills/list` is path-scoped.',
+          text: 'The MCP surface itself grew: skills and workspace files are now exposed as native tools, single-file deletes support `ifMatch` preconditions, and `skills/list` is path-scoped.',
         },
         {
           kind: 'bullets',
           items: [
             '**Native skills and workspace tools:** Agents can list, read, and write mounted skills and workspace files without shelling out.',
-            '**Conditional delete:** Delete calls accept an `ifMatch` precondition so concurrent edits fail loudly instead of clobbering.',
-            '**Raw result mode:** Companion MCP content is preserved by default, with an opt-in raw result mode for clients that want the untransformed payload.',
+            '**Conditional delete:** Single-file deletes accept an `ifMatch` precondition so concurrent edits fail loudly instead of clobbering; directory deletes do not support `ifMatch`.',
+            '**Raw result mode:** Companion MCP content (text, links, images, resources, attribution) is retained only when opting into `{ resultMode: "raw" }`, which returns the normalized MCP envelope with `content`, `structuredContent`, and `isError`; default extraction drops it.',
           ],
         },
       ],
@@ -99,13 +99,13 @@ export const V0_18: ReleasePost = {
       blocks: [
         {
           kind: 'p',
-          text: 'Google connections now start from fixed-scope, read-first presets, with scoped Google Cloud project and API presets and per-file consent when writing Sheets values.',
+          text: 'Google connections now start from fixed-scope, read-first presets, with scoped Google Cloud project and API presets and per-file `drive.file` authority for Sheets writes.',
         },
         {
           kind: 'bullets',
           items: [
             '**Least-privilege defaults:** Presets request read scopes first; writes are an explicit, separate grant.',
-            '**Per-file consent:** Writing Google Sheets values prompts for consent on the specific file rather than blanket access.',
+            '**Per-file authority:** Append or update values only in spreadsheets created by the app or specifically selected for it; knowing a spreadsheet ID does not grant access.',
           ],
         },
       ],
@@ -132,7 +132,7 @@ export const V0_18: ReleasePost = {
           kind: 'bullets',
           items: [
             '**Bounded adapter:** Read-only UK/EU grocery search and product lookups behind the same MCP surface.',
-            '**Offline doctor:** `groceries doctor` and an MCP self-test verify the adapter without network access.',
+            '**Offline doctor:** `npm run doctor` and `npm run selftest` in `integrations/groceries` verify the adapter without network access.',
             '**`node scripts/offline-acceptance.mjs`:** Typechecks, unit tests, groceries checks, Maps readiness, and SemGuard in one run.',
           ],
         },
