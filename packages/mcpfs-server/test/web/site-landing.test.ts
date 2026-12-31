@@ -20,7 +20,7 @@ describe("mcpfs.xyz public landing page & migrated docs", () => {
     expect(html).toContain("https://mcpfs.xyz/install.sh");
     expect(html).toContain("/landing.css");
     expect(html).toContain("/landing.js");
-    expect(html).toContain("/changelog/v0.17");
+    expect(html).toContain("/changelog/v0.18");
     expect(html).toContain("SEP-3415");
     expect(html).toContain("WORKS WITH");
     expect(html).toContain("How mcpfs compares");
@@ -35,7 +35,7 @@ describe("mcpfs.xyz public landing page & migrated docs", () => {
     expect(RELEASES.length).toBeGreaterThanOrEqual(9);
     const index = resolveChangelogPage("/changelog");
     expect(index?.status).toBe(200);
-    expect(index?.html).toContain("v0.17.0");
+    expect(index?.html).toContain("v0.18.0");
 
     const slash = resolveChangelogPage("/changelog/");
     expect(slash).toEqual({ status: 301, redirect: "/changelog" });

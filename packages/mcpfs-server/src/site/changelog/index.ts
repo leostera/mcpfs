@@ -8,9 +8,11 @@ import { V0_14 } from "./posts/v0.14.js";
 import { V0_15 } from "./posts/v0.15.js";
 import { V0_16 } from "./posts/v0.16.js";
 import { V0_17 } from "./posts/v0.17.js";
+import { V0_18 } from "./posts/v0.18.js";
 import type { ReleasePost } from "./types.js";
 
 export const RELEASES: readonly ReleasePost[] = [
+  V0_18,
   V0_17,
   V0_16,
   V0_15,

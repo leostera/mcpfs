@@ -513,15 +513,23 @@ describe("Worker O(1) McpfsAccount routing and v2 wire contract", () => {
     // Migrated docs pages served directly from mcpfs.xyz
     const changelogRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/changelog"), {}, resolve);
     expect(changelogRes.status).toBe(200);
-    expect(await changelogRes.text()).toContain("v0.17.0");
+    expect(await changelogRes.text()).toContain("v0.18.0");
 
     const changelogPostRes = await handleWorkerRequest(
-      new Request("https://mcpfs.xyz/changelog/v0.17"),
+      new Request("https://mcpfs.xyz/changelog/v0.18"),
       {},
       resolve,
     );
     expect(changelogPostRes.status).toBe(200);
-    expect(await changelogPostRes.text()).toContain("SEP-3415");
+    expect(await changelogPostRes.text()).toContain("482 new verified MCP servers");
+
+    const priorPostRes = await handleWorkerRequest(
+      new Request("https://mcpfs.xyz/changelog/v0.17"),
+      {},
+      resolve,
+    );
+    expect(priorPostRes.status).toBe(200);
+    expect(await priorPostRes.text()).toContain("SEP-3415");
 
     const llmsRes = await handleWorkerRequest(new Request("https://mcpfs.xyz/llms.txt"), {}, resolve);
     expect(llmsRes.status).toBe(200);

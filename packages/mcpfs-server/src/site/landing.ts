@@ -103,7 +103,7 @@ ${renderSiteHeader("home")}
   <section class="hero">
     <div class="container hero-grid">
       <div class="hero-copy">
-        <a class="hero-eyebrow" href="/changelog/v0.17">v0.17 · SEP-3415 MCP Events &amp; FTS5 tool search →</a>
+        <a class="hero-eyebrow" href="/changelog/v0.18">v0.18 · 895+ verified MCP servers →</a>
         <h1>mcpfs is a <em class="hero-accent">filesystem</em> for every agent, tool, skill, and event.</h1>
         <p class="hero-lede">Mount 895+ MCP servers as typed TypeScript, sync versioned skills and Git workspaces across machines, keep every secret encrypted in the cloud, and wake agents automatically with real-time events.</p>
         <div class="hero-actions">
