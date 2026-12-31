@@ -799,7 +799,7 @@ export const WAVE3_DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["spekit", "Spekit", "productivity", "mcp.spekit.co", "/mcp", "oauth", "SP", "#312e81",
     "Spekit Knowledge Engine over MCP: answer process/product questions and surface enablement content inside Claude.", ""],
   ["spock-cloud", "Spock Cloud", "developer", "cloud.spocklang.dev", "/mcp", "bearer", "SC", "#18181b",
-    "Run Spock formal verification from agents: model-check and prove.spock specs in the cloud, start DST bug-hunting.", ""],
+    "Run Spock formal verification from agents: model-check and prove .spock specs in the cloud, start DST bug-hunting.", ""],
   ["sprinto", "Sprinto", "security", "mcp.sprinto.com", "/mcp", "oauth", "SP", "#e11d48",
     "Compliance automation (SOC 2, ISO 27001, GDPR): query controls, failing checks, evidence and audits in Sprinto.", ""],
   ["sproutsocial", "Sprout Social", "comms", "mcp.sproutsocial.com", "/mcp", "oauth", "SS", "#0369a1",
