@@ -71,7 +71,7 @@ import { buildValidatedConnectorConfig } from "../../src/connectors/registry";
 import { serializeConnectorConfig } from "../../src/connectors/types";
 import { encryptHeaders, encryptJsonEnvelope } from "../../src/secrets";
 import { AsyncMutex, DeviceConcurrencyLimiter } from "../../src/sync-lock";
-import { isRecord } from "../../src/types";
+import { isRecord, parseServerUpsertInput } from "../../src/types";
 
 const MASTER_KEY = "test-master-key-for-oauth-required-mcp-status-0123456789";
 const SELF_ORIGIN = "https://alice.mcpfs.xyz";
@@ -779,8 +779,10 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
     await ensureAccountMetaRow(sql, "alice", SELF_ORIGIN);
     const mcpRequests: string[] = [];
     const fetchMock = mockMcpAndOAuthFetch({ unauthenticatedExaStatus, onMcpRequest: url => { mcpRequests.push(url); } });
-    const returnTo = "/mcp_servers?server=research";
-    const result = await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true, returnTo }, SELF_ORIGIN);
+    const returnTo = "/mcp_servers/research";
+    const input = parseServerUpsertInput("research", { url: EXA_URL, sync: true, returnTo });
+    expect(input.returnTo).toBe(returnTo);
+    const result = await account.upsertServer("alice", input, SELF_ORIGIN);
     expect(result).toMatchObject({ ok: true, value: { status: "pending_auth", server: "research", signInUrl: expect.stringContaining("/auth/mcp/start?flow=") } });
     expect(mcpRequests).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -820,7 +822,7 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
       VALUES ('research','cached_tool','Preserved metadata','{}','prior')`);
     const mcpRequests: string[] = [];
     mockMcpAndOAuthFetch({ onMcpRequest: url => { mcpRequests.push(url); } });
-    const returnTo = "/mcp_servers?server=research";
+    const returnTo = "/mcp_servers/research";
     expect(await account.upsertServer("alice", { name: "research", url: EXA_URL, sync: true, returnTo }, SELF_ORIGIN))
       .toMatchObject({ ok: true, value: { status: "pending_auth" } });
     expect(readServerRow(sql, "research")).toMatchObject({ name: "research", url: EXA_URL, oauth_grant_enc: null, status: "needs_sign_in" });
@@ -914,7 +916,7 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
     const cached = queryToolCatalogRows(sql, ["research"]);
     const fetchMock = mockMcpAndOAuthFetch({ exaMetadataBlocked: true });
     expect(await account.upsertServer("alice", {
-      name: "research", url: EXA_URL, headers: {}, sync: true, returnTo: "/mcp_servers?server=research",
+      name: "research", url: EXA_URL, headers: {}, sync: true, returnTo: "/mcp_servers/research",
     }, SELF_ORIGIN)).toMatchObject({ ok: false, error: expect.stringContaining("metadata") });
     expect(readServerRow(sql, "research")).toEqual(before);
     expect(queryToolCatalogRows(sql, ["research"])).toEqual(cached);
@@ -934,7 +936,7 @@ describe("Exa OAuth connection without anonymous MCP probes", () => {
       name: "research", url: EXA_URL, headers: { "x-api-key": "fixture-existing-key" }, sync: false,
     }, SELF_ORIGIN);
     const before = readServerRow(sql, "research");
-    const returnTo = "/mcp_servers?server=research";
+    const returnTo = "/mcp_servers/research";
     const fetchMock = mockMcpAndOAuthFetch();
     expect(await account.upsertServer("alice", {
       name: "research", url: EXA_URL, headers: {}, sync: true, returnTo,
