@@ -11,8 +11,10 @@ import {
   type CatalogCategoryCounts,
   type CatalogPageResponse,
   type CuratedAppEntry,
+  type RawCatalogTuple,
   type SerializedCatalogEntry,
 } from "./types.js";
+import { WAVE3_DIRECTORY_ENTRIES } from "./wave3-entries.js";
 
 export {
   APP_CATEGORIES,
@@ -27,21 +29,9 @@ export {
   type CatalogCategoryCounts,
   type CatalogPageResponse,
   type CuratedAppEntry,
+  type RawCatalogTuple,
   type SerializedCatalogEntry,
 };
-
-type RawCatalogTuple = readonly [
-  id: string,
-  title: string,
-  category: AppCategoryId,
-  host: string,
-  path: string,
-  auth: AppAuthMode,
-  badge: string,
-  color: string,
-  description: string,
-  logoUrl?: string,
-];
 
 function toEntry(tuple: RawCatalogTuple): CuratedAppEntry {
   const [id, title, category, host, path, auth, badge, color, description, logoUrl] = tuple;
@@ -106,7 +96,7 @@ const FEATURED_ENTRIES: readonly RawCatalogTuple[] = [
     "Run neural web search, code search, and live page crawling."],
 ];
 
-const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
+const BASE_DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["activepieces", "Activepieces", "productivity", "cloud.activepieces.com", "/mcp/platform", "oauth", "AP", "#6d28d9",
     "Trigger and manage open-source automation flows on Activepieces."],
   ["agility-cms", "Agility CMS", "developer", "mcp.agilitycms.com", "/api/mcp", "oauth", "AC", "#4f46e5",
@@ -896,6 +886,19 @@ const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
   ["zoominfo", "ZoomInfo", "comms", "mcp.zoominfo.com", "/mcp", "oauth", "ZI", "#dc2626",
     "Enrich B2B accounts, contacts, org charts, and buyer intent signals."],
 ];
+
+/**
+ * Directory entries combine the hand-curated base with the generated wave-3
+ * catalog and are kept sorted case-insensitively by title for fast scanning.
+ */
+const DIRECTORY_ENTRIES: readonly RawCatalogTuple[] = [
+  ...BASE_DIRECTORY_ENTRIES,
+  ...WAVE3_DIRECTORY_ENTRIES,
+].sort((a, b) => {
+  const left = a[1].toLowerCase();
+  const right = b[1].toLowerCase();
+  return left < right ? -1 : left > right ? 1 : 0;
+});
 
 export const CURATED_MCP_APPS: readonly CuratedAppEntry[] = [
   ...FEATURED_ENTRIES.map(toEntry),

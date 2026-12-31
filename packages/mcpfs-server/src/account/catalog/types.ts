@@ -11,6 +11,20 @@ export type AppCategoryId =
 
 export type AppAuthMode = "oauth" | "instant" | "bearer";
 
+/** Compact tuple form used by the hand-curated and generated catalog tables. */
+export type RawCatalogTuple = readonly [
+  id: string,
+  title: string,
+  category: AppCategoryId,
+  host: string,
+  path: string,
+  auth: AppAuthMode,
+  badge: string,
+  color: string,
+  description: string,
+  logoUrl?: string,
+];
+
 /** Hosted search profiles that require a positive credential signal before discovery. */
 export function requiresSearchApiKey(entry?: { readonly auth: AppAuthMode; readonly id?: string } | null): boolean {
   return entry?.auth === "bearer" &&

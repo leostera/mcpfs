@@ -51,7 +51,7 @@ Sign in with your email (1-click link or 6-digit code), auto-install the bundled
 (\`mcpfs skill --install\`), mount \`/Users/Shared/mcpfs/\`, auto-detect existing \`mcp.json\` / MCP client
 configs (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Windsurf, Pi, OpenCode) to pick which
 remote servers to re-auth and migrate (or run \`mcpfs migrate\` anytime), and open
-\`https://<username>.mcpfs.xyz/mcp_servers\` to connect any of 409+ live-verified remote MCP servers
+\`https://<username>.mcpfs.xyz/mcp_servers\` to connect any of 895+ live-verified remote MCP servers
 (searchable by category, with multi-account connections) or OAuth 2.0 & API-key REST connectors
 (Gmail, Google Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or any
 custom REST API) — or run \`mcpfs add <name> <url>\`.
@@ -79,7 +79,7 @@ Desktop/iOS, ChatGPT) connect one personal MCP URL over OAuth 2.1:
 
 ## Web dashboard (\`https://<username>.mcpfs.xyz\`)
 
-- \`/mcp_servers\` — 409+ live-verified MCP servers (paginated + instant search + categories + multi-account) plus OAuth 2.0 & API-key REST connectors (typed tools + \`request\` escape hatch with strict host allowlisting)
+- \`/mcp_servers\` — 895+ live-verified MCP servers (paginated + instant search + categories + multi-account) plus OAuth 2.0 & API-key REST connectors (typed tools + \`request\` escape hatch with strict host allowlisting)
 - \`/agents\` & \`/agents/new\` — launch and manage Cloudflare, Claude, and OpenAI / Codex cloud agents via a 4-step wizard using scoped MCP sessions
 - \`/skills\` — browse and edit shared \`SKILL.md\` guides and scripts synced across machines
 - \`/workspaces\` & \`/w/<name>\` — scalable workspaces table (name, last commit, file count) and full-bleed embedded Monaco code IDE (nested folder tree, multi-tab editing, \`⌘P\` Quick Open, \`⌘S\` secret-scanned save, Markdown preview, commit history)
@@ -163,7 +163,7 @@ mcpfs setup --email <email> --username <username>
    - No \`sudo\` is required — \`/Users/Shared/mcpfs\` is created automatically with user-private \`0700\` permissions (pass \`--mountpoint ~/.mcpfs\` to mount elsewhere).
    - Only if the user is on a headless/remote machine where clicking the email link on another device cannot reach localhost, fall back to the 2-step code flow: \`mcpfs setup --email <email> --send-code\` then \`mcpfs setup --email <email> --code <CODE> --username <username>\`.
 4. Once mounted, share \`https://<username>.mcpfs.xyz/mcp_servers\` where the user can connect any of
-   409+ live-verified remote MCP servers or OAuth 2.0 & API-key REST connectors (Gmail, Google
+   895+ live-verified remote MCP servers or OAuth 2.0 & API-key REST connectors (Gmail, Google
    Calendar, Drive, Spotify, Strava, GitHub REST, Discord, Slack, Hetzner, Wise, or custom REST
    APIs).
 5. Point out the rest of the web dashboard:

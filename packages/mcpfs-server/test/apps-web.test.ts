@@ -475,7 +475,7 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
     expect(loginSpaRes.headers.get("Content-Type")).toContain("text/html");
     expect(loginSpaRes.headers.get("Cache-Control")).toBe("no-store");
 
-    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(380);
+    expect(CURATED_MCP_APPS.length).toBeGreaterThanOrEqual(890);
   });
 
   it("serves catalog logos from cdn.mcpfs.xyz backed by R2 with ETag/304 and path validation", async () => {
@@ -766,6 +766,149 @@ describe("Web handoff, HttpOnly cookie auth, CSRF guard, /api/sessions, and /app
       expect(tpl.logoUrl, `logoUrl for connector ${tpl.id}`).toMatch(
         /^https:\/\/cdn\.mcpfs\.xyz\/logos\/[a-z0-9-]+\.(?:png|svg)$/,
       );
+    }
+  });
+
+  it("ships the wave-3 catalog expansion and keeps gated upstreams out", () => {
+    const ids = new Set(CURATED_MCP_APPS.map((entry) => entry.id));
+
+    // Accepted wave-3 rows must be present in the shipped catalog.
+    for (const id of [
+      "100hires", "1099policy", "15five", "actionstep", "activecampaign", "affinity", "agorapulse",
+      "airbyte", "aircall", "akiflow", "aleph", "amie", "amperity", "anrok", "apaleo", "apicontext",
+      "appcircle", "appsignal", "appsmith", "argos", "arize-ax", "articulate", "ashby", "askmyev",
+      "astronomer-astro", "attest", "attom", "avoma", "aws-mcp", "bamboohr", "baseten", "baz", "beamery",
+      "beeceptor", "bettermode", "bideasy-india-tenders", "bigcommerce", "binary", "bitrix24",
+      "blacksmith", "bling", "bloomreach-loomi", "bonsai", "brandfetch", "breeze", "breezy-hr", "brevo",
+      "brex", "bright-data", "brightlocal", "browser-use", "btree-beekeeping", "bubble", "buildpulse",
+      "bullmarket", "candid", "carta", "cast-ai", "causevox", "cayzu", "censys-platform", "channel3",
+      "checkly", "checkoutpage", "churnkey", "clari", "clay", "cleartrip", "clevertap",
+      "clinical-trials", "commercetools-knowledge", "commonroom", "confident-ai", "connecteam",
+      "consensus", "constructable", "constructor", "cooperbuild", "coralogix",
+      "coreweave-mission-control", "coveralls", "crazyegg", "crelate", "criminalip", "crisp",
+      "crossbeam", "crunchbase", "crunched-energy", "crypto-com", "ctms-container-tracking", "cube",
+      "currents", "dagster-cloud", "daloopa", "dana", "dappier", "dash0", "databox", "datahub",
+      "datarails", "decodo", "deepsource", "deployhq", "depot", "detectify", "dialpad", "diffbot",
+      "digits", "directcase", "dockoptimizer", "document360", "domo-ai", "double", "draftbit", "dremio",
+      "dropcontact", "drugbank", "dust", "easygenerator", "electricitymaps", "elfsight-chatbot",
+      "ellipsis", "employmenthero", "encord-merlin", "escape", "escavador", "eselt",
+      "esri-developer-docs", "estuary-flow", "expensify", "factorial", "fellow", "fergus", "fieldproxy",
+      "finalpos", "financial-datasets", "finout", "fleetsight", "flexpa", "flexport", "flint-pay",
+      "float", "fly-io", "folk", "freee", "freightright", "freshservice", "front", "fundraiseup", "g2",
+      "gem", "gemfury-docs", "gitguardian", "givebutter", "globalcell", "globalping", "gmass", "go1",
+      "gocardless", "gondola", "gorgias", "grain", "greynoise", "gridbert", "gridstatus", "groundcover",
+      "groww", "gumloop", "gusto", "harvest", "hedra", "help-scout", "hex", "hey", "hibob", "higgsfield",
+      "hive", "holded", "homesage", "hookdeck", "hootsuite-perch", "hosttools", "hotelumo", "housedata",
+      "hubstaff", "humaans", "huntress", "hyperbrowser", "hyperping", "icd10-codes", "icypeas", "ifttt",
+      "ilert", "infisical", "insided", "insightly", "inspectmind", "instacart", "instantly",
+      "instrumentl", "invertironline", "iqvia", "irisagent", "jasper", "jibble", "julius-ai", "jumpseat",
+      "justum", "kaggle", "kajabi", "kameleoon", "kapa-docs", "kapwing", "katana", "keboola", "kernel",
+      "kinsta", "kiwi", "kloudmate", "komodor", "koreaaitel", "kustomer", "langwatch", "lark", "leadiq",
+      "leandata", "leantime", "leapsome", "learnworlds", "lemonade-insurance", "leonardo", "lexgraph",
+      "lightdash", "lightrun", "limacharlie", "listrak", "lottiefiles", "loxo", "loyaltylion",
+      "lumahealth", "lyssna", "magalu", "magnific", "mailerlite", "mailshake", "manatal", "mapre",
+      "marginedge", "medplum", "medusa-cloud", "meetgeek", "mem0", "memgraph-docs", "mend", "mermaid",
+      "meshy", "meterload", "metriport", "mews", "mezmo", "middleware", "missive", "mixmax", "modernmes",
+      "momentic", "monitask", "monte-carlo", "moomoo", "morgen", "motifyme", "motive", "motivosity",
+      "mubert", "myob", "namespace", "navan", "nebius-ai-cloud", "nem-explorer-aemo", "netlify-hosted",
+      "nexhealth", "nfe", "nifty", "northflank", "nowistay", "npi-registry", "nubank", "numeric",
+      "omnisend", "oneuptime", "openparldata", "openstatus", "openstax", "orca", "orderful", "outline",
+      "ovhcloud", "pampaia", "pantheon", "payhawk", "paymob", "peek", "pendo", "pennylane",
+      "pentest-tools", "personio", "pharmeasy", "pipe17", "pipedrive", "placid", "plain-insurance",
+      "plane", "planradar", "pleo", "pluralsight", "polar", "porter", "postscript", "productive-io",
+      "protocols-io", "pubmed", "pulumi", "pumble", "puzzle", "pydantic-logfire", "pylon", "qawolf",
+      "qdrant-cloud", "qonto", "qovery", "quriobot", "razorpay", "readme-docs", "recharge-analytics",
+      "reclaim", "recordedfuture", "redox", "reducto", "rentmachine", "replay-mcp", "replit-mcp",
+      "reponly", "retool", "revolution-re", "rho", "richpanel", "rillet", "rime", "rippit", "roam",
+      "roboflow", "rydoo", "salesflare", "salesforce", "saleslayer", "savvycal", "scalar", "scalr",
+      "schooldigger", "scite", "scrapfly", "seamless-ai", "secureframe", "seges-ai", "sellerfile",
+      "semaphore", "semrush", "sendcloud", "serpstat", "servicem8", "sezzle", "sg-parking-live",
+      "shenton-brokers", "ship24", "shiphero", "siemens", "sift", "signoz-cloud", "signwell",
+      "silentpush", "sisense", "skilljar", "skio", "slab", "slicktrip", "smartsupp", "snowmachine",
+      "snowplow-console", "snyk-evo", "socialpilot", "socket", "soda-cloud", "softr", "sonarqube-cloud",
+      "sourcery", "spam-i-am", "spekit", "spock-cloud", "sprinto", "sproutsocial", "spycloud", "steel",
+      "stockbit", "sumologic", "sumup", "sunsama", "supermemory", "supermetrics", "superthread",
+      "supovia", "survicate", "swimlane", "synq", "tabela-fipe", "taskade", "tavus", "terraform-remote",
+      "teslemetry", "tesorio", "testgrid", "testingbot", "testlio", "there-there", "thinkific",
+      "thousandeyes", "ticktick", "timecamp", "timelog", "timequip", "tipalti", "toggl", "tomtom-maps",
+      "trackingtime", "traversal", "trello", "trengo", "trint", "tripletex", "tripworks", "trivago",
+      "trmlabs", "truelayer", "trunk", "turquoise-health", "udacity", "udemy", "unitq", "upstox",
+      "upwind", "uservane", "vantage", "vapi", "veed", "voiceflow", "vultr", "warpbuild", "wasabil",
+      "wealthsimple", "weatherwrx", "webex", "wego", "windsor-ai", "wireless-choices", "wiza", "wodby",
+      "wrike", "writer", "xano-docs", "xero-developer-remote-mcp", "xweather", "yardstick", "yoco",
+      "yoho-mobile-esim", "yugabyte-aeon", "zapiet-eats", "zeffy-nonprofits", "zenml", "zenrows", "zinc",
+      "zomato", "zuora", "zuper", "zyte",
+    ]) {
+      expect(ids.has(id), `missing accepted wave-3 entry ${id}`).toBe(true);
+    }
+
+    // oauth-discovery-failed: runtime OAuth discovery does not resolve a usable authorization server.
+    for (const id of [
+      "azure-foundry", "bitso", "confluent-cloud", "dbt", "freshdesk", "handoff", "hostedscan",
+      "infobip", "kijiji", "kong-konnect", "mheducation", "nhost-cloud", "ordergroove",
+      "powerstationplatform", "prowler-cloud", "rappi", "rippling", "unsplash", "youtrack", "zentail",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: oauth-discovery-failed) must stay out of the catalog`).toBe(false);
+    }
+
+    // pre-registered-client: upstream requires a vendor-registered OAuth client (no DCR/CIMD, no self-serve path).
+    for (const id of [
+      "adp", "coursera", "darwinbox", "donorbox", "eightfold-ai", "goodrx", "hostaway", "housecallpro",
+      "jobber", "keka", "meistertask", "sage-intacct", "salsify", "spscommerce",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: pre-registered-client) must stay out of the catalog`).toBe(false);
+    }
+
+    // non-bearer-auth: needs a non-Bearer scheme, an extra header or query credentials the curated bearer form cannot send.
+    for (const id of [
+      "apideck", "cloudways", "criteo", "devin", "geoapify", "pipedream", "protyus", "rentcast",
+      "sematext", "weaviate-query-agent",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: non-bearer-auth) must stay out of the catalog`).toBe(false);
+    }
+
+    // google-byo-client: Google BYO OAuth client, and its connector template id already ships.
+    for (const id of [
+      "google-calendar", "google-chat", "google-docs", "google-drive", "google-gmail", "google-sheets",
+      "google-tasks",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: google-byo-client) must stay out of the catalog`).toBe(false);
+    }
+
+    // access-gated: waitlist, invite-only, allowlist or limited availability.
+    for (const id of [
+      "akamai-mcp-gateway", "booking-demand-api", "hirebridge", "swiggy-food", "swiggy-instamart",
+      "weather-com",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: access-gated) must stay out of the catalog`).toBe(false);
+    }
+
+    // third-party-evidence-only: only third-party directory evidence, no first-party docs.
+    for (const id of [
+      "shutterstock", "wiz", "zillow",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: third-party-evidence-only) must stay out of the catalog`).toBe(false);
+    }
+
+    // auth-unknown: auth scheme could not be verified.
+    for (const id of [
+      "bolduc-logistique", "terraplot",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: auth-unknown) must stay out of the catalog`).toBe(false);
+    }
+
+    // unverified-no-docs: no verifiable first-party documentation.
+    for (const id of [
+      "datagouv-mcp",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: unverified-no-docs) must stay out of the catalog`).toBe(false);
+    }
+
+    // template-url: per-tenant placeholder URL.
+    for (const id of [
+      "workday",
+    ]) {
+      expect(ids.has(id), `gated entry ${id} (wave-3 gate: template-url) must stay out of the catalog`).toBe(false);
     }
   });
 

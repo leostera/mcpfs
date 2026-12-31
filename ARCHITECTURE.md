@@ -35,7 +35,7 @@
 │   │    /w/:name (Monaco IDE), /devices, /activity, /activity/:id,       │
 │   │    /settings, /auth/login                                           │
 │   ├─ R2 Logo CDN (binding: CDN -> bucket "mcpfs-cdn" + Cache API)       │
-│   │    409+ verified MCP server & REST connector SVG/PNG icons          │
+│   │    895+ verified MCP server & REST connector SVG/PNG icons          │
 │   ├─ Identity (SQLite + durability, 1 per email — zero singleton)       │
 │   │    email -> username link, passwordless OTP/link challenges         │
 │   ├─ Stateless OAuth 2.1 DCR (AES-GCM sealed client_id, 0 DOs)          │
@@ -65,14 +65,14 @@
 
 - **HTTP Router (`packages/mcpfs-server/src/index.ts`, `src/routes/*`):** Built with **Hono** and **Zod v4** request/response parsing (`parse, don't validate`) at every boundary.
 - **React SPA (`packages/mcpfs-server/web/`):** Built with Vite and served through Cloudflare **Workers Static Assets** (`htmlHandling: "none"`, `notFoundHandling: "none"`). Authenticated routes live under `https://<username>.mcpfs.xyz`:
-  - `/mcp_servers` — paginated 409+ live-verified MCP server catalog (instant search, categories, multi-account) + OAuth 2.0 & API-key REST connectors
+  - `/mcp_servers` — paginated 895+ live-verified MCP server catalog (instant search, categories, multi-account) + OAuth 2.0 & API-key REST connectors
   - `/agents` & `/agents/new` — cloud agent inventory and 4-step wizard creating scoped MCP sessions backed by account-level providers
   - `/skills` — flat file tree & editor for `u-<user>-skills` with pre-write secret scanning
   - `/workspaces` & `/w/:name` — scalable workspaces table (name, last commit, file count) and full-bleed embedded **Monaco IDE** (nested folder tree, multi-tab editing, `⌘P` Quick Open, `⌘S` secret-scanned save, Markdown preview, commit history)
   - `/devices` — active device sessions with direct links to filtered `/activity?q=device:...` and 1-click revocation
   - `/activity` & `/activity/:id` — searchable `act_<base62>` metadata-only call log (`device:`, `server:`, `tool:`, `status:error`) and compact detail page
   - `/settings` — **Settings → Providers** (encrypted Cloudflare, Claude, and OpenAI / Codex keys) and `POST /api/sessions/revoke-others`
-- **R2 Logo CDN (`src/routes/cdn.ts`):** All 409+ verified MCP server and REST connector logos are served from the `mcpfs-cdn` R2 bucket (`env.CDN`) fronted by the Cloudflare Workers Cache API.
+- **R2 Logo CDN (`src/routes/cdn.ts`):** All 895+ verified MCP server and REST connector logos are served from the `mcpfs-cdn` R2 bucket (`env.CDN`) fronted by the Cloudflare Workers Cache API.
 - **Hibernatable WebSockets Event Stream (`GET /api/events`, `src/routes/events.ts`, `src/account/mcp/ws-events-hub.ts`, `web/events-client.ts`):** Authenticated via device Bearer token or same-origin web cookie (CSWSH-guarded), accepted on `McpfsAccount` via Durable Object Hibernation API (`WebSocketRequestResponsePair("ping", "pong")` auto-response with zero idle billing). Broadcasts metadata-only `resource.changed`, `workspace.changed`, `server.changed`, `agent.changed`, `session.changed`, and `activity.recorded` events (filtered by subscribed topics and scoped `allowedServers`), drives live SPA SWR invalidation, and closes revoked session sockets immediately (`4401`).
 
 ## McpfsAccount SQLite Schema
@@ -150,7 +150,7 @@ When an agent invokes `run_code` (`packages/mcpfs-server/src/codemode-runner.ts`
 | `packages/mcpfs-server/src/secrets.ts` | AES-GCM envelope encryption + runtime secret redaction |
 | `packages/mcpfs-server/src/projection/` | Schema → typed code-mode TypeScript generator |
 | `packages/mcpfs-server/src/artifacts-sync.ts` | `isomorphic-git` diffing & pushing into Cloudflare Artifacts |
-| `packages/mcpfs-server/web/` | React + Vite SPA (409+ MCP catalog, `/agents/new`, `/w/:name` Monaco IDE, `/activity/:id`, `/settings`) |
+| `packages/mcpfs-server/web/` | React + Vite SPA (895+ MCP catalog, `/agents/new`, `/w/:name` Monaco IDE, `/activity/:id`, `/settings`) |
 | `crates/mcpfs/` | Rust `mcpfsd` daemon, loopback NFSv3 server, Keychain store, secret scanner, `create-worker` scaffold, and `mcpfs` CLI |
 | `crates/mcpfs-sync-core/` | Loom-verifiable concurrent state primitives |
 | `packages/mcpfs-cli/` | Fat `mcpfs-cli` npm launcher package |

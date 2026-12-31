@@ -322,7 +322,7 @@ export function LoginPage({ search }: LoginPageProps) {
                 <div>
                   <strong>Tools as TypeScript modules</strong>
                   <p>
-                    Connect 409+ MCP servers and REST APIs once. Call them from{" "}
+                    Connect 895+ MCP servers and REST APIs once. Call them from{" "}
                     <code className="mono">/Users/Shared/mcpfs/servers/</code> or one personal{" "}
                     <code className="mono">/mcp</code> URL.
                   </p>
