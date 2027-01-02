@@ -13,6 +13,7 @@ pub use types::{
     LoginAuth, LoginResponse, McpAuthFlowState, McpAuthStatusResponse, RemoveServerResponse,
     RepoBootstrap, ResourceRequest, RpcForwarder, RpcRequest, RpcResponse, ServerInfo, ServerRef,
     CreatedWebhookRecord, ElicitationAction, ElicitationMode, ElicitationRecord,
+    RotatedWebhookSecretRecord,
     ElicitationRespondResponse, ElicitationStatus, ElicitationsResponse,
     OutboundEventSubscriptionRecord, RecentServerEventRecord, ServerEventsSetupResponse,
     ServerEventsStatusResponse, ServerEventsTestResponse, ServerMcpSubscribeInfo,

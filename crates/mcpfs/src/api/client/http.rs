@@ -15,6 +15,7 @@ use super::types::{
     LoginResponse, McpAuthStatusResponse, RemoveServerResponse, ResourceRequest, RpcForwarder,
     RpcRequest, RpcResponse, ServersResponse, SyncMode, SyncPolicy, SyncRecord, SyncStreamEvent,
     CreatedWebhookRecord, ElicitationAction, ElicitationRespondResponse, ElicitationsResponse,
+    RotatedWebhookSecretRecord,
     ServerEventsSetupResponse, ServerEventsStatusResponse, ServerEventsTestResponse,
     UploadRequest,
     WebhooksResponse,
@@ -121,6 +122,20 @@ impl ApiClient {
             body["uri"] = serde_json::json!(u.trim());
         }
         self.send_api_json(reqwest::Method::POST, "/webhooks", Some(body), &[], true)
+            .await
+    }
+
+    pub async fn rotate_webhook_secret(
+        &self,
+        id: &str,
+        secret: Option<&str>,
+    ) -> Result<RotatedWebhookSecretRecord> {
+        let mut body = serde_json::json!({});
+        if let Some(s) = secret.filter(|v| !v.trim().is_empty()) {
+            body["secret"] = serde_json::json!(s.trim());
+        }
+        let path = format!("/webhooks/{}/secret", urlencoding::encode(id));
+        self.send_api_json(reqwest::Method::POST, &path, Some(body), &[], true)
             .await
     }
 

@@ -39,6 +39,40 @@ export interface CreatedWebhookRecord extends PublicWebhookRecord {
   readonly webhookSecret: string;
 }
 
+export interface RotatedWebhookSecretRecord {
+  readonly webhook: PublicWebhookRecord;
+  readonly webhookSecret: string;
+}
+
+function generateUpstreamWebhookSecret(): string {
+  return `whsec_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+}
+
+function normalizeWebhookSecretInput(raw: string): string {
+  const candidate = raw.trim();
+  if (candidate.length < MIN_WEBHOOK_SECRET_LEN) {
+    throw new HttpError(400, `Webhook secret must be at least ${MIN_WEBHOOK_SECRET_LEN} characters`);
+  }
+  return candidate;
+}
+
+async function encryptWebhookSecret(params: {
+  readonly env: unknown;
+  readonly userId: string;
+  readonly origin: string;
+  readonly server: string;
+  readonly id: string;
+  readonly secret: string;
+}): Promise<string> {
+  return encryptJsonEnvelope({
+    payload: { secret: params.secret },
+    purpose: WEBHOOK_SECRET_PURPOSE,
+    accountId: params.userId,
+    serverName: `${params.server}:${params.id}`,
+    masterKeyMaterial: resolveMasterKeyForEnv(params.env, params.origin),
+  });
+}
+
 function ensureUpstreamWebhooksTable(sql: SqlExecLike): void {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS upstream_webhooks (
@@ -141,26 +175,20 @@ export async function createUpstreamWebhookRecord(params: {
     throw new HttpError(404, `Unknown MCP server "${server}"`);
   }
   const uri = typeof params.uri === "string" ? params.uri.trim() : "";
-  let webhookSecret: string;
-  if (typeof params.secret === "string" && params.secret.trim().length > 0) {
-    const candidate = params.secret.trim();
-    if (candidate.length < MIN_WEBHOOK_SECRET_LEN) {
-      throw new HttpError(400, `Webhook secret must be at least ${MIN_WEBHOOK_SECRET_LEN} characters`);
-    }
-    webhookSecret = candidate;
-  } else {
-    webhookSecret = `whsec_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-  }
+  const webhookSecret =
+    typeof params.secret === "string" && params.secret.trim().length > 0
+      ? normalizeWebhookSecretInput(params.secret)
+      : generateUpstreamWebhookSecret();
 
   const id = `wh_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
   const createdAt = new Date().toISOString();
-  const masterKey = resolveMasterKeyForEnv(env, origin);
-  const secretEnc = await encryptJsonEnvelope({
-    payload: { secret: webhookSecret },
-    purpose: WEBHOOK_SECRET_PURPOSE,
-    accountId: userId,
-    serverName: `${server}:${id}`,
-    masterKeyMaterial: masterKey,
+  const secretEnc = await encryptWebhookSecret({
+    env,
+    userId,
+    origin,
+    server,
+    id,
+    secret: webhookSecret,
   });
 
   ensureUpstreamWebhooksTable(sql);
@@ -288,6 +316,70 @@ function handleDeleteWebhook(params: {
   }
   sql.exec("DELETE FROM upstream_webhooks WHERE id = ?", id);
   return Response.json({ deleted: true, id });
+}
+
+async function handleRotateWebhookSecret(params: {
+  readonly sql: SqlExecLike;
+  readonly env: unknown;
+  readonly userId: string;
+  readonly origin: string;
+  readonly id: string;
+  readonly allowedServers?: readonly string[];
+  readonly request: Request;
+}): Promise<Response> {
+  const { sql, env, userId, origin, id, allowedServers, request } = params;
+  ensureUpstreamWebhooksTable(sql);
+  const row = sql
+    .exec<WebhookRow>(
+      "SELECT id, server, uri, secret_enc, created_at FROM upstream_webhooks WHERE id = ?",
+      id,
+    )
+    .toArray()[0];
+  if (!row) {
+    throw new HttpError(404, `Unknown webhook "${id}"`);
+  }
+  if (allowedServers !== undefined && !allowedServers.includes(row.server)) {
+    throw new HttpError(403, `This device is not authorized to access server "${row.server}"`);
+  }
+
+  let body: unknown = {};
+  const rawBody = await request.text();
+  if (rawBody.trim().length > 0) {
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      throw new HttpError(400, "Body must be valid JSON");
+    }
+  }
+  if (!isRecord(body)) {
+    throw new HttpError(400, "Body must be a JSON object");
+  }
+
+  const webhookSecret =
+    typeof body.secret === "string" && body.secret.trim().length > 0
+      ? normalizeWebhookSecretInput(body.secret)
+      : generateUpstreamWebhookSecret();
+  const secretEnc = await encryptWebhookSecret({
+    env,
+    userId,
+    origin,
+    server: row.server,
+    id: row.id,
+    secret: webhookSecret,
+  });
+  sql.exec("UPDATE upstream_webhooks SET secret_enc = ? WHERE id = ?", secretEnc, row.id);
+
+  const rotated: RotatedWebhookSecretRecord = {
+    webhook: {
+      id: row.id,
+      server: row.server,
+      uri: row.uri,
+      webhookUrl: buildPublicWebhookUrl(origin, row.server, row.id),
+      createdAt: row.created_at,
+    },
+    webhookSecret,
+  };
+  return Response.json(rotated);
 }
 
 async function handleDeliverWebhook(params: {
@@ -424,6 +516,25 @@ export async function handleInternalWebhookRequest(params: {
       const server = decodeURIComponent(parts[0]);
       const id = decodeURIComponent(parts[1]);
       return await handleDeliverWebhook({ ctx, sql, env, userId, origin, server, id, request });
+    }
+
+    const secretPrefix = `${INTERNAL_WEBHOOKS_PREFIX}/`;
+    if (url.pathname.startsWith(secretPrefix) && url.pathname.endsWith("/secret") && request.method === "POST") {
+      const id = decodeURIComponent(
+        url.pathname.slice(secretPrefix.length, url.pathname.length - "/secret".length),
+      );
+      if (!id || id.includes("/")) {
+        return Response.json({ error: "Not Found" }, { status: 404 });
+      }
+      return await handleRotateWebhookSecret({
+        sql,
+        env,
+        userId,
+        origin,
+        id,
+        ...(allowedServers !== undefined ? { allowedServers } : {}),
+        request,
+      });
     }
 
     const itemPrefix = `${INTERNAL_WEBHOOKS_PREFIX}/`;

@@ -119,6 +119,7 @@ export function ServerEventsPanel({
     handleForwardSubmit,
     handleSendTest,
     handleDeleteWebhook,
+    handleRotateWebhookSecret,
     handleDeleteOutboundSub,
   } = useServerEventsPanel({
     serverName,
@@ -343,6 +344,16 @@ export function ServerEventsPanel({
                         {wh.webhookUrl}
                       </code>
                       <CopyInlineButton value={wh.webhookUrl} onCopyError={copyError} />
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        aria-label={`Rotate signing secret for webhook ${wh.id}`}
+                        disabled={busy !== null}
+                        onClick={() => void handleRotateWebhookSecret(wh.id)}
+                      >
+                        <RefreshCwIcon size={12} aria-hidden="true" />
+                        <span>{busy === `rotate-wh:${wh.id}` ? "Rotating…" : "Rotate secret"}</span>
+                      </button>
                       {isConfirming ? (
                         <button
                           type="button"

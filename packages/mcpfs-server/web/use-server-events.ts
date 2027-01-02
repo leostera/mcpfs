@@ -66,6 +66,7 @@ export interface UseServerEventsPanelResult {
   readonly handleForwardSubmit: () => Promise<void>;
   readonly handleSendTest: () => Promise<void>;
   readonly handleDeleteWebhook: (id: string) => Promise<void>;
+  readonly handleRotateWebhookSecret: (id: string) => Promise<void>;
   readonly handleDeleteOutboundSub: (id: string) => Promise<void>;
 }
 
@@ -286,6 +287,36 @@ export function useServerEventsPanel({
     [serverName, loadStatus],
   );
 
+  const handleRotateWebhookSecret = useCallback(
+    async (id: string) => {
+      const targetServer = serverName;
+      setBusy(`rotate-wh:${id}`);
+      setError(null);
+      try {
+        const res = await requestRef.current<{
+          readonly webhook: PublicWebhookView;
+          readonly webhookSecret: string;
+        }>("POST", `/api/webhooks/${encodeURIComponent(id)}/secret`, {});
+        if (activeServerRef.current !== targetServer) return;
+        setRevealedWebhook({ webhook: res.webhook, secret: res.webhookSecret });
+        onNotifyRef.current?.("Rotated signing secret — copy it now, it is shown once");
+        await loadStatus();
+      } catch (err) {
+        if (activeServerRef.current !== targetServer) return;
+        if (isUnauthorizedRef.current(err)) {
+          onSignedOutRef.current?.();
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to rotate webhook secret");
+      } finally {
+        if (activeServerRef.current === targetServer) {
+          setBusy(null);
+        }
+      }
+    },
+    [serverName, loadStatus],
+  );
+
   const handleDeleteOutboundSub = useCallback(
     async (id: string) => {
       const targetServer = serverName;
@@ -333,6 +364,7 @@ export function useServerEventsPanel({
     handleForwardSubmit,
     handleSendTest,
     handleDeleteWebhook,
+    handleRotateWebhookSecret,
     handleDeleteOutboundSub,
   };
 }
@@ -361,6 +393,8 @@ export interface UseSettingsWebhooksResult {
   readonly handleTestSource: (source: IncomingWebhookSourceView) => Promise<void>;
   readonly handleRevokeSource: (source: IncomingWebhookSourceView) => Promise<void>;
   readonly handleDeleteServerWebhook: (id: string) => Promise<void>;
+  readonly handleRotateServerWebhookSecret: (id: string) => Promise<void>;
+  readonly revealedServerWebhook: RevealedWebhookState | null;
   readonly handleDeleteOutboundSub: (id: string) => Promise<void>;
 }
 
@@ -384,6 +418,9 @@ export function useSettingsWebhooks({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revealedSource, setRevealedSource] = useState<IncomingWebhookSourceView | null>(null);
+  const [revealedServerWebhook, setRevealedServerWebhook] = useState<RevealedWebhookState | null>(
+    null,
+  );
 
   const onSignedOutRef = useRef(onSignedOut);
   onSignedOutRef.current = onSignedOut;
@@ -544,6 +581,31 @@ export function useSettingsWebhooks({
     [loadAll],
   );
 
+  const handleRotateServerWebhookSecret = useCallback(
+    async (id: string) => {
+      setBusy(`rotate-wh:${id}`);
+      setError(null);
+      try {
+        const res = await requestRef.current<{
+          readonly webhook: PublicWebhookView;
+          readonly webhookSecret: string;
+        }>("POST", `/api/webhooks/${encodeURIComponent(id)}/secret`, {});
+        setRevealedServerWebhook({ webhook: res.webhook, secret: res.webhookSecret });
+        onNotifyRef.current("Rotated signing secret — copy it now, it is shown once");
+        await loadAll();
+      } catch (err) {
+        if (isUnauthorizedRef.current(err)) {
+          onSignedOutRef.current();
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to rotate webhook secret");
+      } finally {
+        setBusy(null);
+      }
+    },
+    [loadAll],
+  );
+
   const handleDeleteOutboundSub = useCallback(
     async (id: string) => {
       setBusy(`del-sub:${id}`);
@@ -582,6 +644,8 @@ export function useSettingsWebhooks({
     handleTestSource,
     handleRevokeSource,
     handleDeleteServerWebhook,
+    handleRotateServerWebhookSecret,
+    revealedServerWebhook,
     handleDeleteOutboundSub,
   };
 }

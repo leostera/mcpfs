@@ -120,6 +120,17 @@ pub(crate) enum WebhooksAction {
     /// Delete a registered webhook endpoint
     #[command(alias = "delete")]
     Rm { id: String },
+    /// Rotate (or set) the signing secret for an existing webhook without changing its URL
+    RotateSecret {
+        /// Webhook id (e.g. wh_...)
+        id: String,
+        /// Use this secret instead of generating a new random one
+        #[arg(long)]
+        secret: Option<String>,
+        /// Print machine-readable JSON (includes the new one-time webhookSecret)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn build_watch_query(
@@ -216,6 +227,21 @@ async fn cmd_webhooks(action: WebhooksAction) -> Result<()> {
                 style("✓").green().bold(),
                 style(&id).cyan()
             );
+            Ok(())
+        }
+        WebhooksAction::RotateSecret { id, secret, json } => {
+            let rotated = client.rotate_webhook_secret(&id, secret.as_deref()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rotated)?);
+            } else {
+                println!(
+                    "{} Rotated secret for webhook {}",
+                    style("✓").green().bold(),
+                    style(&rotated.webhook.id).cyan()
+                );
+                println!("  {}    {}", style("url:").dim(), rotated.webhook.webhook_url);
+                println!("  {} {}", style("secret:").dim(), rotated.webhook_secret);
+            }
             Ok(())
         }
     }

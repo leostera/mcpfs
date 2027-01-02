@@ -2,6 +2,7 @@ import {
   CheckIcon,
   CopyIcon,
   PlusIcon,
+  RefreshCwIcon,
   SendIcon,
   Trash2Icon,
   WebhookIcon,
@@ -76,6 +77,8 @@ export function SettingsWebhooksCard({ onSignedOut, onNotify }: SettingsWebhooks
     handleTestSource,
     handleRevokeSource,
     handleDeleteServerWebhook,
+    handleRotateServerWebhookSecret,
+    revealedServerWebhook,
     handleDeleteOutboundSub,
   } = useSettingsWebhooks({
     onSignedOut,
@@ -221,6 +224,20 @@ export function SettingsWebhooksCard({ onSignedOut, onNotify }: SettingsWebhooks
           )}
         </div>
 
+        {revealedServerWebhook ? (
+          <div className="events-secret-box" role="status">
+            <strong>New signing secret — shown once</strong>
+            <p className="muted-sm">
+              Update this secret in your provider&apos;s webhook settings. Deliveries signed with
+              the previous secret will now be rejected.
+            </p>
+            <div className="callback-copy-row">
+              <code className="callback-uri mono">{revealedServerWebhook.secret}</code>
+              <CopyMiniButton value={revealedServerWebhook.secret} onCopyError={copyError} />
+            </div>
+          </div>
+        ) : null}
+
         {upstreamSubs.length > 0 || serverWebhooks.length > 0 ? (
           <div className="settings-row settings-row-stack">
             <div className="settings-row-info">
@@ -267,6 +284,17 @@ export function SettingsWebhooksCard({ onSignedOut, onNotify }: SettingsWebhooks
                     <div className="callback-copy-row">
                       <code className="callback-uri mono">{wh.webhookUrl}</code>
                       <CopyMiniButton value={wh.webhookUrl} onCopyError={copyError} />
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        disabled={busy !== null}
+                        onClick={() => void handleRotateServerWebhookSecret(wh.id)}
+                      >
+                        <RefreshCwIcon size={12} aria-hidden="true" />
+                        <span>
+                          {busy === `rotate-wh:${wh.id}` ? "Rotating…" : "Rotate secret"}
+                        </span>
+                      </button>
                     </div>
                   </div>
                 </li>

@@ -21,6 +21,7 @@ import {
   computeHmacSha256Hex,
   handleInternalWebhookRequest,
   INTERNAL_WEBHOOKS_PREFIX,
+  WEBHOOK_INTERNAL_ALLOWED_SERVERS_HEADER,
   WEBHOOK_INTERNAL_ORIGIN_HEADER,
   WEBHOOK_INTERNAL_USER_ID_HEADER,
 } from "../../src/account/upstream-webhooks.js";
@@ -232,6 +233,24 @@ describe("Server events setup HTTP route auth, CSRF, and scoping", () => {
     expect(hugeRes.status).toBe(413);
   });
 
+  it("forwards webhook secret rotation to the account DO with trusted identity/origin and scoped servers", async () => {
+    const f = createRouteFixture({ allowedServers: ["github"] });
+    const headers = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
+
+    const res = await f.request("/api/webhooks/wh_1/secret", {
+      method: "POST",
+      headers: { ...headers, [SERVER_EVENTS_USER_ID_HEADER]: "mallory" },
+      body: JSON.stringify({ secret: "caller-supplied-secret-1234" }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    const internal = f.requests.at(-1)!;
+    expect(new URL(internal.url).pathname).toBe(`${INTERNAL_WEBHOOKS_PREFIX}/wh_1/secret`);
+    expect(internal.headers.get(WEBHOOK_INTERNAL_USER_ID_HEADER)).toBe("alice");
+    expect(internal.headers.get(WEBHOOK_INTERNAL_ORIGIN_HEADER)).toBe(ORIGIN);
+    expect(internal.headers.get("X-Mcpfs-Webhook-Allowed-Servers")).toBe(JSON.stringify(["github"]));    expect(await internal.json()).toEqual({ secret: "caller-supplied-secret-1234" });
+  });
+
   it("denies scoped sessions on setup/test mutations and scopes GET to allowedServers", async () => {
     const f = createRouteFixture({ allowedServers: ["github"] });
     const headers = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
@@ -252,6 +271,7 @@ describe("Server events setup HTTP route auth, CSRF, and scoping", () => {
     expect((await f.request("/api/servers/github/events/test", { method: "POST", headers: cookieHeaders })).status).toBe(403);
     expect((await f.request("/api/events/sources/iwh_1234/test", { method: "POST", headers: cookieHeaders })).status).toBe(403);
     expect((await f.request("/api/webhooks/wh_1", { method: "DELETE", headers: cookieHeaders })).status).toBe(403);
+    expect((await f.request("/api/webhooks/wh_1/secret", { method: "POST", headers: cookieHeaders, body: "{}" })).status).toBe(403);
     expect(f.fetch).not.toHaveBeenCalled();
 
     // Matching Origin succeeds
@@ -260,6 +280,7 @@ describe("Server events setup HTTP route auth, CSRF, and scoping", () => {
     expect((await f.request("/api/events/sources/iwh_1234/test", { method: "POST", headers: { ...cookieHeaders, Origin: ORIGIN } })).status).toBe(200);
     expect((await f.request("/api/webhooks", { method: "GET", headers: cookieHeaders })).status).toBe(200);
     expect((await f.request("/api/webhooks/wh_1", { method: "DELETE", headers: { ...cookieHeaders, Origin: ORIGIN } })).status).toBe(200);
+    expect((await f.request("/api/webhooks/wh_1/secret", { method: "POST", headers: { ...cookieHeaders, Origin: ORIGIN }, body: "{}" })).status).toBe(200);
   });
 });
 

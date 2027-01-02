@@ -266,6 +266,7 @@ const PATTERN_ROUTE_METHODS: ReadonlyArray<readonly [RegExp, readonly string[]]>
   [/^\/api\/webhooks\/incoming\/[^/]+$/, ["POST"]],
   [/^\/api\/events\/sources\/[^/]+\/test$/, ["POST"]],
   [/^\/api\/events\/sources\/[^/]+$/, ["DELETE"]],
+  [/^\/api\/webhooks\/[^/]+\/secret$/, ["POST"]],
   [/^\/api\/webhooks\/[^/]+$/, ["DELETE"]],
   [/^\/api\/workspaces\/[^/]+\/tree$/, ["GET"]],
   [/^\/api\/workspaces\/[^/]+\/history$/, ["GET"]],

@@ -601,6 +601,13 @@ pub struct CreatedWebhookRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RotatedWebhookSecretRecord {
+    pub webhook: WebhookRecord,
+    pub webhook_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebhooksResponse {
     #[serde(default)]
     pub webhooks: Vec<WebhookRecord>,

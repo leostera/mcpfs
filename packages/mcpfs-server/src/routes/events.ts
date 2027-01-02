@@ -574,6 +574,35 @@ export function createEventsRoutes(): Hono<McpfsAppEnv> {
     );
   });
 
+  app.post("/api/webhooks/:id/secret", async (c) => {
+    const url = c.get("reqUrl");
+    const authEnv = c.get("authEnv");
+    const auth = await authenticateContextDeviceOrWebCookie(c);
+    if (typeof auth.stub.fetch !== "function") {
+      throw new HttpError(501, "Webhooks are not available on this AccountStub");
+    }
+    const webhookOrigin = resolveWebhookPublicOrigin(url, auth.userId, authEnv.MCPFS_PUBLIC_DOMAIN);
+    const id = decodePathParam(c.req.param("id"), "webhook id");
+    const bodyText = await c.req.raw.text();
+    return clonePrivateResponse(
+      await auth.stub.fetch(
+        new Request(
+          `${url.origin}${INTERNAL_WEBHOOKS_PREFIX}/${encodeURIComponent(id)}/secret`,
+          {
+            method: "POST",
+            headers: buildWebhookManagementHeaders({
+              userId: auth.userId,
+              origin: webhookOrigin,
+              allowedServers: auth.allowedServers,
+              contentType: "application/json",
+            }),
+            body: bodyText,
+          },
+        ),
+      ),
+    );
+  });
+
   app.post("/api/webhooks/upstream/:server/:id", async (c) => {
     const url = c.get("reqUrl");
     const authEnv = c.get("authEnv");
