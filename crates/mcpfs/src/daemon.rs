@@ -33,6 +33,9 @@ use crate::socket::{ControlSocketServer, DaemonControl, DaemonStatus, WorkspaceS
 use crate::workspace::{GitCredentialRequest, GitCredentialResponse, GitHomeSpec, GitWorkspace};
 
 const PROACTIVE_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
+/// Default cadence for background workspace/ref polling. Manual `mcpfs sync`,
+/// `mcpfs workspace sync`, and SIGHUP refresh stay immediate.
+pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 300;
 const BOOTSTRAP_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const REACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 const SHUTDOWN_REFRESH_GRACE: Duration = Duration::from_secs(2);
@@ -696,6 +699,70 @@ pub async fn run_daemon(mut opts: DaemonOptions) -> Result<()> {
     Ok(())
 }
 
+/// Delay before the next background refresh tick.
+///
+/// Ticks are spaced by `interval` plus additive jitter in `[0, interval/4)` so
+/// daemons on the same host do not sync in lockstep. A zero interval disables
+/// background polling and returns `None`; callers must keep manual refresh paths
+/// (`refresh_now`, SIGHUP, socket refresh) independent of this cadence.
+fn next_refresh_delay(interval: Duration, entropy: u64) -> Option<Duration> {
+    if interval.is_zero() {
+        return None;
+    }
+    let base_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+    let max_jitter_ms = base_ms / 4;
+    let jitter_ms = if max_jitter_ms == 0 {
+        0
+    } else {
+        entropy % max_jitter_ms
+    };
+    Some(Duration::from_millis(base_ms.saturating_add(jitter_ms)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_refresh_interval_is_throttled() {
+        assert!(
+            DEFAULT_REFRESH_INTERVAL_SECS >= 60,
+            "background workspace refresh default must be throttled, got {DEFAULT_REFRESH_INTERVAL_SECS}s"
+        );
+    }
+
+    #[test]
+    fn next_refresh_delay_disables_polling_on_zero_interval() {
+        assert_eq!(next_refresh_delay(Duration::ZERO, 0), None);
+        assert_eq!(next_refresh_delay(Duration::ZERO, u64::MAX), None);
+    }
+
+    #[test]
+    fn next_refresh_delay_keeps_base_interval_and_bounds_jitter() {
+        let base = Duration::from_secs(300);
+        assert_eq!(next_refresh_delay(base, 0), Some(base));
+        let max = Duration::from_millis(300_000 + 75_000);
+        for entropy in [1u64, 37, 74_999, 75_000, 123_456, u64::MAX] {
+            let delay = next_refresh_delay(base, entropy).expect("enabled polling");
+            assert!(delay >= base, "delay {delay:?} must not be shorter than base");
+            assert!(delay < max, "delay {delay:?} must stay below base + base/4");
+        }
+        // Sub-4ms intervals cannot be jittered without rounding to zero.
+        assert_eq!(
+            next_refresh_delay(Duration::from_millis(3), 123),
+            Some(Duration::from_millis(3))
+        );
+    }
+}
+
+fn refresh_jitter_entropy() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ ((std::process::id() as u64) << 32)
+}
+
 fn spawn_refresh_loop(
     daemon: Arc<DaemonInner>,
     interval: Duration,
@@ -708,19 +775,19 @@ fn spawn_refresh_loop(
 
         let mut bootstrap_ticker = if !interval.is_zero() {
             let mut t = tokio::time::interval(BOOTSTRAP_SYNC_INTERVAL.max(interval));
+            // Never burst-catch-up after sleep/suspend; run one sync and re-arm.
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             t.tick().await;
             Some(t)
         } else {
             None
         };
 
-        let mut poll_ticker = if !interval.is_zero() {
-            let mut t = tokio::time::interval(interval);
-            t.tick().await;
-            Some(t)
-        } else {
-            None
-        };
+        let poll_enabled = !interval.is_zero();
+        let mut poll_sleep = Box::pin(tokio::time::sleep(
+            next_refresh_delay(interval, refresh_jitter_entropy())
+                .unwrap_or(Duration::from_secs(3600)),
+        ));
 
         loop {
             tokio::select! {
@@ -747,9 +814,10 @@ fn spawn_refresh_loop(
                     }
                 }
                 _ = async {
-                    match &mut poll_ticker {
-                        Some(t) => t.tick().await,
-                        None => std::future::pending().await,
+                    if poll_enabled {
+                        poll_sleep.as_mut().await;
+                    } else {
+                        std::future::pending::<()>().await;
                     }
                 } => {
                     if let Err(e) = daemon.servers_repo.fetch().await {
@@ -777,6 +845,11 @@ fn spawn_refresh_loop(
                         );
                     }
                     daemon.workspaces.pull_all().await;
+                    if let Some(delay) = next_refresh_delay(interval, refresh_jitter_entropy()) {
+                        poll_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + delay);
+                    }
                 }
                 _ = async {
                     match &mut sighup {

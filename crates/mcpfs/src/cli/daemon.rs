@@ -19,7 +19,7 @@ use mcpfs::config::{
     launch_agent_path, load_config, load_daemon_record, remove_daemon_record_if_pid,
     render_launch_agent_plist, save_config, servers_cache_dir, worktrees_root_dir,
 };
-use mcpfs::daemon::{DaemonOptions, run_daemon, unmount_volume};
+use mcpfs::daemon::{DEFAULT_REFRESH_INTERVAL_SECS, DaemonOptions, run_daemon, unmount_volume};
 use mcpfs::gitrepo::{DEFAULT_WRITE_DEBOUNCE, redact_url_credentials};
 use mcpfs::keychain::{default_token_store, token_account_for_config};
 use mcpfs::manual::is_path_nfs_mounted;
@@ -74,7 +74,7 @@ pub(crate) struct DaemonRunArgs {
     pub cache_dir: Option<PathBuf>,
     #[arg(long)]
     pub worktrees_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = DEFAULT_REFRESH_INTERVAL_SECS)]
     pub refresh_secs: u64,
     #[arg(long, default_value_t = 750)]
     pub debounce_ms: u64,
@@ -535,7 +535,7 @@ fn daemon_options_for_config(cfg: &CliConfig, target_mount: PathBuf) -> Result<D
         socket_path: Some(default_socket_path()?),
         cache_dir: Some(servers_cache_dir()?),
         worktrees_dir: Some(worktrees_root_dir()?),
-        refresh_interval: Duration::from_secs(5),
+        refresh_interval: Duration::from_secs(DEFAULT_REFRESH_INTERVAL_SECS),
         debounce: DEFAULT_WRITE_DEBOUNCE,
         ready_fd: None,
         log_path: Some(daemon_log_path()?),
