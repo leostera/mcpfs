@@ -153,3 +153,4 @@ mcpfs create-worker my-mcpfs
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — system design, Hono + Zod v4 + React SPA, R2 logo CDN, Cloudflare Dynamic Workers (`env.LOADER`) for Cloud Code Mode, `McpfsAccount` SQLite schema, REST connectors, loopback NFSv3 mount, Spock Z3 proofs, and SemGuard rules
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — local setup, testing, Spock specs, SemGuard rules, and `MAJOR.MINOR.0` zero-secret OIDC release workflow
+- [docs/macos-codesigning.md](./docs/macos-codesigning.md) — why locally built macOS binaries re-prompt for Keychain access, and how `scripts/sign-macos.sh` gives `mcpfs` a stable code-signing identity
